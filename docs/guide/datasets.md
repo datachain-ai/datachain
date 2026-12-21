@@ -8,21 +8,33 @@ Datasets are the primary output and collaboration mechanism in DataChain. This g
 
 ## Creating Datasets
 
+DataChain separates a dataset's **registry metadata** (name, version, Pydantic schema, provenance) from **where its rows live**:
+
+- **Dataset DB (`save("name")`)** — stores rows directly in DataChain's SQL warehouse (SQLite locally, ClickHouse in Studio). Best for intermediate stages, iterative exploration, fast repeated SQL queries, and centralized team collaboration.
+- **Your own files (`save("name", to=...)`)** — writes versioned Parquet, Lance, or CSV/TSV files directly to your storage or project. Best for open-format deliverables, training handoffs (PyTorch, DuckDB, Polars, LanceDB), and avoiding duplicate copies in the warehouse.
+- **Existing files (`dc.register_dataset(...)`)** — registers existing Parquet, Lance, or CSV files as a versioned dataset with zero copy.
+
 ### save(): Named, Versioned, Shared
 
-`save("name")` creates an immutable, versioned dataset in the registry. It records author, dependencies, and code automatically.
+`save("name")` creates an immutable, versioned dataset in the Dataset DB and records author, dependencies, and code automatically. Pass `to=...` to store the version in your own open files instead (see [Datasets in your files](#datasets-in-your-files)).
 
 ```python
 import datachain as dc
 
+# Intermediate dataset in the Dataset DB (fast repeated SQL queries & team sharing)
 embeddings = (
     dc.read_storage("s3://bucket/images/", type="image")
     .map(emb=clip_embedding)
     .save("image_embeddings")
 )
+
+# Final selection saved directly as versioned Parquet in your own bucket
+embeddings.filter(dc.C("file.size") > 10_000).save(
+    "large_embeddings", to="s3://bucket/large_embeddings"
+)
 ```
 
-**`save()` is the default terminal operation**, not `show()` or `to_list()`. Any chain that runs a Python function should end in `save("name")`. This makes queries reusable instead of producing throwaway output.
+**`save()` is the default terminal operation**, not `show()` or `to_list()`. Any chain that runs a Python function should end in `save("name")` (or `save("name", to=...)` for open-file deliverables). This makes queries reusable instead of producing throwaway output.
 
 ### persist(): Anonymous, Script-Local
 
@@ -40,6 +52,36 @@ base = (
 large = base.filter(dc.C("file.size") > 10_000).save("large_images")
 small = base.filter(dc.C("file.size") <= 10_000).save("small_images")
 ```
+
+## Datasets in your files
+
+`save(name, to=...)` writes a dataset version to Parquet, CSV, TSV, or Lance in your storage or project instead of the warehouse. `dc.register_dataset()` records existing files (a file, a directory, or a glob) as a dataset without copying data to the warehouse. The dataset schema is auto-detected from the files or specified directly with `schema=`.
+
+```python
+chain.save("cats", to="s3://bucket/cats.parquet")  # single file
+chain.save("runs", to="s3://bucket/runs")  # runs/1.0.0.parquet, ...
+dc.register_dataset("logs", "s3://bucket/logs/*.parquet")  # zero-copy
+dc.read_dataset("runs", version="1.0.0")
+```
+
+The final component of `to` determines how each version is stored (same rules for strings, local `Path` objects, and cloud URIs):
+
+| Target | What each save writes |
+| --- | --- |
+| `archive.parquet`, `archive.pq`, `out.csv`, `out.tsv` | One file. Saving to the same path again raises `FileExistsError`. |
+| `runs`, `runs/2026.12` | A directory with one Parquet file per version (`runs/1.0.0.parquet`, ...). Pass `partition_cols`, `max_rows_per_file`, or `max_shard_bytes` to write a multi-file version subfolder (`runs/1.0.0/part-*.parquet` or `runs/1.0.0/col=val/...`). |
+| `runs`, `runs/2026.12` with `format="csv"` or `format="tsv"` | A directory with one CSV or TSV file per version (`runs/1.0.0.csv`, `runs/1.0.1.csv`, ...). |
+| `cats.lance`, or `data/emb` with `format="lance"` | A Lance table directory (`cats.lance/` or `data/emb/`) with one table commit per dataset version. Earlier versions read their original commits. |
+
+Extensions (`.parquet`, `.pq`, `.csv`, `.tsv`, `.lance`) are case-insensitive; numeric suffixes such as `2026.12` are treated as directory names, not extensions. If you pass `format=`, it must match the extension.
+
+- **Register existing files by name:** `register_dataset()` (or `datachain dataset register NAME URI`) registers Parquet, CSV, or TSV files anywhere in your data lake as a named, versioned dataset (`dc.read_dataset("logs")`) without copying data.
+- **Subfolder partitioning (Hive layout):** When Parquet files are organized in `key=value/` subfolders (such as `year=2025/month=01/part-0.parquet`), `register_dataset()` exposes those folder keys as columns and skips non-matching files when you filter on them.
+- **Lance tables:** `register_dataset()` records a Lance table directory at its current version; pass `lance_version=` (a number or tag) to pin an older version. Standalone `.lance` files register like regular files.
+- **Lazy, pinned reads:** `read_dataset()` reads backing files lazily and pins their content versions/ETags so reading fails if an unversioned file changes.
+- **System IDs & extra files:** For manually written files without DataChain metadata, `sys.id` is positional (do not use it as a stable `delta_on` key). Versioned directories only read catalog-recorded files — extra files dropped into the folder are ignored.
+- **Safe deletes:** Deleting a dataset version keeps your files.
+- **Remote metastores:** Show only the stored preview for external versions and reject local paths.
 
 ## Versioning
 
@@ -129,10 +171,10 @@ Status values: **A** (added), **D** (deleted), **M** (modified), **S** (same).
 ```python
 import datachain as dc
 
-old = dc.read_storage("s3://bucket/images/", version="2025-01-01")
+old = dc.read_dataset("images", version="1.0.0")
 new = dc.read_storage("s3://bucket/images/", update=True)
 
-changes = new.file_diff(old)
+changes = new.file_diff(old, status_col="diff_status")
 added = changes.filter(dc.C("diff_status") == "A")
 ```
 
@@ -142,8 +184,8 @@ added = changes.filter(dc.C("diff_status") == "A")
 import datachain as dc
 
 # List all datasets
-for info in dc.datasets().collect("dataset"):
-    print(f"{info.name} v{info.version}")
+for name, version in dc.datasets().to_iter("name", "version"):
+    print(f"{name} v{version}")
 
 # Inspect schema
 ds = dc.read_dataset("image_embeddings")
@@ -192,6 +234,8 @@ Parameters are captured in lineage so the exact configuration is always recovera
 
 ```bash
 datachain dataset ls                    # list all datasets
+datachain dataset describe <name>       # inspect schema, versions, lineage, script
+datachain dataset register <name> <uri> # register existing Parquet/Lance/CSV files
 datachain dataset rm <name>             # delete
 datachain dataset edit <name>           # modify metadata
 datachain dataset pull <name>           # pull remote dataset to local

@@ -27,19 +27,27 @@ from datachain.utils import internal
 _skip_optional_promotion: ContextVar[bool] = ContextVar(
     "_skip_optional_promotion", default=False
 )
+_skip_model_registration: ContextVar[bool] = ContextVar(
+    "_skip_model_registration", default=False
+)
 
 
 @contextmanager
-def skip_optional_promotion() -> Iterator[None]:
+def skip_optional_promotion(*, register: bool = True) -> Iterator[None]:
     """Disable ``default=None`` -> ``Optional`` promotion while building a model
     DataChain reconstructs from a stored schema (e.g. reading a dataset whose
     original model code isn't importable). Such fields already carry the exact
     annotation from the schema, so promoting them would corrupt the replayed type.
+
+    Pass ``register=False`` when the caller assigns version/module metadata after
+    ``create_model`` and calls ``ModelStore.register`` itself.
     """
     token = _skip_optional_promotion.set(True)
+    reg_token = _skip_model_registration.set(not register)
     try:
         yield
     finally:
+        _skip_model_registration.reset(reg_token)
         _skip_optional_promotion.reset(token)
 
 
@@ -88,7 +96,8 @@ class DataModel(BaseModel):
     def __pydantic_init_subclass__(cls):
         """It automatically registers every declared DataModel child class."""
         promote_default_none(cls)
-        ModelStore.register(cls)
+        if not _skip_model_registration.get():
+            ModelStore.register(cls)
 
     @staticmethod
     def register(models: DataType | Sequence[DataType]):
@@ -253,6 +262,17 @@ def unwrap_optional(t: Any) -> tuple[Any, bool]:
 NULLABLE_SCALARS: "tuple[type, ...]" = (int, float, str, bool, bytes, datetime)
 
 
+def is_nullable_scalar(anno: Any) -> bool:
+    """Whether ``anno`` is a scalar in ``NULLABLE_SCALARS`` or a string ``Literal``
+    (which maps to SQL ``String``)."""
+    if anno in NULLABLE_SCALARS:
+        return True
+    if get_origin(anno) is Literal:
+        args = get_args(anno)
+        return bool(args) and all(isinstance(a, str) for a in args)
+    return False
+
+
 def union_arms(anno: Any) -> tuple[list[Any], bool]:
     """``(non_none_arms, has_none)``, arms sorted by type string for a deterministic,
     order-independent column layout (``Union[int, str]`` == ``Union[str, int]``)."""
@@ -346,7 +366,7 @@ def arm_for_tag(layout: "UnionLayout", tag: Any) -> Any:
     for arm in layout.arms:
         if arm_selector(arm) == tag:
             return arm
-    if tag is None:
+    if tag is None or (tag == "" and layout.has_none):
         return None
     if not isinstance(tag, str):
         return _arm_for_index_tag(layout, tag)
@@ -600,6 +620,7 @@ def dict_to_data_model(
     name: str,
     data_dict: dict[str, DataType],
     original_names: list[str] | None = None,
+    optional: bool = True,
 ) -> type[BaseModel]:
     if not original_names:
         # Gets a map of a normalized_name -> original_name
@@ -610,7 +631,7 @@ def dict_to_data_model(
     fields = {
         name: (
             anno
-            if inspect.isclass(anno) and issubclass(anno, BaseModel)
+            if not optional or (inspect.isclass(anno) and issubclass(anno, BaseModel))
             else anno | None,
             Field(
                 validation_alias=AliasChoices(name, original_names[idx] or name),

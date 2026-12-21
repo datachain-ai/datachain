@@ -14,59 +14,88 @@ A `save()` followed by `read_dataset()` creates a stage boundary:
 import datachain as dc
 
 # Stage 1: Extract chunks from PDFs
-dc.read_storage("s3://docs/*.pdf").gen(chunk=split_pdf).save("chunks")
+dc.read_storage("s3://docs/*.pdf").flat_map(chunk=split_pdf).save("chunks")
 
-# Stage 2: Generate embeddings
+# Stage 2: Generate embeddings (kept in Dataset DB for fast joins/filtering)
 dc.read_dataset("chunks").setup(model=lambda: load_embedding_model()).settings(
     parallel=8
 ).map(emb=embed_chunk).save("chunk_embeddings")
 
-# Stage 3: Classify with LLM
-dc.read_dataset("chunk_embeddings").setup(client=lambda: create_llm_client()).settings(
-    parallel=4
-).map(category=classify).save("classified_chunks")
+# Stage 3: Classify with built-in LLM ops; pass to= to publish as open Parquet
+(
+    dc.read_dataset("chunk_embeddings")
+    .settings(llm="openai/gpt-4o-mini", parallel=4)
+    .map(
+        category=dc.llm.classify(
+            "chunk.text", into=["billing", "technical", "general"]
+        ),
+        usage=dc.llm.usage(),
+    )
+    .save("classified_chunks", to="s3://bucket/classified_chunks")
+)
 ```
+
+Keeping intermediate stages (`chunks`, `chunk_embeddings`) in the Dataset DB gives fast SQL queries, joins, and centralized collaboration across runs; saving the final deliverable with `to=` writes versioned Parquet directly to your bucket so downstream tools can read it without lock-in.
 
 If Stage 2 fails at 80% completion, checkpoints preserve completed rows. Fix the bug, re-run, and DataChain resumes from where it left off. Stage 1 is skipped entirely because its chain hash matches.
 
 ## Comparative Evaluation
 
-Run two models on the same dataset, then merge the results:
+Run candidate models as separate versioned datasets, then union and grade them with a single judge. See [LLM, Checks, and Evals](llm-and-evals.md#pairing-comparing-diffing-and-validating) for full `compare()`, `diff()`, and `validate()` options:
 
 ```python
 import datachain as dc
 
-# Run two models
-dc.read_dataset("chunk_embeddings").setup(client=lambda: model_a_client()).map(
-    response_a=run_model_a
-).save("model_a_results")
+# Stage A: run two candidate models and save each arm as a versioned dataset
+for arm, model in [
+    ("gpt4o_mini", "openai/gpt-4o-mini"),
+    ("haiku", "anthropic/claude-haiku-4-5"),
+]:
+    (
+        dc.read_dataset("chunks")
+        .settings(llm=model, parallel=4)
+        .mutate(arm=dc.func.literal(arm))
+        .map(
+            answer=dc.llm.complete("chunk.text", "Summarize this chunk accurately."),
+            usage=dc.llm.usage(),
+        )
+        .save(f"answers_{arm}")
+    )
 
-dc.read_dataset("chunk_embeddings").setup(client=lambda: model_b_client()).map(
-    response_b=run_model_b
-).save("model_b_results")
+# Stage B: grade combined arms with a single judge and compare
+combined = dc.read_dataset("answers_gpt4o_mini").union(dc.read_dataset("answers_haiku"))
+scored = (
+    combined.settings(llm="openai/gpt-4o-mini", parallel=4)
+    .map(
+        grade=dc.evals.judge(
+            "answer",
+            "Is the summary faithful to the source chunk?",
+            context="chunk.text",
+        ),
+        judge_usage=dc.llm.usage(),
+    )
+    .save("model_comparison")
+)
 
-# Merge and compare
-a = dc.read_dataset("model_a_results")
-b = dc.read_dataset("model_b_results")
-comparison = a.merge(b, on="chunk.text")
-comparison.save("model_comparison")
+dc.evals.compare(
+    scored, by="arm", metric="grade", baseline="gpt4o_mini", on="chunk.id"
+).show()
 ```
 
-Each model run is a versioned dataset with full provenance. The comparison dataset tracks which inputs and model versions produced which results.
+Each model run is a versioned dataset with full provenance.
 
 ## Cost Tracking
 
-Each stage's LLM cost is visible through aggregate analytics on nested token fields, with no deserialization and no Python runtime:
+Each stage's LLM spend and token counts are captured via [`dc.llm.usage()`](llm-and-evals.md#token-and-cost-tracking) and aggregated in SQL with no deserialization:
 
 ```python
 import datachain as dc
 
-chain = dc.read_dataset("model_a_results")
-cost = (
-    chain.sum("response_a.usage.prompt_tokens") * 0.000002
-    + chain.sum("response_a.usage.completion_tokens") * 0.000006
+chain = dc.read_dataset("answers_gpt4o_mini")
+print(
+    f"Known spend: ${chain.sum('usage.cost_usd') or 0.0:.4f} "
+    f"({chain.sum('usage.input_tokens') or 0:,} input tokens)"
 )
-print(f"Spent ${cost:.2f}")
 ```
 
 ## Why Stages Matter

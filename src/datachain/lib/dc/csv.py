@@ -25,7 +25,6 @@ def read_csv(
     settings: dict | None = None,
     column_types: dict[str, "str | ArrowDataType"] | None = None,
     parse_options: dict[str, str | bool | Callable] | None = None,
-    columns: Sequence[str] | None = None,
     **kwargs,
 ) -> "DataChain":
     """Generate chain from CSV files.
@@ -36,11 +35,10 @@ def read_csv(
         delimiter: Character for delimiting columns. Takes precedence if also
             specified in `parse_options`. Defaults to ",".
         header: Whether files include a header row. If False, provide `output`
-            for all columns or select generated names ("f0", "f1", etc.) with `columns`.
+            for all columns.
         output: Result names and Python types as a dictionary or Pydantic model.
             A list of names infers types. Fields map by position, with exactly one
-            field per column read. Use `columns` to select inputs by name.
-            Omit to infer names and types.
+            field per column read. Omit to infer names and types.
         column: Created column name.
         model_name: Generated model name.
         source: Whether to include info about the source file. It is named
@@ -51,10 +49,10 @@ def read_csv(
         column_types: CSV parsing types keyed by input name, before normalization
             or output renaming. Accepts Arrow type names or data types; e.g.
             `{"ZIP Code": "string"}` preserves leading zeros. Does not select columns.
-        parse_options: Tells the parser how to process lines.
+        parse_options: Tells the parser how to process lines. Blank lines are
+            skipped by default; pass ``{"ignore_empty_lines": False}`` to
+            preserve null rows in single-column CSVs.
             See https://arrow.apache.org/docs/python/generated/pyarrow.csv.ParseOptions.html
-        columns: Input columns to read, in order; all if omitted. Accepts original
-            or normalized names, e.g. "ZIP Code" or "zip_code".
 
     Example:
         Read a file or directory:
@@ -65,15 +63,9 @@ def read_csv(
         chain = dc.read_csv("s3://mybucket/dir/")
         ```
 
-        Select and rename columns with a Pydantic model (CSV header: `a,b,c`):
+        Keep only specific columns with `.select()`:
         ```py
-        class Row(dc.DataModel):
-            x: float
-            y: float
-
-        chain = dc.read_csv(
-            "s3://mybucket/file.csv", columns=["c", "a"], output=Row
-        )  # x receives c; y receives a
+        chain = dc.read_csv("s3://mybucket/file.csv").select("c", "a")
         ```
     """
     from pandas._libs.parsers import STR_NA_VALUES
@@ -83,9 +75,8 @@ def read_csv(
 
     from .storage import read_storage
 
-    parse_options = parse_options or {}
-    if "delimiter" not in parse_options:
-        parse_options["delimiter"] = ","
+    parse_options = dict(parse_options or {})
+    parse_options.setdefault("delimiter", ",")
     if delimiter:
         parse_options["delimiter"] = delimiter
 
@@ -100,10 +91,9 @@ def read_csv(
     chain = read_storage(path, session=session, settings=settings, **kwargs)
 
     column_names = None
-    # With columns=, a file without a header is read with generated names.
-    if not header and columns is None:
+    if not header:
         if not output:
-            msg = "error parsing csv - provide output or columns if no header"
+            msg = "error parsing csv - provide output if no header"
             raise DatasetPrepareError(chain.name, msg)
         if isinstance(output, Sequence):
             column_names = output  # type: ignore[assignment]
@@ -116,10 +106,7 @@ def read_csv(
             raise DatasetPrepareError(chain.name, msg)
 
     parse_options = ParseOptions(**parse_options)
-    read_options = ReadOptions(
-        column_names=column_names,
-        autogenerate_column_names=not header and columns is not None,
-    )
+    read_options = ReadOptions(column_names=column_names)
     convert_options = ConvertOptions(
         strings_can_be_null=True,
         null_values=STR_NA_VALUES,
@@ -136,7 +123,6 @@ def read_csv(
         model_name=model_name,
         source=source,
         nrows=nrows,
-        columns=columns,
         format=format,
         parse_options=parse_options,
     )

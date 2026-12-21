@@ -10,15 +10,16 @@ from copy import deepcopy
 from datetime import datetime
 from functools import partial
 from itertools import islice
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
-import pyarrow as pa
-import pyarrow.compute as pc
 from pydantic import BaseModel, RootModel
 
 from datachain import json
 from datachain.error import RowEncodeError
 from datachain.lib.model_store import ModelStore
+
+if TYPE_CHECKING:
+    import pyarrow as pa
 
 DECODE_BATCH_SIZE = 16
 _IMMUTABLE_DEFAULT_TYPES = frozenset(
@@ -110,26 +111,39 @@ class RowCodec:
     def encode_arrow(self, batch: "pa.RecordBatch") -> "pa.RecordBatch | list[tuple]":
         """Stored columns if every codec supports Arrow, otherwise stored tuples.
         Missing trailing columns are None."""
+        import pyarrow as pa
+        import pyarrow.compute as pc
+
         n, columns = batch.num_rows, []
         if not self.codecs:
             return [()] * n
         for i, codec in enumerate(self.codecs):
+            kept, values = self._kept[i], None
             if i >= batch.num_columns:
                 column = pa.nulls(n)
             else:
                 column = batch.column(i)
                 if hasattr(column, "dictionary_decode"):
                     column = column.dictionary_decode()
-            values = codec.encode_column(column) if codec.encode_column else None
-            if values is not None:
+                if isinstance(column.type, pa.JsonType):
+                    # JSON text, kept as text where the codec keeps str, else parsed
+                    column = column.storage
+                    if kept is not None and str not in kept:
+                        values = [
+                            None if v is None else json.loads(v)
+                            for v in column.to_pylist()
+                        ]
+            if values is None and codec.encode_column:
+                values = codec.encode_column(column)
+            if isinstance(values, pa.Array):
                 if values.null_count and codec.default is not None:
                     default = self._encode_one(i, codec, codec.default)
                     values = pc.fill_null(values, pa.scalar(default).cast(values.type))
             elif i >= batch.num_columns:
                 values = [codec.default] * n
             else:
-                values = column.to_pylist()
-                kept = self._kept[i]
+                if values is None:
+                    values = column.to_pylist()
                 if kept is not None and not set(map(type, values)) <= kept:
                     values = [self._encode_one(i, codec, v) for v in values]
             columns.append(values)
@@ -194,6 +208,8 @@ def check_scalar(python_type: type, type_name: str, value: Any) -> Any:
 def cast_arrow_column(python_type: type, target: Any, column: Any) -> Any:
     """`column` as `target` when its Arrow type holds values that a codec of
     `python_type` keeps. None when it doesn't, or when a value doesn't fit."""
+    import pyarrow as pa
+
     t = pa.types
     accepts: dict[type, tuple[Callable[[Any], bool], ...]] = {
         str: (t.is_string, t.is_large_string),

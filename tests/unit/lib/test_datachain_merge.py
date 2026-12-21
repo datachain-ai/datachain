@@ -1,4 +1,7 @@
+import fnmatch
+import itertools
 import math
+from collections import Counter
 
 import pandas as pd
 import pytest
@@ -10,6 +13,7 @@ import datachain as dc
 from datachain import DataModel
 from datachain.lib.dc import C, DatasetMergeError
 from datachain.lib.signal_schema import SignalResolvingError
+from tests.utils import skip_if_not_sqlite
 
 
 class User(BaseModel):
@@ -310,6 +314,118 @@ def test_merge_prefixed_root_suffix_matches_schema(test_session):
         (1, 0.5, 0.9, 3, 30, 1),
         (2, 0.7, 0.95, 4, 40, 2),
     ]
+
+
+@pytest.mark.parametrize("full", (False, True))
+def test_merge_roots_inside_rname_match_schema_after_mutate(test_session, full):
+    left = dc.read_values(i=[10], t=[100], session=test_session)
+    right = dc.read_values(i=[10, 30], t=[100, 300], session=test_session)
+    merged = left.merge(right.mutate(i=C("i") + 0), "i", full=full)
+    assert sorted(merged.to_list("i", "right_", "right__1"), key=str) == (
+        [(10, 10, 100), (None, 30, 300)] if full else [(10, 10, 100)]
+    )
+
+
+def test_merge_roots_inside_rname_keep_signal_order_names(test_session):
+    left = dc.read_values(i=[1], t=[98], session=test_session)
+    right = dc.read_values(t=[99], i=[1], session=test_session)
+    merged = left.merge(right, "i")
+    assert list(merged.signals_schema.values) == ["i", "t", "right_", "right__1"]
+    assert merged.to_list("right_", "right__1") == [(99, 1)]
+
+
+def test_merge_underscores_in_model_roots_preserve_names_and_tags(test_session):
+    chain = dc.read_values(
+        i=[10], t=[20], p=[User(age=1)], p_=[User(age=2)], session=test_session
+    )
+    merged = chain.merge(chain.mutate(i=C("i") + 0), "i")
+    assert merged.to_list("right_", "right__1", "right_p", "right_p_") == [
+        (10, 20, User(age=1), User(age=2))
+    ]
+
+
+def test_merge_nested_merge_of_model_renamed_to_rname(test_session):
+    class Point(DataModel):
+        x: int
+
+    inner = dc.read_values(id=[1], i=[Point(x=1)], t=[100], session=test_session)
+    inner = inner.merge(
+        dc.read_values(id=[1], i=[Point(x=2)], t=[200], session=test_session), "id"
+    )
+    outer = dc.read_values(id=[1], i=[1], t=[2], session=test_session).merge(
+        inner, "id"
+    )
+    assert outer.to_list("id", "right_", "right__1", "right__2", "right__3") == [
+        (1, Point(x=2), 200, Point(x=1), 100)
+    ]
+
+
+def test_merge_empty_right_schema(test_session):
+    left = dc.read_values(id=[1, 2], session=test_session)
+    right = dc.read_values(id=[1, 2], session=test_session).select("sys.id")
+    assert left.merge(right, "sys.id").order_by("id").to_values("id") == [1, 2]
+
+
+def test_merge_keeps_distinct_root_ending_in_underscore(test_session):
+    left = dc.read_values(id=[1], p=[42], session=test_session)
+    right = dc.read_values(key=[1], p_=[User(age=7)], session=test_session)
+    assert left.merge(right, "id", "key").to_list("p", "p_") == [(42, User(age=7))]
+
+
+class Empty(dc.DataModel):
+    pass
+
+
+@pytest.mark.parametrize("keep_model", [False, True])
+def test_merge_after_zero_leaf_projection(test_session, keep_model):
+    left = dc.read_values(id=[1, 2], marker=[Empty(), Empty()], session=test_session)
+    base = left.merge(left, "id", inner=True)
+    right = (
+        base.select("marker") if keep_model else base.select_except("id", "right_id")
+    )
+    saved = right.persist()
+    # the projection leaves id and right_id in SQL, outside the right schema
+    merged = saved.merge(saved, "sys.id", inner=True)
+    assert merged.count() == 2
+
+
+def test_zero_leaf_projection_union(test_session):
+    chain = dc.read_values(x=[1, 2], session=test_session).select_except("x", "sys")
+    assert chain.union(chain).count() == 4
+
+
+def test_merge_model_node_does_not_shadow_column(test_session):
+    class B(DataModel):
+        pass
+
+    class A(DataModel):
+        b: B
+
+    left = dc.read_values(id=[1], a=[0], session=test_session)
+    right = dc.read_values(id=[1], a__b=[5], a=[A(b=B())], session=test_session)
+    assert left.merge(right, "id").to_values("a__b") == [5]
+
+
+def test_raw_join_keeps_delimited_names(test_session):
+    left = dc.read_values(id=[1], session=test_session)._query
+    right = left.select(id=dc.C.id, id__=dc.C.id + 1)
+    (row,) = left.join(right, left.c("id") == right.c("id")).to_db_records()
+    assert row == {"id": 1, "right_id": 1, "right_id__": 2}
+
+
+@pytest.mark.parametrize("renames", [(), (("id", "right_id"),)])
+def test_join_skips_columns_outside_right_renames(test_session, renames):
+    query = dc.read_values(id=[1], payload=["x"], session=test_session)._query
+    (row,) = query.join(query, "id", right_renames=renames).to_db_records()
+    assert "payload" in row
+    assert set(row) - {"id", "payload"} == {t for _, t in renames}
+
+
+def test_merge_ignores_unmodeled_column_in_saved_dataset(test_session):
+    left = dc.read_values(id=[1], payload=["x"], session=test_session)
+    left._query.save("old", feature_schema={"id": "int"})
+    right = dc.read_dataset("old", session=test_session)
+    assert left.merge(right, "id").to_list("id", "payload", "right_id") == [(1, "x", 1)]
 
 
 def test_merge_rename_collides_with_existing_column_matches_schema(test_session):
@@ -672,3 +788,87 @@ def test_sql_join_hash_includes_model_tags(test_session):
         .hash()
     )
     assert len({base, with_left, with_right}) == 3
+
+
+@skip_if_not_sqlite
+def test_sqlite_full_join_with_null_safe_predicate(test_session):
+    warehouse = test_session.catalog.warehouse
+    left = sa.union_all(
+        *(sa.select(sa.literal(k).label("__DC_PRESENT")) for k in [None, None, 1])
+    ).subquery()
+    right = sa.union_all(
+        *(sa.select(sa.literal(k).label("k")) for k in [None, 2, 2])
+    ).subquery()
+    key = left.c["__DC_PRESENT"]
+    query = warehouse.join(
+        left,
+        right,
+        key.is_not_distinct_from(right.c.k),
+        full=True,
+        columns=[key.label("l"), right.c.k.label("r")],
+    )
+    assert Counter(warehouse.db.execute(query)) == {
+        (None, None): 2,
+        (1, None): 1,
+        (None, 2): 2,
+    }
+
+
+@skip_if_not_sqlite  # ClickHouse can't join on a constant key
+def test_full_merge_on_constant_left_key_keeps_unmatched_right_rows(test_session):
+    left = dc.read_values(id=[1], session=test_session).limit(0)
+    right = dc.read_values(region=["US", "GB"], session=test_session)
+    merged = left.merge(right, on=dc.func.literal("US"), right_on="region", full=True)
+    assert sorted(merged.to_values("region")) == ["GB", "US"]
+
+
+@skip_if_not_sqlite
+def test_sqlite_nested_full_joins_grow_linearly(test_session):
+    warehouse = test_session.catalog.warehouse
+    table = sa.table("t", sa.column("id"), sa.column("v"))
+
+    def nested(k):
+        query = sa.select(table.c.id, table.c.v)
+        for _ in range(k):
+            left, right = query.subquery(), sa.select(table).subquery()
+            query = warehouse.join(
+                left,
+                right,
+                left.c.id == right.c.id,
+                full=True,
+                columns=[left.c.id, left.c.v],
+            )
+        return len(str(query.compile(dialect=warehouse.db.dialect)))
+
+    sizes = [nested(k) for k in range(1, 6)]
+    steps = {b - a for a, b in itertools.pairwise(sizes)}
+    assert max(steps) - min(steps) < 64, sizes
+
+
+@skip_if_not_sqlite
+@pytest.mark.parametrize(
+    "operation,lookups",
+    [
+        (lambda left, right: left.merge(right, "file.path", full=True), 2),
+        (lambda left, right: left.diff(right, "file.path", deleted=True), 2),
+        (lambda left, right: left.file_diff(right), 1),
+    ],
+    ids=["merge", "diff", "file_diff"],
+)
+def test_sqlite_unindexed_join_uses_index_for_each_lookup(
+    test_session, operation, lookups
+):
+    def snapshot(name):
+        files = [dc.File(path=name)]
+        return dc.read_values(file=files, session=test_session).save(name)
+
+    chain = operation(snapshot("lhs"), snapshot("rhs"))
+    db = test_session.catalog.warehouse.db
+    sql, params = db.compile_to_args(chain._query.apply_steps().select())
+    plan = [row[-1] for row in db.execute_str("EXPLAIN QUERY PLAN " + sql, params)]
+    assert not fnmatch.filter(plan, "*TEMP B-TREE*")
+    assert not fnmatch.filter(plan, "*MATERIALIZE*")
+    assert not fnmatch.filter(plan, "*RIGHT-JOIN*")
+    assert not fnmatch.filter(plan, "SCAN * LEFT-JOIN")
+    indexed = fnmatch.filter(plan, "SEARCH * USING AUTOMATIC *INDEX (*file__path=*)*")
+    assert len(indexed) == lookups, plan

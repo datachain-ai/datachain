@@ -27,7 +27,7 @@ The `filter` and `mutate` are data operations that compile to SQL and run at war
 
 ## Atomicity
 
-Results go to staging tables during execution. Only `save()` commits them into the Dataset DB. If the chain fails at any point, no partial results pollute the shared layer. Deposits are all-or-nothing. Combined with [checkpoints](../guide/scaling.md#checkpoints), failed chains resume from where they stopped on the next run, but nothing is visible to other users until the chain succeeds.
+For DB-backed datasets (`save("name")`), results go to staging tables during execution and commit atomically into the Dataset DB; if the chain fails at any point, no partial results pollute the shared layer. For file-backed datasets (`save("name", to=...)`), files are staged and published atomically before the version is finalized; if finalizing metadata fails after a file was already published, DataChain marks the version `FAILED` and preserves the written file rather than deleting your data. Combined with [checkpoints](../guide/scaling.md#checkpoints), failed chains resume from where they stopped on the next run.
 
 ## Declarative
 
@@ -81,6 +81,6 @@ chain = dc.read_dataset("image_embeddings")
 
 Terminal operations trigger execution:
 
-- **Save**: `save("name")` creates a versioned dataset. `persist()` caches intermediate results.
-- **Export**: `to_pandas()`, `to_parquet()`, `to_csv()`, `to_json()`, `to_pytorch()`, `to_storage()`, `to_database()`
-- **Inspect**: `show()`, `collect()`, `count()`, `sum()`, `avg()`, `min()`, `max()`
+- **Save**: `save("name")` creates a versioned dataset in the Dataset DB; `save("name", to=...)` writes a versioned dataset directly to your own Parquet, Lance, or CSV/TSV files. `persist()` caches intermediate results within a script.
+- **Export**: `to_pandas()`, `to_parquet()`, `to_lance()`, `to_csv()`, `to_json()`, `to_pytorch()`, `to_storage()`, `to_database()`
+- **Inspect**: `show()`, `to_iter()`, `to_list()`, `to_values()`, `count()`, `sum()`, `avg()`, `min()`, `max()`

@@ -1,19 +1,26 @@
 import base64
 import json
 from datetime import UTC, datetime, timedelta
+from typing import Any
+from uuid import uuid4
 
 import pytest
 
 import datachain as dc
-from datachain.checkpoint import CheckpointStatus
+from datachain.checkpoint import Checkpoint, CheckpointStatus
+from datachain.checkpoint_event import CheckpointEvent
 from datachain.data_storage.job import JobQueryType, JobStatus
 from datachain.data_storage.serializer import deserialize
 from datachain.data_storage.sqlite import SCHEMA_VERSION, SQLiteMetastore
-from datachain.dataset import DatasetStatus
+from datachain.dataset import DatasetListVersion, DatasetStatus, DatasetVersion
 from datachain.error import DatasetStateNotLoadedError, OutdatedDatabaseSchemaError
 from datachain.lib.dc.listings import read_listing_dataset
 from datachain.lib.listing import parse_listing_uri
 from tests.conftest import cleanup_sqlite_db
+
+STORAGE_UPDATE_ERROR = (
+    r"Cannot update storage outside CREATED|Invalid dataset version storage"
+)
 
 
 def test_sqlite_metastore(sqlite_db):
@@ -347,3 +354,417 @@ def test_list_datasets_include_removed_lists_dataset_with_only_removing_versions
     assert "removing-only" in {
         d.name for d in metastore.list_datasets(include_removed=True)
     }
+
+
+def test_dataset_version_storage_roundtrip(metastore):
+    assert metastore._datasets_versions.c.storage.type.none_as_null is True
+    reserved = {"format": "parquet", "files": []}
+    storage_v2 = {
+        "format": "parquet",
+        "files": [{"uri": "s3://bucket/y=1/cats.parquet", "etag": "e1", "size": 1024}],
+        "partitioning": {"flavor": "hive", "fields": ["y"]},
+    }
+    ds = metastore.create_dataset("external-roundtrip")
+    ds, created_v1 = metastore.create_dataset_version(
+        ds, "1.0.0", DatasetStatus.COMPLETE
+    )
+    assert created_v1 and ds.get_version("1.0.0").storage is None
+    assert not ds.get_version("1.0.0").is_external
+
+    import sqlalchemy as sa
+
+    dv = metastore._datasets_versions
+    q = sa.select(dv.c.version).where(dv.c.dataset_id == ds.id, dv.c.storage.is_(None))
+    assert [r[0] for r in metastore.db.execute(q)] == ["1.0.0"]
+
+    with pytest.raises(ValueError, match="Invalid dataset version storage"):
+        metastore.create_dataset_version(
+            ds, "2.0.0", DatasetStatus.COMPLETE, storage=storage_v2
+        )
+    with pytest.raises(
+        ValueError,
+        match=STORAGE_UPDATE_ERROR,
+    ):
+        metastore.update_dataset_version(ds, "1.0.0", storage=storage_v2)
+    ds, created_v2 = metastore.create_dataset_version(
+        ds, "2.0.0", DatasetStatus.CREATED, storage=reserved
+    )
+    assert created_v2 and ds.get_version("2.0.0").storage == reserved
+    ds_stale = metastore.get_dataset("external-roundtrip", versions=None)
+    for bad_kw in (
+        {"status": DatasetStatus.COMPLETE, "storage": reserved},
+        {"status": DatasetStatus.COMPLETE},
+    ):
+        with pytest.raises(
+            ValueError,
+            match=r"Invalid dataset version storage|Cannot complete external dataset",
+        ):
+            metastore.update_dataset_version(ds, "2.0.0", **bad_kw)
+    with pytest.raises(ValueError, match=STORAGE_UPDATE_ERROR):
+        metastore.update_dataset_version(ds, "2.0.0", storage=storage_v2)
+
+    updated = metastore.update_dataset_version(
+        ds, "2.0.0", status=DatasetStatus.COMPLETE, storage=storage_v2
+    )
+    assert updated is not None and updated.storage == storage_v2 and updated.is_external
+    rewritten_storage = {
+        "format": "lance",
+        "files": [{"uri": "s3://bucket/other.lance", "etag": "e2", "size": 10}],
+    }
+    assert (
+        metastore.update_dataset_version(
+            ds_stale,
+            "2.0.0",
+            status=DatasetStatus.COMPLETE,
+            storage=rewritten_storage,
+        )
+        is None
+    )
+    assert (
+        metastore.update_dataset_version(
+            ds_stale, "2.0.0", status=DatasetStatus.CREATED
+        )
+        is None
+    )
+    for post_kw in (
+        {"storage": rewritten_storage},
+        {"storage": None},
+        {"status": DatasetStatus.COMPLETE, "storage": storage_v2},
+    ):
+        with pytest.raises(
+            ValueError,
+            match=STORAGE_UPDATE_ERROR,
+        ):
+            metastore.update_dataset_version(ds, "2.0.0", **post_kw)
+
+    reloaded = metastore.get_dataset("external-roundtrip", versions=None)
+    assert reloaded.get_version("1.0.0").storage is None
+    assert reloaded.get_version("2.0.0").status == DatasetStatus.COMPLETE
+    assert reloaded.get_version("2.0.0").storage == storage_v2
+
+    job_id = metastore.create_job(
+        "ext-job", "q", query_type=JobQueryType.PYTHON, status=JobStatus.COMPLETE
+    )
+    metastore.link_dataset_version_to_job(
+        reloaded.get_version("2.0.0").id, job_id, is_creator=True
+    )
+    ancestry = metastore.get_dataset_version_for_job_ancestry(
+        "external-roundtrip",
+        reloaded.project.namespace.name,
+        reloaded.project.name,
+        job_id,
+    )
+    assert ancestry is not None and ancestry.storage == storage_v2
+
+
+@pytest.mark.parametrize(
+    "terminal_status",
+    [DatasetStatus.COMPLETE, DatasetStatus.FAILED, DatasetStatus.REMOVED],
+)
+def test_external_version_cannot_be_reopened_to_created(metastore, terminal_status):
+    reserved = {"format": "parquet", "files": []}
+    storage = {
+        "format": "parquet",
+        "files": [{"uri": "s3://bucket/v1.parquet", "etag": "e1", "size": 100}],
+    }
+    ds = metastore.create_dataset(f"ext-reopen-{terminal_status}")
+    ds, _ = metastore.create_dataset_version(
+        ds, "1.0.0", DatasetStatus.CREATED, storage=reserved
+    )
+    ds_stale = metastore.get_dataset(ds.name, versions=None)
+
+    if terminal_status == DatasetStatus.COMPLETE:
+        updated = metastore.update_dataset_version(
+            ds, "1.0.0", status=DatasetStatus.COMPLETE, storage=storage
+        )
+    else:
+        updated = metastore.update_dataset_version(ds, "1.0.0", status=terminal_status)
+    assert updated is not None and updated.status == terminal_status
+
+    with pytest.raises(ValueError, match="Cannot reopen external dataset version"):
+        metastore.update_dataset_version(ds, "1.0.0", status=DatasetStatus.CREATED)
+    with pytest.raises(ValueError, match="Cannot reopen external dataset version"):
+        metastore.update_dataset_version(
+            ds_stale,
+            "1.0.0",
+            status=DatasetStatus.CREATED,
+            expected_status=terminal_status,
+        )
+
+    assert (
+        metastore.update_dataset_version(
+            ds_stale, "1.0.0", status=DatasetStatus.CREATED
+        )
+        is None
+    )
+    assert (
+        metastore.update_dataset_version(
+            ds_stale, "1.0.0", status=DatasetStatus.COMPLETE, storage=storage
+        )
+        is None
+    )
+
+    reloaded = metastore.get_dataset(ds.name, versions=None, include_removed=True)
+    assert reloaded.get_version("1.0.0").status == terminal_status
+    expected_storage = (
+        storage if terminal_status == DatasetStatus.COMPLETE else reserved
+    )
+    assert reloaded.get_version("1.0.0").storage == expected_storage
+
+
+def test_external_version_cas_miss_and_idempotent_retry(metastore):
+    reserved = {"format": "parquet", "files": []}
+    storage_a = {
+        "format": "parquet",
+        "files": [{"uri": "s3://bucket/a.parquet", "etag": "ea", "size": 100}],
+    }
+    storage_b = {
+        "format": "parquet",
+        "files": [{"uri": "s3://bucket/b.parquet", "etag": "eb", "size": 200}],
+    }
+    job_1 = metastore.create_job("ext-cas-1", "")
+    job_2 = metastore.create_job("ext-cas-2", "")
+
+    ds = metastore.create_dataset("ext-cas-retry")
+    ds, _ = metastore.create_dataset_version(
+        ds, "1.0.0", DatasetStatus.CREATED, job_id=job_1, storage=reserved
+    )
+    completed = metastore.update_dataset_version(
+        ds,
+        "1.0.0",
+        expected_status=DatasetStatus.CREATED,
+        expected_job_id=job_1,
+        status=DatasetStatus.COMPLETE,
+        storage=storage_a,
+    )
+    assert completed is not None and completed.status == DatasetStatus.COMPLETE
+
+    live = metastore.get_dataset("ext-cas-retry", versions=None)
+    # Idempotent retry with same job_id and storage returns the committed version.
+    retried = metastore.update_dataset_version(
+        live,
+        "1.0.0",
+        expected_status=DatasetStatus.CREATED,
+        expected_job_id=job_1,
+        status=DatasetStatus.COMPLETE,
+        storage=storage_a,
+    )
+    assert retried is not None and retried.storage == storage_a
+    # Mismatched storage or job_id returns None (CAS miss), not ValueError.
+    assert (
+        metastore.update_dataset_version(
+            live,
+            "1.0.0",
+            expected_status=DatasetStatus.CREATED,
+            expected_job_id=job_1,
+            status=DatasetStatus.COMPLETE,
+            storage=storage_b,
+        )
+        is None
+    )
+    assert (
+        metastore.update_dataset_version(
+            live,
+            "1.0.0",
+            expected_status=DatasetStatus.CREATED,
+            expected_job_id=job_2,
+            status=DatasetStatus.COMPLETE,
+            storage=storage_a,
+        )
+        is None
+    )
+    # Already-FAILED version with expected_status=CREATED returns None (CAS miss).
+    ds_fail = metastore.create_dataset("ext-cas-failed")
+    ds_fail, _ = metastore.create_dataset_version(
+        ds_fail, "1.0.0", DatasetStatus.CREATED, job_id=job_1, storage=reserved
+    )
+    metastore.update_dataset_version(ds_fail, "1.0.0", status=DatasetStatus.FAILED)
+    live_fail = metastore.get_dataset("ext-cas-failed", versions=None)
+    assert (
+        metastore.update_dataset_version(
+            live_fail,
+            "1.0.0",
+            expected_status=DatasetStatus.CREATED,
+            expected_job_id=job_1,
+            status=DatasetStatus.COMPLETE,
+            storage=storage_a,
+        )
+        is None
+    )
+
+
+def test_external_version_complete_requires_storage(metastore):
+    reserved = {"format": "parquet", "files": []}
+    storage = {
+        "format": "parquet",
+        "files": [{"uri": "s3://bucket/v1.parquet", "etag": "e1", "size": 100}],
+    }
+    ds = metastore.create_dataset("ext-requires-storage")
+    ds, _ = metastore.create_dataset_version(
+        ds, "1.0.0", DatasetStatus.CREATED, storage=reserved
+    )
+    with pytest.raises(
+        ValueError, match="Cannot complete external dataset version without storage"
+    ):
+        metastore.update_dataset_version(ds, "1.0.0", status=DatasetStatus.COMPLETE)
+    with pytest.raises(
+        ValueError, match="Cannot complete external dataset version without storage"
+    ):
+        metastore.update_dataset_status(ds, DatasetStatus.COMPLETE, version="1.0.0")
+
+    reloaded = metastore.get_dataset("ext-requires-storage", versions=None)
+    assert reloaded.get_version("1.0.0").status == DatasetStatus.CREATED
+    assert reloaded.get_version("1.0.0").storage == reserved
+
+    completed = metastore.update_dataset_version(
+        ds, "1.0.0", status=DatasetStatus.COMPLETE, storage=storage
+    )
+    assert completed is not None and completed.status == DatasetStatus.COMPLETE
+    assert completed.storage == storage
+
+
+def test_non_sqlite_metastore_rejects_local_storage_on_create_and_update(
+    metastore, monkeypatch
+):
+    from datachain.data_storage.metastore import AbstractMetastore
+
+    assert AbstractMetastore.allows_local_storage is False
+    assert SQLiteMetastore.allows_local_storage is True
+
+    monkeypatch.setattr(metastore, "allows_local_storage", False)
+    ds = metastore.create_dataset("ext-remote-only")
+    reserved = {"format": "parquet", "files": []}
+    ds, _ = metastore.create_dataset_version(
+        ds, "1.0.0", DatasetStatus.CREATED, storage=reserved
+    )
+    for local_storage in (
+        {
+            "format": "parquet",
+            "files": [{"uri": "file:///cats.parquet", "etag": "e1", "size": 10}],
+        },
+        {
+            "format": "parquet",
+            "files": [{"uri": "local:///cats.parquet", "etag": "e1", "size": 10}],
+        },
+        {
+            "format": "parquet",
+            "files": [{"uri": "LOCAL:///cats.parquet", "etag": "e1", "size": 10}],
+        },
+        {
+            "format": "parquet",
+            "files": [{"uri": "data/cats.parquet", "etag": "e1", "size": 10}],
+        },
+        {
+            "format": "lance",
+            "table": {
+                "uri": "local:///cats.lance",
+                "version": 1,
+                "timestamp": "2026-11-25T00:00:00",
+            },
+        },
+    ):
+        with pytest.raises(ValueError, match="Invalid dataset version storage"):
+            metastore.create_dataset_version(
+                ds, "2.0.0", DatasetStatus.CREATED, storage=local_storage
+            )
+        with pytest.raises(ValueError, match="Invalid dataset version storage"):
+            metastore.update_dataset_version(
+                ds, "1.0.0", status=DatasetStatus.COMPLETE, storage=local_storage
+            )
+
+    remote_storage = {
+        "format": "parquet",
+        "files": [{"uri": "s3://bucket/cats.parquet", "etag": "e1", "size": 10}],
+    }
+    updated = metastore.update_dataset_version(
+        ds, "1.0.0", status=DatasetStatus.COMPLETE, storage=remote_storage
+    )
+    assert updated is not None and updated.storage == remote_storage
+
+
+def test_sqlite_migrate_table_schema_adds_storage_and_tolerates_duplicate_column(
+    tmp_path, monkeypatch
+):
+    import sqlalchemy as sa
+    from sqlalchemy.schema import CreateTable
+
+    from datachain.data_storage.sqlite import SQLiteDatabaseEngine
+
+    db_path = str(tmp_path / "legacy.db")
+    legacy_db = SQLiteDatabaseEngine.from_db_file(db_path)
+    try:
+        meta = sa.MetaData()
+        sa.Table("datasets", meta, sa.Column("id", sa.Integer, primary_key=True))
+        meta_tbl = sa.Table("meta", meta, *SQLiteMetastore._meta_columns())
+        legacy_db.execute(CreateTable(meta_tbl))
+        legacy_db.execute(meta_tbl.insert().values(id=1, schema_version=SCHEMA_VERSION))
+        cols = [
+            c
+            for c in SQLiteMetastore._datasets_versions_columns()
+            if getattr(c, "name", None) != "storage"
+        ]
+        legacy_db.execute(CreateTable(sa.Table("datasets_versions", meta, *cols)))
+        stale = legacy_db.execute_str("PRAGMA table_info(datasets_versions)").fetchall()
+    finally:
+        legacy_db.close()
+
+    metastore = SQLiteMetastore(db_file=db_path)
+    try:
+        info = metastore.db.execute_str(
+            "PRAGMA table_info(datasets_versions)"
+        ).fetchall()
+        assert "storage" in {r[1] for r in info}
+        orig_exec = metastore.db.execute_str
+        monkeypatch.setattr(
+            metastore.db,
+            "execute_str",
+            lambda sql, *a, **kw: (
+                type("C", (), {"fetchall": lambda self: stale})()
+                if sql.startswith("PRAGMA table_info")
+                else orig_exec(sql, *a, **kw)
+            ),
+        )
+        metastore._migrate_table_schema(metastore._datasets_versions)
+    finally:
+        metastore.close_on_exit()
+
+
+NOW = datetime(2024, 1, 1, tzinfo=UTC)
+VERSION_ROW: dict[str, Any] = {
+    "id": 1,
+    "uuid": "uuid",
+    "dataset_id": 1,
+    "version": "1.0.0",
+    "status": 1,
+    "created_at": NOW,
+    "finished_at": None,
+    "error_message": "",
+    "error_stack": "",
+    "num_objects": 0,
+    "size": 0,
+}
+
+
+@pytest.mark.parametrize(
+    "parse",
+    [
+        lambda job_id: Checkpoint.parse(uuid4(), job_id, "hash", False, NOW),
+        lambda job_id: CheckpointEvent.parse(
+            uuid4(), job_id, None, NOW, "UDF_SKIPPED", "UDF_MAP", *[None] * 13
+        ),
+        lambda job_id: DatasetVersion.parse(
+            **VERSION_ROW,
+            feature_schema="{}",
+            script_output="",
+            preview=None,
+            schema="{}",
+            job_id=job_id,
+        ),
+        lambda job_id: DatasetListVersion.parse(**VERSION_ROW, job_id=job_id),
+    ],
+    ids=["checkpoint", "checkpoint_event", "dataset_version", "dataset_list_version"],
+)
+def test_parse_returns_a_uuid_job_id_as_a_string(parse):
+    job_id = uuid4()
+
+    assert parse(job_id).job_id == str(job_id)

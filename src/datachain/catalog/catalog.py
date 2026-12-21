@@ -7,7 +7,7 @@ import socket
 import sys
 import time
 from collections.abc import Iterable, Iterator, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from copy import copy
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -25,6 +25,7 @@ from datachain.client import Client
 from datachain.data_storage.schema import parts_table_name
 from datachain.dataset import (
     DATASET_PREFIX,
+    DATASET_PREVIEW_ROWS,
     QUERY_DATASET_PREFIX,
     DatasetDependency,
     DatasetListRecord,
@@ -47,7 +48,9 @@ from datachain.error import (
     ProjectNotFoundError,
     TableMissingError,
 )
+from datachain.lib.external_storage import validate_storage
 from datachain.lib.listing import get_listing, is_listing_dataset
+from datachain.lib.utils import DataChainParamsError
 from datachain.node import DirType, Node, NodeWithPath
 from datachain.nodes_thread_pool import NodesThreadPool
 from datachain.progress import tqdm
@@ -85,6 +88,8 @@ INDEX_INTERNAL_ERROR_MESSAGE = "Internal error on indexing"
 QUERY_SCRIPT_CANCELED_EXIT_CODE = 11
 # exit code we use if the job is already in a terminal state (failed/canceled elsewhere)
 QUERY_SCRIPT_ABORTED_EXIT_CODE = 12
+# exit code we use if the query script skipped its execution (see skip_execution)
+QUERY_SCRIPT_SKIPPED_EXIT_CODE = 99
 QUERY_SCRIPT_SIGTERM_EXIT_CODE = -15  # if query script was terminated by SIGTERM
 
 # dataset pull
@@ -563,23 +568,67 @@ class Catalog:
         tmp_dir=None,
         client_config: dict[str, Any] | None = None,
         in_memory: bool = False,
+        project_root: str | None = None,
         *,
         source_client_configs: dict[str, dict[str, Any]] | None = None,
+        lance_storage_options: dict[tuple[str, str], dict[str, Any]] | None = None,
     ):
         datachain_dir = DataChainDir(cache=cache_dir, tmp=tmp_dir)
         datachain_dir.init()
         self.metastore = metastore
         self.warehouse = warehouse
         self.cache = Cache(datachain_dir.cache, datachain_dir.tmp)
+        db = getattr(getattr(self.metastore, "db", None), "db_file", None)
+        self._db_file = (
+            os.path.abspath(db)
+            if isinstance(db, str) and db and db != ":memory:"
+            else ""
+        )
+        self.project_root = self._resolve_project_root(project_root)
         self.client_config = client_config if client_config is not None else {}
         # Client configs of the storage sources (File.source) its chains listed.
         self.source_client_configs = dict(source_client_configs or {})
+        # Lance storage options of the tables read, by (source, path); kept out of
+        # rows, as they can hold secrets.
+        self.lance_storage_options = dict(lance_storage_options or {})
         self._init_params = {
             "cache_dir": cache_dir,
             "tmp_dir": tmp_dir,
         }
         self.in_memory = in_memory
         self._owns_connections = True  # False for copies, prevents double-close
+
+    def _resolve_project_root(self, project_root: str | None) -> str | None:
+        if project_root is not None:
+            return os.path.abspath(project_root) if project_root else None
+        if self._db_file:
+            db_dir = os.path.dirname(self._db_file)
+            return (
+                os.path.dirname(db_dir)
+                if os.path.basename(db_dir) == DataChainDir.DEFAULT
+                else db_dir
+            )
+        return DataChainDir.project_root(None, check_db=False)
+
+    def _allows_local_storage(self) -> bool:
+        from datachain.lib.dc.utils import is_studio
+
+        return (
+            not is_studio()
+            and self.metastore is not None
+            and self.metastore.allows_local_storage
+        )
+
+    def _validate_storage(self, storage: Any, *, complete: bool = False) -> None:
+        validate_storage(
+            storage,
+            complete=complete,
+            allow_local=self._allows_local_storage(),
+            local_error=DataChainError(
+                "Local-path external dataset versions are not supported "
+                "with this metastore"
+            ),
+        )
 
     @property
     def session(self):
@@ -588,11 +637,16 @@ class Catalog:
         return Session.get(catalog=self)._with_catalog(self)
 
     def get_init_params(self) -> dict[str, Any]:
-        return {
+        params: dict[str, Any] = {
             **self._init_params,
             "client_config": self.client_config,
             "source_client_configs": self.source_client_configs,
         }
+        if self._allows_local_storage() and self.project_root is not None:
+            params["project_root"] = self.project_root
+        if self.lance_storage_options:
+            params["lance_storage_options"] = self.lance_storage_options
+        return params
 
     def copy(self, cache=True, db=True):
         """
@@ -788,6 +842,11 @@ class Catalog:
                 )
                 if not ds_version:
                     ds_version = dataset.latest_version
+                if dataset.get_version(ds_version).is_external:
+                    raise DataChainError(
+                        "Instantiating external dataset versions "
+                        "with cp is not supported"
+                    )
                 dataset_sources = self.warehouse.get_dataset_sources(
                     dataset,
                     ds_version,
@@ -901,6 +960,7 @@ class Catalog:
         update_version: str | None = "patch",
         job_id: str | None = None,
         content_hash: str | None = None,
+        storage: dict[str, Any] | None = None,
     ) -> "DatasetRecord":
         """
         Creates new dataset of a specific version.
@@ -914,10 +974,12 @@ class Catalog:
             raise RuntimeError(
                 "Cannot create dataset that starts with source prefix, e.g s3://"
             )
+        if storage is not None:
+            self._validate_storage(storage)
         return self.metastore.start_dataset_save(
-            name,
-            project,
-            version,
+            name=name,
+            project=project,
+            version=version,
             schema={
                 c.name: c.type.to_dict() for c in columns if isinstance(c.type, SQLType)
             },
@@ -931,6 +993,7 @@ class Catalog:
             update_version=update_version,
             job_id=job_id,
             content_hash=content_hash,
+            storage=storage,
         )
 
     def dataset_version_warehouse_info(
@@ -945,9 +1008,13 @@ class Catalog:
             )
 
         values: dict[str, Any] = {}
-
         stats_num_objects = None
         stats_size = None
+        preview_rows = None
+        if dataset_version.is_external:
+            raise ValueError(
+                "Cannot update warehouse info on an external dataset version"
+            )
         if not dataset_version.num_objects:
             num_objects, size = self.warehouse.dataset_stats(dataset, version)
             stats_num_objects = num_objects
@@ -960,7 +1027,9 @@ class Catalog:
         table = self.warehouse.dataset_rows(dataset, version).get_table()
         preview = [
             dict(zip(table.c.keys(), row, strict=True))
-            for row in self.warehouse.dataset_rows_select(table.select().limit(20))
+            for row in self.warehouse.dataset_rows_select(
+                table.select().limit(DATASET_PREVIEW_ROWS)
+            )
         ]
         preview_rows = len(preview)
         values["preview"] = preview
@@ -1003,6 +1072,42 @@ class Catalog:
         ``expected_job_id`` and adds ``dependencies``, then marks the version
         as COMPLETE.
         """
+        dataset_version = dataset.get_version(version)
+        if dataset_version.is_external:
+            storage = kwargs.get("storage", dataset_version.storage)
+            self._validate_storage(storage, complete=True)
+            status_fields: dict[str, Any] = {
+                "status": DatasetStatus.COMPLETE,
+                "finished_at": datetime.now(UTC),
+            }
+            if script_output:
+                status_fields["script_output"] = script_output
+            db = getattr(self.metastore, "db", None)
+            txn = db.transaction() if db is not None else nullcontext()
+            with txn:
+                updated = self.metastore.update_dataset_version(
+                    dataset,
+                    version,
+                    expected_status=DatasetStatus.CREATED,
+                    expected_job_id=expected_job_id,
+                    **{**kwargs, "storage": storage, **status_fields},
+                )
+                if updated is None:
+                    raise ConcurrentDatasetModificationError(
+                        f"Could not save {dataset.name}@{version}: "
+                        "the version was removed or modified before save completed. "
+                        "This usually means it was deleted concurrently - please retry."
+                    )
+                if updated.storage != storage:
+                    raise DataChainError(
+                        f"Could not save {dataset.name}@{version}: "
+                        "metastore did not persist external storage metadata"
+                    )
+                return self.metastore.update_dataset(dataset, **status_fields)
+
+        if "storage" in kwargs:
+            raise ValueError("Cannot set storage on a warehouse dataset version")
+
         # Guard against a concurrent remove_dataset_version (usually GC, but
         # also explicit `dataset rm` or session cleanup). Two narrow signals
         # reach here: TableMissingError (rows table dropped between save and
@@ -1062,7 +1167,6 @@ class Catalog:
         Raises ``DatasetVersionNotFoundError`` if the version does not exist.
         """
         v = dataset.get_version(version)
-
         if keep_metadata:
             if dataset.is_internal:
                 raise DataChainError(
@@ -1179,7 +1283,8 @@ class Catalog:
                 return False
 
             try:
-                self.warehouse.drop_dataset_rows_table(dataset, version)
+                if not v.is_external:
+                    self.warehouse.drop_dataset_rows_table(dataset, version)
 
                 if keep_metadata:
                     self.metastore.update_dataset_version(
@@ -1327,25 +1432,49 @@ class Catalog:
             raise ValueError("Sources needs to be non empty list")
 
         from datachain import read_dataset, read_storage
+        from datachain.client.local import FileClient
         from datachain.lib.storage_config import session_for
 
         client_config = self.client_config if client_config is None else client_config
         session = session_for(self.session, client_config, in_memory=False)
         project = project or self.metastore.default_project
 
-        chains = []
+        def _storage_root(source: str) -> str | None:
+            try:
+                cls = Client.get_implementation(source)
+                if issubclass(cls, FileClient):
+                    return "file://"
+                storage_name, _ = cls.split_url(source)
+                return cls.storage_uri(storage_name)
+            except (NotImplementedError, ValueError):
+                return None
+
+        source_batches: list[str | list[str]] = []
+        storage_groups: dict[str, list[str]] = {}
         for source in sources:
             if source.startswith(DATASET_PREFIX):
-                dc = read_dataset(source[len(DATASET_PREFIX) :], session=session)
+                source_batches.append(source)
             else:
-                dc = read_storage(
-                    source,
-                    session=session,
-                    recursive=recursive,
-                    client_config=client_config,
-                )
+                root = _storage_root(source)
+                if root is not None and root in storage_groups:
+                    storage_groups[root].append(source)
+                else:
+                    group = [source]
+                    if root is not None:
+                        storage_groups[root] = group
+                    source_batches.append(group)
 
-            chains.append(dc)
+        chains = [
+            read_dataset(batch[len(DATASET_PREFIX) :], session=session)
+            if isinstance(batch, str)
+            else read_storage(
+                batch,
+                session=session,
+                recursive=recursive,
+                client_config=client_config,
+            )
+            for batch in source_batches
+        ]
 
         # create union of all dataset queries created from sources
         return (
@@ -1394,8 +1523,13 @@ class Catalog:
         project_name: str | None = None,
         version: str | None = None,
     ) -> DatasetIdentifier:
-        if not version:
-            dataset_name, version = parse_dataset_with_version(dataset_name)
+        dataset_name, name_ver = parse_dataset_with_version(dataset_name)
+        if name_ver is not None and version is not None and name_ver != version:
+            raise DataChainParamsError(
+                f"Conflicting dataset versions: {name_ver!r} in the name "
+                f"and version={version!r}"
+            )
+        version = version or name_ver
 
         namespace, project, name = self.get_full_dataset_name(
             dataset_name,
@@ -1662,7 +1796,12 @@ class Catalog:
         Returns list of ListingInfo objects which are representing specific
         storage listing datasets
         """
-        from datachain.lib.listing import listing_name_prefixes
+        from datachain.lib.listing import (
+            LISTING_PREFIX,
+            is_filtered_listing,
+            listing_name_prefixes,
+            listing_uri_from_name,
+        )
         from datachain.lib.listing_info import ListingInfo
 
         prefixes: list[str | None] = [None]
@@ -1679,6 +1818,12 @@ class Catalog:
                 project=self.metastore.listing_project,
             )
             if is_listing_dataset(d.name)
+            and not is_filtered_listing(d.name)
+            and (
+                not prefix
+                or prefix.startswith(LISTING_PREFIX)
+                or listing_uri_from_name(d.name).startswith(prefix)
+            )
         ]
 
     def ls_dataset_rows(
@@ -1936,6 +2081,22 @@ class Catalog:
                 f"Dataset {remote_ds_name} doesn't have version {version} on server"
             ) from exc
 
+        if remote_ds_version.status != DatasetStatus.COMPLETE:
+            raise DataChainError(
+                f"Dataset {remote_ds_name} version {version} is not complete on server"
+            )
+
+        if remote_ds_version.is_external:
+            if cp:
+                raise DataChainError(
+                    "Instantiating external dataset versions with cp=True "
+                    "is not supported"
+                )
+            try:
+                self._validate_storage(remote_ds_version.storage, complete=True)
+            except ValueError as exc:
+                raise DataChainError(str(exc)) from exc
+
         local_ds_name = local_ds_name or remote_ds.name
         local_ds_version = local_ds_version or remote_ds_version.version
 
@@ -1958,6 +2119,15 @@ class Catalog:
             # Check for existing dataset with the same UUID and reuse or cleanup.
             # The lock ensures we don't delete an in-flight version from another
             # concurrent pull.
+            def check_can_replace(ds_name: str, v: Any, u: str) -> None:
+                if v.is_removed:
+                    raise DataChainError(
+                        f"Cannot pull into {u}: that version was "
+                        "previously removed locally. Pull into a different "
+                        "version. To inspect the removed version, run "
+                        f"'datachain dataset ls {ds_name} --include-removed'."
+                    )
+
             try:
                 ds = self.metastore.get_dataset_by_version_uuid(
                     remote_ds_version.uuid,
@@ -1977,20 +2147,16 @@ class Catalog:
                         self._instantiate_dataset(ds_uri, output, force, client_config)
                     return
 
-                if ver.is_removed:
-                    ds_uri = create_dataset_uri(
+                check_can_replace(
+                    ds.name,
+                    ver,
+                    create_dataset_uri(
                         ds.name,
                         ds.project.namespace.name,
                         ds.project.name,
                         ver.version,
-                    )
-                    raise DataChainError(
-                        f"Cannot pull into {ds_uri}: that version was "
-                        "previously removed locally. Pull into a different "
-                        "version. To inspect the removed version, run "
-                        f"'datachain dataset ls {ds.name} --include-removed'."
-                    )
-
+                    ),
+                )
                 print("Cleaning up stale existing dataset version")
                 self.remove_dataset_version(ds, ver.version, keep_metadata=False)
             except DatasetNotFoundError:
@@ -2027,15 +2193,7 @@ class Catalog:
                 )
                 if local_dataset.has_version(local_ds_version):
                     local_ver = local_dataset.get_version(local_ds_version)
-                    if local_ver.is_removed:
-                        raise DataChainError(
-                            f"Cannot pull into {local_ds_uri}: that version "
-                            "was previously removed locally. Pull into a "
-                            "different version. To inspect the removed "
-                            "version, run "
-                            f"'datachain dataset ls {local_dataset.name} "
-                            "--include-removed'."
-                        )
+                    check_can_replace(local_dataset.name, local_ver, local_ds_uri)
                     if local_ver.status != DatasetStatus.COMPLETE:
                         # Stale incomplete version from a different UUID —
                         # clean it up so this pull can proceed.
@@ -2059,6 +2217,33 @@ class Catalog:
             columns = tuple(
                 sa.Column(n, t) for n, t in schema.items() if n != "sys__id"
             )
+
+            if remote_ds_version.is_external:
+                local_ds = self.create_dataset(
+                    local_ds_name,
+                    project,
+                    local_ds_version,
+                    query_script=remote_ds_version.query_script,
+                    columns=columns,
+                    feature_schema=remote_ds_version.feature_schema,
+                    validate_version=False,
+                    uuid=remote_ds_version.uuid,
+                    content_hash=remote_ds_version.content_hash,
+                    storage=remote_ds_version.storage,
+                )
+                self.complete_dataset_version(
+                    local_ds,
+                    local_ds_version,
+                    error_message=remote_ds_version.error_message,
+                    error_stack=remote_ds_version.error_stack,
+                    script_output=remote_ds_version.script_output,
+                    num_objects=remote_ds_version.num_objects,
+                    size=remote_ds_version.size,
+                    preview=remote_ds_version.preview or [],
+                    storage=remote_ds_version.storage,
+                )
+                print(f"Dataset {remote_ds_uri} saved locally as {local_ds_uri}")
+                return
 
             with tqdm(
                 desc=f"Saving dataset {remote_ds_uri} locally: ",

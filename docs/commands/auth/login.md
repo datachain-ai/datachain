@@ -5,9 +5,9 @@ Authenticate DataChain with Studio and save a client access token.
 ## Synopsis
 
 ```usage
-usage: datachain auth login [-h] [-v] [-q] [-H HOSTNAME] [-s SCOPES] [-n NAME]
-                            [--no-open] [--team TEAM]
-                            [--expires-in EXPIRES_IN]
+usage: datachain auth login [-h] [-v] [-q] [-H HOSTNAME] [-s SCOPES]
+                            [--role {read,write,admin}] [-n NAME] [--no-open]
+                            [--team TEAM] [--expires-in EXPIRES_IN]
 ```
 
 ## Description
@@ -39,7 +39,8 @@ With `-H`, DataChain logs in to that Studio instance and uses it for later comma
 ## Options
 
 * `-H HOSTNAME`, `--hostname HOSTNAME` - The hostname of a self-hosted Studio instance to authenticate with.
-* `-s SCOPES`, `--scopes SCOPES` - Authentication token scopes. Allowed scopes: `EXPERIMENTS`, `DATASETS`, `MODELS`. Defaults to all available scopes.
+* `-s SCOPES`, `--scopes SCOPES` - Comma-separated authentication token scopes. Allowed scopes: `DATASETS`, `JOBS`, `MANAGEMENT`, `EXPERIMENTS`. Defaults to all available scopes.
+* `--role {read,write,admin}` - Access level for the token's scopes: up to this role, limited by your role in each team. A `read` token can only read, even if you are a team admin. A `write` token can also create, change and delete datasets and dataset versions. An `admin` token adds team and cluster administration, but can't do more than your role allows. Defaults to `admin`.
 * `-n NAME`, `--name NAME` - The name of the authentication token. It will be used to identify the token shown in Studio profile. Defaults to a random name.
 * `--no-open` - Use code-based authentication without browser. You will be presented with a user code to enter in the browser. DataChain will also use this if it cannot launch the browser on your behalf.
 * `--team TEAM` - Create a token for this team, used only for it. Can be specified multiple times for several teams.
@@ -60,38 +61,43 @@ datachain auth login
 datachain auth login --scopes EXPERIMENTS,DATASETS
 ```
 
-3. Authenticate with a custom token name:
+3. Get a read-only token for datasets:
+```bash
+datachain auth login --scopes DATASETS --role read
+```
+
+4. Authenticate with a custom token name:
 ```bash
 datachain auth login --name my-token
 ```
 
-4. Authenticate using code-based flow:
+5. Authenticate using code-based flow:
 ```bash
 datachain auth login --no-open
 ```
 
-5. Use a team's token in this project:
+6. Use a team's token in this project:
 ```bash
 datachain auth login --team data-team
 datachain auth team data-team --local
 ```
 
-6. Log in with a token for one team:
+7. Log in with a token for one team:
 ```bash
 datachain auth login --team data-team
 ```
 
-7. Log in with a token for several teams:
+8. Log in with a token for several teams:
 ```bash
 datachain auth login --team data-team --team ml-team
 ```
 
-8. Authenticate with custom expiration:
+9. Authenticate with custom expiration:
 ```bash
 datachain auth login --expires-in 90
 ```
 
-9. Keep a second token for one team next to your main token:
+10. Keep a second token for one team next to your main token:
 ```bash
 datachain auth login
 datachain auth login --team customer-team

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tarfile
 from collections.abc import Callable
+from contextlib import contextmanager
 from datetime import date
 from string import printable
 from tarfile import DIRTYPE, TarInfo
@@ -16,6 +17,7 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 from PIL import Image
+from sqlalchemy.engine.default import DefaultDialect
 from upath.implementations.cloud import CloudPath
 
 import datachain as dc
@@ -52,7 +54,18 @@ LARGE_TREE: dict[str, Any] = {
     },
 }
 
-NUM_TREE = {f"{i:06d}": f"{i}" for i in range(1024)}
+# Used by test_udf_after_limit (.limit(100)); 256 keeps limit coverage while
+# avoiding 1,024 loopback HTTP PUTs that exhaust Windows ephemeral ports.
+NUM_TREE = {f"{i:06d}": f"{i}" for i in range(256)}
+
+
+async def listing_pages(client, prefix="", lo="", hi=None):
+    pages, token = [], None
+    while True:
+        page = await client._list_page(prefix, lo, token, hi)
+        pages.append(page)
+        if (token := page.token) is None:
+            return pages
 
 
 def _tree_files(tree, prefix=""):
@@ -401,3 +414,63 @@ def studio_login(
             studio = conf.get("studio", {})
             studio["team"] = default_team
             conf["studio"] = studio
+
+
+def assert_registered_preview(chain: dc.DataChain) -> list[dict]:
+    from datachain import json
+
+    assert chain.name is not None
+    assert chain.version is not None
+    version = chain.session.catalog.get_dataset(
+        chain.name, versions=[chain.version], include_preview=True
+    ).get_version(chain.version)
+    query = chain.settings(sys=True).limit(20)._query
+    with query.as_iterable() as rows:
+        first = [dict(zip(rows.columns, r, strict=True)) for r in rows]
+    assert version.preview == (
+        json.loads(json.dumps(first, serialize_bytes=True)) or None
+    )
+    return version.preview or []
+
+
+def nest_parquet(path, **kwargs) -> None:
+    # Rewrites a flat DataChain Parquet file in format 3: each model as a struct.
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    def nest(columns: dict) -> pa.Table:
+        groups: dict[str, dict] = {}
+        for name, column in columns.items():
+            head, _, rest = name.partition(".")
+            groups.setdefault(head, {})[rest] = column
+        return pa.table(
+            {
+                head: group[""] if "" in group else nest(group).to_struct_array()
+                for head, group in groups.items()
+            }
+        )
+
+    table = pq.read_table(path)
+    metadata = {**table.schema.metadata, b"DataChain format version": b"3"}
+    nested = nest({n: table[n] for n in table.column_names})
+    pq.write_table(nested.replace_schema_metadata(metadata), path, **kwargs)
+
+
+def clickhouse_dialect() -> DefaultDialect:
+    """Return the real ClickHouse SQLAlchemy dialect when installed, else a stub."""
+    try:
+        from clickhouse_sqlalchemy.drivers.base import ClickHouseDialect
+    except ImportError:
+        return type(
+            "_ClickHouseTestDialect", (DefaultDialect,), {"name": "clickhouse"}
+        )()
+    return ClickHouseDialect()
+
+
+@contextmanager
+def unnarrowed():
+    from datachain.query import pushdown
+
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(pushdown, "build_request", lambda *_, **__: None)
+        yield

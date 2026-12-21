@@ -797,3 +797,177 @@ def test_pull_cleans_stale_incomplete_version_with_different_uuid(
     )
     assert dataset.status == DatasetStatus.COMPLETE
     assert dataset.get_version("1.0.0").uuid == REMOTE_DATASET_UUID
+
+
+@skip_if_not_sqlite
+def test_pull_external_dataset_metadata_only(
+    tmp_dir, studio_token, test_session, requests_mock, remote_dataset
+):
+    catalog, warehouse = test_session.catalog, test_session.catalog.warehouse
+    ns, proj = REMOTE_NAMESPACE_NAME, REMOTE_PROJECT_NAME
+    path = tmp_dir / "remote_ext.parquet"
+    seed = dc.read_values(id=[10, 20], name=["cat", "dog"], session=test_session).save(
+        "s"
+    )
+    seed.settings(sys=True).to_parquet(path)
+    seed_v = catalog.get_dataset("s", versions=None, include_preview=True).versions[0]
+    from datachain.lib.file import File
+
+    f = File.at(path, session=test_session)
+    client = catalog.get_client(f.source)
+    info = client.get_file_info(f.path)
+    storage = {
+        "format": "parquet",
+        "files": [
+            {"uri": client.get_uri(f.path), "etag": info.etag, "size": info.size}
+        ],
+    }
+    sql_schema = {
+        k: (v() if isinstance(v, type) else v).to_dict()
+        for k, v in (seed_v.schema or {}).items()
+    }
+    ext_v = {
+        **remote_dataset["versions"][0],
+        "schema": sql_schema,
+        "feature_schema": seed_v.feature_schema,
+        "preview": seed_v.preview,
+        "content_hash": "ext_hash_1",
+        "storage": storage,
+    }
+    ext_ds = {**remote_dataset, "schema": sql_schema, "versions": [ext_v]}
+    api = f"{STUDIO_URL}/api/datachain/datasets"
+    requests_mock.get(f"{api}/info", json=ext_ds)
+    export_mock = requests_mock.get(f"{api}/export", status_code=500)
+    uri = f"ds://{ns}.{proj}.dogs@v1.0.0"
+
+    with pytest.raises(DataChainError, match="cp=True is not supported"):
+        catalog.pull_dataset(uri, output=str(tmp_dir / "out"), cp=True)
+    catalog.pull_dataset(uri)
+    catalog.pull_dataset(uri)
+    assert not export_mock.called
+    with pytest.raises(DataChainError, match="cp=True is not supported"):
+        catalog.pull_dataset(uri, output=str(tmp_dir / "out"), cp=True)
+
+    ds = catalog.get_dataset("dogs", ns, proj, versions=None, include_preview=True)
+    v = ds.get_version("1.0.0")
+    assert v.is_external and v.uuid == REMOTE_DATASET_UUID
+    assert (v.storage, v.preview, v.content_hash) == (
+        storage,
+        seed_v.preview,
+        "ext_hash_1",
+    )
+    assert not warehouse.db.has_table(warehouse.dataset_table_name(ds, "1.0.0"))
+    pulled = dc.read_dataset(f"{ns}.{proj}.dogs", version="1.0.0", session=test_session)
+    assert sorted(pulled.to_list("id", "name")) == [(10, "cat"), (20, "dog")]
+
+    bad_v = {**ext_v, "uuid": "11111111-2222-3333-4444-555555555555"}
+    requests_mock.get(f"{api}/info", json={**ext_ds, "versions": [bad_v]})
+    with pytest.raises(DataChainError, match="already exists with different uuid"):
+        catalog.pull_dataset(uri)
+
+
+@skip_if_not_sqlite
+@pytest.mark.parametrize(
+    "bad_status,bad_storage,match",
+    [
+        (DatasetStatus.CREATED, None, "not complete"),
+        (DatasetStatus.FAILED, None, "not complete"),
+        (
+            DatasetStatus.COMPLETE,
+            {"format": "parquet", "files": []},
+            "Invalid dataset version storage descriptor",
+        ),
+    ],
+)
+def test_pull_external_rejects_incomplete_or_invalid_storage_without_local_mutation(
+    tmp_dir,
+    studio_token,
+    test_session,
+    requests_mock,
+    remote_dataset,
+    bad_status,
+    bad_storage,
+    match,
+):
+    catalog = test_session.catalog
+    ns, proj = REMOTE_NAMESPACE_NAME, REMOTE_PROJECT_NAME
+    valid_storage = {
+        "format": "parquet",
+        "files": [{"uri": "s3://bucket/data.parquet", "etag": "e1", "size": 10}],
+    }
+    bad_v = {
+        **remote_dataset["versions"][0],
+        "status": bad_status,
+        "storage": valid_storage if bad_storage is None else bad_storage,
+    }
+    bad_ds = {**remote_dataset, "versions": [bad_v]}
+    api = f"{STUDIO_URL}/api/datachain/datasets"
+    requests_mock.get(f"{api}/info", json=bad_ds)
+    uri = f"ds://{ns}.{proj}.dogs@v1.0.0"
+
+    with pytest.raises(DataChainError, match=match):
+        catalog.pull_dataset(uri)
+
+    with pytest.raises(DatasetNotFoundError):
+        catalog.get_dataset("dogs", ns, proj, versions=None, include_incomplete=True)
+
+
+@skip_if_not_sqlite
+def test_pull_external_local_scheme_uri_is_readable(
+    tmp_dir,
+    studio_token,
+    test_session,
+    requests_mock,
+    remote_dataset,
+    monkeypatch,
+):
+    from datachain.lib.file import File
+
+    catalog = test_session.catalog
+    ns, proj = REMOTE_NAMESPACE_NAME, REMOTE_PROJECT_NAME
+    path = tmp_dir / "local_scheme.parquet"
+    seed = dc.read_values(id=[10, 20], name=["cat", "dog"], session=test_session).save(
+        "local_scheme_seed"
+    )
+    seed.settings(sys=True).to_parquet(path)
+    seed_v = catalog.get_dataset(
+        "local_scheme_seed", versions=None, include_preview=True
+    ).versions[0]
+
+    f = File.at(path, session=test_session)
+    client = catalog.get_client(f.source)
+    info = client.get_file_info(f.path)
+    file_uri = client.get_uri(f.path)
+    assert file_uri.startswith("file://")
+    local_uri = "local://" + file_uri[len("file://") :]
+
+    storage = {
+        "format": "parquet",
+        "files": [{"uri": local_uri, "etag": info.etag, "size": info.size}],
+    }
+    sql_schema = {
+        k: (v() if isinstance(v, type) else v).to_dict()
+        for k, v in (seed_v.schema or {}).items()
+    }
+    ext_v = {
+        **remote_dataset["versions"][0],
+        "schema": sql_schema,
+        "feature_schema": seed_v.feature_schema,
+        "preview": seed_v.preview,
+        "storage": storage,
+    }
+    ext_ds = {**remote_dataset, "schema": sql_schema, "versions": [ext_v]}
+    api = f"{STUDIO_URL}/api/datachain/datasets"
+    requests_mock.get(f"{api}/info", json=ext_ds)
+
+    catalog.pull_dataset(f"ds://{ns}.{proj}.dogs@v1.0.0")
+    pulled = dc.read_dataset(f"{ns}.{proj}.dogs", version="1.0.0", session=test_session)
+    assert sorted(pulled.to_list("id", "name")) == [(10, "cat"), (20, "dog")]
+
+    # Studio rejection still blocks local:// before canonicalization.
+    with monkeypatch.context() as m:
+        m.setenv("DATACHAIN_IS_STUDIO", "True")
+        with pytest.raises(DataChainError, match="with this metastore"):
+            dc.read_dataset(
+                f"{ns}.{proj}.dogs", version="1.0.0", session=test_session
+            ).to_list()

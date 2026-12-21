@@ -1,6 +1,10 @@
 from argparse import Action, ArgumentParser, ArgumentTypeError, HelpFormatter
+from typing import TYPE_CHECKING
 
 from datachain.cli.utils import CommaSeparatedArgs
+
+if TYPE_CHECKING:
+    from argparse import Namespace, _SubParsersAction
 
 FIND_COLUMNS = ["du", "name", "path", "size", "type"]
 
@@ -16,12 +20,34 @@ class CustomHelpFormatter(HelpFormatter):
 
 
 class CustomArgumentParser(ArgumentParser):
+    commands: "_SubParsersAction[CustomArgumentParser] | None" = None
+
     def error(self, message):
         internal_commands = ["internal-run-udf", "internal-run-udf-worker"]
 
         hidden_portion = "".join(f"'{cmd}', " for cmd in internal_commands)
         message = message.replace(hidden_portion, "")
         super().error(message)
+
+    def add_commands(self, *, dest: str) -> "_SubParsersAction[CustomArgumentParser]":
+        self.commands = self.add_subparsers(
+            dest=dest,
+            title="Available Commands",
+            metavar="COMMAND",
+            help=f"Use `{self.prog} COMMAND --help` for command-specific help",
+        )
+        return self.commands
+
+    def missing_command_parser(
+        self, args: "Namespace"
+    ) -> "CustomArgumentParser | None":
+        parser = self
+        while parser.commands is not None:
+            name = getattr(args, parser.commands.dest)
+            if name is None:
+                return parser
+            parser = parser.commands.choices[name]
+        return None
 
 
 def find_columns_type(

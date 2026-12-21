@@ -161,7 +161,7 @@ def test_export_over_source_uses_the_saved_file_contents(
         export()
         assert destination.read_bytes() == b"old"
     else:
-        with pytest.raises(FileNotFoundError, match="changed on the source"):
+        with pytest.raises(FileNotFoundError, match="changed in storage"):
             export()
         assert destination.read_bytes() == b"new"
 
@@ -435,12 +435,17 @@ def test_to_storage_keyboard_interrupt_does_not_lock_cleanup(
             from datachain.lib.file import File
 
             original_export = File.export
-            signaled = threading.Event()
+            signal_lock = threading.Lock()
+            signaled = False
 
             def patched_export(self, *args, **kwargs):
-                if not signaled.is_set():
-                    signaled.set()
-
+                global signaled
+                should_signal = False
+                with signal_lock:
+                    if not signaled:
+                        signaled = True
+                        should_signal = True
+                if should_signal:
                     def interrupt():
                         time.sleep(0.2)
                         signal.raise_signal(signal.SIGINT)
@@ -602,3 +607,156 @@ def test_to_storage_empty_segments_with_flat_placement(cloud_test_catalog, place
     finally:
         client.fs.rm(f"{client.name}/{key}")
         client.fs.invalidate_cache()
+
+
+@pytest.mark.parametrize("placement", ["fullpath", "filepath"])
+def test_to_storage_rejects_duplicate_destination_paths_before_writing(
+    test_session, tmp_path, placement
+):
+    v1 = File(source="s3://bucket", path="p.txt", version="v1", etag="e1", size=2)
+    v2 = File(source="s3://bucket", path="p.txt", version="v2", etag="e2", size=2)
+    test_session.catalog.cache.store_data(v1, b"v1")
+    test_session.catalog.cache.store_data(v2, b"v2")
+
+    versions = dc.read_values(file=[v1, v2], session=test_session).settings(cache=True)
+    out = tmp_path / f"out_{placement}"
+    with pytest.raises(ValueError, match="same destination path"):
+        versions.to_storage(out, placement=placement)
+    assert not out.exists() or not any(out.rglob("*"))
+
+    # Distinct etags can still be exported with placement="etag".
+    etag_out = tmp_path / f"out_etag_{placement}"
+    versions.to_storage(etag_out, placement="etag")
+    assert {p.name: p.read_bytes() for p in etag_out.iterdir()} == {
+        "e1.txt": b"v1",
+        "e2.txt": b"v2",
+    }
+
+
+def test_to_storage_filepath_rejects_cross_bucket_collision(test_session, tmp_path):
+    chain = dc.read_values(
+        file=[
+            File(source="s3://bucket-a", path="dir/p.txt", etag="e1"),
+            File(source="s3://bucket-b", path="dir/p.txt", etag="e2"),
+        ],
+        session=test_session,
+    )
+    out = tmp_path / "out_cross"
+    with pytest.raises(ValueError, match=r"same destination path.*dir/p\.txt"):
+        chain.to_storage(out, placement="filepath")
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("placement", ["fullpath", "filepath"])
+@pytest.mark.parametrize("num_threads", [1, 4])
+def test_to_storage_allows_repeated_identical_file_rows_and_single_to_iter_pass(
+    test_session, tmp_path, mocker, placement, num_threads
+):
+    from datachain.lib.dc import DataChain
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "img.jpg").write_bytes(b"img-bytes")
+    (src / "other.jpg").write_bytes(b"other-bytes")
+
+    listed = {
+        f.path: f
+        for f in dc.read_storage(src.as_uri(), session=test_session).to_values("file")
+    }
+    annotations = dc.read_values(
+        ann_id=[1, 2, 3, 4],
+        file=[
+            listed["img.jpg"],
+            listed["img.jpg"],
+            listed["img.jpg"],
+            listed["other.jpg"],
+        ],
+        session=test_session,
+    )
+    spy = mocker.spy(DataChain, "to_iter")
+    out = tmp_path / f"out_{placement}_{num_threads}"
+    annotations.to_storage(out, placement=placement, num_threads=num_threads)
+
+    assert spy.call_count == 1
+    assert (out / "img.jpg").read_bytes() == b"img-bytes"
+    assert (out / "other.jpg").read_bytes() == b"other-bytes"
+
+
+def test_to_storage_filename_collision_empty_and_nulls(test_session, tmp_path):
+    src = tmp_path / "src"
+    (src / "dir1").mkdir(parents=True)
+    (src / "dir2").mkdir(parents=True)
+    (src / "dir1" / "a.txt").write_text("a1")
+    (src / "dir2" / "b.txt").write_text("b2")
+    (src / "dir2" / "a.txt").write_text("a2")
+
+    empty_out = tmp_path / "out_empty"
+    dc.read_values(file=[], output={"file": File}, session=test_session).to_storage(
+        empty_out, placement="filename"
+    )
+    assert not empty_out.exists() or not any(empty_out.iterdir())
+
+    out_unique = tmp_path / "out_unique"
+    dc.read_values(
+        file=[
+            File(path="dir1/a.txt", source=src.as_uri()),
+            None,
+            None,
+            File(path="dir2/b.txt", source=src.as_uri()),
+        ],
+        output={"file": File | None},
+        session=test_session,
+    ).to_storage(out_unique, placement="filename")
+    assert {p.name: p.read_text() for p in out_unique.iterdir()} == {
+        "a.txt": "a1",
+        "b.txt": "b2",
+    }
+
+    out_dup = tmp_path / "out_dup"
+    dup_chain = dc.read_values(
+        file=[
+            File(path="dir1/a.txt", source=src.as_uri()),
+            None,
+            File(path="dir2/a.txt", source=src.as_uri()),
+        ],
+        output={"file": File | None},
+        session=test_session,
+    )
+    with pytest.raises(ValueError, match="Files with the same name found"):
+        dup_chain.to_storage(out_dup, placement="filename")
+    assert not out_dup.exists() or not any(out_dup.rglob("*"))
+
+
+@pytest.mark.parametrize(
+    "path_a,path_b",
+    [
+        ("dir1/Report.csv", "dir2/report.csv"),
+        ("dir1/\u00dc.txt", "dir2/\u00fc.txt"),
+        ("dir1/file_\u00e9.txt", "dir2/file_e\u0301.txt"),
+    ],
+)
+def test_to_storage_filename_case_and_unicode_collisions(
+    test_session, tmp_path, monkeypatch, path_a, path_b
+):
+    from datachain.lib.dc import to_storage as ts_mod
+
+    chain = dc.read_values(
+        file=[
+            File(path=path_a, source="s3://bucket"),
+            File(path=path_b, source="s3://bucket"),
+        ],
+        output={"file": File},
+        session=test_session,
+    ).persist()
+
+    monkeypatch.setattr(ts_mod, "_is_case_insensitive_dir", lambda _: True)
+    out = tmp_path / "out_ci"
+    with pytest.raises(ValueError, match="Files with the same name found"):
+        chain.to_storage(out, placement="filename")
+    assert not out.exists() or not any(out.rglob("*"))
+
+    # Case-sensitive object stores keep exact basename semantics.
+    ts_mod._preflight_to_storage(chain, "file", "s3://dest-bucket/out/", "filename")
+    if path_a.isascii() and path_b.isascii():
+        monkeypatch.setattr(ts_mod, "_is_case_insensitive_dir", lambda _: False)
+        ts_mod._preflight_to_storage(chain, "file", tmp_path / "out_cs", "filename")

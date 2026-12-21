@@ -68,6 +68,7 @@ from datachain.error import (
     TableMissingError,
 )
 from datachain.job import Job
+from datachain.lib.external_storage import validate_storage
 from datachain.namespace import Namespace
 from datachain.project import Project
 
@@ -82,6 +83,7 @@ if TYPE_CHECKING:
     from sqlalchemy import CTE, Delete, Insert, Select, Subquery, Update
     from sqlalchemy.schema import SchemaItem
     from sqlalchemy.sql.elements import ColumnElement
+    from sqlalchemy.types import TypeEngine
 
     from datachain.data_storage import schema
     from datachain.data_storage.db_engine import DatabaseEngine
@@ -111,6 +113,12 @@ class AbstractMetastore(ABC, Serializable):
     job_class: type[Job] = Job
     checkpoint_class: type[Checkpoint] = Checkpoint
     checkpoint_event_class: type[CheckpointEvent] = CheckpointEvent
+    allows_local_storage: bool = False
+
+    def _validate_storage(self, storage: Any, *, complete: bool = False) -> None:
+        validate_storage(
+            storage, complete=complete, allow_local=self.allows_local_storage
+        )
 
     def __enter__(self) -> Self:
         """Returns self upon entering context manager."""
@@ -301,6 +309,7 @@ class AbstractMetastore(ABC, Serializable):
         job_id: str | None = None,
         uuid: str | None = None,
         content_hash: str | None = None,
+        storage: dict[str, Any] | None = None,
     ) -> tuple[DatasetRecord, bool]:
         """Creates new dataset version.
 
@@ -372,8 +381,10 @@ class AbstractMetastore(ABC, Serializable):
           version row.
         - Other finalized tombstones (status REMOVED) are not returned -
           they have no pending cleanup work.
-        - Listing versions superseded by a newer completed version, older than
-          LISTING_GC_MIN_AGE_SECONDS, and unused by any dataset
+        - Listing versions superseded by a newer completed version (or any
+          filtered listing version), older than LISTING_GC_MIN_AGE_SECONDS,
+          and unused by any dataset. A process holding a chain resolved over
+          7 days ago can lose its filtered listing.
 
         Returns:
             List of (DatasetRecord, version_string) tuples. Each DatasetRecord
@@ -491,6 +502,7 @@ class AbstractMetastore(ABC, Serializable):
         update_version: str | None = "patch",
         job_id: str | None = None,
         content_hash: str | None = None,
+        storage: dict[str, Any] | None = None,
     ) -> DatasetRecord:
         """Create the dataset if it's missing and claim a version in CREATED.
 
@@ -544,6 +556,7 @@ class AbstractMetastore(ABC, Serializable):
             validate_version=validate_version,
             update_version=update_version,
             content_hash=content_hash,
+            storage=storage,
         )
 
     def _recreate_dataset(
@@ -592,6 +605,7 @@ class AbstractMetastore(ABC, Serializable):
         validate_version: bool | None,
         update_version: str | None,
         content_hash: str | None = None,
+        storage: dict[str, Any] | None = None,
     ) -> DatasetRecord:
         """
         Try to claim a dataset version, retrying on conflict.
@@ -602,6 +616,7 @@ class AbstractMetastore(ABC, Serializable):
         ``_MAX_VERSION_CLAIM_RETRIES`` times on conflict.
         """
         max_retries = _MAX_VERSION_CLAIM_RETRIES
+        extra: dict[str, Any] = {"storage": storage} if storage is not None else {}
         target_version = version or self._next_auto_version(dataset, update_version)
 
         for attempt in range(1 + max_retries):
@@ -634,6 +649,7 @@ class AbstractMetastore(ABC, Serializable):
                     job_id=job_id,
                     uuid=uuid,
                     content_hash=content_hash,
+                    **extra,
                 )
             except (
                 DatasetNotFoundError,
@@ -1068,6 +1084,8 @@ class AbstractDBMetastore(AbstractMetastore):
     CHECKPOINTS_TABLE = "checkpoints"
     CHECKPOINT_EVENTS_TABLE = "checkpoint_events"
 
+    UUID_TYPE: "type[TypeEngine] | TypeEngine" = Text
+
     db: "DatabaseEngine"
 
     def close(self) -> None:
@@ -1195,10 +1213,11 @@ class AbstractDBMetastore(AbstractMetastore):
             Column("sources", Text, nullable=False, default=""),
             Column("query_script", Text, nullable=False, default=""),
             Column("schema", JSON, nullable=True),
-            Column("job_id", Text, nullable=True),
+            Column("job_id", cls.UUID_TYPE, nullable=True),
             Column("content_hash", Text, nullable=True),
             Column("removed_at", DateTime(timezone=True), nullable=True),
             Column("pending_metadata_drop", Boolean, nullable=False, default=False),
+            Column("storage", JSON(none_as_null=True), nullable=True),
             UniqueConstraint("dataset_id", "version"),
         ]
 
@@ -1643,6 +1662,7 @@ class AbstractDBMetastore(AbstractMetastore):
         job_id: str | None = None,
         uuid: str | None = None,
         content_hash: str | None = None,
+        storage: dict[str, Any] | None = None,
     ) -> tuple[DatasetRecord, bool]:
         """Creates new dataset version.
 
@@ -1651,6 +1671,10 @@ class AbstractDBMetastore(AbstractMetastore):
             is True if this call actually created the version, False if the
             version already existed (only possible when ignore_if_exists=True).
         """
+        if storage is not None:
+            if status != DatasetStatus.CREATED:
+                raise ValueError("Invalid dataset version storage descriptor")
+            self._validate_storage(storage)
         if status in [DatasetStatus.COMPLETE, DatasetStatus.FAILED]:
             finished_at = finished_at or datetime.now(UTC)
         else:
@@ -1678,6 +1702,7 @@ class AbstractDBMetastore(AbstractMetastore):
             job_id=job_id or os.getenv("DATACHAIN_JOB_ID"),
             content_hash=content_hash,
             pending_metadata_drop=False,
+            storage=storage,
         )
         if ignore_if_exists:
             query = query.on_conflict_do_nothing(  # type: ignore[attr-defined]
@@ -1759,6 +1784,41 @@ class AbstractDBMetastore(AbstractMetastore):
         result_ds.update(**dataset_values)
         return result_ds
 
+    def _guard_external_version_update(
+        self,
+        version_obj: DatasetVersion,
+        expected_status: int | None,
+        kwargs: dict[str, Any],
+    ) -> int | None:
+        target_status = kwargs.get("status")
+        if "storage" in kwargs:
+            if (
+                not version_obj.is_external
+                or target_status != DatasetStatus.COMPLETE
+                or expected_status not in (None, DatasetStatus.CREATED)
+                or (
+                    expected_status is None
+                    and version_obj.status != DatasetStatus.CREATED
+                )
+            ):
+                raise ValueError(
+                    "Cannot update storage outside CREATED -> COMPLETE transition"
+                )
+            self._validate_storage(kwargs["storage"], complete=True)
+            return DatasetStatus.CREATED
+        if not version_obj.is_external:
+            return expected_status
+        if target_status == DatasetStatus.CREATED:
+            if version_obj.status != DatasetStatus.CREATED or expected_status not in (
+                None,
+                DatasetStatus.CREATED,
+            ):
+                raise ValueError("Cannot reopen external dataset version to CREATED")
+            return DatasetStatus.CREATED
+        if target_status == DatasetStatus.COMPLETE:
+            raise ValueError("Cannot complete external dataset version without storage")
+        return expected_status
+
     def update_dataset_version(
         self,
         dataset: DatasetRecord,
@@ -1781,6 +1841,11 @@ class AbstractDBMetastore(AbstractMetastore):
             else None,
             list(kwargs.keys()),
         )
+        version_obj = dataset.get_version(version)
+        expected_status = self._guard_external_version_update(
+            version_obj, expected_status, kwargs
+        )
+
         values: dict[str, Any] = {}
         version_values: dict[str, Any] = {}
         for field, value in kwargs.items():
@@ -1806,21 +1871,20 @@ class AbstractDBMetastore(AbstractMetastore):
                 values[field] = json.dumps(value) if value is not None else None
                 version_values[field] = value
             elif field == "preview":
-                if value is None:
-                    values[field] = None
-                elif not isinstance(value, list):
+                if value is not None and not isinstance(value, list):
                     raise ValueError(
                         f"Field '{field}' must be a list, got {type(value).__name__}"
                     )
-                else:
-                    values[field] = json.dumps(value, serialize_bytes=True)
+                values[field] = (
+                    json.dumps(value, serialize_bytes=True)
+                    if value is not None
+                    else None
+                )
                 version_values["_preview_data"] = value
                 version_values["_preview_loaded"] = True
             else:
                 values[field] = value
                 version_values[field] = value
-
-        version_obj = dataset.get_version(version)
 
         if not values:
             return version_obj
@@ -1858,6 +1922,15 @@ class AbstractDBMetastore(AbstractMetastore):
             update_stmt = update_stmt.where(dv.c.job_id == expected_job_id)
         result = self.db.execute(update_stmt.values(values))  # type: ignore [attr-defined]
         if result.rowcount == 0:  # type: ignore [attr-defined]
+            if (
+                expected_status == DatasetStatus.CREATED
+                and "storage" in kwargs
+                and version_obj.is_external
+                and version_obj.status == DatasetStatus.COMPLETE
+                and (expected_job_id is None or version_obj.job_id == expected_job_id)
+                and version_obj.storage == kwargs["storage"]
+            ):
+                return version_obj
             return None
 
         version_obj.update(**version_values)
@@ -2334,7 +2407,7 @@ class AbstractDBMetastore(AbstractMetastore):
     def _listing_versions_to_clean(
         self, min_age_seconds: int
     ) -> list[tuple[DatasetRecord, str]]:
-        from datachain.lib.listing import LISTING_PREFIX
+        from datachain.lib.listing import FILTER_MARK, LISTING_PREFIX
 
         select_cols, base_from = self._dataset_version_query_base()
         d = self._datasets
@@ -2377,6 +2450,9 @@ class AbstractDBMetastore(AbstractMetastore):
             )
             .exists()
         )
+        is_filtered = d.c.name.contains(
+            f"/{FILTER_MARK}", autoescape=True
+        ) & ~d.c.name.endswith("/")
 
         query = (
             self._datasets_select(*select_cols)
@@ -2387,7 +2463,7 @@ class AbstractDBMetastore(AbstractMetastore):
                 dv.c.status == DatasetStatus.COMPLETE,
                 dv.c.finished_at.isnot(None),
                 dv.c.finished_at < cutoff,
-                has_newer_complete_version,
+                or_(has_newer_complete_version, is_filtered),
                 ~is_referenced,
             )
         )
@@ -2760,12 +2836,12 @@ class AbstractDBMetastore(AbstractMetastore):
     # Jobs
     #
 
-    @staticmethod
-    def _jobs_columns() -> "list[SchemaItem]":
+    @classmethod
+    def _jobs_columns(cls) -> "list[SchemaItem]":
         return [
             Column(
                 "id",
-                Text,
+                cls.UUID_TYPE,
                 default=uuid4,
                 primary_key=True,
                 nullable=False,
@@ -2791,8 +2867,8 @@ class AbstractDBMetastore(AbstractMetastore):
             Column("error_stack", Text, nullable=False, default=""),
             Column("params", JSON, nullable=False),
             Column("metrics", JSON, nullable=False),
-            Column("parent_job_id", Text, nullable=True),
-            Column("rerun_from_job_id", Text, nullable=True),
+            Column("parent_job_id", cls.UUID_TYPE, nullable=True),
+            Column("rerun_from_job_id", cls.UUID_TYPE, nullable=True),
             Column("run_group_id", Text, nullable=True),
             Column("is_remote_execution", Boolean, nullable=False, default=False),
             Index("idx_jobs_parent_job_id", "parent_job_id"),
@@ -3003,17 +3079,17 @@ class AbstractDBMetastore(AbstractMetastore):
     # Checkpoints
     #
 
-    @staticmethod
-    def _checkpoints_columns() -> "list[SchemaItem]":
+    @classmethod
+    def _checkpoints_columns(cls) -> "list[SchemaItem]":
         return [
             Column(
                 "id",
-                Text,
+                cls.UUID_TYPE,
                 default=uuid4,
                 primary_key=True,
                 nullable=False,
             ),
-            Column("job_id", Text, nullable=True),
+            Column("job_id", cls.UUID_TYPE, nullable=True),
             Column("hash", Text, nullable=False),
             Column("partial", Boolean, default=False),
             Column("created_at", DateTime(timezone=True), nullable=False),
@@ -3040,17 +3116,17 @@ class AbstractDBMetastore(AbstractMetastore):
     # Checkpoint Events
     #
 
-    @staticmethod
-    def _checkpoint_events_columns() -> "list[SchemaItem]":
+    @classmethod
+    def _checkpoint_events_columns(cls) -> "list[SchemaItem]":
         return [
             Column(
                 "id",
-                Text,
+                cls.UUID_TYPE,
                 default=uuid4,
                 primary_key=True,
                 nullable=False,
             ),
-            Column("job_id", Text, nullable=False),
+            Column("job_id", cls.UUID_TYPE, nullable=False),
             Column("run_group_id", Text, nullable=True),
             Column("timestamp", DateTime(timezone=True), nullable=False),
             Column("event_type", Text, nullable=False),
@@ -3115,7 +3191,7 @@ class AbstractDBMetastore(AbstractMetastore):
                 ForeignKey(f"{cls.DATASET_VERSION_TABLE}.id", ondelete="CASCADE"),
                 nullable=False,
             ),
-            Column("job_id", Text, nullable=False),
+            Column("job_id", cls.UUID_TYPE, nullable=False),
             Column("is_creator", Boolean, nullable=False, default=False),
             Column("created_at", DateTime(timezone=True)),
             UniqueConstraint("dataset_version_id", "job_id"),

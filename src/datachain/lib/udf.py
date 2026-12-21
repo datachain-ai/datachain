@@ -25,7 +25,7 @@ from datachain.cache import temporary_cache
 from datachain.error import RowEncodeError
 from datachain.hash_utils import hash_callable
 from datachain.lib.data_model import union_arms
-from datachain.lib.file import File, FileError
+from datachain.lib.file import File, VFileError
 from datachain.lib.settings import AUTO_PREFETCH, AUTO_PREFETCH_BYTES, DEFAULT_PREFETCH
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.utils import AbstractUDF, DataChainParamsError, type_to_str
@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     from datachain.lib.signal_schema import KeyPresence
     from datachain.lib.udf_signature import UdfSignature
     from datachain.query.batch import RowsOutput
+    from datachain.query.pushdown import Narrowed, ReadRequest
 
 T = TypeVar("T", bound=Sequence[Any])
 
@@ -68,6 +69,9 @@ class BindContext:
 
     settings: "Settings"
     target: Any = None  # the verb's UDF class (Mapper/Generator/Aggregator)
+    output_name: str | None = None
+    siblings: Mapping[str, Any] | None = None
+    shared: dict[str, Any] | None = None
 
 
 class BoundSpec(ABC):
@@ -84,10 +88,18 @@ class BoundSpec(ABC):
         """Return the chain columns this spec reads, in the order the bound
         callable expects them. Must be stable across ``bind()``."""
 
+    def bind_columns(self, ctx: BindContext) -> list[str]:
+        return self.input_columns()
+
     @property
     @abstractmethod
     def output_count(self) -> int:
         """How many chain columns the bound callable produces per row."""
+
+    def validate_output(  # noqa: B027 - optional hook
+        self, output_schema: SignalSchema, *, is_generator: bool
+    ) -> None:
+        """Optional spec-level validation of resolved output column types."""
 
 
 def reject_var_params(
@@ -304,6 +316,8 @@ class UDFAdapter:
 
     def hash(self, include_body: bool = True) -> str:
         inner_hash = self.inner.hash(include_body=include_body)
+        if read_id := self.inner._read_identity:
+            inner_hash = hashlib.sha256(f"{inner_hash}:{read_id}".encode()).hexdigest()
         if self.batch is None:
             return inner_hash
         return hashlib.sha256(f"{inner_hash}:batched".encode()).hexdigest()
@@ -389,12 +403,14 @@ class UDFBase(AbstractUDF):
         ```
     """
 
+    _is_external: bool = False
     is_input_batched = False
     is_output_batched = False
     udf_kind = "map"  # named in output errors: map, gen or agg
     _prefetch: int = 0
     _prefetch_bytes: int | None = None
     _prefetch_min_rows: int = 1
+    _read_identity: str = ""
     # Class-level default so subclasses that skip super().__init__() still
     # have this attribute; _MultiSignalMapper sets params/output per entry
     # but doesn't call _init(), so _func would otherwise be missing.
@@ -404,6 +420,24 @@ class UDFBase(AbstractUDF):
         self.params: SignalSchema | None = None
         self.output = None
         self._func = None
+
+    @property
+    def is_external(self) -> bool:
+        return self._is_external
+
+    @property
+    def supports_limit_pushdown(self) -> bool:
+        return self.is_external
+
+    def narrow(self, request: "ReadRequest") -> "Narrowed[Self] | None":
+        """Return a narrowed copy of this source and the terms it pushed, or None.
+
+        The copy's output holds only what it reads: with the pushed terms it is
+        the copy's checkpoint identity."""
+        return None
+
+    def _set_read_identity(self, filter_hash: str) -> None:
+        self._read_identity = filter_hash
 
     def hash(self, include_body: bool = True) -> str:
         """The hash that checkpoints compare to reuse an earlier result: of the
@@ -656,10 +690,13 @@ def _row_prefetch_targets(
     to_fetch: list[File] = []
     targets: list[tuple[File, bool]] = []
     for obj in _row_files(row, batch_columns):
-        if not obj.path:
+        if not obj.path or obj._is_deleted_object() or obj._supports_partial_read():
             continue
-        target = obj._prefetch_target()
-        if not target.path:
+        try:
+            target = obj._prefetch_target()
+        except VFileError:
+            continue
+        if not target.path or target._is_deleted_object():
             continue
         member = target is not obj
         if not member:  # a snapshot to evict, as the UDF may change its file
@@ -772,8 +809,9 @@ async def _prefetch_input(
             )
             if prefetched:
                 after_prefetch()
-        except FileError as e:
-            logger.warning("Skipping prefetch for '%s/%s': %s", obj.source, obj.path, e)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Skipping prefetch for %r: %s", obj.name, type(e).__name__)
+            logger.debug("Skipping prefetch for '%s/%s': %s", obj.source, obj.path, e)
 
 
 def _prefetch_inputs(
@@ -999,10 +1037,11 @@ class _MultiSignalMapper(Mapper):
         *,
         bound_columns: dict[str, list[str]] | None = None,
         batched: bool = False,
+        method_name: str | None = None,
     ):
         super().__init__()
         self.is_input_batched = batched
-        self._method_name = "batch_map" if batched else "map"
+        self._method_name = method_name or ("batch_map" if batched else "map")
         self._signal_map = signal_map
         self._bound_columns = bound_columns or {}
         output_names = set(signal_map)
@@ -1066,7 +1105,7 @@ class _MultiSignalMapper(Mapper):
                     f"{self._method_name}() entry {name!r} is a "
                     f"{type(fn).__name__}; only "
                     "Mapper subclasses (or plain callables) are supported "
-                    "in multi-signal .map() - use .gen() / .agg() for "
+                    f"in multi-signal .{self._method_name}() - use .gen() / .agg() for "
                     "other UDF types"
                 )
             sig_target = fn.process
@@ -1154,16 +1193,23 @@ class _MultiSignalMapper(Mapper):
         # cache key must vary with the wrapped functions; the base
         # implementation would hash this class's process method, which is
         # identical across instances.
-        parts = [
-            fn.hash(include_body=include_body)
-            if isinstance(fn, UDFBase)
-            else hash_callable(fn, include_body=include_body)
-            for fn in self._signal_map.values()
-        ]
+        parts = []
+        for name, fn in self._signal_map.items():
+            fn_hash = (
+                fn.hash(include_body=include_body)
+                if isinstance(fn, UDFBase)
+                else hash_callable(fn, include_body=include_body)
+            )
+            parts.append(hashlib.sha256(f"{name}:{fn_hash}".encode()).hexdigest())
         # _bound_columns carries the chain-column routing for BoundSpec entries;
         # the bound closures don't encode it in their bytecode, so we mix it in
         # here to keep different routings distinct.
-        routing = repr(sorted((k, tuple(v)) for k, v in self._bound_columns.items()))
+        routing = repr(
+            (
+                list(self._signal_map),
+                sorted((k, tuple(v)) for k, v in self._bound_columns.items()),
+            )
+        )
         parts.append(hashlib.sha256(routing.encode()).hexdigest())
         parts.append(self.params.hash() if self.params else "")
         parts.append(self.output.hash())
@@ -1201,10 +1247,16 @@ class Generator(UDFBase):
     async def _prefetch_file(
         self, file: File, download_cb: Callback | None = None
     ) -> bool:
+        if file._is_deleted_object() or file._supports_partial_read():
+            return False
         target = file._prefetch_target()
-        if not target.path or (
-            self.prefetch_max_size is not None
-            and not 0 < target.size <= self.prefetch_max_size
+        if (
+            not target.path
+            or target._is_deleted_object()
+            or (
+                self.prefetch_max_size is not None
+                and not 0 < target.size <= self.prefetch_max_size
+            )
         ):
             return False
         return await target._prefetch(download_cb)
@@ -1264,8 +1316,8 @@ class Generator(UDFBase):
                     )
 
         def _stored_rows(result_objs, key) -> "Iterator[UDFResult | pa.RecordBatch]":
-            pa = sys.modules.get("pyarrow")  # batches come only from arrow readers
             for result_obj in result_objs:
+                pa = sys.modules.get("pyarrow")  # a batch implies pyarrow is loaded
                 if pa is not None and isinstance(result_obj, pa.RecordBatch):
                     if key is not None:
                         columns = (c.to_pylist() for c in result_obj.columns)

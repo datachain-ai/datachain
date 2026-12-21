@@ -22,6 +22,7 @@ if TYPE_CHECKING:
         describe_dataset_cmd,
         edit_dataset,
         list_datasets,
+        register_dataset_cmd,
         rm_dataset,
     )
     from .commands.du import du  # noqa: F401
@@ -51,6 +52,7 @@ _LAZY = {
     "process_auth_cli_args": "datachain.studio:process_auth_cli_args",
     "process_jobs_args": "datachain.studio:process_jobs_args",
     "process_pipeline_args": "datachain.studio:process_pipeline_args",
+    "register_dataset_cmd": "datachain.cli.commands.datasets:register_dataset_cmd",
     "rm_dataset": "datachain.cli.commands.datasets:rm_dataset",
     "show": "datachain.cli.commands.show:show",
     "uninstall_skills": "datachain.cli.commands.skill:uninstall_skills",
@@ -70,16 +72,19 @@ def main(argv: list[str] | None = None) -> int:
     # Required for Windows multiprocessing support
     freeze_support()
 
-    datachain_parser = get_parser()
-    args = datachain_parser.parse_args(argv)
+    parser = get_parser()
+    args = parser.parse_args(argv)
 
     if args.command == "internal-run-udf":
         return handle_udf()
     if args.command == "internal-run-udf-worker":
         return handle_udf_runner()
 
-    if args.command is None:
-        datachain_parser.print_help(sys.stderr)
+    if (help_parser := parser.missing_command_parser(args)) is not None:
+        if sys.version_info[:2] == (3, 14) and not sys.stderr.isatty():
+            # Python 3.14 argparse picks colors by stdout, even for stderr.
+            help_parser.color = False
+        help_parser.print_help(sys.stderr)
         return 1
 
     logger.addHandler(logging.StreamHandler())
@@ -157,12 +162,6 @@ def handle_command(args, catalog, client_config) -> int:
 
 
 def handle_bucket_command(args, client_config) -> int:
-    if args.bucket_cmd is None:
-        print(
-            f"Use 'datachain {args.command} --help' to see available options",
-            file=sys.stderr,
-        )
-        return 1
     if args.bucket_cmd == "status":
         cfg = dict(client_config)
         if getattr(args, "account_name", None):
@@ -195,19 +194,26 @@ def handle_clone_command(args, catalog):
 
 
 def handle_dataset_command(args, catalog):
-    if args.datasets_cmd is None:
-        print(
-            f"Use 'datachain {args.command} --help' to see available options",
-            file=sys.stderr,
-        )
-        return 1
-
     dataset_commands = {
         "describe": lambda: _cli.describe_dataset_cmd(
             catalog,
             args.name,
             json_output=args.json_output,
             studio=args.studio,
+        ),
+        "register": lambda: _cli.register_dataset_cmd(
+            catalog,
+            args.name,
+            args.uris,
+            version=args.version,
+            format=args.format,
+            description=args.description,
+            attrs=args.attrs,
+            update_version=args.update_version,
+            delimiter=args.delimiter,
+            lance_version=args.lance_version,
+            recursive=args.recursive,
+            anon=bool(getattr(args, "anon", False)),
         ),
         "pull": lambda: catalog.pull_dataset(
             args.dataset,
@@ -253,11 +259,7 @@ def handle_dataset_command(args, catalog):
         ),
     }
 
-    handler = dataset_commands.get(args.datasets_cmd)
-    if handler:
-        return handler()
-
-    raise Exception(f"Unexpected command {args.datasets_cmd}")
+    return dataset_commands[args.datasets_cmd]()
 
 
 def handle_ls_command(args, client_config):
@@ -328,13 +330,6 @@ def handle_index_command(args, catalog):
 
 
 def handle_skill_command(args):
-    if args.skill_cmd is None:
-        print(
-            f"Use 'datachain {args.command} --help' to see available options",
-            file=sys.stderr,
-        )
-        return 1
-
     skill_commands = {
         "install": lambda: _cli.install_skills(
             skills=args.skills,
@@ -349,11 +344,7 @@ def handle_skill_command(args):
         "list": lambda: _cli.list_skills(),  # noqa: PLW0108
     }
 
-    handler = skill_commands.get(args.skill_cmd)
-    if handler:
-        return handler()
-
-    raise RuntimeError(f"Unexpected command {args.skill_cmd}")
+    return skill_commands[args.skill_cmd]()
 
 
 def handle_completion_command(args):

@@ -8,6 +8,7 @@ from pathlib import PurePosixPath
 from typing import Annotated, Any, Final, Literal, Union, get_args, get_origin
 from typing import Literal as LiteralEx
 
+from datachain.error import DataChainError
 from datachain.lib.model_store import ModelStore
 
 
@@ -23,10 +24,6 @@ class AbstractUDF(ABC):
     @abstractmethod
     def teardown(self):
         pass
-
-
-class DataChainError(Exception):
-    pass
 
 
 class DataChainParamsError(DataChainError):

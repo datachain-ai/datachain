@@ -14,7 +14,6 @@ from collections.abc import Generator
 from datetime import datetime
 from pathlib import Path, PosixPath
 from time import sleep
-from typing import NamedTuple
 
 import attrs
 import pytest
@@ -39,7 +38,6 @@ from datachain.dataset import (
     DatasetVersion,
 )
 from datachain.error import DatasetNotFoundError
-from datachain.lib.dc import Sys
 from datachain.lib.file import File
 from datachain.lib.model_store import ModelStore
 from datachain.lib.tar import build_tar_member
@@ -108,29 +106,6 @@ def system_config_dir(monkeypatch, tmp_path_factory):
     system_dir = str(tmp_path_factory.mktemp("studio-login-system"))
     monkeypatch.setenv(ENV_DATACHAIN_SYSTEM_CONFIG_DIR, system_dir)
     yield system_dir
-
-
-@pytest.fixture(autouse=True)
-def virtual_memory(mocker):
-    class VirtualMemory(NamedTuple):
-        total: int
-        available: int
-        percent: int
-        used: int
-        free: int
-
-    return mocker.patch(
-        "psutil.virtual_memory",
-        return_value=VirtualMemory(
-            total=1073741824,
-            available=5368709120,
-            # prevent dumping of smaller batches to db in process_udf_outputs
-            # we want to avoid this due to tests running concurrently (xdist)
-            percent=50,
-            used=5368709120,
-            free=5368709120,
-        ),
-    )
 
 
 @pytest.fixture(autouse=True)
@@ -706,6 +681,11 @@ def cloud_server(
 ):
     if cloud_type == "s3":
         _moto_lists_after_key_marker(monkeypatch)
+        # Avoid 6-char global random() bucket collisions in pytest-servers.
+        monkeypatch.setattr(
+            "pytest_servers.factory.random_string",
+            lambda *_args, **_kw: uuid.uuid4().hex,
+        )
     if cloud_type == "azure" and version_aware:
         if conn_str := request.config.getoption("--azure-connection-string"):
             src_path = tmp_upath_factory.azure(conn_str)
@@ -1177,48 +1157,6 @@ def studio_datasets(requests_mock, studio_token):
     )
 
 
-@pytest.fixture
-def not_random_ds(test_session):
-    # `sys__rand` column is carefully crafted to ensure that `train_test_split` func
-    # will always return columns in the `sys__id` order if no seed is provided.
-    return dc.read_records(
-        [
-            {"sys__id": 1, "sys__rand": 8025184816406567794, "fib": 0},
-            {"sys__id": 2, "sys__rand": 8264763963075908010, "fib": 1},
-            {"sys__id": 3, "sys__rand": 338514328625642097, "fib": 1},
-            {"sys__id": 4, "sys__rand": 508807229144041274, "fib": 2},
-            {"sys__id": 5, "sys__rand": 8730460072520445744, "fib": 3},
-            {"sys__id": 6, "sys__rand": 154987448000528066, "fib": 5},
-            {"sys__id": 7, "sys__rand": 6310705427500864020, "fib": 8},
-            {"sys__id": 8, "sys__rand": 2154127460471345108, "fib": 13},
-            {"sys__id": 9, "sys__rand": 2584481985215516118, "fib": 21},
-            {"sys__id": 10, "sys__rand": 5771949255753972681, "fib": 34},
-        ],
-        session=test_session,
-        schema={"sys": Sys, "fib": int},
-    )
-
-
-@pytest.fixture
-def pseudo_random_ds(test_session):
-    return dc.read_records(
-        [
-            {"sys__id": 1, "sys__rand": 2406827533654413759, "fib": 0},
-            {"sys__id": 2, "sys__rand": 743035223448130834, "fib": 1},
-            {"sys__id": 3, "sys__rand": 8572034894545971037, "fib": 1},
-            {"sys__id": 4, "sys__rand": 3413911135601125438, "fib": 2},
-            {"sys__id": 5, "sys__rand": 8036488725627198326, "fib": 3},
-            {"sys__id": 6, "sys__rand": 2020789040280779494, "fib": 5},
-            {"sys__id": 7, "sys__rand": 8478782014085172114, "fib": 8},
-            {"sys__id": 8, "sys__rand": 1374262678671783922, "fib": 13},
-            {"sys__id": 9, "sys__rand": 7728884931956308771, "fib": 21},
-            {"sys__id": 10, "sys__rand": 5591681088079559562, "fib": 34},
-        ],
-        session=test_session,
-        schema={"sys": Sys, "fib": int},
-    )
-
-
 @pytest.fixture()
 def run_datachain_worker(monkeypatch):
     if not os.environ.get("DATACHAIN_DISTRIBUTED"):
@@ -1507,8 +1445,10 @@ def fetched_bytes(monkeypatch):
     from gcsfs import GCSFileSystem
     from s3fs.core import S3File
 
+    from datachain.client.fsspec import _CheckedFile
+
     fetched = [0, 0]
-    for cls in (S3File, AzureBlobFile):
+    for cls in (S3File, AzureBlobFile, _CheckedFile):
 
         def fetch_range(self, *args, _orig=cls._fetch_range, **kwargs):
             data = _orig(self, *args, **kwargs)
@@ -1532,6 +1472,14 @@ def fetched_bytes(monkeypatch):
 
 
 class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def send_head(self):
+        # Close the file before the body goes out, so tests can delete it on Windows
+        f = super().send_head()
+        if f is None or isinstance(f, io.BytesIO) or self.command != "GET":
+            return f
+        with f:
+            return io.BytesIO(f.read())
+
     def end_headers(self):
         path = Path(self.translate_path(self.path))
         if path.is_file():
@@ -1587,3 +1535,20 @@ def http_server(tmp_path):
 def http_server_without_ranges(tmp_path):
     """Serve `tmp_path` over HTTP without range support; yields its base URL."""
     yield from _serve(tmp_path, _QuietHandler)
+
+
+@pytest.fixture
+def arrow_reads(monkeypatch):
+    from datachain.lib import arrow
+
+    reads = []
+    for name in ("read_batches", "filter_batches"):
+        fn = getattr(arrow, name)
+
+        def record(ds, *args, _fn=fn, **kw):
+            columns = kw.get("columns")
+            reads.append(ds.schema.names if columns is None else columns)
+            return _fn(ds, *args, **kw)
+
+        monkeypatch.setattr(arrow, name, record)
+    return reads

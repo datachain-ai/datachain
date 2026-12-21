@@ -41,7 +41,7 @@ dependencies = [
   "mcap>=1.6.0",
   "dvc-objects>=4,<6",
   "shtab>=1.3.4,<2",
-  "sqlalchemy>=2",
+  "sqlalchemy>=2.0.28",
   "multiprocess>=0.70.16",
   "cloudpickle",
   "pydantic>=2.11",
@@ -49,12 +49,11 @@ dependencies = [
   "datamodel-code-generator[genson]>=0.96.0",
   "Pillow>=13.0.0,<14",
   "msgpack>=1.0.4,<2",
-  "psutil",
   "huggingface_hub>=1.16",
   "iterative-telemetry>=0.0.10",
   "platformdirs",
   "filelock",
-  "dvc-studio-client>=0.23.0,<1",
+  "dvc-studio-client>=0.24.0,<1",
   "tabulate",
   "websockets",
   "litellm>=1.103.1,<2"
@@ -68,8 +67,7 @@ docs = [
   "mkdocstrings-python>=1.6.3",
   "mkdocs-literate-nav>=0.6.1",
   "mkdocs-section-index>=0.3.10",
-  "mkdocs-redirects>=1.2.1",
-  "eval-type-backport"
+  "mkdocs-redirects>=1.2.1"
 ]
 torch = [
   "torch>=2.1.0",
@@ -104,8 +102,12 @@ postgres = [
 zarr = [
   "zarr>=3.0.0"
 ]
+lance = [
+  "pylance>=14.0.0"
+]
 tests = [
-  "datachain[torch,audio,remote,vector,hf,video,postgres,zarr]",
+  "datachain[torch,audio,remote,vector,hf,video,postgres,zarr,lance]",
+  "psycopg[binary]>=3",
   "pytest>=8,<9.3",
   "pytest-asyncio",
   "pytest-sugar>=0.9.6",
@@ -189,6 +191,7 @@ filterwarnings = [
   "ignore::DeprecationWarning:librosa.core.intervals",
   "ignore::FutureWarning:google.api_core._python_version_support",  # warns a year before a Python version reaches its EOL
   "ignore:Skipping device Apple Paravirtual device:UserWarning",  # torch on macOS CI runners, whose virtual GPU has no Metal 2.0
+  "ignore:lance is not fork-safe:UserWarning",  # pylance registers a global os.register_at_fork warning on import
   # Expected warnings from our code
   "ignore:Field name .* shadows an attribute in parent:UserWarning",  # datachain.lib.feature
   # Coverage limitation on Python 3.13
@@ -233,7 +236,7 @@ disable_error_code = "annotation-unchecked"
 files = ["src", "tests"]
 
 [tool.codespell]
-ignore-words-list = " "
+ignore-words-list = "cachable"
 skip = ["CODE_OF_CONDUCT.rst", "examples/**/*.ipynb", "tests/examples/wds_data.py"]
 
 [tool.ruff]

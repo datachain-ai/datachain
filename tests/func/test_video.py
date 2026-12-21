@@ -26,7 +26,13 @@ from datachain.lib.file import (
     VideoFile,
 )
 from datachain.lib.tar import process_tar
-from datachain.lib.video import save_video_fragment, video_frame_np
+from datachain.lib.video import (
+    save_video_fragment,
+    validate_frame_range,
+    video_frame_np,
+    video_frames_at,
+    video_info,
+)
 
 requires_ffmpeg = pytest.mark.skipif(
     not shutil.which("ffmpeg"), reason="ffmpeg not installed"
@@ -134,18 +140,25 @@ def _add_video_stream(
     width: int = 16,
     height: int = 16,
     set_time_base: bool = True,
+    gop: int | None = None,
 ):
     stream = cast("av.VideoStream", container.add_stream(codec, rate=fps))
-    stream.width = width
-    stream.height = height
-    stream.pix_fmt = "yuv420p"
+    stream.codec_context.width = width
+    stream.codec_context.height = height
+    stream.codec_context.pix_fmt = "yuv420p"
     if set_time_base:
         stream.time_base = Fraction(1, fps)
+    if gop is not None:
+        stream.codec_context.gop_size = gop
     return stream
 
 
 def _mux_video_frame(container, stream, pixel_value: int, pts: int | None, fps: int):
-    image = np.full((stream.height, stream.width, 3), pixel_value, dtype=np.uint8)
+    image = np.full(
+        (stream.codec_context.height, stream.codec_context.width, 3),
+        pixel_value,
+        dtype=np.uint8,
+    )
     frame = av.VideoFrame.from_ndarray(image, format="rgb24")
     if pts is not None:
         frame.pts = pts
@@ -174,6 +187,9 @@ def _write_single_stream_video(
     set_frame_timestamps: bool = True,
     pts: list[int] | None = None,
     pixel_value: Callable[[int], int] | None = None,
+    width: int = 16,
+    height: int = 16,
+    gop: int | None = None,
 ) -> None:
     if container_format:
         container = av.open(str(path), "w", format=container_format)
@@ -183,7 +199,10 @@ def _write_single_stream_video(
         container,
         codec,
         fps,
+        width=width,
+        height=height,
         set_time_base=set_stream_time_base,
+        gop=gop,
     )
     if pixel_value is None:
         pixel_value = _default_pixel_value
@@ -322,7 +341,7 @@ def audio_first_video(tmp_path) -> GeneratedVideo:
     container = av.open(str(path), "w")
     sample_rate = 44100
     audio_stream = container.add_stream("aac", rate=sample_rate)
-    audio_stream.layout = "mono"
+    audio_stream.codec_context.layout = "mono"
 
     fps = 2
     video_stream = _add_video_stream(container, "mpeg4", fps)
@@ -400,6 +419,16 @@ def make_tar_member_file(tmp_path, test_session):
 
 
 @requires_ffmpeg
+def test_video_info_and_open_frame_range_match_get_info(video_file):
+    video = video_file.as_video_file()
+    assert video_info(video) == video.get_info()
+    assert validate_frame_range(video, 10) == (10, 300, 1)
+
+
+def test_get_frames_of_empty_window_is_empty(video_file):
+    assert list(video_file.as_video_file().get_frames(5, 5)) == []
+
+
 def test_get_info(video_file):
     info = video_file.as_video_file().get_info()
     assert info.model_dump() == {
@@ -1433,23 +1462,15 @@ def test_get_frame_reopens_with_default_blocks_when_seek_lands_after_start(
     ]
 
 
-@pytest.mark.parametrize("metadata_error", [False, True])
-def test_get_frames_uses_default_blocks_without_frame_count(
-    video_file, mocker, metadata_error
-):
+def test_get_frames_uses_default_blocks_without_frame_count(video_file, mocker):
     video = video_file.as_video_file()
     info = video.get_info()
     expected = [frame.get_np() for frame in video.get_frames(100, 102)]
-    if metadata_error:
-        mocker.patch.object(
-            VideoFile,
-            "get_info",
-            side_effect=FileError("metadata unavailable", video.source, video.path),
-        )
-    else:
-        mocker.patch.object(
-            VideoFile, "get_info", return_value=info.model_copy(update={"frames": 0})
-        )
+    mocker.patch.object(
+        VideoFile,
+        "_cached_stream_info",
+        return_value=info.model_copy(update={"frames": 0}),
+    )
     open_spy = mocker.spy(VideoFile, "open")
 
     frames = list(video.get_frames(100, 102))
@@ -1461,13 +1482,428 @@ def test_get_frames_uses_default_blocks_without_frame_count(
     assert open_spy.call_args.kwargs.get("block_size") is None
 
 
-def test_get_frames_reuses_metadata_when_end_is_omitted(video_file, mocker):
+def test_get_frames_uncached_long_window_reopens_with_default_blocks(
+    video_file, mocker
+):
+    video = video_file.as_video_file().model_copy(update={"size": 10**12})
+    open_spy = mocker.spy(VideoFile, "open")
+
+    frames = list(video.get_frames(100, 102))
+
+    assert [frame.frame for frame in frames] == [100, 101]
+    assert [call.kwargs.get("block_size") for call in open_spy.call_args_list] == [
+        PARTIAL_READ_BLOCK_SIZE,
+        None,
+    ]
+
+
+def test_get_frames_long_window_after_get_frame_opens_once(video_file, av_open_spy):
+    video = video_file.as_video_file().model_copy(update={"size": 10**12})
+    video.get_frame(100)
+    av_open_spy.opens = 0
+
+    frames = list(video.get_frames(100, 102))
+
+    assert [frame.frame for frame in frames] == [100, 101]
+    assert av_open_spy.opens == 1
+
+
+@pytest.fixture
+def av_open_spy(monkeypatch):
+    real_av_open = av.open
+    stats = SimpleNamespace(opens=0, decode_calls=0, decoded_pts=[])
+
+    class _SpyContainer:
+        def __init__(self, container):
+            self._container = container
+
+        def __enter__(self):
+            self._container.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._container.__exit__(*args)
+
+        def __getattr__(self, name):
+            return getattr(self._container, name)
+
+        def decode(self, *args, **kwargs):
+            stats.decode_calls += 1
+            for frame in self._container.decode(*args, **kwargs):
+                stats.decoded_pts.append(frame.pts)
+                yield frame
+
+    def spy_open(*args, **kwargs):
+        stats.opens += 1
+        return _SpyContainer(real_av_open(*args, **kwargs))
+
+    monkeypatch.setattr(av, "open", spy_open)
+    return stats
+
+
+@pytest.mark.parametrize(
+    "start,end,expected_indices",
+    [
+        (250, 255, [250, 251, 252, 253, 254]),
+        (250, None, list(range(250, 300))),
+        (500, None, None),
+    ],
+)
+def test_get_frames_mid_file_opens_once_without_decoding_frame_zero(
+    video_file, av_open_spy, mocker, start, end, expected_indices
+):
+    video = video_file.as_video_file()
+    open_spy = mocker.spy(VideoFile, "open")
+    open_read_spy = mocker.spy(VideoFile, "_open_read")
+
+    if expected_indices is None:
+        with pytest.raises(ValueError, match="start_frame must be less than or equal"):
+            list(video.get_frames(start, end))
+        assert av_open_spy.opens == 1
+        assert av_open_spy.decode_calls == 0
+        return
+
+    frames = list(video.get_frames(start, end))
+
+    assert av_open_spy.opens == 1
+    open_spy.assert_called_once()
+    assert open_spy.call_args.kwargs.get("block_size") == PARTIAL_READ_BLOCK_SIZE
+    open_read_spy.assert_called_once()
+    assert av_open_spy.decoded_pts
+    assert min(pts for pts in av_open_spy.decoded_pts if pts is not None) > 0
+    assert [frame.frame for frame in frames] == expected_indices
+    np.testing.assert_array_equal(
+        frames[0].get_np(), video_frame_np(video, expected_indices[0])
+    )
+    np.testing.assert_array_equal(
+        frames[-1].get_np(), video_frame_np(video, expected_indices[-1])
+    )
+
+
+def test_get_frames_omitted_end_preserves_inference_and_sequential_fallback(
+    mpegts_video, mocker
+):
+    video = mpegts_video.file
+    open_spy = mocker.spy(VideoFile, "open")
+
+    frames = list(video.get_frames(5))
+
+    assert [frame.frame for frame in frames] == [5, 6, 7, 8, 9]
+    sizes = [call.kwargs.get("block_size") for call in open_spy.call_args_list]
+    assert sizes == [PARTIAL_READ_BLOCK_SIZE, None]
+
+
+def test_get_frame_and_fragments_do_not_decode_frame_zero(video_file, av_open_spy):
+    video = video_file.as_video_file()
+    frame = video.get_frame(100)
+    fragments = list(video.get_fragments(duration=5.0))
+
+    assert av_open_spy.opens == 1
+    assert av_open_spy.decode_calls == 0
+    assert frame.timestamp == pytest.approx(100 / 30)
+    assert len(fragments) == 2
+
+
+@requires_ffmpeg
+@requires_display_rotation
+@pytest.mark.parametrize("rotation", [90, 180, 270])
+def test_rotated_timing_skips_decode_and_get_info_matches_decoded(
+    make_rotated_video, av_open_spy, rotation
+):
+    video = make_rotated_video(rotation).file
+    frame = video.get_frame(1)
+    assert frame.timestamp == pytest.approx(1 / 30)
+    assert av_open_spy.decode_calls == 0
+
+    info = video.get_info()
+    expected_dims = (32, 64) if rotation in (90, 270) else (64, 32)
+    assert (info.width, info.height) == expected_dims
+    assert av_open_spy.decode_calls == 1
+
+    assert video.get_info() == info
+    assert av_open_spy.decode_calls == 1
+
+
+def test_video_file_cache_keyed_by_identity(video_file, mpegts_video):
+    orig = video_file.as_video_file()
+    other = mpegts_video.file
+    orig.etag = ""
+
+    assert orig.get_frame(30).timestamp == pytest.approx(1.0)
+
+    copied = orig.model_copy(update={"source": other.source, "path": other.path})
+    assert copied.get_info().fps == pytest.approx(24.0)
+    assert copied.get_frame(24).timestamp == pytest.approx(1.0)
+    assert orig.get_frame(30).timestamp == pytest.approx(1.0)
+
+    orig.source, orig.path = other.source, other.path
+    assert orig.get_frame(24).timestamp == pytest.approx(1.0)
+
+
+def test_repeated_long_windows_reuse_timing_from_first_open(video_file, av_open_spy):
+    video = video_file.as_video_file().model_copy(update={"size": 10**12})
+
+    for start in (10, 20, 30):
+        frames = list(video.get_frames(start, start + 150))
+        assert [frame.frame for frame in frames] == list(range(start, start + 150))
+
+    assert av_open_spy.opens == 4
+
+
+def test_video_copies_do_not_fill_the_original_cache(video_file):
+    from copy import deepcopy
+
+    template = video_file.as_video_file()
+    template.get_frame(10)
+    before = deepcopy(template.__dict__["_video_info_cache"])
+    data = template.read_bytes()
+
+    copies = []
+    for i in range(3):
+        uploaded = File.upload(data, f"copy{i}.mp4")
+        copies.append(
+            template.model_copy(
+                update={
+                    "path": uploaded.path,
+                    "etag": uploaded.etag,
+                    "last_modified": uploaded.last_modified,
+                }
+            )
+        )
+    for copied in copies:
+        assert copied.get_info().frames == 300
+        assert copied.get_frame(10).timestamp == pytest.approx(10 / 30)
+
+    assert template.__dict__["_video_info_cache"] == before
+
+
+def test_get_frames_decodes_with_the_open_stream_fps_after_contents_change(tmp_path):
+    first, second = tmp_path / "30.mp4", tmp_path / "15.mp4"
+    shade = {"pixel_value": lambda i: i * 6}
+    _write_single_stream_video(first, codec="mpeg4", fps=30, frame_count=40, **shade)
+    _write_single_stream_video(second, codec="mpeg4", fps=15, frame_count=40, **shade)
+    video = VideoFile.upload(first.read_bytes(), "changing.mp4")
+    video.etag = ""
+    assert video.get_info().fps == 30
+    Path(video.get_fs_path()).write_bytes(second.read_bytes())
+    fresh = VideoFile(**video.model_dump())
+    fresh._set_stream(video._catalog)
+
+    (frame,) = video.get_frames(30, 31)
+
+    assert frame.timestamp == pytest.approx(2.0)
+    np.testing.assert_array_equal(frame.get_np(), video_frame_np(fresh, 30))
+
+
+def test_get_info_publishes_metadata_for_the_identity_it_read(
+    video_file, mpegts_video, mocker
+):
     from datachain.lib import video as video_module
 
     video = video_file.as_video_file()
-    info = mocker.spy(video_module, "video_info")
+    other = mpegts_video.file
+    real_video_info = video_module._video_info
 
-    frames = list(video.get_frames(100))
+    def change_path_mid_read(file, *args, **kwargs):
+        info = real_video_info(file, *args, **kwargs)
+        file.source, file.path, file.etag = other.source, other.path, other.etag
+        return info
 
-    assert frames
-    info.assert_called_once()
+    mocker.patch.object(video_module, "_video_info", side_effect=change_path_mid_read)
+    assert video.get_info().fps == pytest.approx(30.0)
+    mocker.stopall()
+
+    assert video.get_info().fps == pytest.approx(24.0)
+
+
+def test_video_file_pickled_with_a_dict_cache_reads_info(video_file, catalog):
+    import pickle
+
+    video = video_file.as_video_file()
+    video.__dict__["_video_info_cache"] = {}
+    restored = pickle.loads(pickle.dumps(video))  # noqa: S301
+    restored._set_stream(catalog)
+
+    assert restored.get_info().frames == 300
+
+
+_PTS_STEP = 20
+
+
+class _SeekProxy:
+    def __init__(self, container, seek):
+        self._container = container
+        self._seek = seek
+        self.streams = container.streams
+
+    def __enter__(self):
+        self._container.__enter__()
+        return self
+
+    def __exit__(self, *args):
+        return self._container.__exit__(*args)
+
+    def seek(self, offset, **kwargs):
+        return self._seek(self._container, offset, **kwargs)
+
+    def decode(self, *args, **kwargs):
+        return self._container.decode(*args, **kwargs)
+
+
+def _patch_av_seek(monkeypatch, seek) -> None:
+    real_open = av.open
+    monkeypatch.setattr(
+        av, "open", lambda *a, **kw: _SeekProxy(real_open(*a, **kw), seek)
+    )
+
+
+def _make_pts_clip(
+    tmp_path,
+    test_session,
+    name: str = "clip.mp4",
+    *,
+    codec: str = "mpeg4",
+    fps: int = 10,
+    frame_count: int = 10,
+    pts: list[int] | None = None,
+    container_format: str | None = None,
+    gop: int = 3,
+) -> VideoFile:
+    path = tmp_path / name
+    _write_single_stream_video(
+        path,
+        codec=codec,
+        fps=fps,
+        frame_count=frame_count,
+        pts=pts,
+        container_format=container_format,
+        pixel_value=lambda i: i * _PTS_STEP,
+        width=64,
+        height=32,
+        gop=gop,
+    )
+    return VideoFile.at(str(path), session=test_session)
+
+
+def _pts_index(array: ndarray) -> int:
+    return round(float(array.mean()) / _PTS_STEP)
+
+
+@pytest.mark.parametrize("seekable", [True, False], ids=["seek", "sequential"])
+@pytest.mark.parametrize(
+    ("name", "kwargs", "stamps", "expected_indices", "expected_times"),
+    [
+        (
+            "cfr.mp4",
+            {},
+            [0.0, 0.25, 0.55, 0.95],
+            [0, 2, 5, 9],
+            [0.0, 0.2, 0.5, 0.9],
+        ),
+        (
+            "start.ts",
+            {
+                "codec": "mpeg2video",
+                "fps": 24,
+                "container_format": "mpegts",
+                "pts": [36 + i for i in range(10)],
+            },
+            [0.0, 0.2, 0.3],
+            [0, 4, 7],
+            [0.0, 4 / 24, 7 / 24],
+        ),
+        (
+            "vfr.mp4",
+            {"fps": 30, "frame_count": 4, "pts": [0, 1, 5, 6]},
+            [0.1, 0.18, 0.19],
+            [1, 2, 2],
+            [1 / 30, 5 / 30, 5 / 30],
+        ),
+    ],
+    ids=["cfr", "mpegts_start_time", "vfr"],
+)
+def test_video_frames_at_picks_expected_frames(
+    tmp_path,
+    test_session,
+    monkeypatch,
+    seekable,
+    name,
+    kwargs,
+    stamps,
+    expected_indices,
+    expected_times,
+):
+    from datachain.lib import video as video_module
+
+    video = _make_pts_clip(tmp_path, test_session, name, **kwargs)
+    if name == "start.ts":
+        with video.open() as f, av.open(f) as container:
+            stream = container.streams.video[0]
+            assert stream.time_base is not None
+            assert float((stream.start_time or 0) * stream.time_base) > 0.5
+    if not seekable:
+        monkeypatch.setattr(video_module, "_seekable", lambda _: False)
+
+    out = video_frames_at(video, stamps)
+    assert [_pts_index(a) for _, a in out] == expected_indices
+    assert [t for t, _ in out] == pytest.approx(expected_times, abs=1e-3)
+    assert out[0][1].shape == (32, 64, 3)
+
+
+def test_video_frames_at_preserves_order_and_deduplicates_seeks(
+    tmp_path, test_session, monkeypatch
+):
+    offsets: list[int] = []
+
+    def counting_seek(container, offset, **kwargs):
+        offsets.append(offset)
+        return container.seek(offset, **kwargs)
+
+    video = _make_pts_clip(tmp_path, test_session)
+    _patch_av_seek(monkeypatch, counting_seek)
+    out = video_frames_at(video, [0.75, 0.35, 0.75, 0.35])
+    assert [_pts_index(a) for _, a in out] == [7, 3, 7, 3]
+    assert len(offsets) == 2
+    assert offsets[0] < offsets[1]
+
+
+@pytest.mark.parametrize("ts", [5.0, 1e18])
+def test_video_frames_at_past_end_returns_last_frame(tmp_path, test_session, ts):
+    out = video_frames_at(_make_pts_clip(tmp_path, test_session), [ts])
+    assert [_pts_index(a) for _, a in out] == [9]
+
+
+def test_video_frames_at_falls_back_when_seek_fails(
+    tmp_path, test_session, monkeypatch
+):
+    def failing_seek(container, offset, **kwargs):
+        raise OSError("seek failed")
+
+    video = _make_pts_clip(tmp_path, test_session)
+    _patch_av_seek(monkeypatch, failing_seek)
+    out = video_frames_at(video, [0.35, 0.75])
+    assert [_pts_index(a) for _, a in out] == [3, 7]
+
+
+def test_video_frames_at_falls_back_when_seek_lands_after_target(
+    tmp_path, test_session, monkeypatch
+):
+    def overshooting_seek(container, offset, *, stream, **kwargs):
+        return container.seek(
+            offset + int(0.6 / stream.time_base), stream=stream, **kwargs
+        )
+
+    video = _make_pts_clip(tmp_path, test_session, gop=1)
+    _patch_av_seek(monkeypatch, overshooting_seek)
+    out = video_frames_at(video, [0.35, 0.75])
+    assert [_pts_index(a) for _, a in out] == [3, 7]
+
+
+def test_video_frames_at_validates_input_and_missing_file(tmp_path, test_session):
+    missing = VideoFile.at(str(tmp_path / "missing.mp4"), session=test_session)
+    assert video_frames_at(missing, []) == []
+    for bad in (-0.1, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="finite and non-negative"):
+            video_frames_at(missing, [bad])
+    with pytest.raises(FileError):
+        video_frames_at(missing, [0.0])

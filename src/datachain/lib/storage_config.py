@@ -5,16 +5,18 @@ from datachain.query.session import Session
 
 
 def _backends_have_credentials(uris, client_config: dict | None) -> bool:
-    """True if any backend behind ``uris`` sees credentials in client_config."""
-    if not client_config:
-        return False
+    """True if any backend behind ``uris`` has explicit credentials or auth mode."""
     seen: set[type[Client]] = set()
     for uri in uris:
         try:
             seen.add(Client.get_implementation(str(uri)))
         except NotImplementedError:
             return True
-    return any(c.has_explicit_credentials(client_config) for c in seen)
+    for client in seen:
+        config = client._apply_config(client_config or {})
+        if config.get("anon") is not None or client.has_explicit_credentials(config):
+            return True
+    return False
 
 
 def _all_buckets_anonymous(uris, client_config: dict | None) -> bool:
@@ -66,6 +68,8 @@ def client_configs(
     for single_uri in uris:
         validate_cloud_bucket_name(str(single_uri))
     config = _session_client_config(session, client_config, in_memory)
+    if anon is None:
+        anon = config.get("anon")
     if (
         anon is None
         and not _backends_have_credentials(uris, config)
@@ -90,6 +94,7 @@ def session_for(
     catalog = session.catalog.copy()
     catalog.client_config = client_config
     catalog.source_client_configs = {}
+    catalog.lance_storage_options = dict(catalog.lance_storage_options)
     return session._with_catalog(catalog)
 
 

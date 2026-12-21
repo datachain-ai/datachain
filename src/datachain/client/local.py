@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 from fsspec.implementations.local import LocalFileSystem
 
 from datachain.fs.utils import path_to_fsspec_uri
+from datachain.lib.external_storage import blob_sha1
 from datachain.lib.file import File
 
 from .fsspec import Client
@@ -18,10 +19,32 @@ if TYPE_CHECKING:
     from datachain.dataset import StorageURI
 
 
+_WIN_FORBIDDEN_CHARS = frozenset('<>:"|?*')
+_WIN_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        "CONIN$",
+        "CONOUT$",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+        "COM\u00b9",
+        "COM\u00b2",
+        "COM\u00b3",
+        "LPT\u00b9",
+        "LPT\u00b2",
+        "LPT\u00b3",
+    }
+)
+
+
 class FileClient(Client):
     FS_CLASS = LocalFileSystem
     PREFIX = "file://"
     protocol = "file"
+    NEEDS_PREFETCH = False
 
     @staticmethod
     def format_etag(etag: str) -> str:
@@ -76,10 +99,15 @@ class FileClient(Client):
 
     @classmethod
     def split_url(cls, url: str) -> tuple[str, str]:
-        if not url.startswith("file://"):
+        if url[:7].lower() == "file://":
+            url = FileClient.PREFIX + url[7:]
+        else:
             url = path_to_fsspec_uri(url)
 
         os_path = LocalFileSystem._strip_protocol(url)
+        if os.name == "nt":
+            os_path = os_path.replace("\\", "/")
+            url = url.replace("\\", "/")
         is_abs = os_path.startswith("/")
 
         # Preserve "directory" semantics when a trailing slash is present.
@@ -95,6 +123,8 @@ class FileClient(Client):
 
         if os.name == "nt":
             bucket = bucket.removeprefix("/")
+            if len(bucket) == 2 and bucket[1] == ":":
+                bucket += "/"
 
         return bucket, path
 
@@ -118,9 +148,19 @@ class FileClient(Client):
             use_symlinks=use_symlinks,
         )
 
-    async def get_current_etag(self, file: "File") -> str:
+    async def _get_current_file(self, file: "File") -> "File":
         info = self.fs.info(file.get_fs_path())
-        return self.info_to_file(info, file.path).etag
+        return self.info_to_file(info, file.path)
+
+    async def get_current_etag(self, file: "File") -> str:
+        current = await self._get_current_file(file)
+        if not file.etag.startswith("git:"):
+            return current.etag
+        if current.etag == file.version and (
+            file.size < 0 or current.size == file.size
+        ):
+            return file.etag
+        return f"git:{blob_sha1(file.get_fs_path())}"
 
     @staticmethod
     def validate_file_path(path: str) -> None:
@@ -132,6 +172,8 @@ class FileClient(Client):
         """
         if not path:
             raise ValueError(f"unsafe file path {path!r}: must not be empty")
+        if "\x00" in path:
+            raise ValueError(f"unsafe file path {path!r}: must not contain NUL bytes")
 
         # On Windows, backslash is a path separator — normalize so the
         # checks below work uniformly.  On Linux/macOS, backslash is a legal
@@ -173,6 +215,25 @@ class FileClient(Client):
                 f"unsafe file path {path!r}: must not contain empty segments"
             )
 
+        if os.name == "nt":
+            for part in raw_parts:
+                if any(ord(ch) < 32 or ch in _WIN_FORBIDDEN_CHARS for ch in part):
+                    raise ValueError(
+                        f"unsafe file path {path!r}: contains forbidden Windows "
+                        "character"
+                    )
+                if part.endswith((" ", ".")):
+                    raise ValueError(
+                        f"unsafe file path {path!r}: segment must not end with "
+                        "space or dot on Windows"
+                    )
+                stem = part.partition(".")[0].rstrip(" ").upper()
+                if stem in _WIN_RESERVED_NAMES:
+                    raise ValueError(
+                        f"unsafe file path {path!r}: contains reserved Windows "
+                        f"name {part!r}"
+                    )
+
     @classmethod
     def validate_source(cls, source: str) -> None:
         """On Windows, reject ``file://`` URIs without an explicit drive letter.
@@ -211,7 +272,14 @@ class FileClient(Client):
             raise FileNotFoundError(full_path)
         return int(size)
 
-    async def get_file(self, lpath, rpath, callback, version_id: str | None = None):
+    async def get_file(
+        self,
+        lpath,
+        rpath,
+        callback,
+        version_id: str | None = None,
+        expected_size: int | None = None,
+    ):
         return self.fs.get_file(
             lpath,
             rpath,
@@ -219,7 +287,14 @@ class FileClient(Client):
         )
 
     async def ls_dir(self, path):
-        return self.fs.ls(path, detail=True)
+        return [
+            i
+            for i in self.fs.ls(path, detail=True)
+            if not any(
+                p.startswith(".datachain-staging-")
+                for p in i["name"].replace("\\", "/").split("/")
+            )
+        ]
 
     def rel_path(self, path):
         return posixpath.relpath(path, self.name)

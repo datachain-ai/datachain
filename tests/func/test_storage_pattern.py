@@ -313,6 +313,8 @@ def test_very_deep_nesting_patterns(tmp_dir):
 
 
 def test_edge_cases_and_empty_results(tmp_dir):
+    dc.read_storage(f"{tmp_dir}/deep/").exec()  # the listing the globs below reuse
+
     result = dc.read_storage(f"{tmp_dir}/deep/**/*.nonexistent")
     assert [f.name for f in result.to_values("file")] == []
 
@@ -553,9 +555,10 @@ def test_read_storage_glob_with_same_named_object(glob_collision_listing):
         f"{ctc.src_uri}/photos/*.jpg", session=ctc.session
     ).to_values("file.path")
     assert paths == ["photos/a.jpg"]
+    # with no listing to reuse, a glob read saves a filtered one, not shown
     assert [
         listing.name for listing in ctc.catalog.listings(prefix=f"{ctc.src_uri}/")
-    ] == [expected[0]]
+    ] == [expected[0]] * expected[3]
 
 
 @pytest.mark.parametrize("cloud_type", ["s3", "gs", "azure"], indirect=True)

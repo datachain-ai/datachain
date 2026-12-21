@@ -219,6 +219,21 @@ def test_udf_parallel_multi_signal_map(test_session_tmpfile):
     assert rows == [(n, len(n), n.upper()) for n in sorted(names)]
 
 
+@pytest.mark.xdist_group(name="tmpfile")
+def test_udf_parallel_min_task_size_keeps_rows_in_one_process(test_session_tmpfile):
+    def pid(n: int) -> int:
+        time.sleep(0.01)
+        return os.getpid()
+
+    chain = (
+        dc.read_values(n=list(range(200)), session=test_session_tmpfile)
+        .settings(parallel=2, min_task_size=200)
+        .map(pid=pid)
+    )
+
+    assert len(set(chain.to_values("pid"))) == 1
+
+
 @pytest.mark.parametrize(
     "cloud_type,version_aware",
     [("s3", True)],
@@ -442,6 +457,9 @@ def test_map_file(cloud_test_catalog, use_cache, prefetch, monkeypatch):
     ctc = cloud_test_catalog
     ctc.catalog.cache.clear()
 
+    is_local = ctc.src_uri.startswith("file://")
+    expect_prefetched = prefetch > 0 and (use_cache or not is_local)
+
     def is_prefetched(file: File) -> bool:
         return file._catalog.cache.contains(file) and bool(file.get_local_path())
 
@@ -453,6 +471,8 @@ def test_map_file(cloud_test_catalog, use_cache, prefetch, monkeypatch):
         head, tail = os.path.split(catalog.cache.cache_dir)
         assert head == catalog.cache.tmp_dir
         assert tail.startswith("prefetch-")
+        if is_local:
+            assert os.listdir(catalog.cache.cache_dir) == []
 
     def with_checks(func, seen=[]):  # noqa: B006
         @functools.wraps(func)
@@ -462,7 +482,7 @@ def test_map_file(cloud_test_catalog, use_cache, prefetch, monkeypatch):
                 assert f._catalog.cache.contains(f) == use_cache
             seen.append(file)
 
-            assert is_prefetched(file) == (prefetch > 0)
+            assert is_prefetched(file) == expect_prefetched
             verify_cache_used(file)
             return func(file, *args, **kwargs)
 
@@ -510,11 +530,14 @@ def _make_files(tmp_dir):
 
 
 def test_map_reads_from_persistent_cache_when_cache_disabled(
-    tmp_dir, test_session, mocker
+    tmp_dir, test_session, mocker, monkeypatch
 ):
     """Issue #1725 (Bug A): when cache=False but the persistent cache already
     holds the files (e.g. a previous run with cache=True), the prefetcher
     must NOT re-download — it should hit the persistent cache."""
+    from datachain.client.local import FileClient
+
+    monkeypatch.setattr(FileClient, "NEEDS_PREFETCH", True)
     uri = _make_files(tmp_dir)
 
     # Step 1: warm the persistent cache by running with cache=True.
@@ -584,6 +607,9 @@ def test_gen_file(cloud_test_catalog, use_cache, prefetch, monkeypatch):
     ctc = cloud_test_catalog
     ctc.catalog.cache.clear()
 
+    is_local = ctc.src_uri.startswith("file://")
+    expect_prefetched = prefetch > 0 and (use_cache or not is_local)
+
     def is_prefetched(file: File) -> bool:
         return file._catalog.cache.contains(file) and bool(file.get_local_path())
 
@@ -595,6 +621,8 @@ def test_gen_file(cloud_test_catalog, use_cache, prefetch, monkeypatch):
         head, tail = os.path.split(catalog.cache.cache_dir)
         assert head == catalog.cache.tmp_dir
         assert tail.startswith("prefetch-")
+        if is_local:
+            assert os.listdir(catalog.cache.cache_dir) == []
 
     def with_checks(func, seen=[]):  # noqa: B006
         @functools.wraps(func)
@@ -604,7 +632,7 @@ def test_gen_file(cloud_test_catalog, use_cache, prefetch, monkeypatch):
                 assert f._catalog.cache.contains(f) == use_cache
             seen.append(file)
 
-            assert is_prefetched(file) == (prefetch > 0)
+            assert is_prefetched(file) == expect_prefetched
             verify_cache_used(file)
             return func(file, *args, **kwargs)
 
@@ -730,8 +758,8 @@ def test_udf_parallel_worker_failure_exits_peers(
             f.write(str(time.time()))
 
         # Wait until all expected workers have written their markers
-        deadline = time.time() + 3.0
-        while time.time() < deadline:
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
             try:
                 count = len(
                     [n for n in os.listdir(barrier_dir_str) if n.endswith(".started")]
@@ -743,6 +771,8 @@ def test_udf_parallel_worker_failure_exits_peers(
             time.sleep(0.01)
 
         if proc_name == "Worker-UDF-1":
+            with open(os.path.join(barrier_dir_str, "failed"), "w") as f:
+                f.write(str(time.monotonic()))
             if failure_mode == "exception":
                 raise RuntimeError("Worker 1 failure!")
             if failure_mode == "keyboard_interrupt":
@@ -751,7 +781,7 @@ def test_udf_parallel_worker_failure_exits_peers(
                 sys.exit(1)
             if failure_mode == "os_exit":
                 os._exit(1)
-        time.sleep(5)
+        time.sleep(30)
         return val * 2
 
     chain = (
@@ -760,13 +790,11 @@ def test_udf_parallel_worker_failure_exits_peers(
         .map(slow_process, output={"result": int})
     )
 
-    start = time.time()
     with pytest.raises(RuntimeError, match="UDF Execution Failed!") as exc_info:
         list(chain.to_iter("result"))
-    elapsed = time.time() - start
+    elapsed = time.monotonic() - float((barrier_dir / "failed").read_text())
 
-    # Verify timing: should exit immediately when worker fails
-    assert elapsed < 10, f"took {elapsed:.1f}s, should exit immediately"
+    assert elapsed < 10, f"worker shutdown took {elapsed:.1f}s, should exit immediately"
 
     # Verify multiple workers were started via barrier markers
     try:

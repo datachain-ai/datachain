@@ -452,6 +452,77 @@ def test_create_dataset_from_sources_failed(
         catalog.get_dataset(dataset_name)
 
 
+def test_create_dataset_from_sources_batches_storage_uris(
+    listed_bucket, cloud_test_catalog, dogs_dataset, project, mocker
+):
+    dataset_name = uuid.uuid4().hex
+    src_uri = cloud_test_catalog.src_uri
+    catalog = cloud_test_catalog.catalog
+    spy = mocker.spy(dc, "read_storage")
+
+    sources = [
+        f"{src_uri}/cats/",
+        f"ds://{dogs_dataset.full_name}",
+        f"{src_uri}/description",
+    ]
+    chain = catalog.create_dataset_from_sources(
+        dataset_name, sources, project, recursive=True
+    )
+
+    assert spy.call_count == 1
+    assert spy.call_args.args[0] == [f"{src_uri}/cats/", f"{src_uri}/description"]
+
+    dataset = catalog.get_dataset(
+        chain.name,
+        namespace_name=project.namespace.name,
+        project_name=project.name,
+        versions=None,
+    )
+    assert dataset.get_version(dataset.latest_version).sources == "\n".join(sources)
+    paths = set(chain.to_values("file.path"))
+    assert "cats/cat1" in paths
+    assert "dogs/dog1" in paths
+    assert "description" in paths
+
+
+def test_create_dataset_from_sources_isolates_heterogeneous_roots(
+    test_session, project, mocker
+):
+    calls: list[tuple[str, object]] = []
+
+    def _stub(kind):
+        def _fn(arg, **kwargs):
+            calls.append((kind, arg))
+            val = f"{kind}:{','.join(arg) if isinstance(arg, list) else arg}"
+            return dc.read_values(
+                v=[val], session=kwargs.get("session") or test_session
+            )
+
+        return _fn
+
+    mocker.patch("datachain.read_storage", side_effect=_stub("storage"))
+    mocker.patch("datachain.read_dataset", side_effect=_stub("dataset"))
+
+    sources = [
+        "ds://first_ds",
+        "s3://public-bucket/a/",
+        "s3://private-bucket/b/",
+        "/local/dir1/",
+        "s3://public-bucket/c/",
+        "file:///local/dir2/",
+    ]
+    chain = test_session.catalog.create_dataset_from_sources(
+        uuid.uuid4().hex, sources, project, recursive=True
+    )
+    assert calls == [
+        ("dataset", "first_ds"),
+        ("storage", ["s3://public-bucket/a/", "s3://public-bucket/c/"]),
+        ("storage", ["s3://private-bucket/b/"]),
+        ("storage", ["/local/dir1/", "file:///local/dir2/"]),
+    ]
+    assert len(chain.to_values("v")) == 4
+
+
 def test_create_dataset_whole_bucket(listed_bucket, cloud_test_catalog, project):
     ctc = cloud_test_catalog
     src_uri = ctc.src_uri

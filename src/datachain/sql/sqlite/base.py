@@ -10,12 +10,12 @@ from collections.abc import Callable, Iterable
 from contextlib import closing
 from datetime import MAXYEAR, MINYEAR, UTC, date, datetime
 from types import MappingProxyType
+from typing import Any
 
 import sqlalchemy as sa
 from sqlalchemy.dialects import sqlite
 from sqlalchemy.ext.compiler import compiles
-from sqlalchemy.sql.elements import literal
-from sqlalchemy.sql.expression import case
+from sqlalchemy.sql.elements import Label
 from sqlalchemy.sql.functions import func
 
 from datachain import json
@@ -29,6 +29,10 @@ from datachain.sql.functions import (
 )
 from datachain.sql.functions import path as sql_path
 from datachain.sql.selectable import Values, base_values_compiler
+from datachain.sql.sqlite.aggregate import (
+    register_sqlite_aggregates_and_json,
+    register_sqlite_compilers,
+)
 from datachain.sql.sqlite.types import (
     SQLiteTypeConverter,
     register_type_converters,
@@ -55,10 +59,6 @@ _compiler_hooks: dict[str, Callable] = {}
 sqlite_dialect = sqlite.dialect(paramstyle="named")
 
 setup_is_complete: bool = False
-
-slash = literal("/")
-empty_str = literal("")
-dot = literal(".")
 
 MAX_INT64 = 2**64 - 1
 
@@ -118,6 +118,7 @@ def setup():
     compiles(numeric.bit_hamming_distance, "sqlite")(compile_bit_hamming_distance)
     compiles(string.string_hash, "sqlite")(compile_string_hash)
     compiles(aggregate.xor_agg, "sqlite")(compile_xor_agg)
+    register_sqlite_compilers()
 
     with closing(sqlite3.connect(":memory:")) as _usearch_conn:
         usearch_available = load_usearch_extension(_usearch_conn)
@@ -189,7 +190,7 @@ def functions_exist(
 def _null_safe(fn):
     # NULL in -> NULL out, so a None from an Optional column can't crash the UDF.
     def wrapper(*args):
-        if any(a is None for a in args):
+        if None in args:
             return None
         return fn(*args)
 
@@ -218,6 +219,32 @@ def missing_vector_function(name, exc):
 
 def sqlite_string_split(string: str, sep: str, maxsplit: int = -1) -> str:
     return json.dumps(string.split(sep, maxsplit), ensure_ascii=False)
+
+
+def sqlite_split_element(string, sep, maxsplit, idx):
+    """`json_array_get_element(split(string, sep, maxsplit), idx)` in one call."""
+    if string is None or sep is None or maxsplit is None:
+        return None
+    parts = str.split(string, sep, maxsplit)
+    try:
+        return None if idx is None else parts[idx]
+    except IndexError:
+        return None
+
+
+def sqlite_path_name(path: str) -> str:
+    return path.rpartition("/")[2]
+
+
+def sqlite_path_file_stem(path: str) -> str:
+    name = path.rpartition("/")[2]
+    stem, sep, _ = name.rpartition(".")
+    return (stem if sep else name).rstrip(".")
+
+
+def sqlite_path_file_ext(path: str) -> str:
+    _, sep, ext = path.rpartition("/")[2].rpartition(".")
+    return ext if sep else ""
 
 
 def sqlite_int_hash_64(x: int) -> int:
@@ -295,16 +322,20 @@ def sqlite_datetime_cast(value):
 
 def _normalize_datetime_for_storage(value: datetime) -> datetime:
     if value.tzinfo is None:
-        return value
-
-    try:
-        return value.astimezone(UTC).replace(tzinfo=None)
-    except (OverflowError, ValueError, OSError):
-        if value.year == MAXYEAR:
-            return datetime.max.replace(tzinfo=UTC).replace(tzinfo=None)
-        if value.year == MINYEAR:
-            return datetime.min.replace(tzinfo=UTC).replace(tzinfo=None)
-        raise
+        normalized = value
+    else:
+        try:
+            normalized = value.astimezone(UTC).replace(tzinfo=None)
+        except (OverflowError, ValueError, OSError):
+            if value.year == MAXYEAR:
+                return datetime.max.replace(tzinfo=UTC).replace(tzinfo=None)
+            if value.year == MINYEAR:
+                return datetime.min.replace(tzinfo=UTC).replace(tzinfo=None)
+            raise
+    if type(normalized) is not datetime:
+        # Convert subclasses (e.g. pandas.Timestamp) and drop nanoseconds.
+        return datetime.combine(normalized.date(), normalized.time())
+    return normalized
 
 
 def _normalize_datetime_for_read(value: datetime) -> datetime:
@@ -323,6 +354,22 @@ def _normalize_datetime_for_read(value: datetime) -> datetime:
 
 def _serialize_datetime(value: datetime) -> str:
     return _normalize_datetime_for_storage(value).isoformat(" ")
+
+
+def sqlite_datetime_diff(end: Any, start: Any) -> float | None:
+    if end is None or start is None:
+        return None
+
+    def _parse(val: Any) -> datetime:
+        if isinstance(val, datetime):
+            return _normalize_datetime_for_read(val)
+        if isinstance(val, str):
+            return _normalize_datetime_for_read(datetime.fromisoformat(val))
+        raise TypeError(
+            f"dc_datetime_diff() requires datetime arguments, got {type(val).__name__}"
+        )
+
+    return (_parse(end) - _parse(start)).total_seconds()
 
 
 def register_user_defined_sql_functions() -> None:
@@ -377,7 +424,18 @@ def register_user_defined_sql_functions() -> None:
     def create_string_functions(conn):
         _create_function(conn, "split", 2, sqlite_string_split, deterministic=True)
         _create_function(conn, "split", 3, sqlite_string_split, deterministic=True)
+        # not null-safe-wrapped: an invalid split raises even when the index is NULL
+        conn.create_function(
+            "dc_split_element", 4, sqlite_split_element, deterministic=True
+        )
         _create_function(conn, "dc_path_parent", 1, parent_path, deterministic=True)
+        _create_function(conn, "dc_path_name", 1, sqlite_path_name, deterministic=True)
+        _create_function(
+            conn, "dc_path_file_stem", 1, sqlite_path_file_stem, deterministic=True
+        )
+        _create_function(
+            conn, "dc_path_file_ext", 1, sqlite_path_file_ext, deterministic=True
+        )
         _create_function(
             conn, "regexp_replace", 3, sqlite_regexp_replace, deterministic=True
         )
@@ -389,6 +447,9 @@ def register_user_defined_sql_functions() -> None:
             deterministic=True,
         )
         _create_function(conn, "dt_cast", 1, sqlite_datetime_cast, deterministic=True)
+        _create_function(
+            conn, "dc_datetime_diff", 2, sqlite_datetime_diff, deterministic=True
+        )
 
     _registered_function_creators["string_functions"] = create_string_functions
 
@@ -397,6 +458,9 @@ def register_user_defined_sql_functions() -> None:
         conn.create_aggregate("xor_agg", 1, SqliteXorAggregate)
 
     _registered_function_creators["hash_functions"] = create_hash_functions
+    _registered_function_creators["aggregate_and_json_functions"] = (
+        register_sqlite_aggregates_and_json
+    )
 
     def create_array_functions(conn):
         _create_function(
@@ -435,6 +499,13 @@ def register_user_defined_sql_functions() -> None:
 
         _registered_function_creators["json_functions"] = create_json_functions
 
+    def create_eval_functions(conn):
+        from datachain.evals.metrics import register_sqlite_functions
+
+        register_sqlite_functions(conn, _create_function)
+
+    _registered_function_creators["eval_functions"] = create_eval_functions
+
 
 def adapt_datetime(val: datetime) -> str:
     return _serialize_datetime(val)
@@ -450,51 +521,16 @@ def path_parent(path):
 
 
 def path_name(path):
-    return func.ltrim(func.substr(path, func.length(path_parent(path)) + 1), slash)
-
-
-def name_file_ext_length(name):
-    expr = func.length(name) - func.length(
-        func.rtrim(name, func.replace(name, dot, empty_str))
-    )
-    return case((func.instr(name, dot) == 0, 0), else_=expr)
-
-
-def path_file_ext_length(path):
-    name = path_name(path)
-    return name_file_ext_length(name)
+    return func.dc_path_name(path)
 
 
 def path_file_stem(path):
-    path_length = func.length(path)
-    parent_length = func.length(path_parent(path))
-
-    name_expr = func.rtrim(
-        func.substr(
-            path,
-            1,
-            path_length - name_file_ext_length(path),
-        ),
-        dot,
-    )
-
-    full_path_expr = func.ltrim(
-        func.rtrim(
-            func.substr(
-                path,
-                parent_length + 1,
-                path_length - parent_length - path_file_ext_length(path),
-            ),
-            dot,
-        ),
-        slash,
-    )
-
-    return case((func.instr(path, slash) == 0, name_expr), else_=full_path_expr)
+    # CAST gives a number SQLite's own text form and reads a BLOB as UTF-8 text.
+    return func.dc_path_file_stem(sa.cast(path, sa.Text))
 
 
 def path_file_ext(path):
-    return func.substr(path, func.length(path) - path_file_ext_length(path) + 1)
+    return func.dc_path_file_ext(path)
 
 
 def compile_path_parent(element, compiler, **kwargs):
@@ -627,9 +663,17 @@ def py_json_array_join(val, sep: str):
 
 
 def compile_array_get_element(element, compiler, **kwargs):
-    return compiler.process(
-        func.json_array_get_element(*element.clauses.clauses), **kwargs
-    )
+    clauses = element.clauses.clauses
+    if len(clauses) == 2:
+        arr, idx = clauses
+        split = arr.element if isinstance(arr, Label) else arr
+        if isinstance(split, string.split) and len(split.clauses.clauses) in (2, 3):
+            source, sep, *maxsplit = split.clauses.clauses
+            fused = func.dc_split_element(
+                source, sep, *maxsplit or [sa.literal_column("-1")], idx
+            )
+            return compiler.process(fused, **kwargs)
+    return compiler.process(func.json_array_get_element(*clauses), **kwargs)
 
 
 def compile_array_length(element, compiler, **kwargs):

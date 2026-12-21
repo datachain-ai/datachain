@@ -4,7 +4,9 @@ title: Dataset DB
 
 # Dataset DB
 
-The Dataset DB is the typed-record store every DataChain pipeline deposits into and queries from. It is the operational half of the Data Context Layer for files and Python: a high-performance database with a query engine sized for billions of records, a traditional data warehouse under the hood, and a Python-native API on top. Datasets replace tables, Pydantic schemas replace SQL DDL, Python operations replace SQL queries. Without it, every session re-derives from raw bytes; with it, agents and people build new conclusions on top of prior conclusions.
+The Dataset DB is DataChain's dataset registry and typed-record warehouse: a high-performance database (SQLite locally, ClickHouse in Studio) with a Python-native API on top. Datasets replace tables, Pydantic schemas replace SQL DDL, Python operations replace SQL queries. Without a persistent registry and store, every session re-derives from raw bytes; with it, agents and people build new conclusions on top of prior conclusions.
+
+The **registry** (names, versions, schemas, provenance) tracks *every* dataset — whether its rows live in the Dataset DB (`save("name")`) or in your own Parquet, Lance, or CSV files (`save("name", to=...)` / `register_dataset()`). Storing rows directly in the Dataset DB is an optimization for repeated querying and centralized team collaboration; storing rows in your own files gives you open-format ownership and zero lock-in.
 
 ## Why It Matters
 
@@ -36,7 +38,7 @@ The Dataset DB is not a catalog that someone maintains. It is what happens when 
 
 ## Queryable at Warehouse Speed
 
-Filter, join, group_by, order_by, and similarity search are properties of the Dataset DB itself, not a separate query engine sitting next to it. They run on a columnar SQL backend (SQLite locally, ClickHouse in Studio) at sub-second latency over millions of per-file records, two orders of magnitude below the cost of re-running the producing pipeline.
+For DB-backed datasets (`save("name")`), filter, join, `group_by`, `order_by`, and similarity search run directly inside the columnar SQL backend (SQLite locally, ClickHouse in Studio) at sub-second latency over millions of per-file records, two orders of magnitude below the cost of re-running the producing pipeline:
 
 ```python
 import datachain as dc
@@ -54,9 +56,9 @@ import datachain as dc
 )
 ```
 
-No Python runtime spins up. No rows are deserialized. The query runs at warehouse speed.
+For DB-backed datasets, no Python runtime spins up and no rows are deserialized — the query runs directly in SQL. File-backed datasets (`save("name", to=...)`) trade some of that repeated-query speed for open-format ownership: `read_dataset()` reads Parquet, Lance, or CSV files lazily (with column projection and filter pushdown for Parquet and Lance) and materializes matched rows for downstream SQL operations. That is why keeping working/intermediate datasets in the Dataset DB — and writing deliverables or large archives to your own files — gives the best of both worlds.
 
-The boundary with the [Compute Engine](compute-engine.md) is total. Every operation is either heavy Python compute over raw files (LLM calls, model inference, multimodal extraction), or a Dataset DB operation over typed records already saved. The user writes one chain; the system decides which side handles what.
+The boundary with the [Compute Engine](compute-engine.md) is total. Every operation is either heavy Python compute over raw files (LLM calls, model inference, multimodal extraction), or a query over typed records already saved. The user writes one chain; the system decides which side handles what.
 
 ## Compounding Requires Fast Recall
 
@@ -70,8 +72,8 @@ The Dataset DB is the queryable system of record for every dataset and its versi
 import datachain as dc
 
 # Browse all datasets
-for info in dc.datasets().collect("dataset"):
-    print(f"{info.name} v{info.version}")
+for name, version in dc.datasets().to_iter("name", "version"):
+    print(f"{name} v{version}")
 
 # Inspect a specific dataset
 ds = dc.read_dataset("image_embeddings")

@@ -1,6 +1,6 @@
 # Functions
 
-Use built-in functions for data manipulation and analysis to operate on the underlying database storing the chain data. These functions are useful for operations like [`DataChain.filter`](datachain.md#datachain.lib.dc.DataChain.filter) and [`DataChain.mutate`](datachain.md#datachain.lib.dc.DataChain.mutate).
+Use built-in functions for data manipulation and analysis that run directly in the query engine without Python UDF overhead. These functions are useful for operations like [`DataChain.filter`](datachain.md#datachain.lib.dc.DataChain.filter) and [`DataChain.mutate`](datachain.md#datachain.lib.dc.DataChain.mutate).
 
 Functions are organized by category and accessed through their respective modules. For example, string functions are accessed via `func.string.length()`, array functions via `func.array.contains()`, etc.
 
@@ -14,6 +14,7 @@ DataChain provides several categories of functions for different types of operat
 - **[Aggregate Functions](functions/aggregate.md)** - Functions for aggregating data like `sum`, `count`, `avg`, etc.
 - **[Array Functions](functions/array.md)** - Functions for working with arrays and lists
 - **[Conditional Functions](functions/conditional.md)** - Functions for conditional logic like `ifelse`, `case`, etc.
+- **[JSON Functions](functions/json.md)** - Functions for extracting typed values from JSON text (`json_extract`)
 - **[Numeric Functions](functions/numeric.md)** - Functions for numeric operations and computations
 - **[Path Functions](functions/path.md)** - Functions for working with file paths
 - **[Random Functions](functions/random.md)** - Functions for generating random values
@@ -27,29 +28,21 @@ DataChain provides several categories of functions for different types of operat
 ## Usage
 
 ```python
-from datachain.func import (
-    aggregate,
-    array,
-    conditional,
-    numeric,
-    path,
-    random,
-    string,
-    window,
-)
+import datachain as dc
 
 # Access functions through their module namespaces
-dc.mutate(
-    text_length=string.length("text_column"),
-    contains_item=array.contains("array_column", "value"),
-    file_extension=path.file_ext("file_path"),
+chain.mutate(
+    text_length=dc.func.string.length("text_column"),
+    contains_item=dc.func.array.contains("array_column", "value"),
+    file_extension=dc.func.path.file_ext("file_path"),
 )
 
-# Some commonly used functions are also available directly
-from datachain.func import sum, count, length, ifelse, cast
-
-dc.mutate(total=sum("amount"))
+# Commonly used functions are available directly on dc.func
+# Per-group count and window total across all groups
+chain.group_by(n=dc.func.count(), partition_by="status").mutate(
+    total=dc.func.sum("n").over(dc.func.window()),
+)
 
 # Cast expressions use normal Python types
-dc.mutate(amount_int=cast("amount_str", int))
+chain.mutate(amount_int=dc.func.cast("amount_str", int))
 ```

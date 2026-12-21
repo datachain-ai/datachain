@@ -21,14 +21,14 @@ The **skill** ships with `pip install datachain` and teaches agents to inspect s
 
 ```bash
 pip install datachain
-datachain skill install --target claude     # also: cursor, codex
+datachain skill install --target agents     # .agents/skills (also: claude, codex, cursor, copilot, pi)
 ```
 
-The Skill is the agent-side instruction package. Installing it places files into the agent harness's directory (for Claude Code: `~/.claude/skills/datachain/`). The default skill teaches the agent to inspect the Dataset DB, process data files, save expensive results and query them later.
+The Skill is the agent-side instruction package (`SKILL.md`, `SDK.md`, and `references/`). Installing it places files directly into the agent harness's skills directory (for example, `.agents/skills/datachain/` for `agents` and `codex`, `.claude/skills/datachain/` for Claude Code, `.cursor/skills/datachain/` for Cursor, or `.github/skills/datachain/` for local GitHub Copilot). The default skill teaches the agent to inspect the Dataset DB, process data files, save expensive results and query them later.
 
 Agents inspect saved datasets with `dc.datasets()`, `dc.describe()` and `dc.read_dataset()`. The skill does not maintain local markdown summaries.
 
-Compute runs locally. `map()`, `gen()`, and `agg()` execute on the developer's machine through the in-process [Compute Engine](compute-engine.md) with parallel threads and async prefetch. Single-machine reach.
+Compute runs locally. `map()`, `flat_map()`, `gen()`, and `agg()` execute on the developer's machine through the in-process [Compute Engine](compute-engine.md) with parallel threads and async prefetch. Single-machine reach.
 
 Local datasets remain available across sessions. For a shared team catalog, see Studio MCP below.
 

@@ -18,10 +18,12 @@ import pytest
 from pyarrow.dataset import ParquetFileFormat
 
 import datachain as dc
+import datachain.lib.listing as listing_lib
 from datachain import DataModel, func
 from datachain.dataset import DatasetDependencyType
 from datachain.fs.utils import path_to_fsspec_uri
-from datachain.lib.arrow import PARTIAL_READ_PREFETCH_MAX_SIZE
+from datachain.lib import arrow
+from datachain.lib.arrow import PARTIAL_READ_PREFETCH_MAX_SIZE, SMALL_ROW_GROUP_BYTES
 from datachain.lib.data_model import compute_model_fingerprint
 from datachain.lib.file import File, FileError, ImageFile
 from datachain.lib.listing import LISTING_TTL, is_listing_dataset, parse_listing_uri
@@ -480,6 +482,8 @@ def test_read_storage_versions(cloud_test_catalog, cloud_prefix):
     assert current.to_list("file.path", "file.size", "file.version") == [
         (f"{prefix}/kept", 2, "")
     ]
+    rows = dc.list_storage(uri, session=session, versions=False)
+    assert [(r.path, r.version) for r in rows] == [(f"{prefix}/kept", "")]
     # the two listings are cached apart and hold different rows
     assert listing(True).versions
     assert not listing(False).versions
@@ -490,6 +494,81 @@ def test_read_storage_versions(cloud_test_catalog, cloud_prefix):
         listing(True).name,
         listing(False).name,
     }
+
+
+@pytest.mark.parametrize(
+    "cloud_type,version_aware",
+    [("s3", True), ("gs", True)],
+    indirect=True,
+)
+def test_read_storage_all_versions_reads_the_latest_listing(
+    cloud_test_catalog, cloud_prefix, mocker
+):
+    ctc = cloud_test_catalog
+    session = ctc.session
+    prefix = cloud_prefix
+    (ctc.src / prefix / "kept").write_text("1")
+    (ctc.src / prefix / "kept").write_text("22")
+    (ctc.src / prefix / "gone").write_text("x")
+    (ctc.src / prefix / "gone").unlink()
+    uri = f"{ctc.src_uri}/{prefix}"
+    write_listing = mocker.spy(listing_lib, "write_listing")
+
+    latest = dc.read_storage(uri, session=session)
+    every = dc.read_storage(uri, session=session, versions="all")
+
+    assert latest.to_list("file.path", "file.is_deleted") == [(f"{prefix}/kept", False)]
+    assert [r.path for r in dc.list_storage(uri, session=session)] == [f"{prefix}/kept"]
+    assert sorted(
+        every.to_list("file.path", "file.size", "file.is_latest", "file.is_deleted")
+    ) == [
+        (f"{prefix}/gone", 0, False, True),
+        (f"{prefix}/gone", 1, False, False),
+        (f"{prefix}/kept", 1, False, False),
+        (f"{prefix}/kept", 2, True, False),
+    ]
+    (listing,) = session.catalog.listings(prefix=f"{uri}/")
+    assert listing.name == parse_listing_uri(uri)[0]
+    assert write_listing.call_count == 1
+
+
+@pytest.mark.parametrize("versions", [False, True, "all"])
+def test_versions_of_unversioned_storage_give_the_same_rows(
+    tmp_dir, test_session, versions
+):
+    (tmp_dir / "a.txt").write_text("a")
+    uri = tmp_dir.as_uri()
+
+    chain = dc.read_storage(uri, session=test_session, versions=versions)
+
+    assert chain.to_list("file.path", "file.is_latest") == [("a.txt", True)]
+    rows = dc.list_storage(uri, session=test_session, versions=versions)
+    assert [r.path for r in rows] == ["a.txt"]
+    assert [ls.name for ls in test_session.catalog.listings()] == [
+        parse_listing_uri(f"{uri}/")[0]
+    ]
+
+
+@pytest.mark.parametrize("versions", ["latest", 2, 0, 1, 1.0, np.bool_(True)])
+@pytest.mark.parametrize("reader", [dc.read_storage, dc.list_storage])
+def test_storage_rejects_unknown_versions(tmp_dir, test_session, versions, reader):
+    with pytest.raises(ValueError, match="versions must be"):
+        reader(tmp_dir.as_uri(), session=test_session, versions=versions)
+
+
+def test_read_storage_versions_none_lists_current_objects(tmp_dir, test_session):
+    (tmp_dir / "a.txt").write_text("a")
+
+    chain = dc.read_storage(tmp_dir.as_uri(), session=test_session, versions=None)
+
+    assert chain.to_values("file.path") == ["a.txt"]
+
+
+def test_read_storage_all_versions_refuses_delta(tmp_dir, test_session):
+    with pytest.raises(ValueError, match="delta is not supported"):
+        dc.read_storage(
+            tmp_dir.as_uri(), session=test_session, versions="all", delta=True
+        )
 
 
 @pytest.mark.parametrize(
@@ -1804,7 +1883,8 @@ def test_to_read_parquet_remote(cloud_test_catalog_upload, chunk_size, kwargs):
 
     df = pd.DataFrame(DF_DATA)
     dc_to = dc.read_pandas(df, session=ctc.session)
-    dc_to.to_parquet(path, chunk_size=chunk_size, **kwargs)
+    f = dc_to.to_parquet(path, chunk_size=chunk_size, **kwargs)
+    assert isinstance(f, File) and f.path == "test.parquet" and f.size > 0 and f.etag
 
     dc_from = dc.read_parquet(path, session=ctc.session)
     df1 = dc_from.select("first_name", "age", "city").to_pandas()
@@ -1818,12 +1898,37 @@ def test_to_read_parquet_partitioned_remote(cloud_test_catalog_upload):
 
     df = pd.DataFrame(DF_DATA)
     dc_to = dc.read_pandas(df, session=ctc.session)
-    dc_to.to_parquet(path, partition_cols=["first_name"], chunk_size=2)
+    files = dc_to.to_parquet(path, partition_cols=["first_name"], chunk_size=2)
+    assert len(files) == len(set(df["first_name"]))
+    assert all(isinstance(f, File) and f.size > 0 and f.etag for f in files)
 
     dc_from = dc.read_parquet(path, session=ctc.session)
     df1 = dc_from.select("first_name", "age", "city").to_pandas()
     df1 = df1.sort_values("first_name").reset_index(drop=True)
     assert df_equal(df1, df)
+
+
+@pytest.mark.parametrize("fmt", ("parquet", "lance"))
+def test_to_parquet_and_to_lance_mode_create_remote(
+    cloud_test_catalog_upload, version_aware, fmt
+):
+    ctc = cloud_test_catalog_upload
+    path = f"{ctc.src_uri}/created.{fmt}"
+    chain = dc.read_values(x=[1, 2], session=ctc.session).order_by("x")
+    export = getattr(chain, f"to_{fmt}")
+    read = getattr(dc, f"read_{fmt}")
+
+    kw = {"mode": "create", **({"table": False} if fmt == "lance" else {})}
+    f = export(path, **kw)
+    assert isinstance(f, File) and f.path == f"created.{fmt}" and f.size > 0 and f.etag
+    if version_aware:
+        assert f.version
+
+    if not path.startswith("gs://"):  # fake-gcs-server skips resumable precondition
+        other = dc.read_values(x=[99], session=ctc.session)
+        with pytest.raises(FileExistsError):
+            getattr(other, f"to_{fmt}")(path, **kw)
+    assert sorted(read(path, session=ctc.session).to_values("x")) == [1, 2]
 
 
 @pytest.fixture
@@ -1846,15 +1951,21 @@ def download_callbacks(monkeypatch):
 @pytest.mark.parametrize(
     "read",
     [
-        lambda uri, session: dc.read_parquet(uri, columns=["c3"], session=session),
-        lambda uri, session: dc.read_storage(uri, session=session).parse_tabular(
-            columns=["c3"]
+        lambda uri, session: dc.read_parquet(uri, session=session).select("c3"),
+        lambda uri, session: (
+            dc.read_storage(uri, session=session).parse_tabular().select("c3")
         ),
-        lambda uri, session: dc.read_storage(uri, session=session).parse_tabular(
-            format=ParquetFileFormat(), columns=["c3"], source=False
+        lambda uri, session: (
+            dc.read_storage(uri, session=session)
+            .parse_tabular(format=ParquetFileFormat(), source=False)
+            .select("c3")
         ),
     ],
-    ids=["read_parquet", "parse_tabular_without_format", "parquet_file_format"],
+    ids=[
+        "read_parquet",
+        "parse_tabular_without_format",
+        "parquet_file_format",
+    ],
 )
 def test_read_parquet_columns_fetch_only_those_columns(
     cloud_test_catalog_upload, fetched_bytes, download_callbacks, read
@@ -1871,6 +1982,76 @@ def test_read_parquet_columns_fetch_only_those_columns(
     assert sorted(values) == sorted(table["c3"].to_pylist())
     assert 0 < fetched_bytes[0] < file.size // 4
     assert sum(cb.value for cb in download_callbacks) > 0
+
+
+@pytest.mark.filterwarnings("ignore:Sending a large body:ResourceWarning")
+@pytest.mark.parametrize("cloud_type", ["s3", "gs", "azure"], indirect=True)
+@pytest.mark.parametrize("version_aware", [False], indirect=True)
+def test_read_parquet_filter_fetches_only_matching_row_groups(
+    cloud_test_catalog_upload, fetched_bytes
+):
+    ctc = cloud_test_catalog_upload
+    rng = np.random.default_rng(0)
+    table = pa.table(
+        {
+            "id": np.arange(100_000),
+            **{f"c{i}": rng.random(100_000) for i in range(10)},
+        }
+    )
+    file = _put_parquet(ctc, "rg.parquet", table, row_group_size=10_000)
+    chain = dc.read_parquet(
+        f"{ctc.src_uri}/rg.parquet",
+        settings={"prefetch": 0},
+        session=ctc.session,
+    )
+    fetched_bytes[:] = [0, 0]
+
+    rows = chain.filter(dc.C("id") >= 90_000).to_list("id", "c0", "c1")
+    assert len(rows) == 10_000
+    assert min(r[0] for r in rows) == 90_000
+    assert 0 < fetched_bytes[0] < file.size // 4
+
+
+@pytest.mark.filterwarnings("ignore:Sending a large body:ResourceWarning")
+@pytest.mark.parametrize("cloud_type", ["s3", "gs", "azure"], indirect=True)
+@pytest.mark.parametrize("version_aware", [False], indirect=True)
+@pytest.mark.parametrize(
+    "start_id,expected,small_bytes,max_requests",
+    [
+        (0, 50_000, SMALL_ROW_GROUP_BYTES, 4),
+        (500, 49_500, SMALL_ROW_GROUP_BYTES, 4),
+        (0, 50_000, 0, 60),
+    ],
+)
+def test_read_parquet_filter_coalesces_reads_across_many_matching_row_groups(
+    cloud_test_catalog_upload,
+    fetched_bytes,
+    monkeypatch,
+    start_id,
+    expected,
+    small_bytes,
+    max_requests,
+):
+    ctc = cloud_test_catalog_upload
+    monkeypatch.setattr(arrow, "SMALL_ROW_GROUP_BYTES", small_bytes)
+    rng = np.random.default_rng(0)
+    table = pa.table(
+        {
+            "id": np.arange(50_000),
+            **{f"c{i}": rng.random(50_000) for i in range(5)},
+        }
+    )
+    _put_parquet(ctc, "many_rg.parquet", table, row_group_size=500)
+    chain = dc.read_parquet(
+        f"{ctc.src_uri}/many_rg.parquet",
+        settings={"prefetch": 0},
+        session=ctc.session,
+    )
+    fetched_bytes[:] = [0, 0]
+
+    rows = chain.filter(dc.C("id") >= start_id).to_list()
+    assert len(rows) == expected
+    assert 0 < fetched_bytes[1] <= max_requests
 
 
 class _Wide(DataModel):
@@ -1895,31 +2076,33 @@ def _put_wide(ctc, tmp_path, anno):
     return uri, file.size, points
 
 
+class _WideX(DataModel):
+    x: float
+
+
 @pytest.mark.parametrize("cloud_type", ["s3"], indirect=True)
 @pytest.mark.parametrize("version_aware", [False], indirect=True)
 @pytest.mark.parametrize(
-    "anno,output,signal",
+    "anno,output",
     [
-        (_Wide, None, "p.x"),
-        (_Wide | None, None, "p.x"),
-        (_Wide | None, {"x": float | None}, "x"),
+        (_Wide, {"p": _WideX}),
+        (_Wide | None, {"p": _WideX | None}),
     ],
 )
-def test_read_parquet_columns_fetch_only_picked_signals_written_by_datachain(
-    cloud_test_catalog_upload, fetched_bytes, tmp_path, anno, output, signal
+def test_read_parquet_output_model_fetches_only_declared_fields_written_by_datachain(
+    cloud_test_catalog_upload, fetched_bytes, tmp_path, anno, output
 ):
     ctc = cloud_test_catalog_upload
     uri, size, points = _put_wide(ctc, tmp_path, anno)
     chain = dc.read_parquet(
         uri,
-        columns=["p.x"],
         output=output,
         settings={"prefetch": 0},
         session=ctc.session,
     )
     fetched_bytes[:] = [0, 0]
 
-    assert sorted(chain.to_values(signal)) == sorted(p.x for p in points)
+    assert sorted(chain.to_values("p.x")) == sorted(p.x for p in points)
     assert 0 < fetched_bytes[0] < size // 2
 
 
@@ -1930,7 +2113,7 @@ def test_read_parquet_columns_over_http_without_ranges(
     pq.write_table(table, tmp_path / "x.parquet")
     uri = f"{http_server_without_ranges}/x.parquet"
 
-    chain = dc.read_parquet(uri, columns=["value"], session=test_session)
+    chain = dc.read_parquet(uri, session=test_session).select("value")
 
     assert sorted(chain.to_values("value")) == [1, 2, 3]
     assert sum(cb.value for cb in download_callbacks) > 0
@@ -2051,7 +2234,7 @@ def _put_parquet(ctc, name, table, **kwargs):
 def _read_recorded(ctc, file):
     # Without prefetch, small files are read in parts too.
     chain = dc.read_values(file=[file], session=ctc.session).settings(prefetch=0)
-    return chain.parse_tabular(format="parquet", columns=["value"])
+    return chain.parse_tabular(format="parquet").select("value")
 
 
 @pytest.mark.parametrize("cloud_type", ["s3", "gs", "azure"], indirect=True)
@@ -2401,3 +2584,53 @@ def test_agg_sample(catalog_tmpfile, parallel, sample):
     records = list(ds.to_records())
     assert len(records) == sample
     assert all(row["count"] == 1 for row in records)
+
+
+def test_sample_chunk(catalog_tmpfile):
+    ds = dc.read_values(
+        id=list(range(100)),
+        grp=[f"g{i // 4:02d}" for i in range(100)],
+        session=catalog_tmpfile.session,
+    ).save("sample-chunk-func-ds")
+
+    for _ in range(25):
+        c0 = ds.sample(4).chunk(0, 2).to_values("id")
+        c1 = ds.sample(4).chunk(1, 2).to_values("id")
+        assert [len(c0), len(c1)] == [2, 2]
+        assert set(c0).isdisjoint(set(c1))
+        assert len(set(c0) | set(c1)) == 4
+
+    u0 = ds.order_by("id").limit(20).sample(5).chunk(0, 2).to_values("id")
+    u1 = ds.order_by("id").limit(20).sample(5).chunk(1, 2).to_values("id")
+    assert [len(u0), len(u1)] == [3, 2]
+    assert set(u0).isdisjoint(set(u1))
+    assert all(i < 20 for i in u0 + u1)
+
+    base20 = set(ds.sample(20, seed=42).to_values("id"))
+    k0 = ds.sample(20, seed=42).sample(4).chunk(0, 2).to_values("id")
+    k1 = ds.sample(20, seed=42).sample(4).chunk(1, 2).to_values("id")
+    assert [len(k0), len(k1)] == [2, 2]
+    assert set(k0).isdisjoint(set(k1))
+    assert set(k0 + k1).issubset(base20)
+
+    expected_s = set(ds.sample(4, seed=42).to_values("id"))
+    s0 = ds.sample(4, seed=42).chunk(0, 2).to_values("id")
+    s1 = ds.sample(4, seed=42).chunk(1, 2).to_values("id")
+    assert [len(s0), len(s1)] == [2, 2]
+    assert set(s0).isdisjoint(set(s1))
+    assert set(s0) | set(s1) == expected_s
+
+    expected_g = set(ds.sample(4, by="grp", seed=42).to_values("id"))
+    g0 = ds.sample(4, by="grp", seed=42, prob_col="p").chunk(0, 2).to_records()
+    g1 = ds.sample(4, by="grp", seed=42, prob_col="p").chunk(1, 2).to_records()
+    assert {r["grp"] for r in g0}.isdisjoint({r["grp"] for r in g1})
+    assert {r["id"] for r in g0 + g1} == expected_g
+    assert all(r["p"] == pytest.approx(4 / 25) for r in g0 + g1)
+
+    expected_lim = set(ds.order_by("id").limit(20).sample(5, seed=42).to_values("id"))
+    l0 = ds.order_by("id").limit(20).sample(5, seed=42).chunk(0, 2).to_values("id")
+    l1 = ds.order_by("id").limit(20).sample(5, seed=42).chunk(1, 2).to_values("id")
+    assert [len(l0), len(l1)] == [3, 2]
+    assert set(l0).isdisjoint(set(l1))
+    assert set(l0) | set(l1) == expected_lim
+    assert all(i < 20 for i in expected_lim)

@@ -1,5 +1,4 @@
 import os
-from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from datachain.lib.data_model import DataType
@@ -22,7 +21,6 @@ def read_parquet(
     source: bool = True,
     session: Session | None = None,
     settings: dict | None = None,
-    columns: Sequence[str] | None = None,
     **kwargs: Any,
 ) -> "DataChain":
     """Generate chain from Parquet files.
@@ -32,19 +30,15 @@ def read_parquet(
             Supports `*`, `**`, `?`, `{a,b}`, and `{1..9}` glob patterns.
         partitioning: Any pyarrow partitioning schema.
         output: Result names and Python types as a dictionary, assigned by
-            insertion order with exactly one field per column read. Use `columns`
-            to select inputs by name. Omit to infer names and types. Parquet
-            exported by DataChain restores its saved schema; there each field
-            takes one picked signal, or one top-level signal without `columns`.
+            insertion order with exactly one field per column read. Omit to
+            infer names and types. For Parquet written by DataChain, each
+            field takes one top-level signal.
         column: Created column name.
         model_name: Generated model name.
         source: Whether to include info about the source file. It is named
             "source", or the first free "cN_source" if that name is taken.
         session: Session to use for the chain.
         settings: Settings to use for the chain.
-        columns: Input columns to read, in order; all if omitted. Accepts original
-            or normalized names, e.g. "ZIP Code" or "zip_code". For Parquet exported
-            by DataChain, it picks signals as `select()` does, e.g. "p.x".
         kwargs: Parameters to pass to `read_storage`. A directory or glob is
             listed once and the listing is reused for 4 hours, so files added or
             changed since are missed or fail to read. Pass `update=True` to list
@@ -59,16 +53,10 @@ def read_parquet(
         chain = dc.read_parquet("s3://mybucket/dir/**/*.parquet")
         ```
 
-        Select and rename columns from an ordinary Parquet file with `a, b, c`:
+        Read only the columns your chain needs with `.select()`:
         ```py
-        chain = dc.read_parquet(
-            "s3://mybucket/file.parquet",
-            columns=["c", "a"],
-            output={"x": float, "y": float},
-        )  # x receives c; y receives a
+        chain = dc.read_parquet("s3://mybucket/file.parquet").select("c", "a")
         ```
-        `output={"c": float}` alone supplies one field for three columns and raises
-        an error. Use `columns=["c"]` to select c.
     """
     from .storage import read_storage
 
@@ -78,7 +66,6 @@ def read_parquet(
         column=column,
         model_name=model_name,
         source=source,
-        columns=columns,
         format="parquet",
         partitioning=partitioning,
     )

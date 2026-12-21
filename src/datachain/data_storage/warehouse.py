@@ -48,6 +48,25 @@ logger = logging.getLogger("datachain")
 SELECT_BATCH_SIZE = 100_000  # number of rows to fetch at a time
 
 
+@attrs.frozen
+class UnnestColumnSpec:
+    """Specification for one SQL output column produced by ``unnest()``.
+
+    Attributes:
+        name: Output SQL column name.
+        sql_type: Target DataChain ``SQLType`` for the output column.
+        field_path: Backend-agnostic nested field path inside a structured
+            element (empty tuple for the element itself).
+        type_tag: Optional sentinel tag value for ``Optional[DataModel]``
+            presence columns.
+    """
+
+    name: str
+    sql_type: Any
+    field_path: tuple[str, ...] = ()
+    type_tag: str | None = None
+
+
 class AbstractWarehouse(ABC, Serializable):
     """
     Abstract Warehouse class, to be implemented by any Database Adapters
@@ -66,6 +85,10 @@ class AbstractWarehouse(ABC, Serializable):
     TMP_TABLE_NAME_PREFIX = "tmp_"
     INSERT_BATCH_SIZE: int = 10_000
     INSERT_FLUSH_INTERVAL: float = 2.0
+    # Bumped when full join results change, so checkpoints of the old ones miss.
+    FULL_JOIN_VERSION: int = 0
+    # Reading any row reads this many neighboring rows, e.g. a ClickHouse granule.
+    READ_GRANULE_SIZE: int = 1
 
     schema: "schema.Schema"
     db: "DatabaseEngine"
@@ -279,6 +302,10 @@ class AbstractWarehouse(ABC, Serializable):
             f"{prefix}{namespace}_{project}_{dataset_name}_{version.replace('.', '_')}"
         )
 
+    def fits_dataset_name(self, name: str) -> bool:
+        """Whether a dataset name fits the backend's limits on its length."""
+        return True
+
     def temp_table_name(self) -> str:
         return self.TMP_TABLE_NAME_PREFIX + _random_string(6)
 
@@ -395,20 +422,20 @@ class AbstractWarehouse(ABC, Serializable):
         If nothing important is changed, nothing will be renamed (no DB calls
         will be made at all).
         """
-        for version in [v.version for v in dataset_updated.all_versions]:
-            if not dataset.has_version(version):
+        for v in dataset_updated.all_versions:
+            if v.is_removed or v.is_external or not dataset.has_version(v.version):
                 continue
-            # Removed versions have no rows table; skip so rename doesn't raise.
-            if dataset_updated.get_version(version).is_removed:
-                continue
-            src = self.dataset_table_name(dataset, version)
-            dest = self.dataset_table_name(dataset_updated, version)
+            src = self.dataset_table_name(dataset, v.version)
+            dest = self.dataset_table_name(dataset_updated, v.version)
             if src == dest:
                 continue
             self.db.rename_table(src, dest)
 
-    def dataset_rows_count(self, dataset: DatasetRecord, version=None) -> int:
+    def dataset_rows_count(self, dataset: DatasetRecord, version=None) -> int | None:
         """Returns total number of rows in a dataset"""
+        v = dataset.get_version(version or dataset.latest_version)
+        if v.is_external:
+            return v.num_objects
         dr = self.dataset_rows(dataset, version)
         table = dr.get_table()
         query = sa.select(sa.func.count(table.c.sys__id))
@@ -766,6 +793,7 @@ class AbstractWarehouse(ABC, Serializable):
             with_default(dr.c("rand", column="sys")),
             dr.c("location"),
             de.c(q, "source"),
+            *([with_default(dr.c("md5"))] if dr.col_name("md5") in dr.columns else []),
         ).select_from(q.outerjoin(dr.table, q.c.sys__id == dr.c("id", column="sys")))
 
     def get_node_by_path(self, dataset_rows: "DataTable", path: str) -> Node:
@@ -1151,6 +1179,21 @@ class AbstractWarehouse(ABC, Serializable):
             sa.select(sq)
             .select_from(sq.outerjoin(target_keys, on_clause))
             .where(target_keys.c["__dc_match"].is_(None))
+        )
+
+    def unnest_query(
+        self,
+        query: sa.Select,
+        source_col: str,
+        output_columns: Sequence[UnnestColumnSpec],
+        *,
+        drop_source: bool = True,
+        index_col: tuple[str, Any] | None = None,
+        keep_empty: bool = False,
+    ) -> sa.Select:
+        """Explode a SQL array/list column into one row per element."""
+        raise NotImplementedError(
+            f"unnest() is not implemented for dialect {self.db.dialect.name!r}"
         )
 
     @abstractmethod

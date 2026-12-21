@@ -1,6 +1,3 @@
-import copy
-import inspect
-import re
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -9,7 +6,6 @@ from pydantic import BaseModel
 from datachain.lib.convert.flatten import _field_kinds, _leaf_count
 from datachain.lib.data_model import UnionLayout, arm_for_tag
 from datachain.lib.model_store import ModelStore
-from datachain.query.schema import DEFAULT_DELIMITER
 
 # Hydrates one model arm of a union: (arm_model, row, pos) -> (value, next_pos).
 ModelReader = Callable[[type[BaseModel], Sequence[Any], int], tuple[Any, int]]
@@ -78,41 +74,3 @@ def unflatten_to_json_pos(
         if value is not ABSENT:
             res[name] = value
     return res, pos
-
-
-def _normalize(name: str) -> str:
-    if DEFAULT_DELIMITER in name:
-        raise RuntimeError(
-            f"variable '{name}' cannot be used because it contains {DEFAULT_DELIMITER}"
-        )
-    return _to_snake_case(name)
-
-
-def _to_snake_case(name: str) -> str:
-    """Convert a CamelCase name to snake_case."""
-    s1 = re.sub("(.)([A-Z][a-z]+)", r"\1_\2", name)
-    return re.sub("([a-z0-9])([A-Z])", r"\1_\2", s1).lower()
-
-
-def _unflatten_with_path(
-    model: type[BaseModel], dump: dict[str, Any], name_path: list[str]
-) -> BaseModel:
-    res = {}
-    for name, f_info in model.model_fields.items():
-        anno = f_info.annotation
-        name_norm = _normalize(name)
-        lst = copy.copy(name_path)
-
-        if inspect.isclass(anno) and issubclass(anno, BaseModel):
-            lst.append(name_norm)
-            val = _unflatten_with_path(anno, dump, lst)
-            res[name] = val
-        else:
-            lst.append(name_norm)
-            curr_path = DEFAULT_DELIMITER.join(lst)
-            res[name] = dump[curr_path]
-    return model(**res)
-
-
-def unflatten(model: type[BaseModel], dump: dict[str, Any]) -> BaseModel:
-    return _unflatten_with_path(model, dump, [])

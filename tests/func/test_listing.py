@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
@@ -219,7 +220,7 @@ def _save_listing(session, uri: str, file: File):
     """Save ``file`` as a listing of ``uri``; return the listing dataset."""
     name, _, _ = parse_listing_uri(uri)
 
-    def pages(uri, cache, client_config, encode):
+    def pages(uri, cache, client_config, encode, *, client=None, **_):
         return [encode([listing.file_row(file)])]
 
     with patch.object(listing, "list_pages", side_effect=pages):
@@ -228,6 +229,10 @@ def _save_listing(session, uri: str, file: File):
 
 
 def _etags(session, name: str, version: str) -> list:
+    return _values(session, name, version, "etag")
+
+
+def _values(session, name: str, version: str, column: str) -> list:
     metastore = session.catalog.metastore
     chain = dc.read_dataset(
         name,
@@ -236,7 +241,7 @@ def _etags(session, name: str, version: str) -> list:
         version=version,
         session=session,
     )
-    return sorted(chain.to_values("file.etag"))
+    return sorted(chain.to_values(f"file.{column}"))
 
 
 @pytest.mark.parametrize(
@@ -273,11 +278,29 @@ def test_listing_digest_counts_the_source():
     assert _digest("s3://bucket", a) != _digest("s3://bucket", b)
 
 
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="tzset is unavailable")
+def test_unversioned_digest_distinguishes_naive_times_across_dst_gap(monkeypatch):
+    a, b = (File(path="x", last_modified=datetime(2026, 3, 8, h, 30)) for h in (2, 3))
+    try:
+        with monkeypatch.context() as patch:
+            patch.setenv("TZ", "America/Los_Angeles")
+            time.tzset()
+            assert _digest("s3://bucket", a) != _digest("s3://bucket", b)
+    finally:
+        time.tzset()
+
+
+def test_unversioned_digest_preserves_microseconds():
+    dt = datetime(2243, 1, 1, tzinfo=UTC)
+    a, b = (File(path="x", last_modified=dt.replace(microsecond=us)) for us in (1, 2))
+    assert _digest("s3://bucket", a) != _digest("s3://bucket", b)
+
+
 def test_listing_without_digest_is_not_reused(test_session):
     uri = "s3://bucket/data/"
     file = File(path="x.jpg", version="v1", etag="e1")
     ds = _save_listing(test_session, uri, file)
-    assert ds.get_version("1.0.0").content_hash.startswith(listing.LISTING_DIGEST)
+    assert ds.get_version("1.0.0").content_hash.startswith("listing-v2:")
     test_session.catalog.metastore.update_dataset_version(
         ds, "1.0.0", content_hash=None
     )
@@ -293,7 +316,7 @@ def test_gc_keeps_a_jobless_listing_that_runs_for_hours(test_session):
     catalog = test_session.catalog
     clock = [0.0]
 
-    def pages(uri, cache, client_config, encode):
+    def pages(uri, cache, client_config, encode, *, client=None, **_):
         yield encode([listing.file_row(File(path="a.jpg", etag="e1"))])
         ds = catalog.get_dataset(name, versions=None)
         catalog.metastore.update_dataset_version(
@@ -345,7 +368,7 @@ def test_unchanged_refresh_leaves_a_version_saved_meanwhile(test_session):
     old, new = File(path="x.jpg", etag="e1"), File(path="y.jpg", etag="e2")
     first = _save_listing(test_session, uri, old).get_version("1.0.0")
 
-    def racing(uri, cache, client_config, encode):
+    def racing(uri, cache, client_config, encode, *, client=None, **_):
         yield encode([listing.file_row(old)])
         _save_listing(test_session, uri, new)
 
@@ -365,7 +388,7 @@ def test_overlapping_unchanged_refreshes_reuse_version(test_session):
     _save_listing(test_session, uri, entry)
     nested = True
 
-    def overlapping(uri, cache, client_config, encode):
+    def overlapping(uri, cache, client_config, encode, *, client=None, **_):
         nonlocal nested
         yield encode([listing.file_row(entry)])
         if nested:
@@ -408,6 +431,26 @@ def test_listing_save_reuses_version_only_when_etag_does_not_count(
     assert _etags(test_session, name, "1.0.0") == ["e1"]
 
 
+@pytest.mark.parametrize("version", ["v1", ""], ids=["version-id", "no-version-id"])
+def test_listing_save_reuses_version_after_last_modified_change_only_with_version_id(
+    test_session, version
+):
+    uri = "s3://bucket/data/"
+    listed = datetime(2026, 1, 1, tzinfo=UTC)
+    old = File(path="x.jpg", version=version, etag="e1", last_modified=listed)
+    new = old.model_copy(update={"last_modified": listed + timedelta(days=1)})
+    _save_listing(test_session, uri, old)
+
+    ds = _save_listing(test_session, uri, new)
+    assert ds.latest_version == ("1.0.0" if version else "2.0.0")
+    assert _values(test_session, ds.name, "1.0.0", "last_modified") == [listed]
+    if not version:
+        assert _values(test_session, ds.name, "2.0.0", "last_modified") == [
+            new.last_modified
+        ]
+    assert _save_listing(test_session, uri, new).latest_version == ds.latest_version
+
+
 @pytest.mark.parametrize(
     "tree", [{"deleted": {"gone": "one", "kept": "two"}}], indirect=True
 )
@@ -424,6 +467,23 @@ def test_listing_update_drops_deleted_file_on_versioned_storage(cloud_test_catal
         "file.path"
     )
     assert paths == ["deleted/kept"]
+
+
+def test_listing_digest_of_null_versions():
+    t1 = datetime(2026, 10, 1, tzinfo=UTC)
+    t2 = datetime(2026, 10, 2, tzinfo=UTC)
+    file = File(path="x.jpg", version="null", etag="e1", last_modified=t1)
+    deleted = file.model_copy(
+        update={"etag": "", "is_latest": False, "is_deleted": True}
+    )
+
+    def fp(f, **changes):
+        return _digest("s3://bucket", f.model_copy(update=changes))
+
+    assert fp(file) == fp(file, last_modified=t2)
+    assert fp(file) != fp(file, etag="e2")
+    assert fp(deleted) != fp(deleted, last_modified=t2)
+    assert fp(deleted) != fp(deleted, is_deleted=False)
 
 
 def test_read_storage_single_local_file_deterministic_hash(test_session, tmp_dir):
@@ -507,7 +567,7 @@ def test_overlapping_first_listings_reuse_version(test_session):
     entry = File(path="x.jpg", etag="e1")
     nested = True
 
-    def overlapping(uri, cache, client_config, encode):
+    def overlapping(uri, cache, client_config, encode, *, client=None, **_):
         nonlocal nested
         yield encode([listing.file_row(entry)])
         if nested:
@@ -531,7 +591,7 @@ def test_removed_and_rereserved_listing_does_not_clobber_replacement(test_sessio
 
     replacement_ds = None
 
-    def stale_scan(uri, cache, client_config, encode):
+    def stale_scan(uri, cache, client_config, encode, *, client=None, **_):
         nonlocal replacement_ds
         yield encode([listing.file_row(old_file), listing.file_row(new_file)])
         # Remove the in-flight 2.0.0 reservation and re-reserve 2.0.0 before A finishes

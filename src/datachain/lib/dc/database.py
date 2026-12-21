@@ -1,18 +1,36 @@
 import contextlib
+import copy
 import importlib
 import itertools
+import logging
 import os
+import re
 import sqlite3
 from collections.abc import Iterator, Mapping, Sequence
+from operator import eq, ne
 from typing import TYPE_CHECKING, Any, cast
 
 import sqlalchemy
+from sqlalchemy import BigInteger, Boolean, String, bindparam, select
+from sqlalchemy.sql import elements as sa_el
+from sqlalchemy.sql import operators as sa_op
+from sqlalchemy.sql.visitors import iterate
 
+from datachain.lib.data_model import unwrap_optional
+from datachain.lib.settings import Settings
+from datachain.lib.signal_schema import SignalSchema
+from datachain.lib.udf import Generator
 from datachain.lib.utils import assert_unique_export_columns
+from datachain.query import sql_filter as sf
+from datachain.query.pushdown import Narrowed, ReadRequest, kept_signals
 from datachain.query.schema import DEFAULT_DELIMITER, ColumnMeta
 from datachain.utils import batched
 
+logger = logging.getLogger("datachain")
 DEFAULT_DATABASE_BATCH_SIZE = 10_000
+_SELECT_RE = re.compile(r"\s*select\b", re.IGNORECASE)
+_MAX_PUSHED_BINDS = 100
+_BIND_TYPES: dict[type, Any] = {int: BigInteger, bool: Boolean, str: String}
 
 if TYPE_CHECKING:
     import sqlalchemy.orm  # noqa: TC004
@@ -79,13 +97,13 @@ def _default_driver(connection: "str | sqlalchemy.URL") -> sqlalchemy.URL:
     url = sqlalchemy.make_url(connection)
     if url.drivername != "postgresql":
         return url
-    # SQLAlchemy >= 2.1 resolves a bare postgresql:// to psycopg 3, but the `postgres`
-    # extra ships psycopg2; keep psycopg2 unless psycopg 3 actually imports.
+    # SQLAlchemy 2.0 resolves a bare postgresql:// to psycopg2 and 2.1 to psycopg 3, but
+    # the `postgres` extra ships psycopg2; use psycopg 3 only if it actually imports.
     try:
         importlib.import_module("psycopg")
     except ImportError:
         return url.set(drivername="postgresql+psycopg2")
-    return url
+    return url.set(drivername="postgresql+psycopg")
 
 
 def to_database(
@@ -316,8 +334,167 @@ def _process_batch(
             stacklevel=2,
         )
 
+    if conn.dialect.driver == "psycopg":
+        # psycopg 3 reports -1 for executemany unless SQLAlchemy keeps the count; with
+        # psycopg2, SQLAlchemy 2.0.28-2.0.46 would count rows skipped by ON CONFLICT
+        insert_stmt = insert_stmt.execution_options(preserve_rowcount=True)
+
     result = conn.execute(insert_stmt, rows_to_insert)
     return result.rowcount
+
+
+def _sql_binop(col: Any, op: Any, right: Any, kind: type, bind: Any, neg: bool) -> Any:
+    def ok(v: Any) -> bool:
+        return type(v) is kind and (not isinstance(v, int) or -(1 << 63) <= v < 1 << 63)
+
+    val = sf.literal(right)
+    if op in (sa_op.is_, sa_op.is_not):
+        if isinstance(right, sa_el.Null):
+            return op(col, None)
+        if kind is bool and type(val) is bool:
+            return (col == bind(val)) if op is sa_op.is_ else (col != bind(val))
+    elif op in sf.COMPARISONS and ok(val):
+        if (
+            kind is int
+            or (kind is bool and op in (eq, ne))
+            or (kind is str and op is eq and not neg)
+        ):
+            return op(col, bind(val))
+    elif op in (sa_op.in_op, sa_op.not_in_op) and (
+        kind is not str or (op is sa_op.in_op and not neg)
+    ):
+        if isinstance(val, (list, tuple)) and val and all(ok(v) for v in val):
+            return op(col, [bind(v) for v in val])
+    elif (
+        op in (sa_op.between_op, sa_op.not_between_op)
+        and kind is int
+        and (bs := sf.between_bounds(right)) is not None
+        and all(ok(v) for v in bs)
+    ):
+        b = col.between(bind(bs[0]), bind(bs[1]))
+        return b if op is sa_op.between_op else ~b
+    return None
+
+
+def _push_filters(terms, sub, filterable, params) -> tuple[list[Any], tuple[Any, ...]]:
+    if not (terms and filterable):
+        return [], ()
+    used = set(params or ())
+    used |= {n.key for n in iterate(sub) if isinstance(n, sa_el.BindParameter)}
+    counter, where, pushed, keys, n_binds = itertools.count(), [], [], set(), 0
+
+    def bind(val: Any) -> Any:
+        while (k := f"_dc_p{next(counter)}") in used:
+            pass
+        keys.add(k)
+        return bindparam(k, val, _BIND_TYPES[type(val)]())
+
+    def leaf(expr: Any, neg: bool) -> Any:
+        if isinstance(expr, sa_el.ColumnClause) and filterable.get(expr.name) is bool:
+            return sub.c[expr.name] == bind(True)
+        if (
+            isinstance(expr, sa_el.BinaryExpression)
+            and isinstance(expr.left, sa_el.ColumnClause)
+            and (kind := filterable.get(expr.left.name))
+        ):
+            col = sub.c[expr.left.name]
+            return _sql_binop(col, expr.operator, expr.right, kind, bind, neg)
+        return None
+
+    for clause in sf.conjuncts(terms):
+        keys.clear()
+        expr = sf.translate(clause, leaf)
+        if expr is None or n_binds + len(keys) > _MAX_PUSHED_BINDS:
+            continue
+        used.update(keys)
+        n_binds += len(keys)
+        cols = dict.fromkeys(
+            c.name for c in iterate(clause) if isinstance(c, sa_el.ColumnClause)
+        )
+        # Keep NULL rows so warehouses storing NULL as a default still see them.
+        where.append(sqlalchemy.or_(expr, *(sub.c[c].is_(None) for c in cols)))
+        pushed.append(clause)
+    return where, tuple(pushed)
+
+
+class _DatabaseGenerator(Generator):
+    def __init__(self, query, connection, query_params, columns, filterable):
+        super().__init__()
+        self.query, self.fallback_query = query, None
+        self.connection, self.query_params = connection, query_params
+        self.columns, self.filterable = columns, filterable
+
+    def narrow(self, request: ReadRequest) -> Narrowed["_DatabaseGenerator"] | None:
+        assert self.output is not None
+        out, cols, q = self.output.values, self.columns, self.query
+        if len({c.lower() for c in cols}) != len(cols) or set(out) != set(cols):
+            return None
+        if isinstance(q, sqlalchemy.TextClause):
+            cleaned = q.text.rstrip().rstrip(";").rstrip()
+            if ";" in cleaned:
+                return None
+            w = sqlalchemy.text(cleaned + "\n").bindparams(*q._bindparams.values())
+            sub = w.columns(*(sqlalchemy.column(c) for c in cols)).subquery("_dc_src")
+        else:
+            sub = q.subquery("_dc_src")
+            if list(sub.c.keys()) != cols:
+                return None
+        kept = kept_signals(out, request.columns)
+        if not kept:
+            first = next(iter(self.filterable or out))
+            col = next((k for k, t in self.filterable.items() if t is not str), first)
+            kept = {col: out[col]}
+        where, pushed = _push_filters(
+            request.terms, sub, self.filterable, self.query_params
+        )
+        if len(kept) == len(out) and not pushed:
+            return None
+        stmt = select(*(sub.c[c] for c in kept)).where(*where)
+        if opts := q.get_execution_options():
+            stmt = stmt.execution_options(**opts)
+        narrowed = copy.copy(self)
+        narrowed.fallback_query, narrowed.query = q, stmt
+        narrowed.columns, narrowed.output = list(kept), SignalSchema(kept)
+        return Narrowed(narrowed, pushed)
+
+    def process(self):
+        assert self.output is not None
+        target = list(self.output.values)
+        kw = {"execution_options": {"stream_results": True}}
+        for q in (self.query, self.fallback_query):
+            yielded = False
+            try:
+                with (
+                    _connect(self.connection) as conn,
+                    conn.execute(q, self.query_params, **kw) as res,
+                ):
+                    keys = list(res.keys())
+                    pos = {k: i for i, k in enumerate(keys)}
+                    if missing := [c for c in self.columns if c not in pos]:
+                        if (
+                            q is not self.fallback_query
+                            and self.fallback_query is not None
+                        ):
+                            logger.debug(
+                                "Falling back to original database query: "
+                                "missing columns %s",
+                                missing,
+                            )
+                            continue
+                        raise RuntimeError(f"Query result missing columns: {missing}")
+                    idxs = [pos.get(k) for k in target]
+                    while batch := res.fetchmany(DEFAULT_DATABASE_BATCH_SIZE):
+                        yielded = True
+                        if keys == target:
+                            yield from map(tuple, batch)
+                        else:
+                            for r in batch:
+                                yield tuple(None if i is None else r[i] for i in idxs)
+                return
+            except sqlalchemy.exc.SQLAlchemyError as exc:
+                if yielded or q is self.fallback_query or self.fallback_query is None:
+                    raise
+                logger.debug("Falling back to original database query: %s", exc)
 
 
 def read_database(
@@ -332,6 +509,14 @@ def read_database(
     infer_schema_length: int | None = 100,
 ) -> "DataChain":
     """Read the results of a SQL query into a DataChain.
+
+    With a connection URL and a `SELECT` query, data is
+    read when the chain runs: the query runs now to infer the schema (at most
+    `infer_schema_length` rows) and again on each execution, reading only the columns
+    later steps use and, for SQL text, pre-filtering rows on `int`/`bool` columns (and
+    `str` equality on SQLite). These reads are not reused from checkpoints across runs;
+    call `.persist()` to read once. Other connections and statements,
+    `infer_schema_length=None`, and `output=` with models read everything now.
 
     Args:
         query:
@@ -380,27 +565,60 @@ def read_database(
         - This function works with a variety of databases — including,
         but not limited to, SQLite, DuckDB, PostgreSQL, and Snowflake,
         provided the appropriate driver is installed.
-        - This call is blocking, and will execute the query and return once the
-          results are saved.
+        - The query may run several times, so avoid side effects.
+        - Without `ORDER BY`, rows have no defined order.
+        - Non-deterministic expressions may differ between the pushed filter and output.
     """
-    from datachain.lib.dc.records import read_records
+    from datachain.lib.dc.records import create_records_dataset, read_records
 
     output = output or {}
     if isinstance(query, str):
         query = sqlalchemy.text(query)
+    can_lazy = (
+        infer_schema_length is not None
+        and isinstance(connection, (str, sqlalchemy.URL))
+        and (params is None or isinstance(params, Mapping))
+        and (
+            bool(_SELECT_RE.match(query.text))
+            and ";" not in query.text.rstrip().rstrip(";")
+            if isinstance(query, sqlalchemy.TextClause)
+            else isinstance(query, (sqlalchemy.Select, sqlalchemy.CompoundSelect))
+        )
+    )
     kw = {"execution_options": {"stream_results": True}}  # use server-side cursors
     with _connect(connection) as conn, conn.execute(query, params, **kw) as result:
-        cols = result.keys()
+        dialect, cols = conn.dialect.name, list(result.keys())
         to_infer = [k for k in cols if k not in output]  # preserve the order
         rows, inferred_schema = _infer_schema(result, to_infer, infer_schema_length)
-        records = (row._asdict() for row in itertools.chain(rows, result))
-        return read_records(
-            records,
-            session=session,
-            settings=settings,
-            in_memory=in_memory,
-            schema=inferred_schema | output,
-        )
+        schema = inferred_schema | output
+        flat = bool(cols) and SignalSchema(schema).db_signals() == list(schema)
+        if not (can_lazy and flat):
+            records = (row._asdict() for row in itertools.chain(rows, result))
+            return read_records(
+                records,
+                session=session,
+                settings=settings,
+                in_memory=in_memory,
+                schema=schema,
+            )
+
+    allowed = _BIND_TYPES if dialect == "sqlite" else (int, bool)
+    filterable = {
+        col: base
+        for col in (to_infer if isinstance(query, sqlalchemy.TextClause) else ())
+        if (base := unwrap_optional(inferred_schema[col])[0]) in allowed
+        and {type(v) for r in rows if (v := r._mapping[col]) is not None} == {base}
+    }
+    root = create_records_dataset(
+        [{"seed": 0}], {"seed": int}, None, session, settings, in_memory
+    )
+    saved_params = dict(params) if isinstance(params, Mapping) else None
+    gen = _DatabaseGenerator(query, connection, saved_params, cols, filterable)
+    return (
+        root._evolve(settings=Settings())
+        .gen(gen, output=schema)
+        ._evolve(settings=root._settings)
+    )
 
 
 def _infer_schema(

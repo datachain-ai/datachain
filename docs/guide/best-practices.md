@@ -22,7 +22,7 @@ from pydantic import BaseModel
 
 ## Always Type Your Python Operations
 
-Every function passed to `map()`, `gen()`, or `agg()` must have a return type annotation. Missing annotations default to `str` and crash at runtime.
+Every function passed to `map()`, `flat_map()`, `gen()`, or `agg()` must have a return type annotation. Missing annotations default to `str` and crash at runtime.
 
 ```python
 # GOOD
@@ -95,6 +95,24 @@ chain.map(emb=compute_embedding).filter(dc.C("file.size") > 10_000).save("large"
 chain.map(emb=compute_embedding).filter(dc.C("file.size") <= 10_000).save("small")
 ```
 
+## Choose Dataset DB vs File-Backed Datasets
+
+- **Dataset DB (`save("name")`)**: use for intermediate stages, iterative exploration, fast repeated SQL queries (`filter`, `group_by`, `merge`, `diff`), and centralized team collaboration.
+- **Your own files (`save("name", to=...)`)**: use for open-format deliverables (Parquet, Lance, CSV/TSV) consumed by external tools (PyTorch, DuckDB, Polars, LanceDB) or large outputs you want directly in your own bucket — instead of calling `save()` followed by `to_parquet()`.
+- **Existing files (`dc.register_dataset(...)`)**: use to version and track existing Parquet, Lance, or CSV files without copying them.
+
+For multi-version or `delta=True` pipelines using `to=`, pass a directory path (`to="s3://bucket/runs"`) or Lance table (`to="s3://bucket/runs.lance"`) rather than a single-file path (`to="out.parquet"`), which is write-once and raises `FileExistsError` on the next version.
+
+```python
+# GOOD -- intermediate in DB for fast re-querying, deliverable in open Parquet files
+scored = chain.map(score=score_item).save("scored_items")
+scored.filter(dc.C("score") >= 0.8).save("training_items", to="s3://bucket/training")
+
+# UNNECESSARY -- duplicates rows and loses lineage on the Parquet file
+training = scored.filter(dc.C("score") >= 0.8).save("training_items")
+training.to_parquet("s3://bucket/training/1.0.0.parquet")
+```
+
 ## Use settings(parallel=True) for Expensive Operations
 
 Always parallelize ML inference, LLM calls, and heavy I/O. Omit for lightweight operations.
@@ -104,7 +122,7 @@ Always parallelize ML inference, LLM calls, and heavy I/O. Omit for lightweight 
 chain.settings(parallel=8).map(emb=compute_embedding)
 
 # UNNECESSARY -- simple metadata extraction
-chain.map(ext=lambda file: file.path.rsplit(".", 1)[-1])
+chain.map(ext=lambda path: path.rsplit(".", 1)[-1], params=["file.path"])
 ```
 
 ## Multiple Signals Per `map()`
@@ -145,7 +163,34 @@ df = chain.to_pandas()
 df.groupby("category")["file.size"].mean()
 ```
 
-Several aggregates go in one `group_by`; without `partition_by` it is one query that returns one row.
+Several aggregates go in one `group_by`; without `partition_by` it is one query that returns one row. Combine conditional `where=` aggregates, sibling derived expressions (with `dc.func.safe_divide()` for portable float ratios), and `having=` in one `group_by()` instead of chaining `.filter() + .group_by() + .merge()` self-joins or follow-up `.mutate()` calls (see [Conditional Aggregates](functions.md#conditional-aggregates-where); `group_runs()` supports the same sibling derived expressions and filters with `.filter(...)`):
+
+```python
+# GOOD -- single-pass GROUP BY with where=, sibling derived expression, and having=
+summary = runs.group_by(
+    n=dc.func.count(),
+    v1_avg=dc.func.avg("score", where=dc.C("arm") == "v1"),
+    v2_avg=dc.func.avg("score", where=dc.C("arm") == "v2"),
+    delta=dc.C("v2_avg") - dc.C("v1_avg"),
+    partition_by="task",
+    having=dc.C("n") >= 5,
+)
+
+# BAD -- multiple scans, self-joins, a follow-up mutate, and a late filter
+counts = runs.group_by(n=dc.func.count(), partition_by="task")
+v1 = runs.filter(dc.C("arm") == "v1").group_by(
+    v1_avg=dc.func.avg("score"), partition_by="task"
+)
+v2 = runs.filter(dc.C("arm") == "v2").group_by(
+    v2_avg=dc.func.avg("score"), partition_by="task"
+)
+summary = (
+    counts.merge(v1, on="task")
+    .merge(v2, on="task")
+    .mutate(delta=dc.C("v2_avg") - dc.C("v1_avg"))
+    .filter(dc.C("n") >= 5)
+)
+```
 
 ```python
 # GOOD -- one query
@@ -159,31 +204,26 @@ n, total = chain.count(), chain.sum("file.size")
 
 ## Trailing Slash in Storage Paths
 
-Always append `/` to bucket and prefix URIs.
+A trailing `/` is **not required** on bucket or prefix URIs — `dc.read_storage("s3://bucket/images")` and `dc.read_storage("s3://bucket/images/")` both list the directory/prefix as long as no single object exists at that exact key. Adding a trailing `/` makes prefix intent explicit, avoids ambiguity if an object and prefix share the same name, and skips the extra single-object check.
 
 ```python
-# GOOD
-dc.read_storage("s3://bucket/images/")
-
-# BAD -- may not list directory contents
+# Both list the prefix
 dc.read_storage("s3://bucket/images")
+dc.read_storage("s3://bucket/images/")  # explicit prefix (skips single-object check)
 ```
 
-## anon=True for Public Buckets
+## anon for Public Buckets
 
-Pass `anon=True` explicitly or the call stalls or returns 403.
+A public bucket is detected, so `anon` is optional. `anon=True` skips the detection.
 
 ```python
-# GOOD
-dc.read_storage("gs://datachain-demo/dogs-and-cats/", anon=True)
-
-# BAD -- hangs waiting for credentials
 dc.read_storage("gs://datachain-demo/dogs-and-cats/")
+dc.read_storage("gs://datachain-demo/dogs-and-cats/", anon=True)  # no detection
 ```
 
 ## Glob Patterns Inside read_storage()
 
-Put glob patterns inside `read_storage()` so they appear in lineage.
+Put glob patterns inside `read_storage()` so they appear in lineage, store only matching rows, and filter server-side on GCS.
 
 ```python
 # GOOD
@@ -315,6 +355,8 @@ test = dc.read_storage("s3://bucket/dataset/test/")
 train = dc.read_storage("s3://bucket-a/train/")
 test = dc.read_storage("s3://bucket-b/test/")
 ```
+
+When reading multiple separate prefixes or buckets into one chain, pass them as a list — `dc.read_storage(["s3://bucket-a/train/", "s3://bucket-b/test/"])` lists them concurrently.
 
 ## Inline func Expressions
 

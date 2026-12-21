@@ -41,6 +41,8 @@ def serialize_column_element(expr: str | ColumnElement) -> dict:
     """
     from sqlalchemy.sql.elements import BindParameter
 
+    from datachain.sql.functions.json import json_extract
+
     # Special case: BindParameter has non-deterministic 'key' attribute, only use value
     if isinstance(expr, BindParameter):
         return {"type": "bind", "value": _serialize_value(expr.value)}
@@ -58,6 +60,8 @@ def serialize_column_element(expr: str | ColumnElement) -> dict:
                 if hasattr(expr, attr_name):
                     val = getattr(expr, attr_name)
                     result[attr_name] = _serialize_value(val)
+            if isinstance(expr, json_extract):
+                result["result_type"] = _serialize_value(expr.result_type)
             return result
         # Rare case: custom user-defined ClauseElement without _traverse_internals
         # We don't know its structure, so just stringify it

@@ -1219,11 +1219,11 @@ def literal_brace_folder(cloud_test_catalog, monkeypatch):
     expected_name, expected_path = client_cls.split_url(uri)
     scandir = client_cls.scandir
 
-    async def scan_literal_folder(client, start_prefix, method="default"):
+    async def scan_literal_folder(client, start_prefix, method="default", **scan):
         # Returning x.txt alone would also pass after scanning the whole parent.
         assert client.name == expected_name
-        assert start_prefix == expected_path.rstrip("/")
-        async for page in scandir(client, start_prefix, method=method):
+        assert start_prefix.rstrip("/") == expected_path.rstrip("/")
+        async for page in scandir(client, start_prefix, method=method, **scan):
             yield page
 
     monkeypatch.setattr(client_cls, "scandir", scan_literal_folder)

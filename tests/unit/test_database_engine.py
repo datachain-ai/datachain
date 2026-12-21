@@ -1,7 +1,11 @@
 import base64
 import json
 import os
+import sqlite3
+from contextlib import ExitStack
+from datetime import UTC, datetime
 
+import pandas as pd
 import pytest
 import sqlalchemy as sa
 from sqlalchemy import Column, Integer, Table
@@ -103,6 +107,10 @@ def test_table_in_transaction(sqlite_db):
     assert not sqlite_db.has_table("test_table_2")
 
     with sqlite_db.transaction():
+        with pytest.raises(sqlite3.OperationalError), sqlite_db.transaction():
+            pass
+        assert sqlite_db.db.in_transaction
+
         table.create(sqlite_db.engine)
         assert sqlite_db.has_table("test_table")
         assert not sqlite_db.has_table("test_table_2")
@@ -114,6 +122,54 @@ def test_table_in_transaction(sqlite_db):
         sqlite_db.drop_table(Table("test_table_2", sqlite_db.metadata))
         assert not sqlite_db.has_table("test_table")
         assert not sqlite_db.has_table("test_table_2")
+
+
+@skip_if_not_sqlite
+def test_read_then_write_transaction_waits_for_a_concurrent_writer(
+    tmp_dir, monkeypatch
+):
+    count = "SELECT count(*) FROM t"
+    with (
+        SQLiteDatabaseEngine.from_db_file(os.fspath(tmp_dir / "two.db")) as first,
+        first.clone() as second,
+        ExitStack() as first_transaction,
+    ):
+        first.execute_str("CREATE TABLE t (x INTEGER)")
+        second.execute_str("PRAGMA busy_timeout = 0")
+
+        def finish_first(*_):
+            if first.db.in_transaction:
+                first.execute_str("INSERT INTO t VALUES (1)")
+                first_transaction.close()
+
+        monkeypatch.setattr("datachain.data_storage.sqlite.sleep", finish_first)
+        first_transaction.enter_context(first.transaction())
+        assert first.execute_str(count).fetchone() == (0,)
+        with second.transaction():
+            seen = second.execute_str(count).fetchone()
+            finish_first()
+            second.execute_str("INSERT INTO t VALUES (2)")
+        assert seen == (1,)
+        assert first.execute_str(count).fetchone() == (2,)
+
+
+@skip_if_not_sqlite
+def test_transaction_rolls_back_on_interrupt_after_begin_immediate(
+    tmp_dir, monkeypatch
+):
+    with SQLiteDatabaseEngine.from_db_file(os.fspath(tmp_dir / "int.db")) as db:
+        orig_execute_str = db.execute_str
+
+        def interrupt_after_begin(sql):
+            res = orig_execute_str(sql)
+            if sql == "BEGIN IMMEDIATE":
+                raise KeyboardInterrupt
+            return res
+
+        monkeypatch.setattr(db, "execute_str", interrupt_after_begin)
+        with pytest.raises(KeyboardInterrupt), db.transaction():
+            pass
+        assert not db.db.in_transaction
 
 
 def test_reflect_table_temp_table_and_view(sqlite_db):
@@ -186,3 +242,42 @@ def test_reflect_table_includes_generated_columns_and_skips_hidden_columns(sqlit
 
     sqlite_db.execute_str("CREATE VIRTUAL TABLE vt_rel USING fts5(body)")
     assert list(sqlite_db.reflect_table("vt_rel").c.keys()) == ["body"]
+
+
+def test_insert_dataframe_preserves_sqlite_datetime_adapter(sqlite_db, monkeypatch):
+    from datachain.sql.sqlite.base import adapt_datetime
+
+    class _CustomType:
+        pass
+
+    def _adapt_custom(val):
+        return "custom"
+
+    monkeypatch.setitem(
+        sqlite3.adapters, (datetime, sqlite3.PrepareProtocol), adapt_datetime
+    )
+
+    df = pd.DataFrame({"id": [1], "ts": pd.to_datetime(["2025-01-01 12:00:00Z"])})
+    orig_to_sql = pd.DataFrame.to_sql
+
+    def _to_sql_with_concurrent_adapter(self, *args, **kwargs):
+        sqlite3.register_adapter(_CustomType, _adapt_custom)
+        return orig_to_sql(self, *args, **kwargs)
+
+    monkeypatch.setattr(pd.DataFrame, "to_sql", _to_sql_with_concurrent_adapter)
+    sqlite_db.execute_str("CREATE TABLE df_adapter_test (id INTEGER, ts DATETIME)")
+    try:
+        sqlite_db.insert_dataframe("df_adapter_test", df)
+
+        assert (
+            sqlite3.adapters.get((datetime, sqlite3.PrepareProtocol)) is adapt_datetime
+        )
+        assert (
+            sqlite3.adapters.get((_CustomType, sqlite3.PrepareProtocol))
+            is _adapt_custom
+        )
+        assert sqlite_db.execute(
+            sa.select(sa.literal(datetime(2025, 1, 1, 12, tzinfo=UTC)))
+        ).fetchone() == ("2025-01-01 12:00:00",)
+    finally:
+        sqlite3.adapters.pop((_CustomType, sqlite3.PrepareProtocol), None)
