@@ -4,7 +4,6 @@ import logging
 import os
 import secrets
 import string
-import subprocess
 import sys
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -94,7 +93,6 @@ from datachain.query.merge_validate import MergeValidation
 from datachain.query.pushdown import _SYS, _names_sys, narrow_step
 from datachain.query.schema import DEFAULT_DELIMITER, C, ColumnExpr
 from datachain.query.session import Session
-from datachain.query.udf import UdfInfo
 from datachain.sql.functions.random import rand
 from datachain.sql.types import JSON, Array, SQLType, String
 from datachain.utils import (
@@ -103,7 +101,6 @@ from datachain.utils import (
     ensure_sequence,
     env2bool,
     filtered_cloudpickle_dumps,
-    get_datachain_executable,
     safe_closing,
 )
 
@@ -736,6 +733,55 @@ def get_generated_callback(is_generator: bool = False) -> Callback:
     return DEFAULT_CALLBACK
 
 
+@contextlib.contextmanager
+def udf_callbacks(
+    is_generator: bool = False,
+) -> Iterator[tuple[CombinedDownloadCallback, Callback, Callback]]:
+    download_cb = get_download_callback()
+    processed_cb = get_processed_callback()
+    generated_cb = get_generated_callback(is_generator)
+    try:
+        yield download_cb, processed_cb, generated_cb
+    finally:
+        download_cb.close()
+        processed_cb.close()
+        generated_cb.close()
+
+
+def run_local_udf(
+    catalog: "Catalog",
+    udf: "UDFAdapter",
+    table: "Table",
+    query: Select,
+    udf_fields: Sequence[str],
+    batching: Any,
+    *,
+    cache: bool = False,
+    batch_size: int | None = None,
+    parts: "Table | None" = None,
+    download_cb: Callback = DEFAULT_CALLBACK,
+    processed_cb: Callback = DEFAULT_CALLBACK,
+    generated_cb: Callback = DEFAULT_CALLBACK,
+) -> None:
+    warehouse = catalog.warehouse
+    with contextlib.closing(
+        batching(warehouse.dataset_select_paginated, query)
+    ) as udf_inputs:
+        udf_results = udf.run(
+            udf_fields, udf_inputs, catalog, cache, download_cb, processed_cb
+        )
+        with safe_closing(udf_results):
+            process_udf_outputs(
+                warehouse,
+                table,
+                udf_results,
+                udf,
+                cb=generated_cb,
+                batch_size=batch_size,
+                parts=parts,
+            )
+
+
 @frozen
 class UDFStep(Step, ABC):
     udf: "UDFAdapter"
@@ -877,7 +923,7 @@ class UDFStep(Step, ABC):
             processes = processes if self.parallel is not None else False
         return workers, processes
 
-    def populate_udf_output_table(  # noqa: PLR0915
+    def populate_udf_output_table(
         self,
         udf_table: "Table",
         query: Select,
@@ -969,104 +1015,49 @@ class UDFStep(Step, ABC):
                         f"{DISTRIBUTED_IMPORT_PATH} import path is required "
                         "for distributed UDF processing."
                     )
-                if processes:
-                    # Parallel processing (faster for more CPU-heavy UDFs)
-                    if catalog.in_memory:
-                        raise RuntimeError(
-                            "In-memory databases cannot be used "
-                            "with parallel processing."
-                        )
+                with udf_callbacks(self.is_generator) as (
+                    download_cb,
+                    processed_cb,
+                    generated_cb,
+                ):
+                    run_kwargs: dict[str, Any] = {
+                        "cache": self.cache,
+                        "batch_size": self.batch_size,
+                        "parts": parts,
+                        "download_cb": download_cb,
+                        "processed_cb": processed_cb,
+                        "generated_cb": generated_cb,
+                    }
+                    if processes:
+                        from datachain.query.dispatch import run_coordinator_udf
 
-                    udf_info = UdfInfo(
-                        udf_data=filtered_cloudpickle_dumps(self.udf),
-                        catalog_init=catalog.get_init_params(),
-                        metastore_clone_params=catalog.metastore.clone_params(),
-                        warehouse_clone_params=catalog.warehouse.clone_params(),
-                        table=udf_table,
-                        query=query,
-                        udf_fields=udf_fields,
-                        batching=batching,
-                        processes=processes,
-                        is_generator=self.is_generator,
-                        cache=self.cache,
-                        rows_total=rows_to_process,
-                        batch_size=self.batch_size,
-                        parts=parts,
-                        read_granule_size=catalog.warehouse.READ_GRANULE_SIZE,
-                        min_task_size=self.min_task_size or 1,
-                    )
-
-                    # Run the UDFDispatcher in another process to avoid needing
-                    # if __name__ == '__main__': in user scripts
-                    exec_cmd = get_datachain_executable()
-                    cmd = [*exec_cmd, "internal-run-udf"]
-                    envs = dict(os.environ)
-                    if "PYTHONSAFEPATH" not in envs:
-                        envs["PYTHONSAFEPATH"] = "1"
-                        envs["_DATACHAIN_UDF_SAFE_PATH"] = "1"
-                    paths = [
-                        sys.path[0] or os.getcwd(),
-                        *os.environ.get("PYTHONPATH", "").split(os.pathsep),
-                        os.getcwd(),
-                    ]
-                    envs["PYTHONPATH"] = os.pathsep.join(
-                        dict.fromkeys(path or os.getcwd() for path in paths)
-                    )
-                    process_data = filtered_cloudpickle_dumps(udf_info)
-
-                    with subprocess.Popen(  # noqa: S603
-                        cmd, env=envs, stdin=subprocess.PIPE
-                    ) as process:
                         try:
-                            process.communicate(process_data)
+                            run_coordinator_udf(
+                                catalog,
+                                self.udf,
+                                udf_table,
+                                query,
+                                udf_fields,
+                                batching,
+                                processes,
+                                rows_total=rows_to_process,
+                                min_task_size=self.min_task_size,
+                                **run_kwargs,
+                            )
                         except KeyboardInterrupt:
                             raise QueryScriptCancelError(
                                 "UDF execution was canceled by the user."
                             ) from None
-                        if retval := process.poll():
-                            if retval == QUERY_SCRIPT_CANCELED_EXIT_CODE:
-                                raise QueryScriptCancelError(
-                                    "UDF execution was canceled by the user."
-                                )
-                            if retval == QUERY_SCRIPT_ABORTED_EXIT_CODE:
-                                raise QueryScriptAbortError(
-                                    "UDF execution aborted: job already terminated."
-                                )
-                            raise RuntimeError(
-                                f"UDF Execution Failed! Exit code: {retval}"
-                            )
-                else:
-                    # Otherwise process single-threaded (faster for smaller UDFs)
-                    warehouse = catalog.warehouse
-
-                    udf_inputs = batching(warehouse.dataset_select_paginated, query)
-                    download_cb = get_download_callback()
-                    processed_cb = get_processed_callback()
-                    generated_cb = get_generated_callback(self.is_generator)
-
-                    try:
-                        udf_results = self.udf.run(
-                            udf_fields,
-                            udf_inputs,
+                    else:
+                        run_local_udf(
                             catalog,
-                            self.cache,
-                            download_cb,
-                            processed_cb,
+                            self.udf,
+                            udf_table,
+                            query,
+                            udf_fields,
+                            batching,
+                            **run_kwargs,
                         )
-                        with safe_closing(udf_results):
-                            process_udf_outputs(
-                                warehouse,
-                                udf_table,
-                                udf_results,
-                                self.udf,
-                                cb=generated_cb,
-                                batch_size=self.batch_size,
-                                parts=parts,
-                            )
-                    finally:
-                        download_cb.close()
-                        processed_cb.close()
-                        generated_cb.close()
 
             except QueryScriptAbortError:
                 catalog.warehouse.close()
