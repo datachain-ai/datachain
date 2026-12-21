@@ -83,6 +83,10 @@ class RowCodec:
             if c.decode is not None or c.default is not None
         ]
 
+    def for_encode(self) -> "RowCodec":
+        """Return an encode-only copy free of backend decoder references."""
+        return RowCodec([c._replace(decode=None) for c in self.codecs])
+
     @staticmethod
     def _encode_one(i: int, codec: TypeCodec, value: Any) -> Any:
         if type(value) in codec.kept:
@@ -229,6 +233,49 @@ def cast_arrow_column(python_type: type, target: Any, column: Any) -> Any:
     except pa.ArrowException:
         # Invalid UTF-8 or out-of-range integer keeps the tuple path's error.
         return None
+
+
+_MIN_DATETIME_US = -62_135_596_800_000_000  # 0001-01-01 00:00:00
+_MAX_DATETIME_US = 253_402_300_799_999_999  # 9999-12-31 23:59:59.999999
+
+
+def encode_utc_datetime_column(column: Any) -> Any:
+    """An Arrow timestamp column as naive UTC ISO text; None for any other column."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    if pa.types.is_null(column.type):
+        return column.cast(pa.string())
+    if not pa.types.is_timestamp(column.type):
+        return None
+    # Arrow holds aware timestamps as UTC instants: without the timezone they give
+    # the naive UTC text adapt_datetime stores.
+    usts = column.cast(pa.timestamp("us"))
+    i64 = usts.view("int64")
+    bounds = pc.min_max(i64).as_py()
+    if (bounds["min"] is not None and bounds["min"] < _MIN_DATETIME_US) or (
+        bounds["max"] is not None and bounds["max"] > _MAX_DATETIME_US
+    ):
+        if not column.type.tz:
+            return None
+        i64 = pc.max_element_wise(
+            pc.min_element_wise(i64, _MAX_DATETIME_US, skip_nulls=False),
+            _MIN_DATETIME_US,
+            skip_nulls=False,
+        )
+        usts = i64.view(pa.timestamp("us"))
+    text = usts.cast(pa.string())
+    return pc.replace_substring_regex(text, pattern=r"\.000000$", replacement="")
+
+
+def encode_scalar_column(python_type: type, column: Any) -> Any:
+    """Only accept Arrow types whose Python values this scalar codec accepts."""
+    import pyarrow as pa
+
+    target = {str: pa.string(), bytes: pa.binary(), float: pa.float64()}.get(
+        python_type, pa.int64()
+    )
+    return cast_arrow_column(python_type, target, column)
 
 
 def check_list(

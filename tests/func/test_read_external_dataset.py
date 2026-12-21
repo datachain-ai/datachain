@@ -185,15 +185,18 @@ def test_read_external_sys_id_rand_projection_and_filter_pushdown(
 def test_read_external_runs_in_parallel_processes(
     tmp_dir, test_session_tmpfile, mocker
 ):
+    from datachain.query import coordinator
+
     s = test_session_tmpfile
     for i in range(3):
         rv(x=list(range(i * 10, i * 10 + 10)), session=s).to_parquet(
             tmp_dir / "par" / f"p{i}.parquet"
         )
     ext = dc.register_dataset("par", f"{tmp_dir}/par/", session=s)
-    pickled = mocker.spy(dq, "filtered_cloudpickle_dumps")
+    pickled_coord = mocker.spy(coordinator, "filtered_cloudpickle_dumps")
+    pickled_legacy = mocker.spy(dq, "filtered_cloudpickle_dumps")
     assert sorted(ext.settings(parallel=2).to_values("x")) == list(range(30))
-    assert pickled.called
+    assert pickled_coord.called or pickled_legacy.called
 
 
 @skip_if_not_sqlite

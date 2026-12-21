@@ -394,36 +394,70 @@ def _validate_positive_int(name: str, value: Any) -> int:
     return int(value)
 
 
-def _estimate_value_bytes(value: Any) -> int:
-    if value is None or isinstance(value, (int, float, datetime)):
-        return 1 if isinstance(value, bool) else 8
-    if isinstance(value, str):
-        return 4 + (len(value) if value.isascii() else len(value.encode("utf-8")))
-    if isinstance(value, (bytes, bytearray)):
-        return 4 + len(value)
+_SCALAR_NUM_TYPES = frozenset({int, float, bool})
 
-    if isinstance(value, (list, tuple)):
-        return 4 + sum(_estimate_value_bytes(item) for item in value)
-    if isinstance(value, dict):
-        return 4 + sum(
-            _estimate_value_bytes(k) + _estimate_value_bytes(v)
-            for k, v in value.items()
+
+def estimate_value_bytes(value: Any) -> int:
+    """Cheap approximate memory/wire byte estimate for batch byte budgets."""
+    if value is None or isinstance(value, (int, float, datetime)):
+        size = 1 if isinstance(value, bool) else 8
+    elif isinstance(value, str):
+        size = 4 + (len(value) if value.isascii() else len(value.encode("utf-8")))
+    elif isinstance(value, (bytes, bytearray, memoryview)):
+        size = 4 + len(value)
+    elif isinstance(value, (list, tuple)):
+        if not value:
+            size = 4
+        elif set(map(type, value)) <= _SCALAR_NUM_TYPES:
+            size = 4 + 24 * len(value)
+        else:
+            size = 4 + sum(estimate_value_bytes(item) for item in value)
+    elif isinstance(value, dict):
+        size = 4 + sum(
+            estimate_value_bytes(k) + estimate_value_bytes(v) for k, v in value.items()
         )
-    return sys.getsizeof(value)
+    elif hasattr(value, "nbytes") and hasattr(value, "dtype"):
+        if value.dtype == object:
+            size = 4 + sum(estimate_value_bytes(x) for x in value.flat)
+        else:
+            size = 4 + int(value.nbytes)
+    else:
+        size = sys.getsizeof(value)
+    return size
+
+
+def estimate_row_bytes(row: Sequence[Any]) -> int:
+    return 64 + sum(estimate_value_bytes(v) for v in row)
 
 
 def _byte_bounded_batches(
-    rows: Iterable[tuple[Any, ...]], row_limit: int, byte_limit: int
-) -> Iterator[list[tuple[Any, ...]]]:
-    batch: list[tuple[Any, ...]] = []
-    size = 0
-    for row in rows:
-        row_bytes = sum(_estimate_value_bytes(v) for v in row)
-        if batch and (len(batch) == row_limit or size + row_bytes > byte_limit):
+    rows: Iterable[Any],
+    row_limit: int,
+    byte_limit: int,
+    *,
+    is_batching: bool = False,
+    row_overhead: int = 0,
+) -> Iterator[list[Any]]:
+    batch: list[Any] = []
+    row_count = byte_count = 0
+    for item in rows:
+        item_rows = len(item) if is_batching else 1
+        item_bytes = (
+            sum(row_overhead + sum(estimate_value_bytes(v) for v in r) for r in item)
+            if is_batching
+            else row_overhead + sum(estimate_value_bytes(v) for v in item)
+        )
+        if batch and (
+            row_count + item_rows > row_limit or byte_count + item_bytes > byte_limit
+        ):
             yield batch
-            batch, size = [], 0
-        batch.append(row)
-        size += row_bytes
+            batch, row_count, byte_count = [], 0, 0
+        batch.append(item)
+        row_count += item_rows
+        byte_count += item_bytes
+        if row_count >= row_limit or byte_count >= byte_limit:
+            yield batch
+            batch, row_count, byte_count = [], 0, 0
     if batch:
         yield batch
 

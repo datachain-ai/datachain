@@ -16,6 +16,7 @@ import sqlalchemy as sa
 
 from datachain.data_storage.schema import committed_part_keys, parts_table_name
 from datachain.sql.types import Int64
+from datachain.utils import estimate_row_bytes, estimate_value_bytes
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -58,8 +59,10 @@ class Writer:
         self.parts = parts
         self.batch_size = batch_size or warehouse.INSERT_BATCH_SIZE
         self.flush_interval = warehouse.INSERT_FLUSH_INTERVAL
+        self.max_bytes = warehouse.INSERT_MAX_BYTES
         self.rows: list[tuple] = []
         self.ledger: list[tuple] = []
+        self._buf_bytes = 0
         self.next_id = (writer_no << ID_BITS) + 1  # id of self.rows[0]
         self.part_lo = self.next_id
         self.flush_at = time.monotonic() + self.flush_interval
@@ -83,13 +86,19 @@ class Writer:
         return hi
 
     def extend(self, rows: "Iterable[tuple | pa.RecordBatch]") -> None:
-        buf, size = self.rows, self.batch_size
+        buf, size, max_bytes = self.rows, self.batch_size, self.max_bytes
         for row in rows:
             if type(row) is not tuple:
                 self.append_arrow(row)
                 continue
             buf.append(row)
-            if len(buf) >= size or time.monotonic() >= self.flush_at:
+            if max_bytes is not None:
+                self._buf_bytes += estimate_row_bytes(row)
+            if (
+                len(buf) >= size
+                or (max_bytes is not None and self._buf_bytes >= max_bytes)
+                or time.monotonic() >= self.flush_at
+            ):
                 self.flush()
 
     def append_arrow(self, batch: "pa.RecordBatch") -> None:
@@ -124,7 +133,9 @@ class Writer:
         if rows and self.assign_ids:
             hi = self._reserve_ids(len(rows))
             # a list, not an iterator: a retry after a lock error re-reads it
-            block = list(map(tuple.__add__, rows, zip(range(self.next_id, hi))))
+            block = list(
+                map(tuple.__add__, rows, zip(range(self.next_id, hi), strict=True))
+            )
         if rows or self.ledger:
             self.warehouse.insert_block(
                 self.table, self.columns, block, self.parts, self.ledger
@@ -132,6 +143,7 @@ class Writer:
         self.next_id += len(rows)
         rows.clear()
         self.ledger = []
+        self._buf_bytes = 0
         self.flush_at = time.monotonic() + self.flush_interval
 
 
@@ -143,6 +155,8 @@ __all__ = [
     "MAX_WRITER_NO",
     "Writer",
     "committed_part_keys",
+    "estimate_row_bytes",
+    "estimate_value_bytes",
     "parts_columns",
     "parts_table_name",
 ]

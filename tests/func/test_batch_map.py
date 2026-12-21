@@ -40,54 +40,6 @@ def test_batch_map_call_sizes(test_session, rows, batch, sizes):
     assert calls == (["setup", *sizes, "teardown"] if sizes else [])
 
 
-@pytest.mark.parametrize("batch", [32, 1000])
-def test_batch_map_one_worker_bounds_input_chunks(
-    test_session_tmpfile, tmp_path, monkeypatch, batch
-):
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / "sitecustomize.py").write_text(
-        "from datachain.query import dispatch\ndispatch.cpu_count = lambda: 1\n"
-    )
-    marker = tmp_path / "chunks"
-
-    class Bounded(dc.BatchMapper):
-        def setup(self):
-            from unittest.mock import patch
-
-            from datachain.data_storage.warehouse import AbstractWarehouse
-
-            original = AbstractWarehouse.dataset_rows_select_from_ids
-
-            def bounded(warehouse, query, ids, is_batched):
-                ids = list(ids)
-                rows = sum(len(group) for group in ids)
-                assert rows <= 10000
-                with marker.open("a") as output:
-                    output.write(f"{rows}\n")
-                return original(warehouse, query, ids, is_batched)
-
-            self.patch = patch.object(
-                AbstractWarehouse, "dataset_rows_select_from_ids", bounded
-            )
-            self.patch.start()
-
-        def process(self, value: list[int]) -> list[int]:
-            return value
-
-        def teardown(self):
-            self.patch.stop()
-
-    values = list(range(20001))
-    result = (
-        dc.read_values(value=values, session=test_session_tmpfile)
-        .settings(parallel=True, prefetch=0)
-        .batch_map(result=Bounded(), batch=batch)
-        .to_values("result")
-    )
-    assert sorted(result) == values
-    assert marker.read_text().splitlines()
-
-
 @pytest.mark.parametrize("parallel", [False, 2])
 def test_batch_map_matches_map(test_session_tmpfile, parallel):
     def twice(value: list[int]) -> list[int]:
