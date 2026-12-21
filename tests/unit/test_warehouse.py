@@ -717,12 +717,13 @@ def test_dialect_dispatch_is_explicit():
         with pytest.raises(NotImplementedError):
             SQLDistinct((sa.column("a"),), dialect=unsupported).apply_sql_clause(base_q)
 
-    # _NanToNull: SQLite is no-op, ClickHouse & default render CASE, others raise
+    # _NanToNull: SQLite is no-op, ClickHouse & default render CASE, DuckDB uses isnan
     nan_expr = _NanToNull(sa.column("v"))
     assert "v != v" in str(nan_expr)
     assert str(nan_expr.compile(dialect=sq_dialect)) == "v"
     assert "v != v" in str(nan_expr.compile(dialect=ch_dialect))
-    for unsupported_dialect in (pg_dialect, duckdb_dialect, unknown_dialect):
+    assert "isnan(v)" in str(nan_expr.compile(dialect=duckdb_dialect))
+    for unsupported_dialect in (pg_dialect, unknown_dialect):
         with pytest.raises(NotImplementedError):
             nan_expr.compile(dialect=unsupported_dialect)
 
@@ -731,7 +732,8 @@ def test_dialect_dispatch_is_explicit():
     assert "pattern_match(p," in str(pm_expr)
     assert "REGEXP" in str(pm_expr.compile(dialect=sq_dialect))
     assert "REGEXP" in str(pm_expr.compile(dialect=ch_dialect))
-    for unsupported_dialect in (duckdb_dialect, unknown_dialect):
+    assert "regexp_matches(" in str(pm_expr.compile(dialect=duckdb_dialect))
+    for unsupported_dialect in (pg_dialect, unknown_dialect):
         with pytest.raises(NotImplementedError):
             pm_expr.compile(dialect=unsupported_dialect)
 

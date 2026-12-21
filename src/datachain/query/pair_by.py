@@ -64,6 +64,8 @@ def _compile_is_finite(element, compiler, **kwargs):
     )
     if compiler.dialect.name == "clickhouse":
         return f"isFinite({s})"
+    if compiler.dialect.name == "duckdb":
+        return f"isfinite({s})"
     return f"(({s}) - ({s}) = 0)"
 
 

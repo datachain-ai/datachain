@@ -870,6 +870,13 @@ def _compile_nan_to_null(element, compiler, **kwargs):
     )
 
 
+@compiles(_NanToNull, "duckdb")
+def _compile_nan_to_null_duckdb(element, compiler, **kwargs):
+    (col,) = element.clauses
+    col_sql = compiler.process(col, **{**kwargs, "within_columns_clause": False})
+    return f"CASE WHEN isnan({col_sql}) THEN NULL ELSE {col_sql} END"
+
+
 def _coalesce_literal(
     col: str | Column,
     default: Any,
