@@ -1050,7 +1050,11 @@ class AbstractMetastore(ABC, Serializable):
         job_id: str,
         is_creator: bool = False,
     ) -> None:
-        """Link dataset version to job. Must be atomic."""
+        """Link dataset version to job. Must be atomic.
+
+        As creator, also make the job the version's owner, raising
+        :class:`ConcurrentDatasetModificationError` if another job owns it.
+        """
 
     @abstractmethod
     def get_dataset_version_for_job_ancestry(
@@ -3387,6 +3391,22 @@ class AbstractDBMetastore(AbstractMetastore):
         is_creator: bool = False,
     ) -> None:
         with self.db.transaction():
+            if is_creator:
+                dv = self._datasets_versions
+                update_query = (
+                    self._datasets_versions_update()
+                    .where(
+                        dv.c.id == dataset_version_id,
+                        or_(dv.c.job_id.is_(None), dv.c.job_id == job_id),
+                    )
+                    .values(job_id=job_id)
+                )
+                if self.db.execute(update_query).rowcount == 0:  # type: ignore[attr-defined]
+                    raise ConcurrentDatasetModificationError(
+                        f"Dataset version {dataset_version_id} is missing or "
+                        f"owned by a job other than {job_id}"
+                    )
+
             # Insert into junction table
             query = self._dataset_version_jobs_insert().values(
                 dataset_version_id=dataset_version_id,
@@ -3398,14 +3418,6 @@ class AbstractDBMetastore(AbstractMetastore):
                 index_elements=["dataset_version_id", "job_id"]
             )
             self.db.execute(query)
-
-            if is_creator:
-                update_query = (
-                    self._datasets_versions_update()
-                    .where(self._datasets_versions.c.id == dataset_version_id)
-                    .values(job_id=job_id)
-                )
-                self.db.execute(update_query)
 
     def get_ancestor_job_ids(self, job_id: str) -> list[str]:
         """Get all ancestor job IDs using recursive CTE."""

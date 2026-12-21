@@ -5,6 +5,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+import sqlalchemy as sa
 
 import datachain as dc
 from datachain.checkpoint import Checkpoint, CheckpointStatus
@@ -13,7 +14,11 @@ from datachain.data_storage.job import JobQueryType, JobStatus
 from datachain.data_storage.serializer import deserialize
 from datachain.data_storage.sqlite import SCHEMA_VERSION, SQLiteMetastore
 from datachain.dataset import DatasetListVersion, DatasetStatus, DatasetVersion
-from datachain.error import DatasetStateNotLoadedError, OutdatedDatabaseSchemaError
+from datachain.error import (
+    ConcurrentDatasetModificationError,
+    DatasetStateNotLoadedError,
+    OutdatedDatabaseSchemaError,
+)
 from datachain.lib.dc.listings import read_listing_dataset
 from datachain.lib.listing import parse_listing_uri
 from tests.conftest import cleanup_sqlite_db
@@ -768,3 +773,34 @@ def test_parse_returns_a_uuid_job_id_as_a_string(parse):
     job_id = uuid4()
 
     assert parse(job_id).job_id == str(job_id)
+
+
+def test_link_as_creator_refuses_version_owned_by_another_job(metastore):
+    owner = metastore.create_job(
+        "owner", "q", query_type=JobQueryType.PYTHON, status=JobStatus.RUNNING
+    )
+    other = metastore.create_job(
+        "other", "q", query_type=JobQueryType.PYTHON, status=JobStatus.RUNNING
+    )
+    ds = metastore.create_dataset("link-owner")
+    ds, _ = metastore.create_dataset_version(
+        ds, "1.0.0", DatasetStatus.CREATED, job_id=owner
+    )
+    version_id = ds.get_version("1.0.0").id
+
+    with pytest.raises(ConcurrentDatasetModificationError):
+        metastore.link_dataset_version_to_job(version_id, other, is_creator=True)
+    metastore.link_dataset_version_to_job(version_id, other)
+    metastore.link_dataset_version_to_job(version_id, owner, is_creator=True)
+
+    reloaded = metastore.get_dataset(
+        "link-owner", versions=["1.0.0"], include_incomplete=True
+    )
+    assert reloaded.get_version("1.0.0").job_id == owner
+    links = metastore._dataset_version_jobs
+    rows = metastore.db.execute(
+        sa.select(links.c.job_id, links.c.is_creator).where(
+            links.c.dataset_version_id == version_id
+        )
+    )
+    assert sorted(rows) == sorted([(other, False), (owner, True)])

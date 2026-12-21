@@ -197,7 +197,7 @@ def test_complete_external_dataset_version_is_atomic_and_prevents_overwrite(
         script_output="ok",
         storage=storage_a,
     )
-    assert update_spy.call_count == 2
+    assert update_spy.call_count == 1
     assert update_spy.call_args.kwargs["status"] == DatasetStatus.COMPLETE
     assert update_spy.call_args.kwargs["expected_status"] == DatasetStatus.CREATED
     assert update_spy.call_args.kwargs["expected_job_id"] == job_1

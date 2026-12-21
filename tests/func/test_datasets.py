@@ -8,9 +8,11 @@ import sqlalchemy as sa
 from pydantic import create_model
 
 import datachain as dc
+from datachain.data_storage import JobQueryType, JobStatus
 from datachain.data_storage.schema import DataTable
 from datachain.dataset import DatasetDependencyType, DatasetStatus
 from datachain.error import (
+    ConcurrentDatasetModificationError,
     DatasetInvalidVersionError,
     DatasetNotFoundError,
 )
@@ -1253,6 +1255,31 @@ def test_save_metastore_calls(test_session, monkeypatch, delta):
     }
     assert result.version == "1.0.1"
     assert sorted(result.to_values("double")) == [i * 2 for i in range(15)]
+
+
+def test_save_does_not_take_back_version_owned_by_another_job(
+    test_session, monkeypatch
+):
+    catalog = test_session.catalog
+    metastore = catalog.metastore
+    other_job = metastore.create_job(
+        "other", "print(1)", query_type=JobQueryType.PYTHON, status=JobStatus.RUNNING
+    )
+    link = metastore.link_dataset_version_to_job
+
+    def take_over_then_link(dataset_version_id, job_id, is_creator=False):
+        reserved = catalog.get_dataset(
+            "taken", versions=["1.0.0"], include_incomplete=True
+        )
+        metastore.update_dataset_version(reserved, "1.0.0", job_id=other_job)
+        return link(dataset_version_id, job_id, is_creator=is_creator)
+
+    monkeypatch.setattr(metastore, "link_dataset_version_to_job", take_over_then_link)
+
+    with pytest.raises(ConcurrentDatasetModificationError):
+        dc.read_values(x=[1, 2], session=test_session).save("taken", version="1.0.0")
+    taken = catalog.get_dataset("taken", versions=["1.0.0"], include_incomplete=True)
+    assert taken.get_version("1.0.0").job_id == other_job
 
 
 def test_save_records_dependencies_of_session_dataset_once(test_session):

@@ -986,20 +986,20 @@ def test_save_to_does_not_take_back_version_owned_by_another_job(
     tmp_dir, test_session, monkeypatch
 ):
     catalog = test_session.catalog
-    other_job = catalog.metastore.create_job(
+    metastore = catalog.metastore
+    other_job = metastore.create_job(
         "other", "print(1)", query_type=JobQueryType.PYTHON, status=JobStatus.RUNNING
     )
-    save_external = import_module("datachain.lib.dc.save_external")
-    encode = save_external._encode_saved_storage
+    link = metastore.link_dataset_version_to_job
 
-    def take_over_then_encode(*args, **kwargs):
+    def take_over_then_link(dataset_version_id, job_id, is_creator=False):
         reserved = catalog.get_dataset(
             "taken_ext", versions=["1.0.0"], include_incomplete=True
         )
-        catalog.metastore.update_dataset_version(reserved, "1.0.0", job_id=other_job)
-        return encode(*args, **kwargs)
+        metastore.update_dataset_version(reserved, "1.0.0", job_id=other_job)
+        return link(dataset_version_id, job_id, is_creator=is_creator)
 
-    monkeypatch.setattr(save_external, "_encode_saved_storage", take_over_then_encode)
+    monkeypatch.setattr(metastore, "link_dataset_version_to_job", take_over_then_link)
 
     with pytest.raises(ConcurrentDatasetModificationError):
         rv(x=[1, 2], session=test_session).save(

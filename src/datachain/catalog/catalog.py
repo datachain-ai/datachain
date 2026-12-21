@@ -1076,25 +1076,7 @@ class Catalog:
         if dataset_version.is_external:
             storage = kwargs.get("storage", dataset_version.storage)
             self._validate_storage(storage, complete=True)
-            concurrent_error = ConcurrentDatasetModificationError(
-                f"Could not save {dataset.name}@{version}: "
-                "the version was removed or modified before save completed. "
-                "This usually means it was deleted concurrently - please retry."
-            )
-
             if expected_job_id:
-                # Check ownership first: linking sets the version owner to the job.
-                if (
-                    self.metastore.update_dataset_version(
-                        dataset,
-                        version,
-                        expected_status=DatasetStatus.CREATED,
-                        expected_job_id=expected_job_id,
-                        job_id=expected_job_id,
-                    )
-                    is None
-                ):
-                    raise concurrent_error
                 self.metastore.link_dataset_version_to_job(
                     dataset_version.id, expected_job_id, is_creator=True
                 )
@@ -1122,7 +1104,11 @@ class Catalog:
                     **{**kwargs, "storage": storage, **status_fields},
                 )
                 if updated is None:
-                    raise concurrent_error
+                    raise ConcurrentDatasetModificationError(
+                        f"Could not save {dataset.name}@{version}: "
+                        "the version was removed or modified before save completed. "
+                        "This usually means it was deleted concurrently - please retry."
+                    )
                 if updated.storage != storage:
                     raise DataChainError(
                         f"Could not save {dataset.name}@{version}: "
