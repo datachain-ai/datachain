@@ -40,7 +40,7 @@ from datachain.checkpoint_event import (
     CheckpointEventType,
     CheckpointStepType,
 )
-from datachain.data_storage import JobQueryType, JobStatus
+from datachain.data_storage.metastore.job import JobQueryType, JobStatus
 from datachain.data_storage.serializer import Serializable
 from datachain.dataset import (
     SESSION_DATASET_PREFIX,
