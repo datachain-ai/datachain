@@ -601,6 +601,16 @@ def _compile_pattern_match_sqlite(element, compiler, **kwargs):
     return compiler.process(path.op("REGEXP", is_comparison=True)(regex), **kwargs)
 
 
+@compiles(_PatternMatch, "duckdb")
+def _compile_pattern_match_duckdb(element, compiler, **kwargs):
+    path, regex = element.clauses.clauses[:2]
+    kw = {**kwargs, "within_columns_clause": False}
+    return (
+        f"regexp_matches({compiler.process(path, **kw)}, "
+        f"{compiler.process(regex, **kw)})"
+    )
+
+
 def glob_match(path: str, pattern: str) -> bool:
     """SQLite's GLOB."""
     return _glob_regex(pattern).fullmatch(path) is not None
