@@ -5,6 +5,7 @@ from collections.abc import Callable, Mapping
 from types import UnionType
 from typing import TYPE_CHECKING, Any, TypeVar, Union, cast, get_args, get_origin
 
+from datachain.delta import check_delta_key_mutation
 from datachain.func.conditional import (
     _coalesce_literal,
     _is_missing_float,
@@ -296,7 +297,7 @@ def fill_map_chain(
         validate_top_level_name(
             name, "fill_map()", "target", noun="signal", reject_whitespace=True
         )
-    chain._check_delta_key_mutation("fill_map()", dict.fromkeys(signal_map, None))
+    check_delta_key_mutation(chain, "fill_map()", dict.fromkeys(signal_map, None))
     _validate_entries(signal_map)
 
     existing = chain.signals_schema.values
