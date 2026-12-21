@@ -1,5 +1,6 @@
 import os
 import sys
+import warnings
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
@@ -20,6 +21,13 @@ WAREHOUSE_ARG_PREFIX = "DATACHAIN_WAREHOUSE_ARG_"
 DISTRIBUTED_IMPORT_PYTHONPATH = "DATACHAIN_DISTRIBUTED_PYTHONPATH"
 DISTRIBUTED_IMPORT_PATH = "DATACHAIN_DISTRIBUTED"
 DISTRIBUTED_DISABLED = "DATACHAIN_DISTRIBUTED_DISABLED"
+
+_LEGACY_SQLITE_WAREHOUSE_PATHS = frozenset(
+    {
+        "datachain.data_storage.sqlite.SQLiteWarehouse",
+        "datachain.data_storage.SQLiteWarehouse",
+    }
+)
 
 _IN_UDF_WORKER = False
 
@@ -100,19 +108,32 @@ def get_warehouse() -> "AbstractWarehouse":
         k.lower(): v for k, v in warehouse_arg_envs.items()
     }
 
-    if not warehouse_import_path:
-        from datachain.data_storage.sqlite import SQLiteWarehouse
+    if (
+        not warehouse_import_path
+        or warehouse_import_path in _LEGACY_SQLITE_WAREHOUSE_PATHS
+    ):
+        if warehouse_import_path:
+            warnings.warn(
+                f"{WAREHOUSE_IMPORT_PATH}={warehouse_import_path!r} is deprecated; "
+                "SQLiteWarehouse has been replaced by DuckDBWarehouse.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        from datachain.data_storage.duckdb import DuckDBWarehouse
 
-        return SQLiteWarehouse(**warehouse_args)
-    # Warehouse paths are specified as (for example):
-    # datachain.data_storage.SQLiteWarehouse
-    if "." not in warehouse_import_path:
-        raise RuntimeError(
-            f"Invalid {WAREHOUSE_IMPORT_PATH} import path: {warehouse_import_path}"
-        )
-    module_name, _, class_name = warehouse_import_path.rpartition(".")
-    warehouse = import_module(module_name)
-    warehouse_class = getattr(warehouse, class_name)
+        warehouse_class: type[AbstractWarehouse] = DuckDBWarehouse
+    else:
+        # Warehouse paths are specified as (for example):
+        # datachain.data_storage.DuckDBWarehouse
+        if "." not in warehouse_import_path:
+            raise RuntimeError(
+                f"Invalid {WAREHOUSE_IMPORT_PATH} import path: {warehouse_import_path}"
+            )
+        module_name, _, class_name = warehouse_import_path.rpartition(".")
+        warehouse = import_module(module_name)
+        warehouse_class = getattr(warehouse, class_name)
+
+    warehouse_args = warehouse_class.normalize_init_args(warehouse_args)
     return warehouse_class(**warehouse_args)
 
 
@@ -159,10 +180,13 @@ def get_catalog(
 
     if in_memory:
         # Never the metastore and warehouse the environment configures.
-        from datachain.data_storage.sqlite import SQLiteMetastore, SQLiteWarehouse
+        from datachain.data_storage.duckdb import DuckDBDatabaseEngine, DuckDBWarehouse
+        from datachain.data_storage.sqlite import SQLiteMetastore
 
         metastore: AbstractMetastore = SQLiteMetastore(in_memory=True)
-        warehouse: AbstractWarehouse = SQLiteWarehouse(in_memory=True)
+        warehouse: AbstractWarehouse = DuckDBWarehouse(
+            db=DuckDBDatabaseEngine(in_memory=True, _shared_in_memory=True)
+        )
     else:
         metastore, warehouse = get_metastore(), get_warehouse()
     return Catalog(

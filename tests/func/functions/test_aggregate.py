@@ -329,20 +329,6 @@ def test_aggregate_arg_max_min_preserves_array_type(test_session):
     assert dict(ds.map(pl=_py_len).to_list("grp", "pl")) == {"a": 2, "all_null": 0}
 
 
-# SQLite dynamic typing allows mixed int/str values in one column.
-@skip_if_not_sqlite
-def test_aggregate_arg_max_min_mixed_type_ordering(test_session):
-    ord_expr = sa.case((dc.C("id") == 1, dc.C("num")), else_=dc.C("txt"))
-    ds = dc.read_values(
-        id=[1, 2],
-        val=["num_row", "str_row"],
-        num=[100, 0],
-        txt=["0", "2"],
-        session=test_session,
-    ).group_by(best=func.arg_max("val", ord_expr), worst=func.arg_min("val", ord_expr))
-    assert ds.to_records() == [{"best": "str_row", "worst": "num_row"}]
-
-
 def test_aggregate_arg_max_and_count_distinct_disallow_complex_object(test_session):
     class Rec(dc.DataModel):
         i: int

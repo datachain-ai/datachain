@@ -147,7 +147,7 @@ def ensure_sqlite_adapter():
     handles timezone-aware datetime serialization. This fixture ensures
     DataChain's adapters are active for all SQLite-based tests.
     """
-    from datachain.sql.sqlite.base import adapt_datetime
+    from datachain.data_storage.sqlite import adapt_datetime
 
     sqlite3.register_adapter(datetime, adapt_datetime)
 
@@ -1077,3 +1077,63 @@ def test_to_database_comprehensive_data_types(connection, test_session):
     # Verify we can query the data back
     count_result = _count_table_rows(connection, table_name)
     assert count_result == 3
+
+
+def test_to_database_sqlite_none_array_datetime_list_and_parse_decltypes(
+    test_session, tmp_path
+):
+    from contextlib import closing
+
+    import numpy as np
+
+    db_path = tmp_path / "sqlite_arrays.db"
+    dt1 = datetime(2024, 1, 15, 5, 30, 0, tzinfo=UTC)
+    dt2 = datetime(2024, 6, 1, 12, 0, 0, tzinfo=UTC)
+
+    chain = dc.read_values(
+        id=[1, 2],
+        nums=[[1, 2, 3], None],
+        times=[[dt1, dt2], []],
+        session=test_session,
+    )
+    chain.to_database("arr_tbl", f"sqlite:///{db_path}")
+
+    with closing(
+        sqlite3.connect(str(db_path), detect_types=sqlite3.PARSE_DECLTYPES)
+    ) as raw_conn:
+        ddl = raw_conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='arr_tbl'"
+        ).fetchone()[0]
+        assert "ARRAY" in ddl
+
+        rows = raw_conn.execute(
+            "SELECT id, nums, times FROM arr_tbl ORDER BY id"
+        ).fetchall()
+        assert rows == [
+            (1, [1, 2, 3], ["2024-01-15T05:30:00Z", "2024-06-01T12:00:00Z"]),
+            (2, None, []),
+        ]
+
+        # Verify numpy adapters work on SQLite connections
+        raw_conn.execute("CREATE TABLE np_tbl (i INT, f REAL, a ARRAY)")
+        raw_conn.execute(
+            "INSERT INTO np_tbl VALUES (?, ?, ?)",
+            (np.int64(7), np.float32(2.5), np.array([10, 20])),
+        )
+        np_row = raw_conn.execute("SELECT i, f, a FROM np_tbl").fetchone()
+        assert np_row == (7, 2.5, [10, 20])
+
+        # Verify read_database with PARSE_DECLTYPES returns Python lists and None
+        loaded = (
+            dc.read_database(
+                "SELECT id, nums, times FROM arr_tbl ORDER BY id",
+                raw_conn,
+                session=test_session,
+            )
+            .order_by("id")
+            .to_list("id", "nums", "times")
+        )
+        assert loaded == [
+            (1, [1, 2, 3], ["2024-01-15T05:30:00Z", "2024-06-01T12:00:00Z"]),
+            (2, None, []),
+        ]

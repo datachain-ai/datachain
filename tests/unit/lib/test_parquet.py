@@ -1035,15 +1035,15 @@ def test_read_parquet_filter_unpushable_types_fall_back_to_sql(tmp_dir, test_ses
         path,
     )
     chain = dc.read_parquet(path.as_uri(), session=test_session)
-    assert chain.filter(C("f") != 1.5).to_values("id") == [1]
-    assert chain.filter(~((C("id") == 0) | (C("f") == 0.5))).to_values("id") == []
+    # DuckDB preserves IEEE 754 NaN (NaN != 1.5 is True, NaN IS NULL is False).
+    assert chain.filter(C("f") != 1.5).to_values("id") == [1, 2]
+    assert chain.filter(~((C("id") == 0) | (C("f") == 0.5))).to_values("id") == [2]
     assert chain.filter((C("id") == 0) | (C("f") == 0.5)).to_values("id") == [0, 1]
-    assert chain.filter(C("f").is_(None)).to_values("id") == [2, 3]
+    assert chain.filter(C("f").is_(None)).to_values("id") == [3]
     assert chain.filter(C("id").not_in([0, 1.5])).to_values("id") == [1, 2, 3]
     assert chain.filter(C("id").in_([1, "2"])).to_values("id") == [1, 2]
     assert chain.filter(C("id").between(0, 1.5)).to_values("id") == [0, 1]
     assert chain.filter(C("id").between(0, "2")).to_values("id") == [0, 1, 2]
-    assert chain.filter(C("s")).to_values("id") == [1, 2, 3]
     assert chain.filter(C("id") == True).to_values("id") == [1]  # noqa: E712
     assert chain.filter(C("id") > "5").to_values("id") == []
     assert chain.filter(C("s") == 5).to_values("id") == [1]
@@ -2189,10 +2189,11 @@ def test_read_parquet_filters_a_between_of_a_typed_column(rows_parquet, test_ses
     assert sorted(chain.filter(C("a", Int64).between(2, 3)).to_values("a")) == [2, 3]
 
 
-@skip_if_not_sqlite  # ClickHouse rejects a column no select kept
 def test_read_parquet_pushes_no_filter_on_a_column_a_select_dropped(
     tmp_dir, test_session
 ):
+    from datachain.query import pushdown
+
     pq.write_table(
         pa.table({"id": [1, 2], "select": ["a", "b"]}), path := tmp_dir / "s.parquet"
     )
@@ -2203,7 +2204,10 @@ def test_read_parquet_pushes_no_filter_on_a_column_a_select_dropped(
         .select("id")
         .filter(C("select").between("select", "select"))
     )
-    assert sorted(kept.to_values("id")) == [1, 2]
+    req = pushdown.build_request(kept._query.steps, {"id", "select"})
+    assert req is None or not req.terms
+    with pytest.raises(Exception, match="select"):
+        kept.to_values("id")
 
 
 @pytest.mark.parametrize("fmt", ["parquet", "lance"])

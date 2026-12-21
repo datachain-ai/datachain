@@ -891,17 +891,19 @@ def test_lerobot_frames_v1_compat_dataset(tmp_dir, test_session, empty_model_sto
     ver = ds.get_version(ds.latest_version)
     wh = test_session.catalog.warehouse
     table_name = wh.dataset_table_name(ds, ver.version)
-    with wh.db.transaction():
-        wh.db.execute(
-            sqlalchemy.text(
-                f'ALTER TABLE "{table_name}" DROP COLUMN frames__dataset_to_index'
-            )
-        )
-        wh.db.execute(
-            sqlalchemy.text(
-                f'ALTER TABLE "{table_name}" DROP COLUMN req_frames__dataset_to_index'
-            )
-        )
+    drop_cols = ("frames__dataset_to_index", "req_frames__dataset_to_index")
+    if hasattr(wh.db, "parquet_path_for_table") and (
+        pq_path := wh.db.parquet_path_for_table(table_name)
+    ):
+        tbl = pq.read_table(pq_path)
+        tbl = tbl.drop([c for c in drop_cols if c in tbl.column_names])
+        pq.write_table(tbl, pq_path)
+    else:
+        with wh.db.transaction():
+            for col in drop_cols:
+                wh.db.execute(
+                    sqlalchemy.text(f'ALTER TABLE "{table_name}" DROP COLUMN {col}')
+                )
     if table_name in wh.db.metadata.tables:
         wh.db.metadata.remove(wh.db.metadata.tables[table_name])
 

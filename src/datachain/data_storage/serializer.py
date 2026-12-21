@@ -1,4 +1,5 @@
 import base64
+import importlib
 from abc import abstractmethod
 from collections.abc import Callable
 from typing import Any, ClassVar
@@ -9,6 +10,18 @@ from datachain.plugins import ensure_plugins_loaded
 
 class CallableRegistry:
     _registry: ClassVar[dict[str, Callable]] = {}
+    _lazy_registry: ClassVar[dict[str, tuple[str, str, str]]] = {
+        "duckdb.from_params": (
+            "datachain.data_storage.duckdb",
+            "DuckDBDatabaseEngine",
+            "from_params",
+        ),
+        "duckdb.warehouse.init_after_clone": (
+            "datachain.data_storage.duckdb",
+            "DuckDBWarehouse",
+            "init_after_clone",
+        ),
+    }
 
     @classmethod
     def register(cls, callable_obj: Callable, name: str) -> str:
@@ -17,6 +30,10 @@ class CallableRegistry:
 
     @classmethod
     def get(cls, name: str) -> Callable:
+        if name not in cls._registry and name in cls._lazy_registry:
+            mod_name, cls_name, attr_name = cls._lazy_registry[name]
+            mod = importlib.import_module(mod_name)
+            cls._registry[name] = getattr(getattr(mod, cls_name), attr_name)
         return cls._registry[name]
 
 
@@ -98,7 +115,6 @@ def _ensure_default_callables_registered() -> None:
     from datachain.data_storage.sqlite import (
         SQLiteDatabaseEngine,
         SQLiteMetastore,
-        SQLiteWarehouse,
     )
 
     # Register (idempotent by name overwrite is fine) using class-level
@@ -110,10 +126,6 @@ def _ensure_default_callables_registered() -> None:
     CallableRegistry.register(
         SQLiteMetastore.init_after_clone,
         SQLiteMetastore.serialize_callable_name(),
-    )
-    CallableRegistry.register(
-        SQLiteWarehouse.init_after_clone,
-        SQLiteWarehouse.serialize_callable_name(),
     )
 
     _DefaultsState.registered = True

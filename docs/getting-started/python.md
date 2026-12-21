@@ -149,7 +149,7 @@ print(f"{successful.count()} / {chain.count()} dialogs were successful")
 
 ## Iterating over saved Python objects
 
-In the previous examples, datasets were saved in SQLite in the project's `.datachain` folder (see [how DataChain finds it](../guide/env.md#project-files)), which keeps repeated SQL queries fast and makes datasets centrally shareable across a team in Studio. These datasets were automatically versioned and can be accessed using `dc.read_dataset("dataset_name")`.
+In the previous examples, datasets were saved in the project's `.datachain` folder — metadata in SQLite (`.datachain/db`) and dataset rows as Parquet files in `.datachain/datasets/` (see [how DataChain finds it](../guide/env.md#project-files)), queried locally by in-memory DuckDB or centrally in Studio via ClickHouse. These datasets were automatically versioned and can be accessed using `dc.read_dataset("dataset_name")`.
 
 When you want to keep a versioned dataset directly in your own open Parquet, Lance, or CSV files instead (with zero vendor lock-in), pass `to=`:
 

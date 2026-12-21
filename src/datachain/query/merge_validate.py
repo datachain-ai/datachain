@@ -6,6 +6,8 @@ from attrs import frozen
 from sqlalchemy.sql.elements import ColumnClause, ColumnElement
 from sqlalchemy.sql.selectable import TableClause
 
+from datachain.func.conditional import _NanToNull
+from datachain.sql.types import Float as DCFloat
 from datachain.utils import safe_closing
 
 if TYPE_CHECKING:
@@ -79,10 +81,16 @@ class MergeValidation:
             .subquery()
         )
         key_cols = list(key_subq.c)
+        not_null_preds = [
+            _NanToNull(c).is_not(None)
+            if isinstance(c.type, (DCFloat, sa.Float))
+            else c.is_not(None)
+            for c in key_cols
+        ]
         dup_query = (
             sa.select(*key_cols)
             .select_from(key_subq)
-            .where(sa.and_(*(c.is_not(None) for c in key_cols)))
+            .where(sa.and_(*not_null_preds))
             .group_by(*key_cols)
             .having(sa.func.count() > 1)
             .limit(1)

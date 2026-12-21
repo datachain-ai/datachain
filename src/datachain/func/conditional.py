@@ -657,6 +657,11 @@ def _compile_binary_literal_clickhouse(element, compiler, **kwargs):
     return f"unhex('{element.hex_value}')"
 
 
+@compiles(_BinaryLiteral, "duckdb")
+def _compile_binary_literal_duckdb(element, compiler, **kwargs):
+    return f"from_hex('{element.hex_value}')"
+
+
 class _CoalesceFunc(Func):
     """Portable SQL ``COALESCE(a, b, ...)`` with type and nullability inference."""
 
@@ -858,8 +863,6 @@ class _NanToNull(FunctionElement):
 def _compile_nan_to_null(element, compiler, **kwargs):
     (col,) = element.clauses
     dialect_name = getattr(compiler.dialect, "name", "unknown")
-    if dialect_name == "sqlite":
-        return compiler.process(col, **kwargs)
     if dialect_name in ("clickhouse", "default"):
         return compiler.process(
             sql_case((col != col, sql_null()), else_=col),  # noqa: PLR0124

@@ -2,13 +2,14 @@ from datetime import UTC, datetime
 
 import pytest
 import sqlalchemy as sa
-from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.dialects import postgresql
 
 import datachain as dc
 from datachain import C, func
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.utils import DataChainParamsError
-from tests.utils import clickhouse_dialect, skip_if_not_sqlite
+from datachain.sql.duckdb import duckdb_dialect
+from tests.utils import clickhouse_dialect
 
 _CH = clickhouse_dialect()
 
@@ -269,7 +270,7 @@ def test_lag_lead_ignores_window_frame_sqlite(test_session):
         func.lag("v", 1)
         .over(wf)
         .get_column(chain.signals_schema)
-        .compile(dialect=sqlite.dialect())
+        .compile(dialect=duckdb_dialect)
     ).upper()
     assert "2 PRECEDING" not in sql and "CAST(" not in sql
     assert "ROWS BETWEEN" not in sql
@@ -475,7 +476,7 @@ def test_window_ranking_no_frame_nulls_first_and_rejects_filter(test_session):
     framed = func.window(partition_by="g", order_by="ts", rows=(-1, 0))
     nf_w = func.window(partition_by="g", order_by=C("k").nulls_first(), desc=True)
     desc_nf = func.window(partition_by="g", order_by=sa.desc(C("k").nulls_first()))
-    for d in (sqlite.dialect(), _CH, postgresql.dialect()):
+    for d in (duckdb_dialect, _CH, postgresql.dialect()):
         for fn in (func.row_number(), func.rank(), func.dense_rank()):
             sql = str(
                 fn.over(framed).get_column(ds.signals_schema).compile(dialect=d)
@@ -571,7 +572,7 @@ def test_window_ranking_no_frame_nulls_first_and_rejects_filter(test_session):
         func.lag("vf", 1, sa.bindparam("boundary", value=1))
         .over(w)
         .get_column(schema_extra)
-        .compile(dialect=sqlite.dialect(paramstyle="named"))
+        .compile(dialect=postgresql.dialect(paramstyle="named"))
     )
     assert ":boundary" in str(compiled_bp) and compiled_bp.params["boundary"] == 1
 
@@ -624,22 +625,6 @@ def test_lag_lead_reject_unwindowed_aggregates_and_offset0_nullable_default(
         (1, 1, 1, None),
         (2, 2, 2, "a!"),
         (3, 3, 3, "b!"),
-    ]
-
-
-@skip_if_not_sqlite
-def test_lag_lead_allow_sqlite_scalar_min_max(test_session):
-    w = func.window(order_by="n")
-    ds = dc.read_values(n=[1, 2, 3], session=test_session)
-    res = ds.mutate(
-        sc_max=func.lag(sa.func.max(C("n"), 0)).over(w),
-        sc_min=func.lag(sa.func.min(C("n"), 3)).over(w),
-        sc_def=func.lag("n", 1, sa.func.max(C("n"), 10)).over(w),
-    )
-    assert res.order_by("n").to_list("n", "sc_max", "sc_min", "sc_def") == [
-        (1, None, None, 10),
-        (2, 1, 1, 1),
-        (3, 2, 2, 2),
     ]
 
 
@@ -777,7 +762,7 @@ def test_window_func_clickhouse_compilation_and_validation():
         order_by=func.coalesce("x", 0),
         range_=(-2, 0),
     )
-    for dialect in (sqlite.dialect(), _CH, postgresql.dialect()):
+    for dialect in (duckdb_dialect, _CH, postgresql.dialect()):
         sql = str(
             func.row_number()
             .over(w_ch)
@@ -829,7 +814,7 @@ def test_window_func_clickhouse_compilation_and_validation():
             func.row_number()
             .over(win_spec)
             .get_column(nested_schema, label="rn", table=tbl)
-            .compile(dialect=sqlite.dialect())
+            .compile(dialect=duckdb_dialect)
         )
         for tok in expected_tokens:
             assert tok in sql_t

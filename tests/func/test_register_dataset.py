@@ -225,8 +225,14 @@ def test_register_dataset_discovery_dedup_footers_and_compositions(
         assert v.num_objects == 5 and [e["uri"] for e in v.storage["files"]] == exp_uris
         assert all(e["etag"] and "md5" not in e for e in v.storage["files"])
 
-    prefix = f"{wh.DATASET_TABLE_PREFIX}%"
-    assert not [t for t in wh.db.list_tables(pattern=prefix) if "_session_" not in t]
+    for reg_name, reg_ver in (
+        (f"single_{fmt}", "2.0.0"),
+        (f"dir_{fmt}", "1.0.0"),
+        (f"glob_{fmt}", "1.0.0"),
+        (f"dup_{fmt}", "1.0.0"),
+    ):
+        reg_ds = cat.get_dataset(reg_name, versions=[reg_ver])
+        assert not wh.has_table(wh.dataset_table_name(reg_ds, reg_ver))
     assert not wh.db.list_tables(pattern=f"{wh.DATASET_SOURCE_TABLE_PREFIX}%")
     assert cat.listings() == []
 

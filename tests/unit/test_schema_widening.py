@@ -1,4 +1,5 @@
 import copy
+import os
 import typing
 import uuid
 from collections.abc import Mapping, Sequence
@@ -34,6 +35,28 @@ def fresh_model_store():
 
 def _uid(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:8]}"
+
+
+def _set_empty_type_tag(wh: Any, table_name: str, col_name: str, row_id: int) -> None:
+    parquet_path = getattr(wh.db, "parquet_path_for_table", lambda _: None)(table_name)
+    if parquet_path is not None and os.path.isfile(parquet_path):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        pt = pq.read_table(parquet_path)
+        ids = pt.column("id").to_pylist()
+        tags = [
+            "" if r_id == row_id else v
+            for r_id, v in zip(ids, pt.column(col_name).to_pylist(), strict=True)
+        ]
+        idx = pt.schema.get_field_index(col_name)
+        pt = pt.set_column(idx, pt.schema.field(idx), pa.array(tags, type=pa.string()))
+        pq.write_table(pt, parquet_path)
+    else:
+        import sqlalchemy as sa
+
+        tbl = wh.get_table(table_name)
+        wh.db.execute(sa.update(tbl).where(tbl.c.id == row_id).values(**{col_name: ""}))
 
 
 def _m(model_name: str, /, _base: type[DataModel] = DataModel, **fields: Any) -> Any:
@@ -1213,7 +1236,6 @@ def test_union_widens_versioned_optional_models_v1_and_v2(
 def test_delta_save_nullable_arrays_modelstore_and_legacy_empty_tag(
     test_session, fresh_model_store
 ):
-    import sqlalchemy as sa
     from pydantic import BaseModel
 
     # 1. Delta is strictly forward-only: dropping an Optional column raises
@@ -1326,8 +1348,8 @@ def test_delta_save_nullable_arrays_modelstore_and_legacy_empty_tag(
     ).save(ds_et)
     wh = test_session.catalog.warehouse
     ds_rec = test_session.catalog.get_dataset(ds_et, versions=None)
-    tbl = wh.get_table(wh.dataset_table_name(ds_rec, ds_rec.latest_version))
-    wh.db.execute(sa.update(tbl).where(tbl.c.id == 2).values(f___type_tag=""))
+    tbl_name = wh.dataset_table_name(ds_rec, ds_rec.latest_version)
+    _set_empty_type_tag(wh, tbl_name, "f___type_tag", 2)
 
     merged_et = dc.read_dataset(ds_et, session=test_session).union(
         dc.read_values(
@@ -1405,8 +1427,6 @@ def test_nested_array_nullability_and_uint64_preservation(
 def test_type_tag_sql_no_cyclic_alias_and_same_name_empty_tag(
     test_session, fresh_model_store
 ):
-    import sqlalchemy as sa
-
     # Same-name optional model evolution normalizes legacy "" _type_tag to NULL
     # so filter(isnone("m")) works, and qualifies the input column in SQLMutate
     # to avoid ClickHouse CYCLIC_ALIASES.
@@ -1420,8 +1440,8 @@ def test_type_tag_sql_no_cyclic_alias_and_same_name_empty_tag(
     ).save(ds_name)
     wh = test_session.catalog.warehouse
     ds_rec = test_session.catalog.get_dataset(ds_name, versions=None)
-    tbl = wh.get_table(wh.dataset_table_name(ds_rec, ds_rec.latest_version))
-    wh.db.execute(sa.update(tbl).where(tbl.c.id == 2).values(m___type_tag=""))
+    tbl_name = wh.dataset_table_name(ds_rec, ds_rec.latest_version)
+    _set_empty_type_tag(wh, tbl_name, "m___type_tag", 2)
 
     m_v2 = _m("SameNameTag", x=(str, ...), note=(str | None, None))
     c_old = dc.read_dataset(ds_name, session=test_session)

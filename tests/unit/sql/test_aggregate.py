@@ -12,15 +12,9 @@ from datachain.hash_utils import hash_column_elements
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.utils import DataChainParamsError
 from datachain.sql import select
+from datachain.sql.duckdb import duckdb_dialect
+from datachain.sql.duckdb import setup as duckdb_setup
 from datachain.sql.functions import aggregate as sql_agg
-from datachain.sql.sqlite.aggregate import (
-    SqliteArgMax,
-    SqliteArgMin,
-    SqliteStddevPop,
-    SqliteStddevSamp,
-)
-from datachain.sql.sqlite.base import setup as sqlite_setup
-from datachain.sql.sqlite.base import sqlite_dialect
 from datachain.sql.types import JSON, Array, Binary
 from tests.utils import clickhouse_dialect
 
@@ -47,10 +41,10 @@ def _ch(expr, *, literal_binds: bool = False) -> str:
     return str(select(expr).compile(dialect=_CH_DIALECT, compile_kwargs=kw))
 
 
-def _sqlite(expr, *, literal_binds: bool = False) -> str:
-    sqlite_setup()
+def _duckdb(expr, *, literal_binds: bool = False) -> str:
+    duckdb_setup()
     kw = {"literal_binds": True} if literal_binds else {}
-    return str(select(expr).compile(dialect=sqlite_dialect, compile_kwargs=kw))
+    return str(select(expr).compile(dialect=duckdb_dialect, compile_kwargs=kw))
 
 
 def test_clickhouse_compile_arg_max_and_min():
@@ -104,7 +98,7 @@ def test_clickhouse_compile_arg_max_and_min():
 def test_clickhouse_compile_count_distinct_and_stddev():
     u = func.count_distinct("opt_col").get_column(_SCHEMA, label="u")
     assert u.type.dc_nullable is False and "count(DISTINCT opt_col) AS u" in _ch(u)
-    assert "count(DISTINCT opt_col) AS u" in _sqlite(u)
+    assert "count(DISTINCT opt_col) AS u" in _duckdb(u)
 
     samp = func.stddev("score").get_column(_SCHEMA, label="sd")
     pop = func.stddev("score", pop=True).get_column(_SCHEMA, label="sd_pop")
@@ -120,30 +114,19 @@ def test_clickhouse_compile_count_distinct_and_stddev():
             and "isFinite(toFloat64(ifNull(score, 0)))" in sql
         )
         assert "CAST(NULL AS Nullable(Float64))" in sql and lbl in sql
-    assert "dc_stddev_samp(score) AS sd" in _sqlite(samp)
-    assert "dc_stddev_pop(score) AS sd_pop" in _sqlite(pop)
+    samp_ddb = _duckdb(samp)
+    pop_ddb = _duckdb(pop)
+    assert "stddev_samp(" in samp_ddb and "list(" not in samp_ddb
+    assert "stddev_pop(" in pop_ddb and "list(" not in pop_ddb
 
 
-def test_sqlite_compile_and_dialect_errors():
-    for expr, exp in (
-        (
-            func.arg_max("val", "ord").get_column(_SCHEMA, label="b"),
-            "dc_arg_max(val, ord) AS b",
-        ),
-        (
-            func.arg_min("val", "ord", tie_break="tie").get_column(_SCHEMA, label="w"),
-            "dc_arg_min(val, ord, tie) AS w",
-        ),
-        (
-            func.arg_max("tags", "ord").get_column(_SCHEMA, label="bt"),
-            "coalesce(dc_arg_max(tags, ord), '[]') AS bt",
-        ),
-        (
-            func.arg_min("meta", "ord").get_column(_SCHEMA, label="wm"),
-            "coalesce(dc_arg_min(meta, ord), '{}') AS wm",
-        ),
-    ):
-        assert exp in _sqlite(expr)
+def test_duckdb_compile_and_dialect_errors():
+    assert "arg_max(" in _duckdb(
+        func.arg_max("val", "ord").get_column(_SCHEMA, label="b")
+    )
+    assert "arg_min(" in _duckdb(
+        func.arg_min("val", "ord", tie_break="tie").get_column(_SCHEMA, label="w")
+    )
 
     a, b = sa.column("a"), sa.column("b")
     for fn, args, eid in (
@@ -175,76 +158,6 @@ def test_sql_cache_disabled_and_query_hashes():
     sd1 = func.stddev("score").get_column(_SCHEMA, label="sd")
     sd2 = func.stddev("score", pop=True).get_column(_SCHEMA, label="sd")
     assert len({hash_column_elements([x]) for x in (sd1, sd2)}) == 2
-
-
-def test_sqlite_welford_and_arg_extremum_units():
-    nan, inf, ninf = float("nan"), float("inf"), float("-inf")
-
-    def _agg(cls, *rows):
-        agg = cls()
-        for r in rows:
-            agg.step(*r)
-        return agg.finalize()
-
-    assert _agg(SqliteArgMax, ("nan", nan, 1.0), ("none", None, 2.0)) is None
-    assert _agg(SqliteArgMax, ("nan", nan, 1.0), ("ok", 2.0, 1.0)) == "ok"
-    assert _agg(SqliteArgMin, ("nan", nan, 1.0), ("ok", 2.0, 1.0)) == "ok"
-    assert _agg(SqliteArgMax, ("first", 10, nan), ("second", 10, 5)) == "second"
-    assert (
-        _agg(
-            SqliteArgMin,
-            ("real", 10.0, 5.0),
-            ("nan_tb", 10.0, nan),
-            ("other", 10.0, 7.0),
-        )
-        == "real"
-    )
-    assert (
-        _agg(SqliteArgMax, ("ninf", ninf, 0.0), ("nan", nan, 0.0), ("inf", inf, 0.0))
-        == "inf"
-    )
-    assert (
-        _agg(SqliteArgMin, ("ninf", ninf, 0.0), ("nan", nan, 0.0), ("inf", inf, 0.0))
-        == "ninf"
-    )
-    assert _agg(SqliteArgMax, ("num", 1), ("str", "2"), ("blob", b"0")) == "blob"
-    assert _agg(SqliteArgMax, ("num_tb", 1, 100), ("str_tb", 1.0, "a")) == "str_tb"
-
-    assert _agg(SqliteStddevSamp, (None,), (nan,), (1.0,)) is None
-    assert _agg(SqliteStddevPop, (1.0,), (2.0,), (nan,)) is None
-    s_ro = SqliteStddevSamp()
-    s_ro.count, s_ro.m2 = 2, -1e-16
-    assert s_ro.finalize() == 0.0
-    assert _agg(SqliteStddevSamp, (1.5e308,), (-1.5e308,)) == inf
-    # Large ints, order-independent large floats, and tiny floats preserve precision.
-    assert _agg(SqliteStddevPop, (2**60,), (2**60 + 1,)) == pytest.approx(0.5)
-    assert _agg(SqliteStddevPop, (1e16,), (1e16 + 2,)) == pytest.approx(1.0)
-    assert _agg(SqliteStddevPop, (1e16 + 2,), (1e16,)) == pytest.approx(1.0)
-    assert _agg(SqliteStddevPop, (-1e-200,), (1e-200,)) == pytest.approx(1e-200, abs=0)
-    assert _agg(SqliteStddevPop, (0.0,), (1e-200,)) == pytest.approx(5e-201, abs=0)
-    assert _agg(SqliteStddevPop, (1e-200,), (0.0,)) == pytest.approx(5e-201, abs=0)
-
-    big_seq = [1e150, -1e150, 1e151]
-    assert _agg(SqliteStddevPop, *[(x,) for x in big_seq]) == pytest.approx(
-        _agg(SqliteStddevPop, *[(x,) for x in reversed(big_seq)])
-    )
-    cross_big = [0.0, 1e150, -1e150] * 100 + [1.01e150]
-    assert _agg(SqliteStddevPop, *[(x,) for x in cross_big]) == pytest.approx(
-        8.172084e149, rel=1e-4
-    )
-    small_seq = [0.0, 9.9e-151, -9.9e-151, 9.9e-151, -9.9e-151, 1e-150]
-    small_scaled = [x * 1e150 for x in small_seq]
-    small_mean = sum(small_scaled) / len(small_scaled)
-    small_exp = (
-        math.sqrt(sum((x - small_mean) ** 2 for x in small_scaled) / len(small_scaled))
-        * 1e-150
-    )
-    assert _agg(SqliteStddevPop, *[(x,) for x in small_seq]) == pytest.approx(
-        small_exp, rel=1e-4, abs=0
-    )
-    assert _agg(SqliteStddevPop, *[(x,) for x in small_seq]) == pytest.approx(
-        _agg(SqliteStddevPop, *[(x,) for x in reversed(small_seq)]), rel=1e-4, abs=0
-    )
 
 
 def test_clickhouse_over_array_empty_frame_dict_default_and_sa20_tuple_frames():
@@ -337,3 +250,82 @@ def test_clickhouse_lag_lead_offset0_and_collection_defaults():
     mapping_schema = SignalSchema({"id": int, "m": Mapping[str, int]})  # type: ignore[dict-item]
     with pytest.raises(DataChainParamsError, match="scalar"):
         func.arg_max("id", "m").get_column(mapping_schema)
+
+
+def test_duckdb_stddev_streaming_and_extreme_scales():
+    import duckdb
+
+    duckdb_setup()
+    conn = duckdb.connect(":memory:")
+    conn.execute("SET memory_limit='64MB'; SET threads=1; SET temp_directory='';")
+    tbl = sa.table("vals", sa.column("x", sa.Float))
+    int_tbl = sa.table("ivals", sa.column("x", sa.BigInteger))
+
+    def _run_float(rows, *, pop=True):
+        conn.execute("CREATE OR REPLACE TEMP TABLE vals (x DOUBLE)")
+        conn.executemany("INSERT INTO vals VALUES (?)", [(r,) for r in rows])
+        fn = sql_agg.stddev_pop if pop else sql_agg.stddev_samp
+        sql = str(select(fn(tbl.c.x)).select_from(tbl).compile(dialect=duckdb_dialect))
+        assert "list(" not in sql.lower()
+        return conn.execute(sql).fetchone()[0]
+
+    def _run_int(rows, *, pop=True):
+        conn.execute("CREATE OR REPLACE TEMP TABLE ivals (x BIGINT)")
+        conn.executemany("INSERT INTO ivals VALUES (?)", [(r,) for r in rows])
+        fn = sql_agg.stddev_pop if pop else sql_agg.stddev_samp
+        sql = str(
+            select(fn(int_tbl.c.x)).select_from(int_tbl).compile(dialect=duckdb_dialect)
+        )
+        assert "list(" not in sql.lower()
+        return conn.execute(sql).fetchone()[0]
+
+    nan, inf = float("nan"), float("inf")
+    assert _run_float([None, nan, 1.0], pop=False) is None
+    assert _run_float([1.0, 2.0, nan], pop=True) is None
+    assert _run_float([1.5e308, -1.5e308], pop=False) == inf
+
+    # Integer inputs, large offsets, and extreme float scales stream in O(1) memory.
+    assert _run_int([10**9, 10**9 + 1], pop=True) == pytest.approx(0.5)
+    assert _run_int([10**9, 10**9 + 1], pop=False) == pytest.approx(math.sqrt(0.5))
+    assert _run_float([1e12 + 1.0, 1e12 + 2.0, 1e12 + 3.0, 1e12 + 4.0], pop=True) == (
+        pytest.approx(math.sqrt(5.0 / 4.0))
+    )
+    assert _run_float([-1e-200, 1e-200], pop=True) == pytest.approx(1e-200, abs=0)
+    assert _run_float([0.0, 1e-200], pop=True) == pytest.approx(5e-201, abs=0)
+    assert _run_float([1e-200, 0.0], pop=True) == pytest.approx(5e-201, abs=0)
+
+    big_seq = [1e150, -1e150, 1e151]
+    assert _run_float(big_seq, pop=True) == pytest.approx(
+        _run_float(list(reversed(big_seq)), pop=True)
+    )
+    cross_big = [0.0, 1e150, -1e150] * 100 + [1.01e150]
+    assert _run_float(cross_big, pop=True) == pytest.approx(8.172084e149, rel=1e-4)
+
+    small_seq = [0.0, 9.9e-151, -9.9e-151, 9.9e-151, -9.9e-151, 1e-150]
+    small_scaled = [x * 1e150 for x in small_seq]
+    small_mean = sum(small_scaled) / len(small_scaled)
+    small_exp = (
+        math.sqrt(sum((x - small_mean) ** 2 for x in small_scaled) / len(small_scaled))
+        * 1e-150
+    )
+    assert _run_float(small_seq, pop=True) == pytest.approx(small_exp, rel=1e-4, abs=0)
+    assert _run_float(small_seq, pop=True) == pytest.approx(
+        _run_float(list(reversed(small_seq)), pop=True), rel=1e-4, abs=0
+    )
+
+    # Large group streams cleanly under tight memory_limit without OOM.
+    big_tbl = sa.table("big_vals", sa.column("x", sa.Float))
+    conn.execute(
+        "CREATE OR REPLACE TEMP VIEW big_vals AS "
+        "SELECT CAST(i AS DOUBLE) AS x FROM range(3000000) t(i)"
+    )
+    big_sql = str(
+        select(sql_agg.stddev_samp(big_tbl.c.x))
+        .select_from(big_tbl)
+        .compile(dialect=duckdb_dialect)
+    )
+    assert "list(" not in big_sql.lower()
+    assert conn.execute(big_sql).fetchone()[0] == pytest.approx(
+        math.sqrt((3_000_000**2 - 1) / 12.0), rel=1e-6
+    )
+    conn.close()

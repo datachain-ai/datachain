@@ -7,7 +7,7 @@ import numbers
 import sys
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from copy import deepcopy
-from datetime import datetime
+from datetime import MAXYEAR, MINYEAR, UTC, datetime
 from functools import partial
 from itertools import islice
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -235,22 +235,44 @@ def cast_arrow_column(python_type: type, target: Any, column: Any) -> Any:
         return None
 
 
+def normalize_utc_datetime(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        normalized = value.replace(tzinfo=UTC)
+    else:
+        try:
+            normalized = value.astimezone(UTC)
+        except (OverflowError, ValueError, OSError):
+            if value.year == MAXYEAR:
+                return datetime.max.replace(tzinfo=UTC)
+            if value.year == MINYEAR:
+                return datetime.min.replace(tzinfo=UTC)
+            raise
+    if type(normalized) is not datetime:
+        return datetime.combine(normalized.date(), normalized.time(), tzinfo=UTC)
+    return normalized
+
+
 _MIN_DATETIME_US = -62_135_596_800_000_000  # 0001-01-01 00:00:00
 _MAX_DATETIME_US = 253_402_300_799_999_999  # 9999-12-31 23:59:59.999999
 
 
-def encode_utc_datetime_column(column: Any) -> Any:
-    """An Arrow timestamp column as naive UTC ISO text; None for any other column."""
+def encode_utc_timestamp_column(column: Any) -> Any:
     import pyarrow as pa
     import pyarrow.compute as pc
 
     if pa.types.is_null(column.type):
-        return column.cast(pa.string())
+        return column.cast(pa.timestamp("us", tz="UTC"))
     if not pa.types.is_timestamp(column.type):
         return None
-    # Arrow holds aware timestamps as UTC instants: without the timezone they give
-    # the naive UTC text adapt_datetime stores.
-    usts = column.cast(pa.timestamp("us"))
+    try:
+        if column.type.tz is None:
+            usts = column.cast(pa.timestamp("us")).cast(
+                pa.timestamp("us", tz="UTC"), safe=False
+            )
+        else:
+            usts = column.cast(pa.timestamp("us", tz="UTC"))
+    except pa.ArrowException:
+        return None
     i64 = usts.view("int64")
     bounds = pc.min_max(i64).as_py()
     if (bounds["min"] is not None and bounds["min"] < _MIN_DATETIME_US) or (
@@ -263,18 +285,20 @@ def encode_utc_datetime_column(column: Any) -> Any:
             _MIN_DATETIME_US,
             skip_nulls=False,
         )
-        usts = i64.view(pa.timestamp("us"))
-    text = usts.cast(pa.string())
-    return pc.replace_substring_regex(text, pattern=r"\.000000$", replacement="")
+        usts = i64.view(pa.timestamp("us", tz="UTC"))
+    return usts
 
 
-def encode_scalar_column(python_type: type, column: Any) -> Any:
-    """Only accept Arrow types whose Python values this scalar codec accepts."""
+def encode_scalar_arrow_column(python_type: type, column: Any) -> Any:
     import pyarrow as pa
 
-    target = {str: pa.string(), bytes: pa.binary(), float: pa.float64()}.get(
-        python_type, pa.int64()
-    )
+    target = {
+        str: pa.string(),
+        bytes: pa.binary(),
+        bool: pa.bool_(),
+        float: pa.float64(),
+        int: pa.int64(),
+    }.get(python_type, pa.int64())
     return cast_arrow_column(python_type, target, column)
 
 

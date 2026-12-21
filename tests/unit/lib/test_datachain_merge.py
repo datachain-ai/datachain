@@ -1,4 +1,3 @@
-import fnmatch
 import itertools
 import math
 from collections import Counter
@@ -155,16 +154,16 @@ def test_merge_similar_objects_in_memory():
     ch2 = dc.read_values(emp=new_employees, in_memory=True)
     assert ch1.session.catalog.in_memory is True
     assert ch1.session.catalog.metastore.db.db_file == ":memory:"
-    assert ch1.session.catalog.warehouse.db.db_file == ":memory:"
+    assert ch1.session.catalog.warehouse.db.in_memory is True
     assert ch2.session.catalog.in_memory is True
     assert ch2.session.catalog.metastore.db.db_file == ":memory:"
-    assert ch2.session.catalog.warehouse.db.db_file == ":memory:"
+    assert ch2.session.catalog.warehouse.db.in_memory is True
 
     rname = "qq"
     ch = ch1.merge(ch2, "emp.person.name", rname=rname)
     assert ch.session.catalog.in_memory is True
     assert ch.session.catalog.metastore.db.db_file == ":memory:"
-    assert ch.session.catalog.warehouse.db.db_file == ":memory:"
+    assert ch.session.catalog.warehouse.db.in_memory is True
 
     assert list(ch.signals_schema.values.keys()) == ["emp", rname + "emp"]
 
@@ -843,32 +842,3 @@ def test_sqlite_nested_full_joins_grow_linearly(test_session):
     sizes = [nested(k) for k in range(1, 6)]
     steps = {b - a for a, b in itertools.pairwise(sizes)}
     assert max(steps) - min(steps) < 64, sizes
-
-
-@skip_if_not_sqlite
-@pytest.mark.parametrize(
-    "operation,lookups",
-    [
-        (lambda left, right: left.merge(right, "file.path", full=True), 2),
-        (lambda left, right: left.diff(right, "file.path", deleted=True), 2),
-        (lambda left, right: left.file_diff(right), 1),
-    ],
-    ids=["merge", "diff", "file_diff"],
-)
-def test_sqlite_unindexed_join_uses_index_for_each_lookup(
-    test_session, operation, lookups
-):
-    def snapshot(name):
-        files = [dc.File(path=name)]
-        return dc.read_values(file=files, session=test_session).save(name)
-
-    chain = operation(snapshot("lhs"), snapshot("rhs"))
-    db = test_session.catalog.warehouse.db
-    sql, params = db.compile_to_args(chain._query.apply_steps().select())
-    plan = [row[-1] for row in db.execute_str("EXPLAIN QUERY PLAN " + sql, params)]
-    assert not fnmatch.filter(plan, "*TEMP B-TREE*")
-    assert not fnmatch.filter(plan, "*MATERIALIZE*")
-    assert not fnmatch.filter(plan, "*RIGHT-JOIN*")
-    assert not fnmatch.filter(plan, "SCAN * LEFT-JOIN")
-    indexed = fnmatch.filter(plan, "SEARCH * USING AUTOMATIC *INDEX (*file__path=*)*")
-    assert len(indexed) == lookups, plan

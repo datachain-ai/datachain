@@ -1,13 +1,12 @@
 import glob
 import os
-import sqlite3
 from pathlib import Path
 
 import pytest
 
 import datachain as dc
 from datachain.lib.listing import get_listing
-from tests.utils import instantiate_tree, skip_if_not_sqlite
+from tests.utils import instantiate_tree
 
 DEEP_TREE = {
     "deep": {
@@ -210,25 +209,6 @@ def test_overlapping_brace_alternatives_return_each_file_once(
 
 def test_thousand_brace_alternatives_of_one_folder(reports_dir, storage_paths):
     assert storage_paths(f"{reports_dir}/report{{1..1000}}.js?n") == ["report1.json"]
-
-
-@skip_if_not_sqlite
-def test_thousand_brace_patterns_after_limiting_sqlite_variables(
-    reports_dir, test_session
-):
-    db = test_session.catalog.warehouse.db.db
-    db.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
-    uri = f"{reports_dir}/**/report{{,{{1..1000}}}}.js?n"
-    chain = dc.read_storage(uri, session=test_session)
-    assert sorted(chain.to_values("file.path")) == [
-        "a/b/c/report.json",
-        "a/nested/report.json",
-        "a/report.json",
-        "nested/deep/report.json",
-        "nested/report.json",
-        "report.json",
-        "report1.json",
-    ]
 
 
 def test_recursive_patterns_ext(tmp_dir):

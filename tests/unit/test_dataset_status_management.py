@@ -1474,13 +1474,23 @@ def test_save_reserves_version_after_steps_run(test_session, job, monkeypatch):
         return value
 
     warehouse = test_session.catalog.warehouse
-    orig_insert_into = warehouse.insert_into
+    if hasattr(warehouse, "stage_dataset_from_query"):
+        orig_stage = warehouse.stage_dataset_from_query
 
-    def insert_into_and_peek(table, *args, **kwargs):
-        orig_insert_into(table, *args, **kwargs)
-        check_absent("copy")
+        def stage_and_peek(*args, **kwargs):
+            res = orig_stage(*args, **kwargs)
+            check_absent("copy")
+            return res
 
-    monkeypatch.setattr(warehouse, "insert_into", insert_into_and_peek)
+        monkeypatch.setattr(warehouse, "stage_dataset_from_query", stage_and_peek)
+    else:
+        orig_insert_into = warehouse.insert_into
+
+        def insert_into_and_peek(table, *args, **kwargs):
+            orig_insert_into(table, *args, **kwargs)
+            check_absent("copy")
+
+        monkeypatch.setattr(warehouse, "insert_into", insert_into_and_peek)
     dc.read_values(value=["a"], session=test_session).map(peek=peek, output=str).save(
         "reserved"
     )

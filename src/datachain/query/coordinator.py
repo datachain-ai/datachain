@@ -12,6 +12,7 @@ import sys
 import threading
 import traceback
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from functools import partial
 from queue import Empty
 from time import monotonic
 from typing import IO, TYPE_CHECKING, Any
@@ -51,6 +52,7 @@ if TYPE_CHECKING:
 
 DEFAULT_INPUT_BATCH_MAX_BYTES = 4 * 1024 * 1024
 DEFAULT_OUTPUT_BATCH_MAX_BYTES = 4 * 1024 * 1024
+DEFAULT_COORDINATOR_PAGE_SIZE = 4096
 _FRAME_HEADER = struct.Struct("<Q")
 _MAX_FRAME_SIZE = 1 << 32
 _EOF = object()
@@ -229,6 +231,9 @@ class OutputSink:
         self._row_codecs = row_codecs
         self.INSERT_MAX_BYTES = insert_max_bytes
 
+    def initialize_storage(self, metastore: Any) -> None:
+        pass
+
     def row_codec(self, columns: Iterable[Any]) -> "RowCodec":
         key = tuple(_sql_type_key(c) for c in columns)
         if (codec := self._row_codecs.get(key)) is not None:
@@ -269,7 +274,7 @@ def _worker_command_and_env() -> tuple[list[str], dict[str, str] | None]:
     path = [p for p in sys.path if isinstance(p, str)]
     code = (
         "import os, signal, sys\n"
-        "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+        "signal.signal(signal.SIGINT, lambda *_: None)\n"
         "out = os.dup(1)\nos.dup2(2, 1)\n"
         f"sys.path[:] = {path!r}\n"
         "if sys.platform == 'linux':\n"
@@ -519,7 +524,7 @@ def _shutdown_worker_procs(
     outboxes: list["queue.Queue[bytes | None]"],
     *,
     graceful: bool = False,
-) -> None:
+) -> set[int]:
     for outbox in outboxes:
         if not graceful:
             while not outbox.empty():
@@ -537,12 +542,14 @@ def _shutdown_worker_procs(
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     proc.wait(timeout=max(0.0, wait_deadline - monotonic()))
 
-    alive = [p for p in procs if p.poll() is None]
-    for proc in alive:
+    alive = [(i, p) for i, p in enumerate(procs) if p.poll() is None]
+    terminated: set[int] = set()
+    for i, proc in alive:
+        terminated.add(i)
         with contextlib.suppress(OSError):
             proc.terminate()
     term_deadline = monotonic() + 1.0
-    for proc in alive:
+    for _, proc in alive:
         if proc.poll() is None:
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=max(0.0, term_deadline - monotonic()))
@@ -561,6 +568,7 @@ def _shutdown_worker_procs(
         if stream is not None and not thread.is_alive():
             with contextlib.suppress(OSError, ValueError):
                 stream.close()
+    return terminated
 
 
 def _raise_worker_exit_error(idx: int, exitcode: int | None) -> None:
@@ -686,7 +694,12 @@ def run_coordinator_udf(  # noqa: C901, PLR0912, PLR0915
                 stream.close()
             inbox.put((idx, _EOF))
 
-    raw_inputs = batching(warehouse.dataset_select_paginated, query)
+    raw_inputs = batching(
+        partial(
+            warehouse.dataset_select_paginated, page_size=DEFAULT_COORDINATOR_PAGE_SIZE
+        ),
+        query,
+    )
     tasks = batch_input_items(
         raw_inputs,
         max_rows=task_rows,
@@ -816,8 +829,13 @@ def run_coordinator_udf(  # noqa: C901, PLR0912, PLR0915
                     ) from exc
             graceful = True
     finally:
-        _shutdown_worker_procs(procs, readers, senders, outboxes, graceful=graceful)
+        terminated = _shutdown_worker_procs(
+            procs, readers, senders, outboxes, graceful=graceful
+        )
 
     for i, proc in enumerate(procs):
-        if (rc := proc.poll()) != 0:
+        if (rc := proc.poll()) != 0 and not (
+            i in terminated
+            and (sys.platform == "win32" or rc in (-signal.SIGTERM, -signal.SIGKILL))
+        ):
             _raise_worker_exit_error(i, rc)

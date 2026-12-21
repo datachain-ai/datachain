@@ -15,7 +15,7 @@ def test_insert_rows_default_batch_size(warehouse):
     rows = [(i, i) for i in range(100)]
 
     with patch.object(
-        warehouse.db, "executemany", wraps=warehouse.db.executemany
+        warehouse, "insert_block", wraps=warehouse.insert_block
     ) as mock_exec:
         warehouse.insert_stored_rows(table, COLUMNS, rows, batch_size=None)
         # With default batch size, 100 rows should be inserted in 1 call
@@ -32,7 +32,7 @@ def test_insert_rows_custom_batch_size(warehouse):
     rows = [(i, i) for i in range(250)]
 
     with patch.object(
-        warehouse.db, "executemany", wraps=warehouse.db.executemany
+        warehouse, "insert_block", wraps=warehouse.insert_block
     ) as mock_exec:
         warehouse.insert_stored_rows(table, COLUMNS, rows, batch_size=100)
         # Should be called 3 times: 100 + 100 + 50
@@ -47,7 +47,7 @@ def test_insert_rows_small_batch_size(warehouse):
     rows = [(i, i) for i in range(10)]
 
     with patch.object(
-        warehouse.db, "executemany", wraps=warehouse.db.executemany
+        warehouse, "insert_block", wraps=warehouse.insert_block
     ) as mock_exec:
         warehouse.insert_stored_rows(table, COLUMNS, rows, batch_size=3)
         # Should be called 4 times: 3 + 3 + 3 + 1
@@ -63,7 +63,7 @@ def test_insert_rows_batch_size_larger_than_data(warehouse):
     rows = [(i, i) for i in range(50)]
 
     with patch.object(
-        warehouse.db, "executemany", wraps=warehouse.db.executemany
+        warehouse, "insert_block", wraps=warehouse.insert_block
     ) as mock_exec:
         warehouse.insert_stored_rows(table, COLUMNS, rows, batch_size=1000)
         # Should be called once since all rows fit in one batch
@@ -79,7 +79,7 @@ def test_insert_rows_batch_size_one(warehouse):
     rows = [(i, i) for i in range(5)]
 
     with patch.object(
-        warehouse.db, "executemany", wraps=warehouse.db.executemany
+        warehouse, "insert_block", wraps=warehouse.insert_block
     ) as mock_exec:
         warehouse.insert_stored_rows(table, COLUMNS, rows, batch_size=1)
         # Should be called 5 times, once per row
@@ -93,7 +93,7 @@ def test_insert_rows_empty_rows(warehouse):
     table = warehouse.create_udf_table([sa.Column("value", sa.Integer)])
 
     with patch.object(
-        warehouse.db, "executemany", wraps=warehouse.db.executemany
+        warehouse, "insert_block", wraps=warehouse.insert_block
     ) as mock_exec:
         warehouse.insert_stored_rows(table, COLUMNS, [], batch_size=None)
         # Should not be called for empty rows
@@ -172,7 +172,7 @@ def test_generator_rows(warehouse):
             yield (i, i)
 
     with patch.object(
-        warehouse.db, "executemany", wraps=warehouse.db.executemany
+        warehouse, "insert_block", wraps=warehouse.insert_block
     ) as mock_exec:
         warehouse.insert_stored_rows(table, COLUMNS, row_generator(), batch_size=20)
         # Should be called 3 times: 20 + 20 + 10
@@ -188,7 +188,7 @@ def test_iterator_rows(warehouse):
     rows = iter([(i, i) for i in range(75)])
 
     with patch.object(
-        warehouse.db, "executemany", wraps=warehouse.db.executemany
+        warehouse, "insert_block", wraps=warehouse.insert_block
     ) as mock_exec:
         warehouse.insert_stored_rows(table, COLUMNS, rows, batch_size=30)
         # Should be called 3 times: 30 + 30 + 15

@@ -99,7 +99,7 @@ def test_concurrent_save_retries_auto_version(tmp_dir, catalog_tmpfile):
         rc, stdout, stderr = wait_for_test_subprocess(
             process, timeout=E2E_STEP_TIMEOUT_SEC
         )
-        assert rc == 0, stderr
+        assert rc == 0, f"stdout={stdout}\nstderr={stderr}"
         results.append(json.loads(stdout.strip().splitlines()[-1]))
 
     versions = sorted(result["version"] for result in results)
@@ -163,7 +163,7 @@ def test_concurrent_save_fails_after_max_retries(tmp_dir, catalog_tmpfile):
     # At least one worker must succeed, and under heavy contention some may
     # fail (barrier timeouts, lock retries, etc.), so we don't assert exact
     # counts — only that every result is accounted for and consistent.
-    assert len(successes) >= 1
+    assert len(successes) >= 1, f"All workers failed: {results}"
     assert len(successes) + len(failures) == process_count
 
     # Successful versions must be unique and sequential starting from 1.0.0
