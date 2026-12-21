@@ -1,3 +1,4 @@
+import copy
 import hashlib
 import inspect
 import logging
@@ -10,6 +11,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
+from datetime import datetime
 from functools import partial
 from graphlib import CycleError, TopologicalSorter
 from itertools import islice
@@ -1290,6 +1292,8 @@ class Generator(UDFBase):
         prefetch = self._effective_prefetch
         output_rows = OutputRows(self, catalog.warehouse)
 
+        _immutable = (type(None), str, bytes, bool, int, float, datetime)
+
         def _prepare_rows(udf_inputs) -> "abc.Generator[Sequence[Any], None, None]":
             prepare = self._input_reader(udf_fields, catalog, cache, download_cb)
             with safe_closing(udf_inputs):
@@ -1297,7 +1301,10 @@ class Generator(UDFBase):
                     prepared = prepare(row)
                     if key_columns:
                         input_keys[prepared[0]] = tuple(
-                            row[i] for i in key_inputs
+                            row[i]
+                            if isinstance(row[i], _immutable)
+                            else copy.deepcopy(row[i])
+                            for i in key_inputs
                         ) + _key_presence_values(row, presence_inputs)
                     yield prepared
 
@@ -1313,17 +1320,24 @@ class Generator(UDFBase):
                     if node is None and self.params is not None:
                         node = self.params.graph.by_db.get(column)
                     raise delta_key_changed_error(
-                        node.path[0] if node is not None else column, "gen()"
+                        node.path[0] if node is not None else column,
+                        f"{self.udf_kind}()",
                     )
 
         def _stored_rows(result_objs, key) -> "Iterator[UDFResult | pa.RecordBatch]":
             for result_obj in result_objs:
                 pa = sys.modules.get("pyarrow")  # a batch implies pyarrow is loaded
                 if pa is not None and isinstance(result_obj, pa.RecordBatch):
-                    if key is not None:
-                        columns = (c.to_pylist() for c in result_obj.columns)
-                        for values in zip(*columns, strict=True):
-                            _check_delta_key(key, values)
+                    if key is not None and result_obj.num_rows:
+                        n_cols = result_obj.num_columns
+                        cols = [
+                            result_obj.column(i).to_pylist()
+                            if i < n_cols
+                            else [None] * result_obj.num_rows
+                            for i in range(output_rows.width)
+                        ]
+                        for row_idx in range(result_obj.num_rows):
+                            _check_delta_key(key, tuple(c[row_idx] for c in cols))
                     encoded = output_rows.encode_batch(result_obj)
                     if isinstance(encoded, pa.RecordBatch):
                         yield encoded
@@ -1332,7 +1346,12 @@ class Generator(UDFBase):
                     continue
                 values = output_rows.flatten(result_obj)
                 if key is not None:
-                    _check_delta_key(key, values)
+                    padded = (
+                        (*values, *(None,) * (output_rows.width - len(values)))
+                        if len(values) < output_rows.width
+                        else values
+                    )
+                    _check_delta_key(key, padded)
                 yield output_rows.encode(values)
 
         def _process_row(row_id, row):
