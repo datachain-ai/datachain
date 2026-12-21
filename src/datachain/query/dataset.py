@@ -4045,23 +4045,6 @@ class DatasetQuery:
         )
         return query
 
-    def _link_saved_version(
-        self,
-        dataset: "DatasetRecord",
-        version: str,
-        job_id: str | None,
-        dependencies: list[DatasetDependency] | None,
-    ) -> None:
-        metastore = self.catalog.metastore
-        if job_id:
-            metastore.link_dataset_version_to_job(
-                dataset.get_version(version).id, job_id, is_creator=True
-            )
-        for dep_dataset, dep_version in metastore._dependency_records(
-            self._dependency_records(dependencies)
-        ):
-            metastore.add_dataset_dependency(dataset, version, dep_dataset, dep_version)
-
     def _dependency_records(
         self, dependencies: list[DatasetDependency] | None
     ) -> list[DatasetDependencyType]:

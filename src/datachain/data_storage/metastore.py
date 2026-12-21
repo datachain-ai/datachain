@@ -485,7 +485,7 @@ class AbstractMetastore(ABC, Serializable):
         version-level UPDATE is guarded accordingly; if no version row matches,
         raises :class:`DataChainError` before touching the dataset-level row."""
 
-    def start_dataset_save(
+    def reserve_dataset_version(
         self,
         name: str,
         project: Project | None = None,
@@ -504,7 +504,7 @@ class AbstractMetastore(ABC, Serializable):
         content_hash: str | None = None,
         storage: dict[str, Any] | None = None,
     ) -> DatasetRecord:
-        """Create the dataset if it's missing and claim a version in CREATED.
+        """Create the dataset if it's missing and reserve a version in CREATED.
 
         An explicit ``version`` must be unused. Without it the next version by
         ``update_version`` is claimed, retrying on conflict with other writers.
@@ -704,7 +704,7 @@ class AbstractMetastore(ABC, Serializable):
             f" {1 + max_retries} attempts due to concurrent writers"
         )
 
-    def finish_dataset_save(
+    def publish_dataset_version(
         self,
         dataset: DatasetRecord,
         version: str,
@@ -716,7 +716,7 @@ class AbstractMetastore(ABC, Serializable):
         script_output: str = "",
         **values,
     ) -> DatasetRecord:
-        """Finish saving a CREATED dataset version and mark it COMPLETE.
+        """Publish a reserved (CREATED) dataset version by marking it COMPLETE.
 
         Links the version to ``job_id`` as its creator, adds ``dependencies``
         (a session dataset is replaced by its own direct dependencies) and

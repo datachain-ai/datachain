@@ -976,7 +976,7 @@ class Catalog:
             )
         if storage is not None:
             self._validate_storage(storage)
-        return self.metastore.start_dataset_save(
+        return self.metastore.reserve_dataset_version(
             name=name,
             project=project,
             version=version,
@@ -1076,6 +1076,35 @@ class Catalog:
         if dataset_version.is_external:
             storage = kwargs.get("storage", dataset_version.storage)
             self._validate_storage(storage, complete=True)
+            concurrent_error = ConcurrentDatasetModificationError(
+                f"Could not save {dataset.name}@{version}: "
+                "the version was removed or modified before save completed. "
+                "This usually means it was deleted concurrently - please retry."
+            )
+
+            if expected_job_id:
+                # Check ownership first: linking sets the version owner to the job.
+                if (
+                    self.metastore.update_dataset_version(
+                        dataset,
+                        version,
+                        expected_status=DatasetStatus.CREATED,
+                        expected_job_id=expected_job_id,
+                        job_id=expected_job_id,
+                    )
+                    is None
+                ):
+                    raise concurrent_error
+                self.metastore.link_dataset_version_to_job(
+                    dataset_version.id, expected_job_id, is_creator=True
+                )
+            for dep_dataset, dep_version in self.metastore._dependency_records(
+                dependencies
+            ):
+                self.metastore.add_dataset_dependency(
+                    dataset, version, dep_dataset, dep_version
+                )
+
             status_fields: dict[str, Any] = {
                 "status": DatasetStatus.COMPLETE,
                 "finished_at": datetime.now(UTC),
@@ -1093,11 +1122,7 @@ class Catalog:
                     **{**kwargs, "storage": storage, **status_fields},
                 )
                 if updated is None:
-                    raise ConcurrentDatasetModificationError(
-                        f"Could not save {dataset.name}@{version}: "
-                        "the version was removed or modified before save completed. "
-                        "This usually means it was deleted concurrently - please retry."
-                    )
+                    raise concurrent_error
                 if updated.storage != storage:
                     raise DataChainError(
                         f"Could not save {dataset.name}@{version}: "
@@ -1115,7 +1140,7 @@ class Catalog:
         # guard lost to a concurrent state change). Anything else propagates.
         try:
             values = {**kwargs, **self.dataset_version_warehouse_info(dataset, version)}
-            return self.metastore.finish_dataset_save(
+            return self.metastore.publish_dataset_version(
                 dataset,
                 version,
                 job_id=expected_job_id,

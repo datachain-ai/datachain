@@ -753,9 +753,6 @@ def _save_to_file(
                 files,
                 stats.count,
             )
-            exec_query._link_saved_version(
-                dataset, claimed_version, job_id, dependencies
-            )
             final_cols: list[Any] = final_user.db_signals(as_columns=True)
             schema = {
                 c.name: c.type.to_dict()
@@ -767,6 +764,7 @@ def _save_to_file(
                 dataset,
                 claimed_version,
                 expected_job_id=job_id,
+                dependencies=exec_query._dependency_records(dependencies),
                 description=description,
                 attrs=attrs,
                 feature_schema=final_user.serialize(),

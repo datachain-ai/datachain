@@ -1200,8 +1200,8 @@ SAVE_CALLS = (
     "add_dataset_dependency",
     "update_dataset_version",
     "update_dataset_status",
-    "start_dataset_save",
-    "finish_dataset_save",
+    "reserve_dataset_version",
+    "publish_dataset_version",
 )
 
 
@@ -1248,8 +1248,8 @@ def test_save_metastore_calls(test_session, monkeypatch, delta):
     assert dict(calls) == {
         "get_dataset": 4 if delta else 1,
         "record_dataset_version_access": 7 if delta else 1,
-        "start_dataset_save": saves,
-        "finish_dataset_save": saves,
+        "reserve_dataset_version": saves,
+        "publish_dataset_version": saves,
     }
     assert result.version == "1.0.1"
     assert sorted(result.to_values("double")) == [i * 2 for i in range(15)]
