@@ -394,7 +394,7 @@ def read_lerobot(
     missing: Literal["raise", "keep", "skip"] = "raise",
     **kwargs: Any,
 ) -> "DataChain":
-    """Generate a chain with one row per episode of a LeRobot v2.0, v2.1 or v3 dataset.
+    """Generate a chain with one row per episode of a LeRobot v2.0+ dataset.
 
     Each row holds a unique `uid`, campaign metadata (`source`: `LeRobotSource`),
     resolved `task` (first entry of `tasks`, else `task`, else `task_index` from
@@ -404,9 +404,8 @@ def read_lerobot(
     missing-asset diagnostics in `issues`, and episode metadata columns
     (excluding `stats/*` and `videos/*`).
 
-    Reading campaign metadata opens the info and task files, and either the
-    v2 episode JSONL or the v3 episode Parquet footers. Frame data and video
-    files open on access. Missing-asset diagnostics surface on execution.
+    Reads only dataset and episode metadata upfront; frame data and video files
+    open lazily on access. Missing-asset diagnostics surface on execution.
 
     Parameters:
         path: Dataset path(s), e.g. `"s3://bucket/campaign_a/"` or

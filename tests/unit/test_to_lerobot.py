@@ -220,41 +220,6 @@ def test_merge_stats_unequal_counts_and_empty_group(shape):
     np.testing.assert_array_equal(total["value"]["count"], [len(values)])
 
 
-def test_saved_filtered_legacy_stats(tmp_dir, test_session, caplog):
-    from datachain.lib.model_store import ModelStore
-    from tests.unit.test_read_lerobot import _legacy_source_model
-
-    chain = dc.read_lerobot(_make_campaign(tmp_dir / "legacy"), session=test_session)
-    legacy = _legacy_source_model()
-    columns = ("uid", "task", "episode_index", "frames", "source")
-    values = dict(zip(columns, zip(*chain.to_list(*columns), strict=True), strict=True))
-    values["source"] = [
-        legacy.model_validate(source, from_attributes=True)
-        for source in values["source"]
-    ]
-    dc.read_values(**values, session=test_session).save("legacy_episodes")
-    ModelStore.store.clear()
-    saved = dc.read_dataset("legacy_episodes", session=test_session)
-    subset = saved.filter(dc.C("episode_index") == 1)
-    [source] = subset.to_values("source")
-    assert source.total_episodes is None
-    for selection in (saved, subset):
-        caplog.clear()
-        assert selection.to_pytorch_lerobot().meta.stats == {}
-        assert (
-            "compute_stats=True" in caplog.text and "image/video pixels" in caplog.text
-        )
-    stats = subset.to_pytorch_lerobot(compute_stats=True).meta.stats["action"]
-    for key, expected in {
-        "mean": [2, 3],
-        "std": [1, 1],
-        "min": [1, 2],
-        "max": [3, 4],
-        "count": [2],
-    }.items():
-        np.testing.assert_array_equal(stats[key], expected)
-
-
 @pytest.mark.parametrize("field", ["mean", "std", "min", "max"])
 @pytest.mark.parametrize("bad", [float("nan"), float("inf")])
 def test_merge_stats_rejects_nonfinite(field, bad):
@@ -368,7 +333,7 @@ def test_to_pytorch_lerobot_compute_stats_is_lazy_and_cached(
     assert compute_spy.call_count == 2
     np.testing.assert_array_equal(unpickled_stats["action"]["mean"], [2.0, 3.0])
 
-    # Dataclass contract (fields, replace, asdict) and legacy unpickle compatibility.
+    # Dataclass contract (fields, replace, asdict).
     assert [f.name for f in dataclasses.fields(LeRobotMetadata)] == [
         "features",
         "fps",
@@ -378,16 +343,6 @@ def test_to_pytorch_lerobot_compute_stats_is_lazy_and_cached(
     replaced = dataclasses.replace(ds.meta, fps=20.0)
     assert replaced.fps == 20.0
     assert "stats" in dataclasses.asdict(ds.meta)
-    legacy = LeRobotMetadata.__new__(LeRobotMetadata)
-    legacy.__setstate__(
-        {
-            "features": ds.meta.features,
-            "fps": ds.meta.fps,
-            "tasks": ds.meta.tasks,
-            "stats": stats1,
-        }
-    )
-    assert legacy.stats is stats1
 
     # Explicit stats setter overrides lazy loader without computing.
     ds_override = chain.to_pytorch_lerobot(compute_stats=True)

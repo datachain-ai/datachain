@@ -174,8 +174,6 @@ class LeRobotMetadata:
         is_lazy = state.pop("_lazy_stats", False)
         if is_lazy:
             state["stats"] = _LAZY_STATS
-        elif "stats" not in state and "_stats" in state:
-            state["stats"] = state.pop("_stats")
         state.setdefault("_stats_loader", None)
         object.__getattribute__(self, "__dict__").update(state)
         object.__setattr__(self, "_stats_lock", threading.Lock())
