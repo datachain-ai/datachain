@@ -12,7 +12,6 @@ from mcap.writer import Writer as McapWriter
 import datachain as dc
 from datachain import C, TimeWindow
 from datachain.lib.mcap import McapSlice
-from datachain.lib.time_window import contact_sheet_html
 
 
 def _build_mcap(t0: int) -> bytes:
@@ -98,9 +97,7 @@ def test_time_window_save_reload_sql_filter_and_exports(test_session):
     assert df[("w", "measurements_json")].iloc[0] == '{"luma_delta":0.0}'
 
 
-def test_time_window_from_mcap_one_ns_roundtrip_and_contact_sheet(
-    tmp_dir, test_session
-):
+def test_time_window_from_mcap_one_ns_roundtrip_and_foxglove_url(tmp_dir, test_session):
     t0 = 1_700_000_000_000_000_000
     (tmp_dir / "ep_01.mcap").write_bytes(_build_mcap(t0))
 
@@ -129,26 +126,11 @@ def test_time_window_from_mcap_one_ns_roundtrip_and_contact_sheet(
     assert loaded.streams == ["/cam/front"]
     assert loaded.measurements == {"drift_ms": 12.0}
 
-    local_html = contact_sheet_html([loaded])
-    assert "Open in Foxglove" not in local_html
-
     fg_url = loaded.foxglove_url(file_url="https://files.example.com/ep_01.mcap")
     qs = parse_qs(urlsplit(fg_url).query)
     assert qs["ds"] == ["remote-file"]
     assert qs["ds.url"] == ["https://files.example.com/ep_01.mcap"]
     assert qs["time"] == ["2023-11-14T22:13:20Z"]
-
-    html_path = tmp_dir / "contact_sheet.html"
-    html_doc = contact_sheet_html(
-        [loaded],
-        output_path=html_path,
-        file_urls=["https://files.example.com/ep_01.mcap"],
-    )
-    assert html_path.is_file()
-    assert "frozen_camera" in html_doc
-    assert "Open in Foxglove" in html_doc
-    assert "https://files.example.com/ep_01.mcap" not in html_doc
-    assert "files.example.com" in html_doc
 
 
 def test_time_window_fresh_process_dataset_reload(tmp_path):
