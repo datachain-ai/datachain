@@ -107,6 +107,8 @@ def test_time_window_zero_duration_and_pre_epoch_utc():
         {"start_s": 0.0, "end_s": 1.0, "start_ns": 10},
         {"start_s": 0.0, "end_s": 1.0, "start_ns": 20, "end_ns": 10},
         {"start_s": 0.0, "end_s": 1.0, "start_ns": True, "end_ns": 10},
+        {"start_s": 0.0, "end_s": 1.0, "clock": "utc_epoch", "epoch_origin_ns": True},
+        {"start_s": 0.0, "end_s": 1.0, "clock": "episode", "epoch_origin_ns": 100},
         {
             "start_s": 5.0,
             "end_s": 6.0,
@@ -840,3 +842,154 @@ def test_remote_output_uri_rejected_explicitly(tmp_path, monkeypatch, remote_pat
 
     # Must not create stray local directories like ./s3:/...
     assert list(tmp_path.iterdir()) == []
+
+
+def test_to_rerun_disabled_or_noop_save_preserves_existing_file(monkeypatch, tmp_path):
+    existing = tmp_path / "existing.rrd"
+    existing.write_bytes(b"VALID-EXISTING-RRD")
+    w = TimeWindow(uid="ep1", start_s=0.0, end_s=1.0)
+
+    # Case 1: RecordingStream reports is_enabled() == False (e.g. RERUN=off)
+    save_calls: list[str] = []
+
+    class DisabledStream:
+        def __init__(self, app_id: str, recording_id: str | None = None):
+            pass
+
+        def is_enabled(self) -> bool:
+            return False
+
+        def save(self, path: str):
+            save_calls.append(path)
+
+        def disconnect(self):
+            pass
+
+    monkeypatch.setitem(
+        sys.modules,
+        "rerun",
+        types.SimpleNamespace(
+            RecordingStream=DisabledStream,
+            TextLog=lambda text, level=None: text,
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="disabled"):
+        to_rerun([w], existing)
+    assert save_calls == []
+    assert existing.read_bytes() == b"VALID-EXISTING-RRD"
+    assert [p.name for p in tmp_path.iterdir()] == ["existing.rrd"]
+
+    # Case 2: save() silently no-ops and leaves a 0-byte temp file
+    class NoopSaveStream:
+        def __init__(self, app_id: str, recording_id: str | None = None):
+            pass
+
+        def save(self, path: str):
+            pass
+
+        def set_time(self, timeline: str, **kwargs):
+            pass
+
+        def log(self, entity_path: str, archetype):
+            pass
+
+        def flush(self):
+            pass
+
+        def disconnect(self):
+            pass
+
+    monkeypatch.setitem(
+        sys.modules,
+        "rerun",
+        types.SimpleNamespace(
+            RecordingStream=NoopSaveStream,
+            TextLog=lambda text, level=None: text,
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="empty"):
+        to_rerun([w], existing)
+    assert existing.read_bytes() == b"VALID-EXISTING-RRD"
+    assert [p.name for p in tmp_path.iterdir()] == ["existing.rrd"]
+
+
+def test_foxglove_url_epoch_shifted_mcap_seeks_original_recording_time():
+    origin_ns = 1_700_000_000_000_000_000
+    mcap = McapFile(source="https://cdn.example.com", path="boot.mcap")
+    boot_slice = McapSlice(mcap=mcap, start=5_000_000_000, end=8_000_000_000)
+
+    shifted_ns = TimeWindow.from_mcap_slice(
+        boot_slice, clock="utc_epoch", epoch_origin_ns=origin_ns
+    )
+    assert shifted_ns.start_ns == origin_ns + 5_000_000_000
+    assert shifted_ns.epoch_origin_ns == origin_ns
+    qs_ns = parse_qs(urlsplit(shifted_ns.foxglove_url()).query)
+    assert qs_ns["time"] == ["1970-01-01T00:00:05Z"]
+
+    shifted_s = TimeWindow.from_mcap_slice(
+        boot_slice, clock="utc_epoch", epoch_origin_s=1_700_000_000.0
+    )
+    assert shifted_s.epoch_origin_ns == origin_ns
+    qs_s = parse_qs(urlsplit(shifted_s.foxglove_url()).query)
+    assert qs_s["time"] == ["1970-01-01T00:00:05Z"]
+
+    # Unshifted UTC-epoch MCAP seeks directly using start_ns
+    utc_slice = McapSlice(
+        mcap=mcap,
+        start=origin_ns + 5_000_000_000,
+        end=origin_ns + 8_000_000_000,
+    )
+    unshifted = TimeWindow.from_mcap_slice(utc_slice, clock="utc_epoch")
+    assert unshifted.epoch_origin_ns is None
+    qs_utc = parse_qs(urlsplit(unshifted.foxglove_url()).query)
+    assert qs_utc["time"] == ["2023-11-14T22:13:25Z"]
+
+
+def test_file_uri_scheme_only_http_and_leading_slash_s3_keys():
+    t0 = 1_700_000_000_000_000_000
+    http_mcap = McapFile(source="https://", path="cdn.example.com/f.mcap")
+    w_http = TimeWindow.from_mcap_slice(
+        McapSlice(mcap=http_mcap, start=t0, end=t0 + 1_000_000_000)
+    )
+    assert w_http.uid == "https://cdn.example.com/f.mcap"
+    qs = parse_qs(urlsplit(w_http.foxglove_url()).query)
+    assert qs["ds.url"] == ["https://cdn.example.com/f.mcap"]
+
+    w_rel = TimeWindow.from_mcap_slice(
+        McapSlice(
+            mcap=McapFile(source="s3://bucket", path="ep.mcap"),
+            start=t0,
+            end=t0 + 1,
+        )
+    )
+    w_slash = TimeWindow.from_mcap_slice(
+        McapSlice(
+            mcap=McapFile(source="s3://bucket", path="/ep.mcap"),
+            start=t0,
+            end=t0 + 1,
+        )
+    )
+    assert w_rel.uid == "s3://bucket/ep.mcap"
+    assert w_slash.uid == "s3://bucket//ep.mcap"
+    assert w_rel.uid != w_slash.uid
+
+
+def test_transparent_palette_gif_preserves_alpha():
+    from datachain.lib.time_window import _prepare_rerun_image
+
+    img = PilImage.new("P", (2, 1))
+    # Palette index 0 = red (transparent), index 1 = blue (opaque)
+    palette = [255, 0, 0, 0, 0, 255] + [0] * (768 - 6)
+    img.putpalette(palette)
+    img.putpixel((0, 0), 0)
+    img.putpixel((1, 0), 1)
+    buf = io.BytesIO()
+    img.save(buf, format="GIF", transparency=0)
+
+    kind, arr = _prepare_rerun_image(buf.getvalue())
+    assert kind == "array"
+    assert arr.shape == (1, 2, 4)
+    assert arr[0, 0, 3] == 0
+    assert arr[0, 1].tolist() == [0, 0, 255, 255]
