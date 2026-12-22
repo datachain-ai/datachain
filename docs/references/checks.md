@@ -51,3 +51,35 @@ scored = (
 ::: datachain.checks.schema
 
 ::: datachain.checks.media
+
+## Robotics Checks
+
+Run deterministic, episode-clock QA over robotics recordings—catching frozen,
+black, or blurry cameras, idle episode heads/tails, gripper no-ops, timestamp
+drift, joint spikes, and action-chunk boundary jumps—without an LLM.
+
+Pass `dc.checks.robotics()` to `.map()` to get a `RoboticsCheck` column
+(`status`, `rules`, `details`, `windows`, `abstained`, `error`), or call
+`dc.checks.check_episode()` directly on a single episode.
+
+```python
+import datachain as dc
+
+checked = (
+    dc.read_lerobot("hf://datasets/lerobot/pusht")
+    .settings(parallel=True)
+    .map(qa=dc.checks.robotics(max_vel=10.0, min_frozen_s=1.0))
+    .save("pusht_qa")
+)
+
+clean = checked.filter(dc.C("qa.status") == "pass")
+frozen = checked.filter(dc.func.array.contains("qa.rules", "frozen_camera"))
+```
+
+::: datachain.checks.RoboticsCheck
+
+::: datachain.checks.RoboticsCheckSpec
+
+::: datachain.checks.robotics
+
+::: datachain.checks.check_episode

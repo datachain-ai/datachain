@@ -44,7 +44,20 @@ class _AbstainError(Exception):
 
 
 class RoboticsCheck(Check):
-    """Episode QA outcome with evidence and explicit coverage gaps."""
+    """Episode QA outcome with `TimeWindow` evidence and explicit coverage gaps.
+
+    Inherits `status`, `rules`, `details`, and `error` from `Check`. `status` is
+    `"fail"` when at least one evidence window is emitted, `"error"` when checks
+    errored with no confirmed windows, and `"pass"` otherwise (even if some
+    checks abstained due to missing optional signals).
+
+    Attributes:
+        windows: Evidence `TimeWindow`s for failed checks, capped at 64 per
+            episode (overflow is noted in `details` as `"... (+N more)"`).
+            Non-empty if and only if `status == "fail"`.
+        abstained: Unique `"<rule>: <reason>"` entries for checks that could not
+            be evaluated (missing optional signals, too few samples, or errors).
+    """
 
     windows: list[TimeWindow] = Field(default_factory=list)
     abstained: list[str] = Field(default_factory=list)
@@ -1211,22 +1224,67 @@ def check_episode(
     uid: str | None = "episode",
     source: str | None = "",
     checks: Sequence[str] | None = None,
-    **options,
+    **options: Any,
 ) -> RoboticsCheck:
-    """Evaluate selected checks once per episode. Fragment evidence uses local seconds.
+    """Evaluate deterministic robotics QA checks on a single episode.
 
-    Set frozen_threshold, black_threshold and blur_threshold independently.
-    Freeze and idle thresholds are minimum durations in seconds (min_frozen_s
-    and min_idle_s). Set timestamp_col, state_col and action_col to select
-    other signals, or gripper_state_col and gripper_action_col for dedicated
-    gripper channels. Float images may use 0..1 or 0..255 intensities. The final
-    pre-decoded image has no known display duration beyond its timestamp.
+    Runs camera and/or kinematics checks in episode-local seconds and returns a
+    `RoboticsCheck` with `status` (`"pass"`, `"fail"`, or `"error"`),
+    `abstained` coverage gaps, `error` diagnostics, and at most 64 `windows`
+    per episode (overflow is noted in `details`). `status == "fail"` takes
+    precedence over `"error"` when findings were recorded; missing optional
+    signals abstain without failing.
+
+    Parameters:
+        frames: Episode tabular signals (`LeRobotFrames`, PyArrow `Table`,
+            pandas `DataFrame`, or column mapping), or `None`.
+        videos: Single camera (`VideoFile`, `VideoFragment`, or
+            `(timestamp_s, ndarray)` pairs), mapping of camera names to inputs,
+            Pydantic camera model, or `None`. Float images may use `0..1` or
+            `0..255` intensities; fragment timestamps are normalized to local
+            seconds.
+        uid: Episode identifier attached to emitted `TimeWindow`s.
+        source: Source URI or `LeRobotSource` attached to emitted `TimeWindow`s.
+        checks: Subset of built-in check names to run (defaults to all 9):
+            `frozen_camera`, `black_camera`, `blur_camera`, `idle_head`,
+            `idle_tail`, `gripper_noop`, `timestamp_drift`, `joint_spikes`,
+            `action_chunk_boundary`.
+        **options: Per-check column names and thresholds:
+            - Columns: `timestamp_col="timestamp"`,
+              `state_col="observation.state"`, `action_col="action"`,
+              `gripper_state_col=None`, `gripper_action_col=None`,
+              `gripper_index=-1`.
+            - Camera: `num_frames=16`, `frozen_threshold=1.0`,
+              `black_threshold=10.0`, `blur_threshold=50.0`,
+              `min_frozen_s=1.0`, `min_black_s=0.5`, `min_blur_s=0.0`.
+            - Kinematics: `motion_threshold=1e-3`, `min_idle_s=1.0`,
+              `min_actuation=0.05`, `max_dt_s=None`, `max_dt_ratio=2.5`,
+              `min_gap_excess_s=0.001`, `max_duration_mismatch_s=0.5`,
+              `fps_tolerance_s=1e-4`, `joint_limits=None`, `max_vel=10.0`,
+              `max_jerk=None`, `chunk_size=16`, `boundary_ratio=4.0`,
+              `min_jump=0.05`.
+
+    Returns:
+        `RoboticsCheck` with `status`, `rules`, `details`, `windows` (capped at
+        64), `abstained`, and `error`.
+
+    Example:
+        ```py
+        res = dc.checks.check_episode(
+            frames=episode_df,
+            videos={"top": top_cam},
+            checks=["frozen_camera", "joint_spikes"],
+            max_vel=8.0,
+        )
+        ```
     """
     return _evaluate(_selection(checks), _options(options), frames, videos, uid, source)
 
 
 @dataclass(frozen=True)
 class RoboticsCheckSpec(BoundSpec):
+    """A configured row-wise robotics QA check (`dc.checks.robotics()`) for `.map()`."""
+
     columns: tuple[tuple[str, str], ...]
     checks: tuple[str, ...]
     options: _Options
@@ -1333,7 +1391,7 @@ class RoboticsCheckSpec(BoundSpec):
 def _parse_optional_col(
     value: str | Literal[False] | None,
 ) -> tuple[str | None, bool]:
-    """Return ``(explicit_col, allow_auto_bind)`` for uid_col/source_col."""
+    """Return `(explicit_col, allow_auto_bind)` for `uid_col`/`source_col`."""
     if value is None:
         return None, True
     if value is False or value == "":
@@ -1350,15 +1408,51 @@ def robotics(
     uid_col: str | Literal[False] | None = None,
     source_col: str | Literal[False] | None = None,
     checks: Sequence[str] | None = None,
-    **options,
+    **options: Any,
 ) -> RoboticsCheckSpec:
-    """Build a row-wise episode QA spec with the options of check_episode.
+    """Build a row-wise robotics episode QA spec for `.map()`.
 
-    Use None to omit an input column, for example videos_col=None for an
-    episode dataset containing only state/action samples. By default the selected
-    checks follow the available input columns. Pass ``uid_col=False`` or ``""``
-    (and likewise for ``source_col``) to disable automatic binding of ``uid`` /
-    ``source`` columns from the chain schema.
+    Evaluates selected camera and kinematics checks per episode row, returning a
+    `RoboticsCheck` column (`status` in `{"pass", "fail", "error"}`, `rules`,
+    `details`, `windows` capped at 64 per episode, `abstained`, `error`). When
+    `checks=None`, the default check set follows the bound input columns (video
+    checks only if `frames_col=None`; kinematics checks only if
+    `videos_col=None`; all 9 when both are set).
+
+    Parameters:
+        frames_col: Column holding episode signals (`LeRobotFrames`, Arrow
+            table, DataFrame, or mapping), or `None` to omit.
+        videos_col: Column holding camera video(s), or `None` to omit.
+        uid_col: Column for `TimeWindow.uid`. Defaults to `None` (auto-binds
+            `"uid"` if present in the chain schema); pass `False` or `""` to
+            disable auto-binding.
+        source_col: Column for `TimeWindow.source`. Defaults to `None`
+            (auto-binds `"source"` if present in the chain schema); pass `False`
+            or `""` to disable auto-binding.
+        checks: Subset of built-in check names to run: `frozen_camera`,
+            `black_camera`, `blur_camera`, `idle_head`, `idle_tail`,
+            `gripper_noop`, `timestamp_drift`, `joint_spikes`,
+            `action_chunk_boundary`.
+        **options: Check column names and thresholds forwarded to
+            `check_episode()` (e.g., `num_frames=16`, `frozen_threshold=1.0`,
+            `black_threshold=10.0`, `blur_threshold=50.0`, `min_frozen_s=1.0`,
+            `min_idle_s=1.0`, `max_vel=10.0`, `joint_limits=None`,
+            `chunk_size=16`, `timestamp_col="timestamp"`,
+            `state_col="observation.state"`, `action_col="action"`).
+
+    Returns:
+        `RoboticsCheckSpec` for `.map()`, producing a `RoboticsCheck` column.
+
+    Example:
+        ```py
+        checked = (
+            dc.read_lerobot("hf://datasets/lerobot/pusht")
+            .settings(parallel=True)
+            .map(qa=dc.checks.robotics(max_vel=10.0, min_frozen_s=1.0))
+            .save("pusht_qa")
+        )
+        clean = checked.filter(dc.C("qa.status") == "pass")
+        ```
     """
     if frames_col is None and videos_col is None:
         raise ValueError("at least one of frames_col or videos_col must be set")
