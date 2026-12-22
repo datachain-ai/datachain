@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import pyarrow as pa
-import pyarrow.parquet as pq
 
 from datachain.lib.lerobot import _json_objects
 from datachain.lib.lerobot_common import (
@@ -24,9 +23,11 @@ from datachain.lib.lerobot_common import (
     _columns,
     _default_meta,
     _Episode,
+    _fps_grid_violations,
     _merge_stats,
     _numeric_keys,
     _read_episodes,
+    _required_frame_cols,
     _task_ids,
     _task_vocabulary,
 )
@@ -141,7 +142,11 @@ def _source_stats(
         else:
             if stats is not None:
                 return stats
-    if len(counts) != source.total_episodes or any(n != 1 for n in counts.values()):
+    if (
+        source.total_episodes is None
+        or len(counts) != source.total_episodes
+        or any(n != 1 for n in counts.values())
+    ):
         _warn_stats(
             "Cannot verify full campaign coverage for %s. Skipping potentially stale "
             "meta/stats.json.",
@@ -303,8 +308,7 @@ class LeRobotDataset(Dataset):
 
         self.meta = LeRobotMetadata(features, fps, tasks)
         self._wanted_cols = sorted(self.meta.stored_keys | _OPTIONAL_META_COLS)
-        self._required_cols = self.meta.stored_keys - _OPTIONAL_META_COLS
-        self._shard_cols: dict[str, set[str]] = {}
+        self._required_cols = _required_frame_cols(features)
         self._cache: dict[int, dict[str, np.ndarray]] = {}
 
         self.meta.stats = (
@@ -333,7 +337,7 @@ class LeRobotDataset(Dataset):
         return total
 
     def __getstate__(self) -> dict[str, Any]:
-        return {**vars(self), "_cache": {}, "_shard_cols": {}}
+        return {**vars(self), "_cache": {}}
 
     def __len__(self) -> int:
         return self.ends[-1]
@@ -347,22 +351,11 @@ class LeRobotDataset(Dataset):
         self, frames: "LeRobotFrames", columns: list[str] | None = None
     ) -> pa.Table:
         self._stream_file(frames.file)
-        file_hash = frames.file.get_hash()
-        wanted = self._wanted_cols if columns is None else columns
-        names = self._shard_cols.get(file_hash)
-        cols = wanted if names is None else [k for k in wanted if k in names]
-        try:
-            return frames.to_arrow(columns=cols)
-        except KeyError:
-            with frames.file._open_read(block_size=0, cache=False) as stream:
-                names = set(pq.ParquetFile(stream).schema_arrow.names)
-            if missing := self._required_cols - names:
-                raise ValueError(
-                    f"Missing frame features {sorted(missing)} in {frames.file.path}"
-                ) from None
-            self._shard_cols[file_hash] = names
-            cols = [k for k in wanted if k in names]
-            return frames.to_arrow(columns=cols)
+        return frames._read_arrow(
+            columns=self._wanted_cols if columns is None else columns,
+            missing_ok=True,
+            required=self._required_cols,
+        )
 
     def _load_episode(self, number: int) -> dict[str, np.ndarray]:
         if number in self._cache:
@@ -379,11 +372,10 @@ class LeRobotDataset(Dataset):
             cols["frame_index"] = self._default_meta("frame_index", n)
         if "timestamp" in cols:
             times = cols["timestamp"].astype(float)
-            expected = float(times[0]) + frame / self.meta.fps
             if (
                 not np.isfinite(times).all()
                 or (len(times) > 1 and not np.all(np.diff(times) > 0))
-                or not (np.abs(times - expected) <= self.tolerance_s + 1e-6).all()
+                or _fps_grid_violations(times, self.meta.fps, self.tolerance_s).size > 0
             ):
                 raise ValueError(f"Frame timestamp exceeds tolerance_s in {ep.uid}")
         else:

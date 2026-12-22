@@ -428,17 +428,45 @@ class LeRobotFrames(DataModel):
 
     def to_arrow(self, columns: Sequence[str] | None = None) -> pa.Table:
         """Read this episode's frames, pruning row groups via Parquet metadata."""
+        return self._read_arrow(columns=columns)
+
+    def _select_columns(
+        self,
+        available: set[str],
+        columns: Sequence[str] | None,
+        *,
+        missing_ok: bool,
+        required: set[str] | None,
+    ) -> list[str] | None:
+        if required and (missing := required - available):
+            raise ValueError(
+                f"Missing frame features {sorted(missing)} in {self.file.path}"
+            )
+        if columns is None:
+            return None
+        cols = list(columns)
+        if missing_ok:
+            return [c for c in cols if c in available]
+        if missing := set(cols) - available:
+            raise KeyError(f"Columns {sorted(missing)} not found in {self.file.path}")
+        return cols
+
+    def _read_arrow(
+        self,
+        columns: Sequence[str] | None = None,
+        *,
+        missing_ok: bool = False,
+        required: set[str] | None = None,
+    ) -> pa.Table:
         lo, hi = self._bounds()
         expected = hi - lo
         use_local = self.start is not None and self.end is not None
         with self.file.open(block_size=0) as stream:
             pf = pq.ParquetFile(stream)
             names = pf.schema_arrow.names
-            cols = None if columns is None else list(columns)
-            if cols is not None and (missing := set(cols) - set(names)):
-                raise KeyError(
-                    f"Columns {sorted(missing)} not found in {self.file.path}"
-                )
+            cols = self._select_columns(
+                set(names), columns, missing_ok=missing_ok, required=required
+            )
             identifiers = self._identifiers()
             ids = {k: v for k, v in identifiers.items() if k in names}
             if use_local:

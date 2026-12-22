@@ -301,11 +301,7 @@ def _load_campaign(uri: str, listing: "DataChain") -> _LoadedCampaign:
     files = {f.path: f for f in discovered}
 
     declared = info.get("total_episodes")
-    total = (
-        count
-        if declared is None or (type(declared) is int and declared == count)
-        else None
-    )
+    total = count if type(declared) is int and declared == count else None
     source = LeRobotSource(
         uri=uri,
         name=uri.rstrip("/").rsplit("/", 1)[-1],

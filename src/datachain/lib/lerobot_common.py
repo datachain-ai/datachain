@@ -1,6 +1,7 @@
 import json
 import logging
 from collections import Counter
+from collections.abc import Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from types import UnionType
@@ -60,6 +61,38 @@ def _numeric_keys(features: Features) -> set[str]:
         for k, f in features.items()
         if k not in _IDS and _numeric_dtype(f["dtype"]) is not None
     }
+
+
+def _required_frame_cols(features: Features) -> set[str]:
+    return {
+        k
+        for k, f in features.items()
+        if f["dtype"] != "video" and k not in _IDS and k not in _OPTIONAL_META_COLS
+    }
+
+
+def _fps_grid_violations(
+    times: np.ndarray, fps: float, tolerance_s: float = 1e-4
+) -> np.ndarray:
+    """Return indices of timestamps that deviate from the uniform FPS grid."""
+    raw = np.asarray(times)
+    t = raw.astype(float, copy=False)
+    if t.size == 0:
+        return np.empty(0, dtype=np.int64)
+    expected = float(t[0]) + np.arange(len(t), dtype=np.int64) / fps
+    finite = np.isfinite(t)
+    tol = tolerance_s + 1e-6
+    with np.errstate(over="ignore"):
+        is_f32 = raw.dtype == np.float32 or (
+            finite.any() and np.array_equal(np.float32(t[finite]), t[finite])
+        )
+        if is_f32:
+            lo = np.float32(expected - tol).astype(float)
+            hi = np.float32(expected + tol).astype(float)
+            bad = ~finite | ~((t >= lo) & (t <= hi))
+        else:
+            bad = ~finite | (np.abs(t - expected) > tol)
+    return np.flatnonzero(bad)
 
 
 def _cast_numeric(key: str, array: pa.Array, dtype: np.dtype) -> np.ndarray:
@@ -167,23 +200,47 @@ def _has_video_field(videos: Any, field_name: str) -> bool:
     return hasattr(videos, field_name)
 
 
-def _resolve_video_fields(
-    videos: Any, source: "LeRobotSource", keys: list[str]
-) -> dict[str, str]:
+def _declared_video_keys(source: "LeRobotSource") -> list[str]:
+    if source.features_json:
+        features = json.loads(source.features_json)
+        if isinstance(features, dict):
+            keys = [
+                k
+                for k, f in features.items()
+                if isinstance(f, dict) and f.get("dtype") == "video"
+            ]
+            if keys:
+                return keys
+    return list(_video_fields_map(source))
+
+
+def _match_video_fields(
+    videos: Any, source: "LeRobotSource", keys: Sequence[str]
+) -> tuple[dict[str, str], bool]:
     model = videos if isinstance(videos, type) else type(videos)
     if hasattr(model, "_model_fields_by_aliases"):
         aliases = model._model_fields_by_aliases()
-        if missing_cams := [k for k in keys if k not in aliases]:
-            raise ValueError(f"Missing camera columns in videos: {missing_cams}")
-        return {k: aliases[k][0] for k in keys}
+        return {k: aliases[k][0] for k in keys if k in aliases}, True
     video_fields = _video_fields_map(source)
-    if missing_cams := [
-        k
+    return {
+        k: video_fields[k]
         for k in keys
-        if k not in video_fields or not _has_video_field(videos, video_fields[k])
-    ]:
-        raise ValueError(f"Missing camera field mapping for videos: {missing_cams}")
-    return {k: video_fields[k] for k in keys}
+        if k in video_fields and _has_video_field(videos, video_fields[k])
+    }, False
+
+
+def _resolve_video_fields(
+    videos: Any, source: "LeRobotSource", keys: list[str]
+) -> dict[str, str]:
+    fields, by_alias = _match_video_fields(videos, source, keys)
+    if missing_cams := [k for k in keys if k not in fields]:
+        msg = (
+            "Missing camera columns in videos"
+            if by_alias
+            else "Missing camera field mapping for videos"
+        )
+        raise ValueError(f"{msg}: {missing_cams}")
+    return fields
 
 
 def _schema_videos_type(chain: "DataChain") -> Any:
