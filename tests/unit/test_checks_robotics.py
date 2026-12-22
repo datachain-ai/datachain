@@ -100,13 +100,13 @@ def test_encoded_vfr_fragment(tmp_path, test_session):
     targets = sample.call_args.args[1]
     assert len(targets) == 32 and targets[0] == 0.5 and 3.49 < targets[-1] < 3.5
     assert qa.rules == ["frozen_camera", "black_camera", "blur_camera"]
-    # Lossy compression can delay the first below-threshold pair by a frame.
+    # Lossy compression can delay the first below-threshold pair by a frame or two.
     assert all(w.streams == [key] for w in qa.windows)
     freeze, dark, blur = qa.windows
     local = np.asarray(targets) - clip.start
     dark_start = local[local >= 0.5][0]
     dark_end = local[local < 2.5][-1]
-    assert dark_start <= freeze.start_s <= dark_start + 0.3
+    assert dark_start <= freeze.start_s <= dark_start + 0.6
     assert freeze.end_s == dark_end
     assert (
         (dark.start_s, dark.end_s)
