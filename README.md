@@ -1,52 +1,59 @@
-# ![DataChain](https://raw.githubusercontent.com/datachain-ai/datachain/main/docs/assets/datachain.svg) Know which robot episodes belong in your next training run.
+# ![DataChain](https://raw.githubusercontent.com/datachain-ai/datachain/main/docs/assets/datachain.svg) Data preparation for robotics and Physical AI
 
 [![PyPI](https://img.shields.io/pypi/v/datachain.svg)](https://pypi.org/project/datachain/)
 [![Python Version](https://img.shields.io/pypi/pyversions/datachain)](https://pypi.org/project/datachain/)
 [![Tests](https://github.com/datachain-ai/datachain/actions/workflows/tests.yml/badge.svg)](https://github.com/datachain-ai/datachain/actions/workflows/tests.yml)
 
-DataChain reads LeRobot (v2.0+), MCAP / ROS 2, HDF5 and RLDS recordings in place on S3, GCS, Azure or local storage.
-`dc.checks.robotics` runs deterministic, PTS-sampled QA on LeRobot episodes, returning sampled `TimeWindow` evidence for inspection and Rerun (and Foxglove for MCAP logs); clean episodes become versioned splits loaded into PyTorch or exported to LeRobot v3 with normalization stats recomputed for what you kept.
+DataChain is a Python library for turning large robot and multimodal file collections in S3, GCS, Azure, and local storage into versioned training datasets.
+Read LeRobot (v2.0+), ROS 2 / MCAP, HDF5, and RLDS recordings in place, run deterministic QA checks or your own models in parallel, inspect flagged intervals in Rerun or Foxglove, and revise training selections without decoding videos again.
 
-## Quickstart — audit and split robot episodes
+Runs locally with no account or server required. Apache-2.0.
 
-Install with `pip install 'datachain[video,torch]'`.
+[Quickstart](#quickstart) · [Supported formats](#supported-formats) · [ROS 2 / MCAP](#ros-2--mcap--zero-ros-decoding-and-foxglove) · [Performance](#performance) · [Docs](https://www.datachain.ai/docs)
+
+## Quickstart
+
+Install with `pip install 'datachain[video,torch]'` (or `datachain[video]` if you don't need PyTorch yet):
 
 ```python
 import datachain as dc
-from datachain.toolkit import train_test_split
 
-# LeRobot v2.0+; missing="keep" sends missing files to QA instead of raising
-episodes = dc.read_lerobot("s3://robolake/droid/droid_100/", anon=True, missing="keep")
 qa = (
-    episodes.settings(parallel=4, prefetch=0)
+    dc.read_lerobot("s3://robolake/droid/droid_100/", anon=True)
+    .settings(parallel=4)
     .map(qa=dc.checks.robotics())
     .save("episode_qa")
 )
+qa.select("uid", "qa.status", "qa.rules").show(3)
 
-windows = (
-    qa.filter(dc.C("qa.status") == "fail")
-    .unnest("qa.windows", output="w")
-    .limit(50)
-    .to_values("w")
+clean = qa.filter(dc.C("qa.status") == "pass").save(
+    "clean_episodes", to="manifests/clean"
 )
-
-clean = qa.filter(
-    dc.func.and_(dc.C("qa.status") == "pass", dc.func.array.length("qa.abstained") == 0)
-)
-# episode-level split; for multi-campaign roots, by="source.uri" holds out campaigns
-train, val = train_test_split(clean, [0.8, 0.2], seed=42)
-train = train.save("train_episodes", to="manifests/train").order_by("uid")
-dataset = train.settings(cache=True).to_pytorch_lerobot(compute_stats=True)
+dataset = clean.settings(cache=True).to_pytorch_lerobot(compute_stats=True)
 ```
 
-Each `TimeWindow` records the episode `uid`, `[start_s, end_s)` interval, affected `streams`, `reason`, and `measurements`; pass `windows` to `to_rerun(windows, "review.rrd")` from `datachain.lib.time_window` (`rerun-sdk`) to export flagged intervals, logs, and measurements (plus optional frames) to Rerun.
+```text
+    uid      qa.status  qa.rules
+0   ep_0001  pass       []
+1   ep_0002  fail       ["frozen_camera"]
+2   ep_0003  fail       ["idle_tail"]
+```
 
-- **Evidence, not scores:** each episode gets a `RoboticsCheck` — frozen, black or blurred cameras, idle head/tail, gripper no-ops, timestamp drift, joint spikes and action-chunk boundaries — with up to 64 `TimeWindow` findings per episode (`qa.total_windows` records the uncapped count).
-- **Nothing passes silently:** I/O and codec failures set `status="error"` (or `"fail"` if another rule fired); inapplicable checks (missing column, short clip, or missing camera under `missing="keep"`) record in `qa.abstained`. Requiring `status == "pass"` and `len(qa.abstained) == 0` enforces full coverage; audit gaps with `qa.filter(dc.func.or_(dc.C("qa.status") == "error", dc.func.array.length("qa.abstained") > 0))`.
-- **Saved, versioned selections:** `episode_qa` stays queryable in the local Dataset DB; `train_episodes` is a named, versioned Parquet manifest under `manifests/train/`.
-- **Stats for what you kept:** `compute_stats=True` computes `dataset.meta.stats` from the retained frames (numeric features; pixels excluded). Without it, the loader merges usable per-episode JSONL summaries (or a verified full-campaign summary) and returns `{}` rather than silently reusing a stale pre-filter `meta/stats.json` — pass `compute_stats=True` for filtered LeRobot v3 datasets.
+- **Inspectable evidence:** `dc.checks.robotics()` checks for frozen/black/blurred cameras, idle head/tail, gripper no-ops, timestamp drift, joint spikes, and action-chunk jumps — returning exact `[start_s, end_s)` `TimeWindow`s you can export to Rerun (`to_rerun(windows, "review.rrd")`).
+- **Nothing passes silently:** checks that couldn't run (missing camera or signal) are logged in `qa.abstained` rather than passing silently; add `dc.func.array.length("qa.abstained") == 0` when you require full coverage.
+- **Open, versioned outputs with fresh stats:** `episode_qa` stays queryable locally, `clean_episodes` writes a versioned Parquet manifest under `manifests/clean/`, and `compute_stats=True` computes `dataset.meta.stats` over the episodes you actually kept.
 
-## ROS 2 / MCAP — zero-ROS decoding and Foxglove handoff
+## Supported formats
+
+| Format | Python API | What you get |
+|---|---|---|
+| **LeRobot (v2.0+)** | `dc.read_lerobot()` | One row per episode; deterministic QA checks and `to_pytorch_lerobot()` |
+| **ROS 2 / MCAP** | `dc.read_mcap()` | Footer-indexed logs; zero-ROS CDR decoding (`RosJointState`, `RosImu`, `RosImage`, `RosDiagnosticArray`) |
+| **HDF5** | `dc.read_hdf5()` | Lazy fork-safe `Hdf5Group` rows for ALOHA, robomimic, Isaac Lab, or arbitrary groups (`datachain[hdf5]`) |
+| **RLDS / TFRecord** | `dc.read_rlds()` | Pure-Python reader (no TensorFlow): DROID, OXE, Bridge, TFDS shards |
+| **Multimodal & tables** | `dc.read_storage()`, `dc.read_parquet()`, ... | Video, image, audio, WebDataset, Zarr, Parquet, Lance, CSV |
+
+## ROS 2 / MCAP — zero-ROS decoding and Foxglove
 
 ```python
 import datachain as dc
@@ -71,7 +78,7 @@ for window in spikes.limit(3).to_values("window"):
     print(window.foxglove_url())
 ```
 
-The bundled ROS 2 CDR decoder needs no ROS install: `to_joint_state()`, `to_imu()`, `to_image()`, `to_diagnostics()` (typed models in `datachain.lib.mcap_ros2`). `TimeWindow.from_mcap_slice()` persists the `File` pointer so `window.foxglove_url()` presigns cloud sources (such as `s3://` or `gs://`) automatically — even after `.save()`; pass `file_url="https://..."` for local files or custom URLs, and `clock="episode"` for boot-relative logs.
+The bundled ROS 2 CDR decoder requires no ROS installation (`to_joint_state()`, `to_imu()`, `to_image()`, `to_diagnostics()`). `TimeWindow.from_mcap_slice()` keeps a pointer to the source file so `window.foxglove_url()` presigns cloud recordings (`s3://`, `gs://`, etc.) automatically — even after `.save()`.
 
 ## Revise without redoing
 
@@ -80,63 +87,56 @@ dc.read_lerobot("s3://my-bucket/droid/", update=True).save("droid_episodes")
 
 (
     dc.read_dataset("droid_episodes", delta=True, delta_on="uid")
-    .settings(parallel=4, prefetch=0)
+    .settings(parallel=4)
     .map(qa=dc.checks.robotics())
     .save("droid_qa")
 )
 
-# new policy: also accept episodes whose only finding is idle_tail
+# New policy: also keep episodes whose only finding is idle_tail — no video re-decoding
 idle_tail_only = dc.func.and_(
     dc.func.array.length("qa.rules") == 1,
     dc.func.array.contains("qa.rules", "idle_tail"),
 )
 dc.read_dataset("droid_qa").filter(
-    dc.func.and_(
-        dc.func.array.length("qa.abstained") == 0,
-        dc.func.or_(dc.C("qa.status") == "pass", idle_tail_only),
-    )
+    dc.func.or_(dc.C("qa.status") == "pass", idle_tail_only)
 ).save("droid_relaxed")
 ```
 
-`update=True` re-lists the bucket so new uploads are seen. The first run is the baseline; after that,
-`read_dataset(..., delta=True, delta_on="uid")` checks only new or changed episodes.
-Changing the selection policy — tolerating a rule, excluding a campaign, or filtering per-camera windows via
-`.unnest("qa.windows", output="w")` — queries saved `droid_qa` directly, with no video re-decoding.
-Changing detection thresholds, enabled checks, or check implementations is different: `delta=True` compares
-source rows and does not invalidate previously saved QA results when check parameters change, so run a full
-recomputation with `dc.read_dataset("droid_episodes", delta=False)` first, then resume `delta=True` for new
-episodes.
-The saved results, schema and producing code stay inspectable from a new shell or agent session:
+`delta=True, delta_on="uid"` processes only newly uploaded or changed episodes, while policy changes query saved `droid_qa` directly without touching video files again. Saved results, schema, and producing code remain inspectable from any shell or agent session:
 
 ```bash
 datachain dataset describe droid_qa --json
 datachain show droid_relaxed --limit 3
 ```
 
-## Formats
+## Why DataChain
 
-| Format | Read with | Notes |
-|---|---|---|
-| **LeRobot (v2.0+)** | `dc.read_lerobot` | One row per episode; `to_pytorch_lerobot()` for training |
-| **ROS 2 / MCAP** | `dc.read_mcap` | Footer-indexed; typed `RosJointState` / `RosImu` / `RosImage` / `RosDiagnosticArray` |
-| **HDF5** | `dc.read_hdf5` | `profile="aloha"`, `"robomimic"`, `"isaac_lab"` or generic; fork-safe lazy reads (`datachain[hdf5]`) |
-| **RLDS / TFRecord** | `dc.read_rlds` | No TensorFlow needed: DROID, OXE, Bridge, TFDS shards |
-| **Multimodal & tables** | `dc.read_storage`, `dc.read_parquet`, ... | Video, image, audio, WebDataset, Zarr, Parquet, Lance, CSV |
+- **Selective reads:** LeRobot metadata, finalized MCAP footers, and HDF5 metadata are indexed first; frames, video, and step payloads decode only on demand — no repacking terabytes of video.
+- **Crash-safe resume:** checkpoints let interrupted runs continue instead of starting over.
+- **Incremental revisions:** `delta_on="uid"` processes only new or changed episodes; reselection queries saved results.
+- **Open outputs:** `save(..., to=...)` writes Parquet, Lance, or CSV you own; `register_dataset()` adopts existing lakes with zero copy.
 
-## Why DataChain: built for revision #2
+## Performance
 
-- **Selective reads:** LeRobot metadata, finalized MCAP footers and HDF5 metadata are indexed first; RLDS scans each TFRecord payload once to index episode offsets and summary counts. Frames, video and requested step columns decode only on demand — no repacking terabytes of video.
-- **Crash-safe resume:** checkpoints let an interrupted run continue instead of starting over.
-- **Incremental revisions:** `delta_on="uid"` processes only new or changed episodes; reselection queries saved results, not re-decoding video.
-- **Accurate normalization:** training stats describe the episodes you kept, never a stale pre-filter `meta/stats.json`.
-- **Open outputs:** `save(..., to=...)` writes Parquet, Lance or CSV you own; `save(...)` keeps a local SQLite Dataset DB; `register_dataset()` adopts existing lakes with zero copy.
+| Workload | Comparison | Speedup |
+|---|---|---:|
+| Listing & saving 10M S3 object versions | DataChain vs `rclone` / `s5cmd` | **~10×** |
+| LeRobot: 300 DROID episodes (S3) | DataChain vs LeRobot streaming (HF Hub) | **8.1×** |
+| MCAP: 207 grasp clips | DataChain vs `mcap filter` | **2.1×** |
 
-[Benchmarks and limits](https://github.com/datachain-ai/datachain/blob/main/docs/benchmarks.md), including where we're slower.
+Development runs; DROID compares S3 with HF Hub. See [benchmarks and limits](https://github.com/datachain-ai/datachain/blob/main/docs/benchmarks.md), including where we're slower.
 
-## Ecosystem and coding agents
+## Coding agents
 
 ```bash
 datachain skill install --target agents --local   # also: claude, codex, cursor, copilot, pi
+```
+
+Start a new agent session in the same project directory and ask it to inspect or revise saved datasets directly:
+
+```text
+Open the saved episode_qa dataset. Which checks excluded the most episodes,
+and how many more episodes would we keep if we allowed idle_tail?
 ```
 
 In a pre-registered held-out evaluation, Claude Code with the DataChain skill reached verified results
@@ -155,5 +155,5 @@ Local use needs no account or server.
 
 [Apache-2.0](https://github.com/datachain-ai/datachain/blob/main/LICENSE) ·
 [Documentation](https://www.datachain.ai/docs) · [Examples](https://github.com/datachain-ai/datachain/tree/main/examples) ·
-[Contributing](https://www.datachain.ai/docs/contributing) · [Issues](https://github.com/datachain-ai/datachain/issues) ·
+[Contributing](https://github.com/datachain-ai/datachain/blob/main/docs/contributing) · [Issues](https://github.com/datachain-ai/datachain/issues) ·
 [Discord](https://discord.com/invite/datachain)
