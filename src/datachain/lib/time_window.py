@@ -1,15 +1,12 @@
 from __future__ import annotations
 
-import base64
 import contextlib
-import html
 import io
 import json
 import math
 import os
 import tempfile
-from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -21,7 +18,7 @@ from pydantic import ConfigDict, Field, PrivateAttr, field_validator, model_vali
 from datachain.lib.data_model import DataModel
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator
+    from collections.abc import Callable, Iterable, Iterator, Sequence
 
     from PIL import Image as PilImage
 
@@ -41,7 +38,6 @@ _RERUN_LOG_LEVELS: dict[str, str] = {
     "fail": "ERROR",
 }
 _FOXGLOVE_PARAMS = frozenset({"ds", "ds.url", "time"})
-_FOXGLOVE_SUPPORTED_EXTENSIONS = (".mcap", ".bag")
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
@@ -146,14 +142,6 @@ def _validate_http_url(url: str, *, name: str) -> Any:
     return parts
 
 
-def _is_foxglove_remote_target(url: str) -> bool:
-    try:
-        parts = _validate_http_url(url, name="file_url")
-    except ValueError:
-        return False
-    return parts.path.lower().endswith(_FOXGLOVE_SUPPORTED_EXTENSIONS)
-
-
 def _format_rfc3339(seconds: float, *, timestamp_ns: int | None = None) -> str:
     if timestamp_ns is not None:
         whole_s, rem_ns = divmod(timestamp_ns, 1_000_000_000)
@@ -191,10 +179,6 @@ def _encode_entity_part(value: str) -> str:
         else:
             out.append(f"_{ord(ch):x}_")
     return "".join(out)
-
-
-def _format_measurement(value: Any) -> str:
-    return json.dumps(value) if isinstance(value, (dict, list)) else str(value)
 
 
 def _detect_and_verify_image_bytes(data: bytes) -> str:
@@ -269,19 +253,19 @@ def _normalize_array_to_uint8(array: np.ndarray) -> np.ndarray:
     return arr
 
 
-def _normalize_pil_image(img: PilImage.Image, *, allow_la: bool) -> PilImage.Image:
+def _normalize_pil_image(img: PilImage.Image) -> PilImage.Image:
     from PIL import Image as PilImage
 
     if img.mode in ("I", "F") or img.mode.startswith("I;16"):
         return PilImage.fromarray(_normalize_array_to_uint8(np.asarray(img)))
     if img.mode == "LA":
-        return img if allow_la else img.convert("RGBA")
+        return img.convert("RGBA")
     if img.mode in ("RGB", "RGBA", "L"):
         return img
     return img.convert("RGB")
 
 
-def _prepare_image(image: Any, *, allow_la: bool, kind_name: str) -> tuple[str, Any]:
+def _prepare_image(image: Any) -> tuple[str, Any]:
     from PIL import Image as PilImage
 
     if isinstance(image, (bytes, bytearray, memoryview)):
@@ -289,83 +273,13 @@ def _prepare_image(image: Any, *, allow_la: bool, kind_name: str) -> tuple[str, 
         mime = _detect_and_verify_image_bytes(raw)
         return ("bytes", (mime, raw))
     if isinstance(image, PilImage.Image):
-        return ("pil", _normalize_pil_image(image, allow_la=allow_la))
+        return ("pil", _normalize_pil_image(image))
     if isinstance(image, np.ndarray):
         return ("array", _normalize_array_to_uint8(image))
     raise TypeError(
-        f"Unsupported {kind_name} type {type(image).__name__}; "
+        f"Unsupported frame type {type(image).__name__}; "
         "expected bytes, PIL.Image.Image, or numpy.ndarray"
     )
-
-
-def _encode_keyframe_data_uri(frame: Any) -> str:
-    from PIL import Image as PilImage
-
-    kind, payload = _prepare_image(frame, allow_la=True, kind_name="keyframe")
-    if kind == "bytes":
-        mime, raw = payload
-    else:
-        pil = payload if kind == "pil" else PilImage.fromarray(payload)
-        buf = io.BytesIO()
-        pil.save(buf, format="PNG")
-        mime, raw = "image/png", buf.getvalue()
-    return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
-
-
-def _normalize_window_keyframes(entry: Any) -> list[Any]:
-    from PIL import Image as PilImage
-
-    if entry is None:
-        return []
-    if isinstance(entry, (bytes, bytearray, memoryview, PilImage.Image, np.ndarray)):
-        return [entry]
-    if isinstance(entry, Sequence) and not isinstance(entry, (str, bytes, bytearray)):
-        return [item for item in entry if item is not None]
-    raise TypeError(
-        f"Unsupported keyframes container {type(entry).__name__}; "
-        "expected an image or sequence of images"
-    )
-
-
-def _validate_per_window_container(
-    items: Mapping[int, Any] | Mapping[str, Any] | Sequence[Any] | None,
-    total: int,
-) -> None:
-    if items is None:
-        return
-    if isinstance(items, Mapping):
-        if any(isinstance(k, bool) for k in items):
-            raise TypeError("Boolean keys are not supported in mapping overrides")
-        return
-    if isinstance(items, Sequence) and not isinstance(items, (str, bytes, bytearray)):
-        if len(items) != total:
-            raise ValueError(
-                f"Expected {total} entries matching windows, got {len(items)}"
-            )
-        return
-    raise TypeError(f"Expected a sequence or mapping, got {type(items).__name__}")
-
-
-def _lookup_per_window(
-    items: Mapping[int, Any] | Mapping[str, Any] | Sequence[Any] | None,
-    idx: int,
-    uid: str,
-    uid_counts: Counter[str],
-) -> Any:
-    if items is None:
-        return None
-    if isinstance(items, Mapping):
-        if idx in items:
-            return items[idx]
-        if uid in items:
-            if uid_counts[uid] > 1:
-                raise ValueError(
-                    f"Ambiguous uid-keyed lookup for duplicate uid {uid!r}; "
-                    "key by window index (int) or pass a sequence"
-                )
-            return items[uid]
-        return None
-    return items[idx]
 
 
 @contextlib.contextmanager
@@ -428,7 +342,7 @@ def _log_rerun_scalar(rr: Any, rec: Any, entity_path: str, value: float) -> None
 
 
 def _prepare_rerun_image(image: Any) -> tuple[str, Any]:
-    kind, payload = _prepare_image(image, allow_la=False, kind_name="frame")
+    kind, payload = _prepare_image(image)
     if kind == "bytes":
         return ("bytes", payload[1])
     if kind == "pil":
@@ -450,7 +364,7 @@ def _log_prepared_rerun_image(
             from PIL import Image as PilImage
 
             with PilImage.open(io.BytesIO(payload)) as img:
-                norm = _normalize_pil_image(img, allow_la=False)
+                norm = _normalize_pil_image(img)
                 rec.log(entity_path, rr.Image(np.asarray(norm)))
         return
     rec.log(entity_path, rr.Image(payload))
@@ -1026,211 +940,3 @@ def to_rerun(
             raise
 
     return out_path
-
-
-def contact_sheet_html(
-    windows: Iterable[TimeWindow],
-    output_path: str | os.PathLike[str] | None = None,
-    *,
-    title: str = "TimeWindow Contact Sheet",
-    keyframes: Mapping[int, Any] | Mapping[str, Any] | Sequence[Any] | None = None,
-    foxglove_base_url: str = "https://app.foxglove.dev",
-    file_urls: (
-        Mapping[int, str] | Mapping[str, str] | Sequence[str | None] | None
-    ) = None,
-) -> str:
-    """Render flagged `TimeWindow`s as a self-contained static HTML contact sheet.
-
-    Produces a zero-external-dependency HTML document with embedded base64
-    keyframes, timestamps, measurements tables, and clickable Foxglove Studio
-    deep links (for Foxglove-compatible `http://`/`https://` `.mcap`/`.bag`
-    sources or explicit `file_urls` overrides). All user-controlled text is
-    HTML-escaped.
-
-    Args:
-        windows: Iterable of `TimeWindow` records to display.
-        output_path: Optional path to write the generated HTML file (UTF-8).
-        title: Document and header title.
-        keyframes: Optional per-window keyframes, either as a sequence aligned
-            with `windows` or a mapping keyed by window index (`int`) or unique
-            `uid` (`str`). Each entry may be a single image (`bytes`,
-            `PIL.Image.Image`, `numpy.ndarray`) or a sequence of images.
-        foxglove_base_url: Base URL for Foxglove Studio links (`http://` or
-            `https://`).
-        file_urls: Optional per-window override URLs for `foxglove_url`, either
-            as a sequence aligned with `windows` or a mapping keyed by index or
-            unique `uid`. Blank strings omit the Foxglove link.
-
-    Returns:
-        The rendered HTML document as a `str`.
-    """
-    _validate_http_url(foxglove_base_url, name="foxglove_base_url")
-    out_path = (
-        _validate_local_output_path(output_path) if output_path is not None else None
-    )
-    window_list = list(windows)
-    total = len(window_list)
-    _validate_per_window_container(keyframes, total)
-    _validate_per_window_container(file_urls, total)
-
-    uid_counts = Counter(w.uid for w in window_list)
-    severity_counts = Counter(w.severity for w in window_list)
-
-    cards: list[str] = []
-    for idx, w in enumerate(window_list):
-        raw_frames = _lookup_per_window(keyframes, idx, w.uid, uid_counts)
-        frame_uris = [
-            _encode_keyframe_data_uri(frame)
-            for frame in _normalize_window_keyframes(raw_frames)
-        ]
-
-        file_url = _lookup_per_window(file_urls, idx, w.uid, uid_counts)
-        fg_url: str | None = None
-        if file_url is not None:
-            if str(file_url).strip():
-                fg_url = w.foxglove_url(base_url=foxglove_base_url, file_url=file_url)
-        elif _is_foxglove_remote_target(w.source):
-            fg_url = w.foxglove_url(base_url=foxglove_base_url)
-
-        foxglove_html = (
-            f'<a class="fg-link" href="{html.escape(fg_url, quote=True)}" '
-            f'target="_blank" rel="noopener noreferrer">Open in Foxglove</a>'
-            if fg_url is not None
-            else ""
-        )
-
-        streams_html = (
-            "".join(
-                f'<span class="tag">{html.escape(s, quote=True)}</span>'
-                for s in w.streams
-            )
-            or '<span class="muted">none</span>'
-        )
-
-        measurements = w.measurements
-        if measurements:
-            rows = "".join(
-                "<tr>"
-                f"<th>{html.escape(str(k), quote=True)}</th>"
-                f"<td>{html.escape(_format_measurement(v), quote=True)}</td>"
-                "</tr>"
-                for k, v in sorted(measurements.items())
-            )
-            measurements_html = f'<table class="metrics"><tbody>{rows}</tbody></table>'
-        else:
-            measurements_html = '<p class="muted">No measurements</p>'
-
-        if frame_uris:
-            imgs_html = "".join(
-                f'<img class="keyframe" src="{uri}" '
-                f'alt="Keyframe {f_idx + 1} for {html.escape(w.uid, quote=True)}" />'
-                for f_idx, uri in enumerate(frame_uris)
-            )
-            keyframes_html = f'<div class="keyframes">{imgs_html}</div>'
-        else:
-            keyframes_html = ""
-
-        sev_escaped = html.escape(w.severity, quote=True)
-        reason_label = html.escape(w.reason or "window", quote=True)
-        uid_escaped = html.escape(w.uid, quote=True)
-        source_escaped = html.escape(w.source, quote=True)
-        clock_escaped = html.escape(w.clock, quote=True)
-
-        cards.append(
-            f'<article class="card sev-{sev_escaped}">'
-            '<div class="card-header">'
-            f'<span class="badge badge-{sev_escaped}">{sev_escaped.upper()}</span>'
-            f'<h2 class="card-title">{reason_label}</h2>'
-            f'<span class="uid">{uid_escaped}</span>'
-            f"{foxglove_html}"
-            "</div>"
-            f"{keyframes_html}"
-            '<div class="meta">'
-            f"<div><strong>Interval:</strong> [{w.start_s:.6f}, {w.end_s:.6f}) s "
-            f"(duration {w.duration_s:.6f} s)</div>"
-            f"<div><strong>Clock:</strong> <code>{clock_escaped}</code></div>"
-            "<div><strong>Source:</strong> "
-            f'<code class="source">{source_escaped}</code></div>'
-            f"<div><strong>Streams:</strong> {streams_html}</div>"
-            "</div>"
-            f"{measurements_html}"
-            "</article>"
-        )
-
-    body_html = (
-        "\n".join(cards)
-        if cards
-        else '<p class="empty">No time windows to display.</p>'
-    )
-    escaped_title = html.escape(title, quote=True)
-
-    doc = (
-        "<!DOCTYPE html>\n"
-        '<html lang="en">\n'
-        "<head>\n"
-        '<meta charset="utf-8" />\n'
-        '<meta name="viewport" content="width=device-width, initial-scale=1" />\n'
-        f"<title>{escaped_title}</title>\n"
-        "<style>\n"
-        "body{font-family:system-ui,-apple-system,sans-serif;margin:0;padding:24px;"
-        "background:#f6f8fa;color:#1f2328;line-height:1.45;}\n"
-        "header{margin-bottom:20px;border-bottom:1px solid #d0d7de;"
-        "padding-bottom:12px;}\n"
-        "h1{margin:0 0 8px 0;font-size:1.5rem;}\n"
-        ".summary{display:flex;gap:12px;flex-wrap:wrap;"
-        "font-size:0.9rem;color:#57606a;}\n"
-        ".grid{display:grid;"
-        "grid-template-columns:repeat(auto-fill,minmax(380px,1fr));gap:16px;}\n"
-        ".card{background:#fff;border:1px solid #d0d7de;border-radius:8px;"
-        "padding:16px;box-shadow:0 1px 2px rgba(0,0,0,0.04);}\n"
-        ".card.sev-fail{border-left:4px solid #cf222e;}\n"
-        ".card.sev-warn{border-left:4px solid #bf8700;}\n"
-        ".card.sev-info{border-left:4px solid #0969da;}\n"
-        ".card-header{display:flex;align-items:center;gap:8px;flex-wrap:wrap;"
-        "margin-bottom:10px;}\n"
-        ".card-title{margin:0;font-size:1.05rem;}\n"
-        ".uid{font-family:ui-monospace,monospace;font-size:0.85rem;color:#57606a;}\n"
-        ".badge{font-size:0.75rem;font-weight:700;padding:2px 6px;"
-        "border-radius:4px;color:#fff;}\n"
-        ".badge-fail{background:#cf222e;}\n"
-        ".badge-warn{background:#bf8700;}\n"
-        ".badge-info{background:#0969da;}\n"
-        ".fg-link{margin-left:auto;font-size:0.85rem;color:#0969da;"
-        "text-decoration:none;font-weight:600;}\n"
-        ".fg-link:hover{text-decoration:underline;}\n"
-        ".keyframes{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;}\n"
-        ".keyframe{max-width:100%;max-height:180px;border-radius:4px;"
-        "border:1px solid #d0d7de;}\n"
-        ".meta{font-size:0.88rem;margin-bottom:10px;display:flex;"
-        "flex-direction:column;gap:4px;}\n"
-        ".source{word-break:break-all;}\n"
-        ".tag{display:inline-block;background:#eaeef2;padding:1px 6px;"
-        "border-radius:4px;font-family:ui-monospace,monospace;"
-        "font-size:0.8rem;margin-right:4px;}\n"
-        ".metrics{width:100%;border-collapse:collapse;font-size:0.85rem;}\n"
-        ".metrics th,.metrics td{border:1px solid #d0d7de;"
-        "padding:4px 8px;text-align:left;}\n"
-        ".metrics th{background:#f6f8fa;font-weight:600;}\n"
-        ".muted,.empty{color:#57606a;font-size:0.85rem;}\n"
-        "</style>\n"
-        "</head>\n"
-        "<body>\n"
-        "<header>\n"
-        f"<h1>{escaped_title}</h1>\n"
-        '<div class="summary">'
-        f"<span><strong>Total:</strong> {total}</span>"
-        f"<span><strong>Fail:</strong> {severity_counts['fail']}</span>"
-        f"<span><strong>Warn:</strong> {severity_counts['warn']}</span>"
-        f"<span><strong>Info:</strong> {severity_counts['info']}</span>"
-        "</div>\n"
-        "</header>\n"
-        f'<main class="grid">\n{body_html}\n</main>\n'
-        "</body>\n"
-        "</html>\n"
-    )
-
-    if out_path is not None:
-        with _atomic_output_path(out_path) as tmp_path:
-            tmp_path.write_text(doc, encoding="utf-8")
-
-    return doc

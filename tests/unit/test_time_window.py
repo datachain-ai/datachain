@@ -16,7 +16,7 @@ from pydantic import ValidationError
 import datachain as dc
 from datachain.lib.file import VideoFile, VideoFragment
 from datachain.lib.mcap import McapFile, McapSlice
-from datachain.lib.time_window import TimeWindow, contact_sheet_html, to_rerun
+from datachain.lib.time_window import TimeWindow, to_rerun
 
 
 def _make_image_bytes(
@@ -30,10 +30,8 @@ def _make_image_bytes(
 def test_top_level_exports():
     assert dc.TimeWindow is TimeWindow
     assert not hasattr(dc, "to_rerun")
-    assert not hasattr(dc, "contact_sheet_html")
     assert "TimeWindow" in dc.__all__
     assert "to_rerun" not in dc.__all__
-    assert "contact_sheet_html" not in dc.__all__
 
 
 def test_time_window_defaults_and_properties():
@@ -587,111 +585,6 @@ def test_to_rerun_legacy_sdk_uses_new_recording_factory(monkeypatch, tmp_path):
     assert ("log", "s", ("Scalar", 1.0)) in events
 
 
-def test_contact_sheet_html_renders_keyframes_and_escapes_xss(tmp_path):
-    xss = '<script>alert("xss")</script>'
-    w1 = TimeWindow(
-        uid=f"ep_{xss}",
-        source=f"https://example.com/a.mcap?q={xss}",
-        start_s=1_700_000_000.0,
-        end_s=1_700_000_003.0,
-        clock="utc_epoch",
-        streams=[f"/cam/{xss}"],
-        reason=f"frozen_{xss}",
-        severity="fail",
-        measurements_json=json.dumps({f"k_{xss}": f"v_{xss}", "drift_ms": 42.5}),
-    )
-    w2 = TimeWindow(
-        uid="ep_2",
-        source="https://example.com/video.mp4",
-        start_s=1.0,
-        end_s=2.0,
-        clock="episode",
-        severity="info",
-    )
-    out = tmp_path / "sheets" / "index.html"
-    doc = contact_sheet_html(
-        [w1, w2],
-        output_path=out,
-        title=f"Audit {xss}",
-        keyframes={
-            0: [_make_image_bytes("PNG"), _make_image_bytes("JPEG", (0, 255, 0))],
-            "ep_2": [
-                np.full((4, 4, 3), 0.25, dtype=np.float32),
-                PilImage.new("CMYK", (4, 4)),
-            ],
-        },
-    )
-    assert out.is_file()
-    assert out.read_text(encoding="utf-8") == doc
-    assert doc.startswith("<!DOCTYPE html>")
-    assert "<script>" not in doc
-    assert "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;" in doc
-    assert "data:image/png;base64," in doc
-    assert "data:image/jpeg;base64," in doc
-    assert doc.count("Open in Foxglove") == 1
-    assert "drift_ms" in doc and "42.5" in doc
-
-
-def test_contact_sheet_html_omits_non_remote_foxglove_links_and_detects_uid_ambiguity():
-    w_local = TimeWindow(uid="clip", source="/local/clip.mcap", start_s=0.0, end_s=1.0)
-    w_s3 = TimeWindow(
-        uid="clip", source="s3://bucket/clip.mcap", start_s=1.0, end_s=2.0
-    )
-
-    doc = contact_sheet_html([w_local, w_s3])
-    assert "Open in Foxglove" not in doc
-
-    with pytest.raises(ValueError, match="Ambiguous uid-keyed lookup"):
-        contact_sheet_html(
-            [w_local, w_s3],
-            file_urls={"clip": "https://cdn.example.com/clip.mcap"},
-        )
-
-    # Distinct integer index 0 vs string uid "0"
-    w_zero_a = TimeWindow(uid="first", source="/a.mcap", start_s=0.0, end_s=1.0)
-    w_zero_b = TimeWindow(uid="0", source="/b.mcap", start_s=1.0, end_s=2.0)
-    doc2 = contact_sheet_html(
-        [w_zero_a, w_zero_b],
-        file_urls={
-            0: "https://cdn.example.com/first.mcap",
-            "0": "https://cdn.example.com/second.mcap",
-        },
-    )
-    assert "first.mcap" in doc2
-    assert "second.mcap" in doc2
-
-
-def test_contact_sheet_html_empty_and_validation():
-    empty_doc = contact_sheet_html([])
-    assert "No time windows to display." in empty_doc
-
-    w = TimeWindow(
-        uid="ep1", source="https://example.com/a.mcap", start_s=0.0, end_s=1.0
-    )
-    with pytest.raises(ValueError, match="Unsupported image bytes"):
-        contact_sheet_html([w], keyframes=[b"<svg><script>alert(1)</script></svg>"])
-
-    with pytest.raises(ValueError, match="Corrupted or truncated"):
-        contact_sheet_html([w], keyframes=[b"\x89PNG\r\n\x1a\n"])
-
-    with pytest.raises(ValueError, match="http:// or https://"):
-        contact_sheet_html([w], foxglove_base_url="javascript:alert(1)")
-
-    with pytest.raises(ValueError, match="Expected 0 entries"):
-        contact_sheet_html([], file_urls=["unexpected"])
-
-    with pytest.raises(ValueError, match="Expected 1 entries"):
-        contact_sheet_html(
-            [w], keyframes=[_make_image_bytes("PNG"), _make_image_bytes("PNG")]
-        )
-
-    with pytest.raises(TypeError, match="Boolean keys"):
-        contact_sheet_html([w, w], keyframes={True: _make_image_bytes("PNG")})
-
-    blank_doc = contact_sheet_html([w], file_urls=[""])
-    assert "Open in Foxglove" not in blank_doc
-
-
 def test_image_normalization_uint16_signed_float_and_la_pil(monkeypatch, tmp_path):
     from datachain.lib.time_window import _normalize_array_to_uint8
 
@@ -845,9 +738,6 @@ def test_remote_output_uri_rejected_explicitly(tmp_path, monkeypatch, remote_pat
 
     with pytest.raises(ValueError, match="Remote or URI output_path is not supported"):
         to_rerun([w], remote_path)
-
-    with pytest.raises(ValueError, match="Remote or URI output_path is not supported"):
-        contact_sheet_html([w], output_path=remote_path)
 
     # Must not create stray local directories like ./s3:/...
     assert list(tmp_path.iterdir()) == []
