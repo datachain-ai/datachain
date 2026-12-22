@@ -495,6 +495,89 @@ def test_extract_header_with_partial_or_malformed_header():
     assert extract_ros2_header(bool_stamp) == (None, "")
 
 
+def test_extract_header_respects_protobuf_field_presence():
+    pytest.importorskip("google.protobuf")
+    from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
+    from google.protobuf.descriptor import FieldDescriptor
+
+    fdp = descriptor_pb2.FileDescriptorProto(
+        name="ros_header.proto", package="test_ros_pb", syntax="proto3"
+    )
+    stamp_desc = fdp.message_type.add(name="Stamp")
+    stamp_desc.field.add(
+        name="sec",
+        number=1,
+        type=FieldDescriptor.TYPE_INT32,
+        label=FieldDescriptor.LABEL_OPTIONAL,
+    )
+    stamp_desc.field.add(
+        name="nanosec",
+        number=2,
+        type=FieldDescriptor.TYPE_UINT32,
+        label=FieldDescriptor.LABEL_OPTIONAL,
+    )
+    header_desc = fdp.message_type.add(name="Header")
+    header_desc.field.add(
+        name="stamp",
+        number=1,
+        type=FieldDescriptor.TYPE_MESSAGE,
+        type_name=".test_ros_pb.Stamp",
+        label=FieldDescriptor.LABEL_OPTIONAL,
+    )
+    header_desc.field.add(
+        name="frame_id",
+        number=2,
+        type=FieldDescriptor.TYPE_STRING,
+        label=FieldDescriptor.LABEL_OPTIONAL,
+    )
+    env_desc = fdp.message_type.add(name="Envelope")
+    env_desc.field.add(
+        name="header",
+        number=1,
+        type=FieldDescriptor.TYPE_MESSAGE,
+        type_name=".test_ros_pb.Header",
+        label=FieldDescriptor.LABEL_OPTIONAL,
+    )
+
+    pool = descriptor_pool.DescriptorPool()
+    pool.Add(fdp)
+    stamp_cls = message_factory.GetMessageClass(
+        pool.FindMessageTypeByName("test_ros_pb.Stamp")
+    )
+    header_cls = message_factory.GetMessageClass(
+        pool.FindMessageTypeByName("test_ros_pb.Header")
+    )
+    envelope_cls = message_factory.GetMessageClass(
+        pool.FindMessageTypeByName("test_ros_pb.Envelope")
+    )
+
+    # 1. Absent header -> (None, "")
+    assert extract_ros2_header(envelope_cls()) == (None, "")
+
+    # 2. Present header, absent stamp -> (None, frame_id)
+    assert extract_ros2_header(envelope_cls(header=header_cls(frame_id="cam"))) == (
+        None,
+        "cam",
+    )
+
+    # 3. Explicit epoch-zero stamp -> (0, frame_id)
+    explicit_zero = envelope_cls(
+        header=header_cls(stamp=stamp_cls(sec=0, nanosec=0), frame_id="cam")
+    )
+    assert extract_ros2_header(explicit_zero) == (0, "cam")
+
+    explicit_zero_parent = envelope_cls()
+    explicit_zero_parent.header.frame_id = "cam"
+    explicit_zero_parent.header.stamp.SetInParent()
+    assert extract_ros2_header(explicit_zero_parent) == (0, "cam")
+
+    # 4. Non-zero stamp -> exact nanoseconds
+    nonzero = envelope_cls(
+        header=header_cls(stamp=stamp_cls(sec=12, nanosec=345), frame_id="cam")
+    )
+    assert extract_ros2_header(nonzero) == (12_000_000_345, "cam")
+
+
 def test_serialize_decoded_json_omits_byte_buffers():
     decoded = decode("sensor_msgs/msg/Image", ros2_cdr.image(1, 1, "mono8", 1, b"\x07"))
     out = serialize_decoded_json(decoded)

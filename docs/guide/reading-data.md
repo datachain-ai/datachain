@@ -312,7 +312,10 @@ frames = dc.read_mcap("s3://bucket/logs/").gen(
     frame=camera_frames, output={"frame": RosImage}
 )
 # Lazily decodes pixels from the source MCAP on demand (no pixel BLOBs in SQL):
-means = frames.map(mean_rgb=lambda frame: float(frame.to_rgb().mean()))
+means = frames.map(
+    mean_rgb=lambda frame: float(frame.to_rgb().mean()),
+    output={"mean_rgb": float},
+)
 ```
 
 By default (`missing="raise"`), `read_mcap()` raises `FileError` on recordings without a complete summary (e.g. crashed before finalizing or written without statistics). Pass `allow_full_scan=True` to `dc.read_mcap()` — and to `mcap.messages(allow_full_scan=True)` or `mcap.metadata(allow_full_scan=True)` — to scan those files from the start (slower, since the whole file is read), `missing="skip"` to drop them with a warning, or `missing="keep"` (when `duration` is not set) to keep them in the chain with `summary=None`.

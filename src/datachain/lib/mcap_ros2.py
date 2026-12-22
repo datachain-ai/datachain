@@ -309,7 +309,18 @@ def _is_protobuf(value: Any) -> bool:
 
 
 def _field(obj: Any, name: str) -> Any:
-    if isinstance(obj, Mapping) and not _is_protobuf(obj):
+    if _is_protobuf(obj):
+        field = obj.DESCRIPTOR.fields_by_name.get(name)
+        if field is None:
+            return None
+        if (
+            field.type in (field.TYPE_MESSAGE, field.TYPE_GROUP)
+            and not _is_repeated_proto_field(field)
+            and not obj.HasField(name)
+        ):
+            return None
+        return getattr(obj, name, None)
+    if isinstance(obj, Mapping):
         return obj.get(name)
     return getattr(obj, name, None)
 

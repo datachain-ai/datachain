@@ -833,6 +833,41 @@ def test_ros_image_lazy_to_rgb_disambiguates_duplicate_log_time(tmp_dir, test_se
     assert reloaded[1].to_rgb().tolist() == [[[40, 50, 60]]]
 
 
+def test_ros_image_lazy_to_rgb_via_intermediate_mcap_message(tmp_dir, test_session):
+    img_a = ros2_cdr.image(1, 1, "rgb8", 3, bytes([10, 20, 30]))
+    img_b = ros2_cdr.image(1, 1, "rgb8", 3, bytes([40, 50, 60]))
+    buf = io.BytesIO()
+    w = McapWriter(buf, chunk_size=256, use_statistics=True)
+    w.start(profile="ros2")
+    sid = w.register_schema("sensor_msgs/msg/Image", "ros2msg", b"")
+    ch = w.register_channel("/camera/image_raw", "cdr", sid)
+    w.add_message(ch, log_time=T0, data=img_a, publish_time=T0)
+    w.add_message(ch, log_time=T0, data=img_b, publish_time=T0)
+    w.finish()
+    (tmp_dir / "dup_time_msg.mcap").write_bytes(buf.getvalue())
+
+    chain = dc.read_mcap(tmp_dir.as_uri(), session=test_session)
+    messages = chain.gen(
+        msg=emit_messages, params=["mcap"], output={"msg": dc.McapMessage}
+    )
+    images = messages.map(
+        frame=lambda msg: msg.to_image(),
+        output={"frame": RosImage},
+    )
+    images.save("frames_via_mcap_message")
+
+    reloaded = (
+        dc.read_dataset("frames_via_mcap_message", session=test_session)
+        .order_by("frame.message_index")
+        .to_values("frame")
+    )
+    assert len(reloaded) == 2
+    assert [f.message_index for f in reloaded] == [0, 1]
+    assert all(f.mcap is not None and f.data == b"" for f in reloaded)
+    assert reloaded[0].to_rgb().tolist() == [[[10, 20, 30]]]
+    assert reloaded[1].to_rgb().tolist() == [[[40, 50, 60]]]
+
+
 def test_epoch_zero_header_stamp_distinct_from_undecoded(tmp_dir, test_session):
     epoch_zero_joint = ros2_cdr.joint_state(sec=0, nanosec=0, frame_id="epoch0")
     topics = [

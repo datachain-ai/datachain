@@ -79,188 +79,6 @@ class McapMetadata(DataModel):
     metadata: dict[str, str]
 
 
-class McapMessage(DataModel):  # noqa: PLW1641
-    """An MCAP message; times are in nanoseconds.
-
-    By default `messages()` does not decode payloads (`decoder_factories=()`),
-    so iterating/counting messages has zero decoding overhead; call
-    `to_joint_state()`, `to_imu()`, `to_image()`, `to_diagnostics()`, or
-    `decode_ros2()` on demand, or pass `decoder_factories=None` (best-effort
-    ROS 2 CDR) / explicit `decoder_factories=[...]`. A decoded message keeps
-    the saveable `decoded_json`, `header_stamp_ns` and `frame_id`; these stay
-    empty (`""`, `None`, `""`) for messages that weren't decoded.
-
-    Attributes:
-        topic: Channel topic.
-        log_time: Time the message was logged.
-        publish_time: Time the message was published.
-        data: Raw message bytes.
-        message_encoding: Channel message encoding (e.g. `"cdr"`, `"json"`).
-        schema_name: Schema name (e.g. `"sensor_msgs/msg/Imu"`), or `""`.
-        schema_encoding: Schema encoding (e.g. `"ros2msg"`), or `""`.
-        decoded_json: Decoded message as compact JSON, without byte buffers
-            such as `Image.data`.
-        header_stamp_ns: ROS 2 header stamp of the decoded message, or `None`
-            if undecoded or missing.
-        frame_id: ROS 2 header frame of the decoded message.
-    """
-
-    topic: str
-    log_time: int
-    publish_time: int
-    data: bytes
-    message_encoding: str
-    schema_name: str
-    schema_encoding: str
-    decoded_json: str = ""
-    header_stamp_ns: int | None = None
-    frame_id: str = ""
-    _decoded: Any = PrivateAttr(default=None)
-    _ros2_decoded: Any = PrivateAttr(default=None)
-    _decoded_json_cache: tuple[str, Any] | None = PrivateAttr(default=None)
-    _mcap: "McapFile | None" = PrivateAttr(default=None)
-    _log_time_index: int = PrivateAttr(default=0)
-
-    def __eq__(self, other: object) -> bool:
-        if type(self) is not type(other):
-            return NotImplemented
-        return self.__dict__ == other.__dict__
-
-    @property
-    def decoded(self) -> Any:
-        """The decoded message, or `None` if it wasn't decoded.
-
-        For non-bundled decoders (e.g. user-supplied `decoder_factories=[...]`
-        or the `mcap-ros2-support` fallback), returns the decoder's live object
-        as-is, preserving attribute access, byte buffers, and non-finite
-        floats; after `.save()` / `read_dataset()`, falls back to the parsed
-        `decoded_json` dict (without byte buffers and with non-finite floats as
-        `None`).
-
-        For the bundled ROS 2 CDR decoders (used by `decoder_factories=None`),
-        returns the parsed `decoded_json` dict so results are identical before
-        and after reload; call `decode_ros2()` or `to_image()` /
-        `to_joint_state()` for full binary/float values.
-        """
-        if self._decoded is not None:
-            return self._decoded
-        if self.decoded_json:
-            cache = self._decoded_json_cache
-            if cache is None or cache[0] != self.decoded_json:
-                cache = (self.decoded_json, json.loads(self.decoded_json))
-                self._decoded_json_cache = cache
-            return cache[1]
-        return None
-
-    def _bundled_ros2_decode(self, decoder: Callable[[bytes], Any], what: str) -> Any:
-        """Decode `data` with a bundled decoder, reusing a cached full decode."""
-        if self._ros2_decoded is not None:
-            return self._ros2_decoded
-        try:
-            return decoder(self.data)
-        except (ValueError, TypeError) as exc:
-            raise ValueError(
-                f"cannot decode {self.topic!r} message as {what}: {exc}"
-            ) from exc
-
-    def decode_ros2(self) -> Any:
-        """Return the message decoded as ROS 2 CDR without mutating `self`.
-
-        For a ROS 2 CDR message of a bundled sensor type, returns the full
-        decode, including byte buffers (e.g. `Image.data`) and non-finite
-        floats. Other messages return `decoded` if already decoded (e.g. from
-        `decoded_json` or a custom decoder).
-
-        Leaves `decoded`, `decoded_json`, `header_stamp_ns`, and `frame_id`
-        unchanged. Raises `ValueError` if the message has no `decoded` and
-        isn't a ROS 2 CDR message of a bundled sensor type, or if `data` is
-        malformed.
-        """
-        from datachain.lib.mcap_ros2 import _bundled_ros_type
-
-        ros_type = _bundled_ros_type(
-            self.message_encoding, self.schema_encoding, self.schema_name
-        )
-        if ros_type is not None:
-            return self._bundled_ros2_decode(ros_type.decode, "ROS 2 CDR")
-        if (decoded := self.decoded) is not None:
-            return decoded
-        raise ValueError(
-            f"cannot decode {self.topic!r} message: no ROS 2 CDR decoder for "
-            f"encoding {self.message_encoding!r}, schema {self.schema_name!r} "
-            f"({self.schema_encoding!r})"
-        )
-
-    def _decode_as(self, model: type[_M]) -> _M:
-        from datachain.lib.mcap_ros2 import _bundled_ros_type, _typed_ros_type
-
-        ros_type, convert = _typed_ros_type(model)
-        bundled = _bundled_ros_type(
-            self.message_encoding, self.schema_encoding, self.schema_name
-        )
-        if bundled is None or bundled.name != ros_type.name:
-            raise ValueError(
-                f"expected a CDR {ros_type.name} message on {self.topic!r}, got "
-                f"encoding {self.message_encoding!r}, schema {self.schema_name!r} "
-                f"({self.schema_encoding!r})"
-            )
-        decoded = self._bundled_ros2_decode(ros_type.decode, ros_type.name)
-        try:
-            return convert(decoded)
-        except (ValueError, TypeError) as exc:
-            raise ValueError(
-                f"cannot decode {self.topic!r} message as {ros_type.name}: {exc}"
-            ) from exc
-
-    def to_joint_state(self) -> "RosJointState":
-        """Convert a `sensor_msgs/msg/JointState` CDR message.
-
-        Leaves the message's saved fields unchanged. Raises `ValueError`
-        for other schemas or encodings, or malformed data.
-        """
-        from datachain.lib.mcap_ros2 import RosJointState
-
-        return self._decode_as(RosJointState)
-
-    def to_imu(self) -> "RosImu":
-        """Convert a `sensor_msgs/msg/Imu` CDR message.
-
-        Leaves the message's saved fields unchanged. Raises `ValueError`
-        for other schemas or encodings, or malformed data.
-        """
-        from datachain.lib.mcap_ros2 import RosImu
-
-        return self._decode_as(RosImu)
-
-    def to_image(self) -> "RosImage":
-        """Convert a `sensor_msgs/msg/Image` CDR message, with its pixel data.
-
-        Populates the source MCAP pointer (`mcap`, `topic`, `log_time`,
-        `message_index`) when available so `RosImage.to_rgb()` can lazily
-        reload pixel bytes after `.map()`, `.gen()`, or `.save()`.
-        Leaves the message's saved fields unchanged. Raises `ValueError`
-        for other schemas or encodings, or malformed data.
-        """
-        from datachain.lib.mcap_ros2 import RosImage
-
-        image = self._decode_as(RosImage)
-        image.mcap = self._mcap
-        image.topic = self.topic
-        image.log_time = self.log_time
-        image.message_index = self._log_time_index
-        return image
-
-    def to_diagnostics(self) -> "RosDiagnosticArray":
-        """Convert a `diagnostic_msgs/msg/DiagnosticArray` CDR message.
-
-        Leaves the message's saved fields unchanged. Raises `ValueError`
-        for other schemas or encodings, or malformed data.
-        """
-        from datachain.lib.mcap_ros2 import RosDiagnosticArray
-
-        return self._decode_as(RosDiagnosticArray)
-
-
 def _topic_list(topics: str | Sequence[str] | None) -> list[str] | None:
     if topics is None:
         return None
@@ -912,7 +730,7 @@ class McapFile(File):
         decoder_factories: Sequence[Any] | None = (),
         *,
         allow_full_scan: bool = False,
-    ) -> Iterator[McapMessage]:
+    ) -> Iterator["McapMessage"]:
         """Yield messages in log-time order, logged in `[start, end)` nanoseconds.
 
         `topics=None` includes all topics; an empty sequence yields no messages.
@@ -1001,7 +819,7 @@ class McapFile(File):
         rows: Iterable[tuple[Any, Any, Any, Any]],
         auto: "_AutoRos2Decoder | None",
         mcap: "McapFile | None" = None,
-    ) -> Iterator[McapMessage]:
+    ) -> Iterator["McapMessage"]:
         from datachain.lib.mcap_ros2 import extract_ros2_header, serialize_decoded_json
 
         last_log_time: int | None = None
@@ -1031,15 +849,201 @@ class McapFile(File):
                 decoded_json=decoded_json,
                 header_stamp_ns=header_stamp_ns,
                 frame_id=frame_id,
+                mcap=mcap,
+                log_time_index=log_time_index,
                 **_schema_fields(schema),
             )
             if bundled:
                 message._ros2_decoded = decoded
             elif decoded is not None:
                 message._decoded = decoded
-            message._mcap = mcap
-            message._log_time_index = log_time_index
             yield message
+
+
+class McapMessage(DataModel):  # noqa: PLW1641
+    """An MCAP message; times are in nanoseconds.
+
+    By default `messages()` does not decode payloads (`decoder_factories=()`),
+    so iterating/counting messages has zero decoding overhead; call
+    `to_joint_state()`, `to_imu()`, `to_image()`, `to_diagnostics()`, or
+    `decode_ros2()` on demand, or pass `decoder_factories=None` (best-effort
+    ROS 2 CDR) / explicit `decoder_factories=[...]`. A decoded message keeps
+    the saveable `decoded_json`, `header_stamp_ns` and `frame_id`; these stay
+    empty (`""`, `None`, `""`) for messages that weren't decoded.
+
+    Attributes:
+        topic: Channel topic.
+        log_time: Time the message was logged.
+        publish_time: Time the message was published.
+        data: Raw message bytes.
+        message_encoding: Channel message encoding (e.g. `"cdr"`, `"json"`).
+        schema_name: Schema name (e.g. `"sensor_msgs/msg/Imu"`), or `""`.
+        schema_encoding: Schema encoding (e.g. `"ros2msg"`), or `""`.
+        decoded_json: Decoded message as compact JSON, without byte buffers
+            such as `Image.data`.
+        header_stamp_ns: ROS 2 header stamp of the decoded message, or `None`
+            if undecoded or missing.
+        frame_id: ROS 2 header frame of the decoded message.
+        mcap: Source MCAP file for lazy pixel reloading, or `None` if created
+            without a backing file.
+        log_time_index: Zero-based index among messages sharing
+            `(topic, log_time)` within `mcap`.
+    """
+
+    topic: str
+    log_time: int
+    publish_time: int
+    data: bytes
+    message_encoding: str
+    schema_name: str
+    schema_encoding: str
+    decoded_json: str = ""
+    header_stamp_ns: int | None = None
+    frame_id: str = ""
+    mcap: McapFile | None = None
+    log_time_index: int = 0
+    _decoded: Any = PrivateAttr(default=None)
+    _ros2_decoded: Any = PrivateAttr(default=None)
+    _decoded_json_cache: tuple[str, Any] | None = PrivateAttr(default=None)
+
+    def __eq__(self, other: object) -> bool:
+        if type(self) is not type(other):
+            return NotImplemented
+        return self.__dict__ == other.__dict__
+
+    @property
+    def decoded(self) -> Any:
+        """The decoded message, or `None` if it wasn't decoded.
+
+        For non-bundled decoders (e.g. user-supplied `decoder_factories=[...]`
+        or the `mcap-ros2-support` fallback), returns the decoder's live object
+        as-is, preserving attribute access, byte buffers, and non-finite
+        floats; after `.save()` / `read_dataset()`, falls back to the parsed
+        `decoded_json` dict (without byte buffers and with non-finite floats as
+        `None`).
+
+        For the bundled ROS 2 CDR decoders (used by `decoder_factories=None`),
+        returns the parsed `decoded_json` dict so results are identical before
+        and after reload; call `decode_ros2()` or `to_image()` /
+        `to_joint_state()` for full binary/float values.
+        """
+        if self._decoded is not None:
+            return self._decoded
+        if self.decoded_json:
+            cache = self._decoded_json_cache
+            if cache is None or cache[0] != self.decoded_json:
+                cache = (self.decoded_json, json.loads(self.decoded_json))
+                self._decoded_json_cache = cache
+            return cache[1]
+        return None
+
+    def _bundled_ros2_decode(self, decoder: Callable[[bytes], Any], what: str) -> Any:
+        """Decode `data` with a bundled decoder, reusing a cached full decode."""
+        if self._ros2_decoded is not None:
+            return self._ros2_decoded
+        try:
+            return decoder(self.data)
+        except (ValueError, TypeError) as exc:
+            raise ValueError(
+                f"cannot decode {self.topic!r} message as {what}: {exc}"
+            ) from exc
+
+    def decode_ros2(self) -> Any:
+        """Return the message decoded as ROS 2 CDR without mutating `self`.
+
+        For a ROS 2 CDR message of a bundled sensor type, returns the full
+        decode, including byte buffers (e.g. `Image.data`) and non-finite
+        floats. Other messages return `decoded` if already decoded (e.g. from
+        `decoded_json` or a custom decoder).
+
+        Leaves `decoded`, `decoded_json`, `header_stamp_ns`, and `frame_id`
+        unchanged. Raises `ValueError` if the message has no `decoded` and
+        isn't a ROS 2 CDR message of a bundled sensor type, or if `data` is
+        malformed.
+        """
+        from datachain.lib.mcap_ros2 import _bundled_ros_type
+
+        ros_type = _bundled_ros_type(
+            self.message_encoding, self.schema_encoding, self.schema_name
+        )
+        if ros_type is not None:
+            return self._bundled_ros2_decode(ros_type.decode, "ROS 2 CDR")
+        if (decoded := self.decoded) is not None:
+            return decoded
+        raise ValueError(
+            f"cannot decode {self.topic!r} message: no ROS 2 CDR decoder for "
+            f"encoding {self.message_encoding!r}, schema {self.schema_name!r} "
+            f"({self.schema_encoding!r})"
+        )
+
+    def _decode_as(self, model: type[_M]) -> _M:
+        from datachain.lib.mcap_ros2 import _bundled_ros_type, _typed_ros_type
+
+        ros_type, convert = _typed_ros_type(model)
+        bundled = _bundled_ros_type(
+            self.message_encoding, self.schema_encoding, self.schema_name
+        )
+        if bundled is None or bundled.name != ros_type.name:
+            raise ValueError(
+                f"expected a CDR {ros_type.name} message on {self.topic!r}, got "
+                f"encoding {self.message_encoding!r}, schema {self.schema_name!r} "
+                f"({self.schema_encoding!r})"
+            )
+        decoded = self._bundled_ros2_decode(ros_type.decode, ros_type.name)
+        try:
+            return convert(decoded)
+        except (ValueError, TypeError) as exc:
+            raise ValueError(
+                f"cannot decode {self.topic!r} message as {ros_type.name}: {exc}"
+            ) from exc
+
+    def to_joint_state(self) -> "RosJointState":
+        """Convert a `sensor_msgs/msg/JointState` CDR message.
+
+        Leaves the message's saved fields unchanged. Raises `ValueError`
+        for other schemas or encodings, or malformed data.
+        """
+        from datachain.lib.mcap_ros2 import RosJointState
+
+        return self._decode_as(RosJointState)
+
+    def to_imu(self) -> "RosImu":
+        """Convert a `sensor_msgs/msg/Imu` CDR message.
+
+        Leaves the message's saved fields unchanged. Raises `ValueError`
+        for other schemas or encodings, or malformed data.
+        """
+        from datachain.lib.mcap_ros2 import RosImu
+
+        return self._decode_as(RosImu)
+
+    def to_image(self) -> "RosImage":
+        """Convert a `sensor_msgs/msg/Image` CDR message, with its pixel data.
+
+        Populates the source MCAP pointer (`mcap`, `topic`, `log_time`,
+        `message_index`) when available so `RosImage.to_rgb()` can lazily
+        reload pixel bytes after `.map()`, `.gen()`, or `.save()`.
+        Leaves the message's saved fields unchanged. Raises `ValueError`
+        for other schemas or encodings, or malformed data.
+        """
+        from datachain.lib.mcap_ros2 import RosImage
+
+        image = self._decode_as(RosImage)
+        image.mcap = self.mcap
+        image.topic = self.topic
+        image.log_time = self.log_time
+        image.message_index = self.log_time_index
+        return image
+
+    def to_diagnostics(self) -> "RosDiagnosticArray":
+        """Convert a `diagnostic_msgs/msg/DiagnosticArray` CDR message.
+
+        Leaves the message's saved fields unchanged. Raises `ValueError`
+        for other schemas or encodings, or malformed data.
+        """
+        from datachain.lib.mcap_ros2 import RosDiagnosticArray
+
+        return self._decode_as(RosDiagnosticArray)
 
 
 class McapSlice(DataModel):
