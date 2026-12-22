@@ -301,11 +301,8 @@ def _load_campaign(uri: str, listing: "DataChain") -> _LoadedCampaign:
     assert step is not None
     warehouse = listing.session.catalog.warehouse
     listing_table = warehouse.dataset_table_name(step.dataset, step.dataset_version)
-    stored_schema = step.dataset.get_schema(step.dataset_version)
-    listing_columns = tuple(
-        c.name
-        for c in warehouse.dataset_row_cls.listing_columns()
-        if c.name in stored_schema
+    listing_columns = warehouse.listing_lookup_columns(
+        step.dataset, step.dataset_version
     )
 
     declared = info.get("total_episodes")

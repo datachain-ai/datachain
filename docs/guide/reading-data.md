@@ -387,7 +387,7 @@ stuck = (
 )
 ```
 
-By default (`missing="raise"`), missing data or video files raise `FileNotFoundError` (or `ValueError` for corrupt bounds); pass `missing="keep"` to keep the row with `None` in the missing field and details in `issues`, or `missing="skip"` to drop it with a warning. `stats/` columns are skipped—use `dc.read_parquet("<root>/meta/episodes/")` if you need them.
+By default (`missing="raise"`), missing data or video files raise `FileNotFoundError` (or `ValueError` for corrupt bounds); pass `missing="keep"` to keep the row with `None` in the missing field and details in `issues`, or `missing="skip"` to drop it with a warning. Per-episode `stats/` columns are skipped—access stored statistics via `source.stats_file` or `source.episodes_stats_file` (v2.1) or `dc.read_parquet("<root>/meta/episodes/")` (v3).
 
 **Train in PyTorch with `.to_pytorch_lerobot()`** (requires `datachain[torch]`, plus `datachain[video]` for video cameras):
 
