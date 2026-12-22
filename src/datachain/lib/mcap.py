@@ -121,92 +121,65 @@ class McapMessage(DataModel):
     header_stamp_ns: int = 0
     frame_id: str = ""
     _decoded: Any = PrivateAttr(default=None)
-    _decoded_is_bundled_ros2: bool = PrivateAttr(default=False)
+    _ros2_decoded: Any = PrivateAttr(default=None)
     _decoded_json_cache: tuple[str, Any] | None = PrivateAttr(default=None)
 
     @property
     def decoded(self) -> Any:
         """The decoded message, or `None` if it wasn't decoded.
 
-        This is the decoder's full output when the message was decoded in
-        this process by `messages()` or `decode_ros2()`. Otherwise, e.g. after
-        reading a saved dataset, it is parsed from `decoded_json`, without
-        byte buffers. `to_*()` conversions don't change it.
+        Returns the parsed `decoded_json` object whenever `decoded_json` is
+        populated, giving identical results before and after `.save()` /
+        `read_dataset()`. Falls back to transient in-memory decoder output
+        only for custom `decoder_factories` that return non-JSON values (e.g.
+        raw `bytes`). Byte buffers (such as `Image.data`) and non-finite
+        floats are omitted/nulled in `decoded`; call `decode_ros2()` or
+        `to_image()` / `to_joint_state()` for full binary/float values.
         """
-        if self._decoded is not None:
-            return self._decoded
-        if not self.decoded_json:
-            return None
-        cache = self._decoded_json_cache
-        if cache is None or cache[0] != self.decoded_json:
-            cache = (self.decoded_json, json.loads(self.decoded_json))
-            self._decoded_json_cache = cache
-        return cache[1]
+        if self.decoded_json:
+            cache = self._decoded_json_cache
+            if cache is None or cache[0] != self.decoded_json:
+                cache = (self.decoded_json, json.loads(self.decoded_json))
+                self._decoded_json_cache = cache
+            return cache[1]
+        return self._decoded
 
-    def _set_wire_decoded(self, decoded: Any, bundled_ros2: bool) -> None:
-        self._decoded = decoded
-        self._decoded_is_bundled_ros2 = bundled_ros2
-
-    def _bundled_ros2_decode(
-        self, decoder: Callable[[bytes], Any], what: str, cache: bool
-    ) -> Any:
+    def _bundled_ros2_decode(self, decoder: Callable[[bytes], Any], what: str) -> Any:
         """Decode `data` with a bundled decoder, reusing a cached full decode."""
-        if self._decoded is not None and self._decoded_is_bundled_ros2:
-            return self._decoded
+        if self._ros2_decoded is not None:
+            return self._ros2_decoded
         try:
-            decoded = decoder(self.data)
+            return decoder(self.data)
         except (ValueError, TypeError) as exc:
             raise ValueError(
                 f"cannot decode {self.topic!r} message as {what}: {exc}"
             ) from exc
-        if cache and self._decoded is None:
-            self._set_wire_decoded(decoded, bundled_ros2=True)
-        return decoded
-
-    def _fill_decoded_fields(self, decoded: Any) -> None:
-        if not self.decoded_json:
-            self.decoded_json = serialize_decoded_json(decoded)
-        if not self.header_stamp_ns or not self.frame_id:
-            stamp_ns, frame_id = extract_ros2_header(decoded)
-            if not self.header_stamp_ns:
-                self.header_stamp_ns = stamp_ns
-            if not self.frame_id:
-                self.frame_id = frame_id
 
     def decode_ros2(self) -> Any:
-        """Return the message decoded as ROS 2 CDR, decoding `data` if needed.
+        """Return the message decoded as ROS 2 CDR without mutating `self`.
 
         For a ROS 2 CDR message of a bundled sensor type, returns the full
         decode, including byte buffers (e.g. `Image.data`) and non-finite
-        floats, and caches it as `decoded`. If `decoded` already holds a
-        custom decoder's output, it is left unchanged, so each call decodes
-        `data` again. Other messages return `decoded`: a custom decoder's
-        output, or else the object parsed from `decoded_json`.
+        floats. Other messages return `decoded` if already decoded (e.g. from
+        `decoded_json` or a custom decoder).
 
-        Fills `decoded_json`, `header_stamp_ns` and `frame_id` where they are
-        unset, so the message saves with them. An object parsed from
-        `decoded_json` is returned directly, without filling the header fields.
-
-        Raises `ValueError` if the message has no `decoded` and isn't a ROS 2
-        CDR message of a bundled sensor type, or if `data` is malformed.
+        Leaves `decoded`, `decoded_json`, `header_stamp_ns`, and `frame_id`
+        unchanged. Raises `ValueError` if the message has no `decoded` and
+        isn't a ROS 2 CDR message of a bundled sensor type, or if `data` is
+        malformed.
         """
         ros_type = _bundled_ros_type(
             self.message_encoding, self.schema_encoding, self.schema_name
         )
         if ros_type is not None:
-            decoded = self._bundled_ros2_decode(
-                ros_type.decode, "ROS 2 CDR", cache=True
-            )
-        elif (decoded := self._decoded) is None:
-            if (decoded := self.decoded) is not None:
-                return decoded
-            raise ValueError(
-                f"cannot decode {self.topic!r} message: no ROS 2 CDR decoder for "
-                f"encoding {self.message_encoding!r}, schema {self.schema_name!r} "
-                f"({self.schema_encoding!r})"
-            )
-        self._fill_decoded_fields(decoded)
-        return decoded
+            return self._bundled_ros2_decode(ros_type.decode, "ROS 2 CDR")
+        if (decoded := self.decoded) is not None:
+            return decoded
+        raise ValueError(
+            f"cannot decode {self.topic!r} message: no ROS 2 CDR decoder for "
+            f"encoding {self.message_encoding!r}, schema {self.schema_name!r} "
+            f"({self.schema_encoding!r})"
+        )
 
     def _decode_as(self, model: type[_M]) -> _M:
         ros_type, convert = _typed_ros_type(model)
@@ -219,7 +192,7 @@ class McapMessage(DataModel):
                 f"encoding {self.message_encoding!r}, schema {self.schema_name!r} "
                 f"({self.schema_encoding!r})"
             )
-        decoded = self._bundled_ros2_decode(ros_type.decode, ros_type.name, cache=False)
+        decoded = self._bundled_ros2_decode(ros_type.decode, ros_type.name)
         try:
             return convert(decoded)
         except (ValueError, TypeError) as exc:
@@ -1024,17 +997,27 @@ class McapFile(File):
             bundled = False
             if auto is not None:
                 decoded, bundled = auto.decode(schema, channel, msg.data)
+            decoded_json = ""
+            header_stamp_ns = 0
+            frame_id = ""
+            if decoded is not None:
+                decoded_json = serialize_decoded_json(decoded)
+                header_stamp_ns, frame_id = extract_ros2_header(decoded)
             message = McapMessage(
                 topic=channel.topic,
                 log_time=msg.log_time,
                 publish_time=msg.publish_time,
                 data=msg.data,
                 message_encoding=channel.message_encoding,
+                decoded_json=decoded_json,
+                header_stamp_ns=header_stamp_ns,
+                frame_id=frame_id,
                 **_schema_fields(schema),
             )
-            message._set_wire_decoded(decoded, bundled_ros2=bundled)
-            if decoded is not None:
-                message._fill_decoded_fields(decoded)
+            if bundled:
+                message._ros2_decoded = decoded
+            elif decoded is not None and not decoded_json:
+                message._decoded = decoded
             yield message
 
 

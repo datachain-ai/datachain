@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping
 from itertools import islice
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeGuard, TypeVar
 
-from pydantic import Field
+from pydantic import Field, PrivateAttr
 
 from datachain.lib.data_model import DataModel
 
@@ -507,7 +507,13 @@ _RGB_ENCODINGS: dict[str, tuple[int, tuple[int, ...] | None]] = {
 
 
 class RosImage(DataModel):
-    """A `sensor_msgs/msg/Image` message with its raw pixel buffer.
+    """A `sensor_msgs/msg/Image` message with lightweight persisted metadata.
+
+    Raw pixel bytes (`data`) are kept in memory only and are **not** persisted
+    to SQLite/ClickHouse when saving a dataset, avoiding multi-megabyte BLOB
+    columns in the metadata warehouse. Use `msg.to_image().to_rgb()` in memory
+    (e.g. inside a `.map()` / `.gen()` UDF) or export frames to object storage
+    as `ImageFile`.
 
     Attributes:
         header_stamp_ns: Header stamp, in nanoseconds.
@@ -517,7 +523,7 @@ class RosImage(DataModel):
         encoding: Pixel encoding (e.g. `"rgb8"`, `"bgr8"`, `"mono8"`).
         step: Row length in bytes, including any padding.
         is_bigendian: Whether multi-byte pixel values are big-endian.
-        data: Pixel rows, `step` bytes each.
+        data_len: Length of the raw pixel buffer, in bytes.
     """
 
     header_stamp_ns: int = 0
@@ -527,19 +533,39 @@ class RosImage(DataModel):
     encoding: str = ""
     step: int = 0
     is_bigendian: int = 0
-    data: bytes = b""
+    data_len: int = 0
+    _data: bytes = PrivateAttr(default=b"")
+
+    def __init__(self, *, data: bytes = b"", **kwargs: Any) -> None:
+        raw = bytes(data) if data else b""
+        if raw and "data_len" not in kwargs:
+            kwargs["data_len"] = len(raw)
+        super().__init__(**kwargs)
+        self._data = raw
+
+    @property
+    def data(self) -> bytes:
+        """In-memory raw pixel rows (`step` bytes each); not persisted to SQL."""
+        return self._data
 
     def to_rgb(self) -> "np.ndarray":
         """Return the image as a `(height, width, 3)` `uint8` RGB array.
 
         Supports `rgb8`, `bgr8`, `rgba8`, `bgra8`, `mono8` and `8UC1`; row
         padding beyond `width` pixels is dropped and alpha is discarded.
-        `data` must be exactly `height * step` bytes. Raises `ValueError` on
-        unsupported encodings (including `8UC3`, whose channel order is
-        unspecified) or inconsistent sizes.
+        `data` must be loaded in memory and be exactly `height * step` bytes.
+        Raises `ValueError` if pixel data is not loaded (e.g. after reloading a
+        saved dataset), on unsupported encodings (including `8UC3`, whose
+        channel order is unspecified), or on inconsistent sizes.
         """
         import numpy as np
 
+        if not self._data and self.data_len > 0:
+            raise ValueError(
+                "image pixel data is not loaded (RosImage does not persist raw "
+                "pixel bytes to SQL; decode pixels in memory with "
+                "msg.to_image().to_rgb() or export to ImageFile)"
+            )
         if self.encoding == "8UC3":
             raise ValueError(
                 "image encoding '8UC3' has an unspecified channel order; "
@@ -559,12 +585,12 @@ class RosImage(DataModel):
                 f"image step {self.step} is smaller than width * channels ({row_bytes})"
             )
         size = self.height * self.step
-        if len(self.data) != size:
+        if len(self._data) != size:
             raise ValueError(
-                f"image data has {len(self.data)} bytes, expected height * step "
+                f"image data has {len(self._data)} bytes, expected height * step "
                 f"= {size}"
             )
-        rows = np.frombuffer(self.data, dtype=np.uint8, count=size)
+        rows = np.frombuffer(self._data, dtype=np.uint8, count=size)
         pixels = rows.reshape(self.height, self.step)[:, :row_bytes].reshape(
             self.height, self.width, channels
         )

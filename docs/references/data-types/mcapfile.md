@@ -20,15 +20,17 @@
 
 `McapFile.messages()` and `McapSlice.messages()` skip eager decoding by default
 (`decoder_factories=()`) so message scans and counts have zero decoding overhead.
-Standard ROS 2 CDR sensor types convert on demand to typed models that save with a
-dataset via `to_joint_state()`, `to_imu()`, `to_image()`, and `to_diagnostics()`,
-or pass `decoder_factories=None` for best-effort ROS 2 auto-decoding. Only plain CDR
-payloads of channels with a `ros2msg`, `ros2idl` or empty schema encoding are decoded.
-`decode_ros2()` decodes a message on demand and fills its unset saved `decoded_json`,
-`header_stamp_ns` and `frame_id`. If the message
-already holds a custom decoder's output, `decoded` keeps it and each call decodes the
-bytes again. A message of an unsupported type that only has `decoded_json` (e.g. read from
-a saved dataset) returns the parsed JSON directly, without filling the header fields.
+Standard ROS 2 CDR sensor types convert on demand to typed models in
+`datachain.lib.mcap_ros2` via `to_joint_state()`, `to_imu()`, `to_image()`, and
+`to_diagnostics()`, or pass `decoder_factories=None` for best-effort ROS 2
+auto-decoding. Only plain CDR payloads of channels with a `ros2msg`, `ros2idl`
+or empty schema encoding are decoded. `RosImage` persists only lightweight
+image metadata (including `data_len`) to SQL so raw pixel blobs are never
+written into metadata tables; decode pixels in memory with
+`msg.to_image().to_rgb()`. `decode_ros2()` decodes a message on demand into a
+full Python dict (including byte buffers and non-finite floats) without
+mutating `McapMessage`, while `msg.decoded` returns the JSON-parsed payload
+consistently before and after `.save()`.
 
 ::: datachain.lib.mcap_ros2.RosJointState
 

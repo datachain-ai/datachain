@@ -72,13 +72,6 @@ if TYPE_CHECKING:
     )
     from datachain.lib.lerobot import LeRobotFrames, LeRobotSource
     from datachain.lib.mcap import McapFile, McapMessage, McapSlice
-    from datachain.lib.mcap_ros2 import (
-        RosDiagnosticArray,
-        RosDiagnosticStatus,
-        RosImage,
-        RosImu,
-        RosJointState,
-    )
     from datachain.lib.model_store import ModelStore
     from datachain.lib.namespaces import delete_namespace
     from datachain.lib.projects import create as create_project
@@ -127,11 +120,6 @@ _LAZY = {
     "McapMessage": "datachain.lib.mcap:McapMessage",
     "McapSlice": "datachain.lib.mcap:McapSlice",
     "ModelStore": "datachain.lib.model_store:ModelStore",
-    "RosDiagnosticArray": "datachain.lib.mcap_ros2:RosDiagnosticArray",
-    "RosDiagnosticStatus": "datachain.lib.mcap_ros2:RosDiagnosticStatus",
-    "RosImage": "datachain.lib.mcap_ros2:RosImage",
-    "RosImu": "datachain.lib.mcap_ros2:RosImu",
-    "RosJointState": "datachain.lib.mcap_ros2:RosJointState",
     "SchemaDriftError": "datachain.error:SchemaDriftError",
     "Session": "datachain.query.session:Session",
     "Sys": "datachain.lib.dc:Sys",
@@ -216,11 +204,6 @@ __all__ = [
     "McapMessage",
     "McapSlice",
     "ModelStore",
-    "RosDiagnosticArray",
-    "RosDiagnosticStatus",
-    "RosImage",
-    "RosImu",
-    "RosJointState",
     "SchemaDriftError",
     "Session",
     "Sys",

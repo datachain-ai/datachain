@@ -297,16 +297,19 @@ fast = speeds.filter(dc.C("speed") > 2.0)
 
 Times are nanoseconds.
 
-Messages and typed sensor readings save like any other signal: a generator can emit `dc.McapMessage` rows (keeping `decoded_json`, `header_stamp_ns` and `frame_id`) or `dc.RosJointState`, `dc.RosImu`, `dc.RosImage` and `dc.RosDiagnosticArray` from `msg.to_joint_state()`, `to_imu()`, `to_image()` and `to_diagnostics()`. `RosImage.to_rgb()` returns a NumPy RGB array for `rgb8`, `bgr8`, `rgba8`, `bgra8`, `mono8` and `8UC1` images (`8UC3` is rejected, since its channel order is unspecified):
+Messages and typed sensor readings save like any other signal: a generator can emit `dc.McapMessage` rows (keeping `decoded_json`, `header_stamp_ns` and `frame_id`) or typed ROS 2 models from `datachain.lib.mcap_ros2` (`RosJointState`, `RosImu`, `RosImage`, `RosDiagnosticArray`, `RosDiagnosticStatus`) via `msg.to_joint_state()`, `to_imu()`, `to_image()` and `to_diagnostics()`. `RosImage` stores lightweight image metadata (`height`, `width`, `encoding`, `step`, `data_len`, etc.) in SQL without persisting raw multi-megabyte pixel blobs; call `msg.to_image().to_rgb()` in memory to get a NumPy RGB array for `rgb8`, `bgr8`, `rgba8`, `bgra8`, `mono8` and `8UC1` images (`8UC3` is rejected, since its channel order is unspecified):
 
 ```python
+from datachain.lib.mcap_ros2 import RosImage
+
+
 def camera_frames(mcap: dc.McapFile):
     for msg in mcap.messages("/camera/image_raw"):
         yield msg.to_image()
 
 
 frames = dc.read_mcap("s3://bucket/logs/").gen(
-    frame=camera_frames, output={"frame": dc.RosImage}
+    frame=camera_frames, output={"frame": RosImage}
 )
 ```
 

@@ -660,7 +660,24 @@ def test_message_to_image():
         is_bigendian=0,
         data=data,
     )
+    assert img.data_len == len(data)
+    assert img.data == data
     assert img.to_rgb()[0, 0].tolist() == [255, 0, 0]
+
+
+def test_ros_image_does_not_persist_raw_pixel_data():
+    assert "data" not in RosImage.model_fields
+    assert "data_len" in RosImage.model_fields
+    data = bgr_padded_data()
+    img = image_model("bgr8", 2, 3, 12, data)
+    dumped = img.model_dump()
+    assert "data" not in dumped
+    assert dumped["data_len"] == len(data)
+    reloaded_img = RosImage(**dumped)
+    assert reloaded_img.data == b""
+    assert reloaded_img.data_len == len(data)
+    with pytest.raises(ValueError, match="image pixel data is not loaded"):
+        reloaded_img.to_rgb()
 
 
 def test_message_to_diagnostics():
@@ -719,20 +736,22 @@ def test_message_conversion_of_malformed_data_raises_value_error():
     assert msg.decoded is None
 
 
-def test_decode_ros2_decodes_cdr_data_and_caches():
+def test_decode_ros2_decodes_cdr_data_without_mutating():
     msg = message("sensor_msgs/msg/JointState", ros2_cdr.joint_state())
+    before = msg.model_dump()
     decoded = msg.decode_ros2()
     assert decoded["name"] == ["j1", "j2"]
-    assert msg.decode_ros2() is decoded
-    assert msg.decoded is decoded
+    assert msg.model_dump() == before
+    assert msg.decoded is None
 
 
 def test_decode_ros2_ignores_non_bundled_cached_decode():
     msg = message("sensor_msgs/msg/JointState", ros2_cdr.joint_state())
-    msg._set_wire_decoded(b"RAW", bundled_ros2=False)
+    msg._decoded = b"RAW"
     decoded = msg.decode_ros2()
     assert decoded["name"] == ["j1", "j2"]
-    assert msg.frame_id == "base"
+    assert msg.decoded == b"RAW"
+    assert msg.frame_id == ""
 
 
 def test_decode_ros2_falls_back_to_decoded_json():
@@ -763,13 +782,17 @@ def test_new_message_fields_default_to_empty():
     assert (msg.decoded_json, msg.header_stamp_ns, msg.frame_id) == ("", 0, "")
 
 
-def test_ros_models_are_exported():
+def test_ros_models_not_exported_at_top_level():
     assert dc.McapMessage is McapMessage
-    assert dc.RosJointState is RosJointState
-    assert dc.RosImu is RosImu
-    assert dc.RosImage is RosImage
-    assert dc.RosDiagnosticStatus is RosDiagnosticStatus
-    assert dc.RosDiagnosticArray is RosDiagnosticArray
+    for name in (
+        "RosJointState",
+        "RosImu",
+        "RosImage",
+        "RosDiagnosticStatus",
+        "RosDiagnosticArray",
+    ):
+        assert name not in dc.__all__
+        assert not hasattr(dc, name)
 
 
 @pytest.mark.parametrize("kind", [PL_CDR_BE, PL_CDR_LE, 0x06, 0x07, 0x10])
@@ -984,9 +1007,9 @@ def test_message_with_protobuf_decoded_saves_decoded_json():
         value,
     )
     (msg,) = McapFile._yield_messages([row], None)
-    assert msg.decoded is value
+    assert msg.decoded == {"robot": "r1", "speed": 2.5}
     assert json.loads(msg.decoded_json) == {"robot": "r1", "speed": 2.5}
-    assert reloaded(msg).decoded == {"robot": "r1", "speed": 2.5}
+    assert reloaded(msg).decoded == msg.decoded
 
 
 def test_serialize_decoded_json_reuses_json_ready_values():
@@ -1070,8 +1093,15 @@ IMAGE_PIXELS = bgr_padded_data()
 
 
 def decoded_message(schema_name: str, data: bytes) -> McapMessage:
-    msg = message(schema_name, data)
-    msg.decode_ros2()
+    from datachain.lib.mcap import _AutoRos2Decoder
+
+    row = (
+        schema(schema_name),
+        SimpleNamespace(id=1, topic="/t", message_encoding="cdr"),
+        SimpleNamespace(log_time=1, publish_time=1, data=data),
+        None,
+    )
+    (msg,) = McapFile._yield_messages([row], _AutoRos2Decoder())
     return msg
 
 
@@ -1082,13 +1112,15 @@ def image_message() -> McapMessage:
 
 @pytest.mark.parametrize("decoded_first", [True, False])
 def test_reloaded_image_decode_ros2_restores_pixels(decoded_first):
-    msg = reloaded(image_message())
+    in_memory = image_message()
+    msg = reloaded(in_memory)
+    assert msg.decoded == in_memory.decoded
     if decoded_first:
         assert "data" not in msg.decoded
     full = msg.decode_ros2()
     assert full["data"] == IMAGE_PIXELS
-    assert msg.decode_ros2() is full
-    assert msg.decoded is full
+    assert "data" not in msg.decoded
+    assert msg.decoded == in_memory.decoded
     assert msg.to_image().to_rgb()[0, 0].tolist() == [255, 0, 0]
     assert reloaded(msg).decoded == json.loads(msg.decoded_json)
 
@@ -1100,7 +1132,9 @@ def nan_message() -> McapMessage:
 
 @pytest.mark.parametrize("decoded_first", [True, False])
 def test_reloaded_nan_message_decode_ros2_keeps_non_finite_floats(decoded_first):
-    msg = reloaded(nan_message())
+    in_memory = nan_message()
+    msg = reloaded(in_memory)
+    assert msg.decoded == in_memory.decoded
     if decoded_first:
         assert msg.decoded["position"] == [None, 1.0]
         assert msg.decoded["velocity"] == [None]
@@ -1108,6 +1142,7 @@ def test_reloaded_nan_message_decode_ros2_keeps_non_finite_floats(decoded_first)
     assert math.isnan(full["position"][0])
     assert full["position"][1] == 1.0
     assert full["velocity"] == [math.inf]
+    assert msg.decoded == in_memory.decoded
     assert msg.to_joint_state().velocity == [math.inf]
 
 
@@ -1121,12 +1156,13 @@ def test_decoded_json_cache_follows_field_changes():
     assert msg.decoded is None
 
 
-def test_decode_ros2_fills_unset_saved_fields():
+def test_decode_ros2_leaves_saved_fields_unchanged():
     msg = message("sensor_msgs/msg/JointState", ros2_cdr.joint_state())
+    before = msg.model_dump()
     decoded = msg.decode_ros2()
-    assert json.loads(msg.decoded_json) == decoded
-    assert (msg.header_stamp_ns, msg.frame_id) == (1_000_000_002, "base")
-    assert reloaded(msg).decoded == decoded
+    assert decoded["name"] == ["j1", "j2"]
+    assert msg.model_dump() == before
+    assert msg.decoded is None
 
 
 def test_decode_ros2_keeps_already_set_saved_fields():
@@ -1140,30 +1176,7 @@ def test_decode_ros2_keeps_already_set_saved_fields():
         5,
         "kept",
     )
-
-
-@pytest.mark.parametrize(
-    "stamp_ns,frame_id,expected",
-    [
-        (0, "kept", (1_000_000_002, "kept")),
-        (5, "", (5, "base")),
-    ],
-)
-def test_decode_ros2_fills_each_unset_header_field(stamp_ns, frame_id, expected):
-    msg = message("sensor_msgs/msg/JointState", ros2_cdr.joint_state())
-    msg.header_stamp_ns = stamp_ns
-    msg.frame_id = frame_id
-    msg.decode_ros2()
-    assert (msg.header_stamp_ns, msg.frame_id) == expected
-
-
-def test_decode_ros2_after_typed_conversion_fills_saved_fields():
-    msg = message("sensor_msgs/msg/Imu", ros2_cdr.imu())
-    msg.to_imu()
-    assert (msg.decoded_json, msg.header_stamp_ns, msg.frame_id) == ("", 0, "")
-    msg.decode_ros2()
-    assert (msg.header_stamp_ns, msg.frame_id) == (3_000_000_004, "imu_link")
-    assert json.loads(msg.decoded_json)["orientation"]["w"] == 0.7071
+    assert msg.decoded == {"custom": 1}
 
 
 @pytest.mark.parametrize(
@@ -1195,7 +1208,8 @@ def test_typed_conversion_reuses_cached_bundled_decode(monkeypatch):
 
     data = ros2_cdr.image(2, 3, "bgr8", 12, IMAGE_PIXELS)
     msg = message("sensor_msgs/msg/Image", data)
-    msg._set_wire_decoded(decode("sensor_msgs/msg/Image", data), bundled_ros2=True)
+    cached = decode("sensor_msgs/msg/Image", data)
+    msg._ros2_decoded = cached
 
     def fail(reader):
         raise AssertionError("re-decoded")
@@ -1205,8 +1219,8 @@ def test_typed_conversion_reuses_cached_bundled_decode(monkeypatch):
         mcap_ros2._ROS_TYPES, "sensor_msgs/msg/Image", entry._replace(read=fail)
     )
     image = msg.to_image()
-    assert image.data is msg.decoded["data"]
-    assert msg.decode_ros2() is msg.decoded
+    assert image.data == cached["data"]
+    assert msg.decode_ros2() is cached
 
 
 def test_typed_conversion_leaves_decoded_unset():
@@ -1218,7 +1232,7 @@ def test_typed_conversion_leaves_decoded_unset():
 def test_typed_conversion_ignores_non_bundled_cached_decode():
     data = ros2_cdr.joint_state()
     msg = message("sensor_msgs/msg/JointState", data)
-    msg._set_wire_decoded({"name": ["other"]}, bundled_ros2=False)
+    msg._decoded = {"name": ["other"]}
     assert msg.to_joint_state().name == ["j1", "j2"]
     assert msg.decoded == {"name": ["other"]}
 
