@@ -18,7 +18,7 @@ import ssl
 from collections import OrderedDict, deque
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import Field
 
@@ -28,7 +28,14 @@ from datachain.lib.file import File, FileChangedError, FileError
 if TYPE_CHECKING:
     import numpy as np
 
-HDF5_PROFILES = ("auto", "aloha", "robomimic", "isaac_lab", "generic")
+Hdf5Profile = Literal["auto", "aloha", "robomimic", "isaac_lab", "generic"]
+HDF5_PROFILES: tuple[Hdf5Profile, ...] = (
+    "auto",
+    "aloha",
+    "robomimic",
+    "isaac_lab",
+    "generic",
+)
 HDF5_SUFFIXES = (".h5", ".hdf5", ".H5", ".HDF5")
 
 _CONTAINER_GROUP = "/data"
@@ -427,10 +434,11 @@ class Hdf5Episode(DataModel):
         file: Underlying HDF5 `File` reference.
         group_path: HDF5 group path for the episode (e.g. `"/"` or `"/data/demo_0"`).
         profile: Resolved layout profile (`"aloha"`, `"robomimic"`, `"isaac_lab"`,
-            or `"generic"`).
+            `"generic"`, or `"auto"` when an unreadable file is kept with
+            `missing="keep"`).
         num_steps: Number of time steps in the episode, or `None` if undetermined.
         datasets: Metadata entries for all datasets in the episode group.
-        attrs_json: JSON-encoded episode attributes (with container attributes merged).
+        attrs: Episode attributes dictionary (with container attributes merged).
         issues: Diagnostics recorded during indexing (e.g. length mismatches,
             unsupported dtypes, or unresolved external links).
     """
@@ -438,10 +446,10 @@ class Hdf5Episode(DataModel):
     uid: str
     file: File
     group_path: str = "/"
-    profile: str = "generic"
+    profile: Hdf5Profile = "generic"
     num_steps: int | None = None
     datasets: list[Hdf5DatasetMeta] = Field(default_factory=list)
-    attrs_json: str = "{}"
+    attrs: dict = Field(default_factory=dict)
     issues: list[str] = Field(default_factory=list)
 
     def read_dataset(
@@ -525,15 +533,11 @@ class Hdf5Episode(DataModel):
         rel = key.lstrip("/")
         return next((d for d in self.datasets if d.path == rel), None)
 
-    def attrs(self) -> dict[str, Any]:
-        """Return the episode attributes (container attributes merged in)."""
-        return json.loads(self.attrs_json)
-
 
 class Hdf5LayoutError(Exception):
     """An expected episode group is missing from an HDF5 file."""
 
-    def __init__(self, message: str, profile: str):
+    def __init__(self, message: str, profile: Hdf5Profile):
         super().__init__(message)
         self.profile = profile
 
@@ -653,7 +657,7 @@ def _mentions_isaac(attrs: dict[str, Any]) -> bool:
     return "isaac_lab" in json.dumps(attrs).lower()
 
 
-def _detect_profile(h5f: Any, h5py: Any, *, at_source: bool = True) -> str:
+def _detect_profile(h5f: Any, h5py: Any, *, at_source: bool = True) -> Hdf5Profile:
     data = _safe_get_skip_external(h5f, "data", h5py, at_source=at_source)
     if isinstance(data, h5py.Group):
         demos = _subgroups(data, h5py, at_source=at_source)
@@ -713,7 +717,7 @@ def _episode(
     file: File,
     group: Any,
     group_path: str,
-    profile: str,
+    profile: Hdf5Profile,
     parent_attrs: dict[str, Any],
     h5py: Any,
     *,
@@ -732,7 +736,7 @@ def _episode(
         profile=profile,
         num_steps=num_steps,
         datasets=metas,
-        attrs_json=json.dumps(attrs, sort_keys=True),
+        attrs=attrs,
         issues=issues + step_issues,
     )
 
@@ -741,7 +745,7 @@ def _container_episodes(
     file: File,
     h5f: Any,
     container: str,
-    profile: str,
+    profile: Hdf5Profile,
     h5py: Any,
     *,
     at_source: bool = True,
@@ -781,7 +785,7 @@ def _container_episodes(
 
 
 def read_episodes(
-    file: File, profile: str = "auto", episode_group: str | None = None
+    file: File, profile: Hdf5Profile = "auto", episode_group: str | None = None
 ) -> list[Hdf5Episode]:
     """Read episode metadata from an HDF5 file.
 

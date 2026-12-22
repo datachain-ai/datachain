@@ -119,7 +119,7 @@ def test_aloha_episode(h5_dir, test_session):
     assert ep.file.path == "aloha.hdf5"
     assert ep.num_steps == N
     assert ep.issues == []
-    assert ep.attrs() == {"sim": True, "compress": False}
+    assert ep.attrs == {"sim": True, "compress": False}
     assert ep.dataset_keys() == [
         "action",
         "observations/images/cam_high",
@@ -150,7 +150,7 @@ def test_robomimic_episodes_sorted_naturally_with_merged_attrs(h5_dir, test_sess
     ]
     assert [ep.num_steps for ep in eps] == [5, 3, 4]
     assert all(ep.profile == "robomimic" and ep.issues == [] for ep in eps)
-    attrs = eps[2].attrs()
+    attrs = eps[2].attrs
     assert attrs["num_samples"] == 4
     assert attrs["total"] == 12
     assert json.loads(attrs["env_args"])["env_name"] == "Lift"
@@ -185,7 +185,7 @@ def test_episode_attrs_override_container_attrs(tmp_dir, test_session):
         f["data"].attrs["shared"] = "container"
         f["data/demo_0"].attrs["shared"] = "episode"
     ep = _one(path, test_session)
-    assert ep.attrs()["shared"] == "episode"
+    assert ep.attrs["shared"] == "episode"
     assert ep.num_steps == 2
 
 
@@ -204,7 +204,7 @@ def test_container_num_samples_does_not_leak_into_episodes(
         ("/data/demo_0", 3, []),
         ("/data/demo_1", 2, []),
     ]
-    assert all(ep.attrs()["num_samples"] == 999 for ep in eps)
+    assert all(ep.attrs["num_samples"] == 999 for ep in eps)
 
 
 @pytest.mark.parametrize(
@@ -323,7 +323,7 @@ def test_isaac_lab_episodes(h5_dir, test_session):
         ("/data/demo_1", 2, []),
     ]
     assert "initial_state/articulation/robot" in eps[0].dataset_keys()
-    assert "Isaac-Lift" in eps[0].attrs()["env_args"]
+    assert "Isaac-Lift" in eps[0].attrs["env_args"]
     assert eps[1].read_dataset("obs/policy").shape == (2, 32)
 
 
@@ -344,7 +344,7 @@ def test_generic_root_episode(h5_dir, test_session):
         "episodes/ep_2/signal",
         "meta/scale",
     ]
-    assert ep.attrs() == {"gains": [0.5, 1.5], "origin": "lab"}
+    assert ep.attrs == {"gains": [0.5, 1.5], "origin": "lab"}
     assert ep.num_steps == 4
 
 
@@ -364,8 +364,8 @@ def test_generic_episode_group(h5_dir, test_session, group, profile):
     assert ep.profile == "generic"
     assert ep.num_steps == 2
     assert ep.dataset_keys() == ["signal"]
-    assert ep.attrs()["success"] is False
-    assert ep.attrs()["origin"] == "lab"
+    assert ep.attrs["success"] is False
+    assert ep.attrs["origin"] == "lab"
     np.testing.assert_array_equal(ep.read_dataset("signal"), [0, 1])
 
 
@@ -612,7 +612,7 @@ def test_corrupt_files_keep(broken_dir, test_session):
         assert bad.profile == "auto"
         assert bad.num_steps is None
         assert bad.datasets == []
-        assert bad.attrs() == {}
+        assert bad.attrs == {}
         assert len(bad.issues) == 1
         assert bad.issues[0].startswith("corrupt_hdf5: cannot read HDF5 file")
     assert eps[1].num_steps == N
@@ -737,11 +737,24 @@ def test_filter_save_and_reload(h5_dir, test_session):
     ep = eps[1]
     assert isinstance(ep.datasets[0], Hdf5DatasetMeta)
     assert ep.get_dataset_meta("obs/agentview_image").shape == [4, 8, 8, 3]
-    assert ep.attrs()["num_samples"] == 4
+    assert ep.attrs["num_samples"] == 4
+    assert ep.attrs["total"] == 12
+    assert json.loads(ep.attrs["env_args"])["env_name"] == "Lift"
     np.testing.assert_array_equal(
         ep.read_dataset("actions", start=2, stop=4),
         np.arange(28).reshape(4, 7)[2:4],
     )
+
+
+def test_profile_literal_validation(h5_dir):
+    from pydantic import ValidationError
+
+    file = File(source=h5_dir.as_uri(), path="aloha.hdf5")
+    for profile in hdf5_lib.HDF5_PROFILES:
+        ep = Hdf5Episode(uid="x", file=file, profile=profile)
+        assert ep.profile == profile
+    with pytest.raises(ValidationError):
+        Hdf5Episode(uid="x", file=file, profile="invalid")  # type: ignore[arg-type]
 
 
 def test_custom_column(h5_dir, test_session):
@@ -840,7 +853,7 @@ def test_delta_recomputes_when_column_changes(tmp_dir, test_session, mocker):
     ]
 
 
-def test_attrs_json_converts_numpy_types():
+def test_attrs_converts_numpy_types():
     value = hdf5_lib._jsonable(
         {
             "i": np.int64(3),
@@ -1082,7 +1095,7 @@ def test_stream_opens_text_file_in_binary_mode(h5_dir, test_session, monkeypatch
     assert chain.to_values("episode.num_steps") == [N]
 
 
-def test_attrs_json_converts_extended_precision():
+def test_attrs_converts_extended_precision():
     value = hdf5_lib._jsonable({"x": np.longdouble(1.5), "y": [np.longdouble(2)]})
     assert json.loads(json.dumps(value, allow_nan=False)) == value
     assert float(value["x"]) == 1.5

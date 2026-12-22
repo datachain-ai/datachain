@@ -403,7 +403,7 @@ loader = DataLoader(ds, batch_size=32, shuffle=True, num_workers=4)
 
 `dc.read_hdf5()` reads robotics episodes from HDF5 files (`*.h5`, `*.hdf5`) as one [`Hdf5Episode`](../references/data-types/hdf5.md) row per episode. It requires `pip install 'datachain[hdf5]'`.
 
-Profiles are auto-detected per file (`profile="auto"`): `aloha` (single episode at `/`), `robomimic` and `isaac_lab` (multi-episode containers under `/data/<demo>`), and `generic` (root group or subgroups of `episode_group=`). Only metadata (`uid`, `group_path`, `profile`, `num_steps`, `datasets`, `attrs_json`, `issues`) is indexed upfront, so filtering by step count or attributes runs in SQL without reading array payloads:
+Profiles are auto-detected per file (`profile="auto"`): `aloha` (single episode at `/`), `robomimic` and `isaac_lab` (multi-episode containers under `/data/<demo>`), and `generic` (root group or subgroups of `episode_group=`). Only metadata (`uid`, `group_path`, `profile`, `num_steps`, `datasets`, `attrs`, `issues`) is indexed upfront, so filtering by step count or attributes runs in SQL without reading array payloads:
 
 ```python
 import datachain as dc

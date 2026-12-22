@@ -107,7 +107,7 @@ class _OptionsGenerator(Generator):
 
 
 def _hdf5_row_generator(
-    profile: str,
+    profile: Literal["auto", "aloha", "robomimic", "isaac_lab", "generic"],
     episode_group: str | None,
     missing: Literal["raise", "keep", "skip"],
 ):
