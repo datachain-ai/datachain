@@ -2686,6 +2686,7 @@ class DataChain:
         tolerance_s: float = 1e-4,
         transform: Callable | None = None,
         missing: Literal["raise", "skip"] = "raise",
+        compute_stats: bool = False,
     ) -> "LeRobotDataset":
         """Return a lazy map-style PyTorch `LeRobotDataset` for LeRobot episodes.
 
@@ -2706,6 +2707,9 @@ class DataChain:
             missing: How to handle incomplete episodes (missing/empty `frames` or
                 missing `videos.<cam>`): `"raise"` (default) raises `ValueError`;
                 `"skip"` drops them with a warning.
+            compute_stats: Compute stats from retained numeric frames, excluding pixels.
+                By default, episode stats count each copy of a repeated episode.
+                Campaign stats require verified coverage with no duplicates.
         """
         from datachain.lib.lerobot_dataset import LeRobotDataset
 
@@ -2715,6 +2719,7 @@ class DataChain:
             tolerance_s,
             transform,
             missing=missing,
+            compute_stats=compute_stats,
         )
 
     def to_pytorch(
