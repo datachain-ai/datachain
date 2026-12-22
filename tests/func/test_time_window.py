@@ -156,6 +156,46 @@ def test_time_window_from_mcap_one_ns_roundtrip_and_foxglove_url(tmp_dir, test_s
     assert qs["time"] == ["2023-11-14T22:13:20Z"]
 
 
+def test_time_window_epoch_shifted_mcap_save_reload_foxglove_seek(
+    tmp_dir, test_session
+):
+    boot_start = 5_000_000_000
+    origin_ns = 1_700_000_000_000_000_000
+    (tmp_dir / "boot.mcap").write_bytes(_build_mcap(boot_start))
+
+    mcap_file = dc.read_mcap(tmp_dir.as_uri(), session=test_session).to_values("mcap")[
+        0
+    ]
+    sl = McapSlice(
+        mcap=mcap_file,
+        start=boot_start,
+        end=boot_start + 3_000_000_000,
+        topics=["/cam/front"],
+    )
+    window = TimeWindow.from_mcap_slice(
+        sl,
+        clock="utc_epoch",
+        epoch_origin_ns=origin_ns,
+        reason="boot_spike",
+    )
+
+    dc.read_values(w=[window], session=test_session).save("shifted_mcap_windows")
+    (loaded,) = dc.read_dataset("shifted_mcap_windows", session=test_session).to_values(
+        "w"
+    )
+
+    assert loaded == window
+    assert loaded.start_ns == origin_ns + boot_start
+    assert loaded.end_ns == origin_ns + boot_start + 3_000_000_000
+    assert loaded.epoch_origin_ns == origin_ns
+
+    fg_url = loaded.foxglove_url(file_url="https://files.example.com/boot.mcap")
+    qs = parse_qs(urlsplit(fg_url).query)
+    assert qs["ds"] == ["remote-file"]
+    assert qs["ds.url"] == ["https://files.example.com/boot.mcap"]
+    assert qs["time"] == ["1970-01-01T00:00:05Z"]
+
+
 def test_time_window_foxglove_presign_works_after_save_reload(
     test_session, monkeypatch
 ):

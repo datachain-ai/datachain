@@ -152,7 +152,7 @@ def _file_uri(file: File) -> str:
             from datachain.fs.utils import path_to_fsspec_uri
 
             return path_to_fsspec_uri(file.get_fs_path())
-        return f"{file.source.rstrip('/')}/{file.path.lstrip('/')}"
+        return file.get_fs_path()
     return file.path
 
 
@@ -320,7 +320,7 @@ def _normalize_pil_image(img: PilImage.Image) -> PilImage.Image:
 
     if img.mode in ("I", "F") or img.mode.startswith("I;16"):
         return PilImage.fromarray(_normalize_array_to_uint8(np.asarray(img)))
-    if img.mode == "LA":
+    if img.mode in ("LA", "PA") or (img.mode == "P" and "transparency" in img.info):
         return img.convert("RGBA")
     if img.mode in ("RGB", "RGBA", "L"):
         return img
@@ -487,6 +487,9 @@ class TimeWindow(DataModel):
         measurements: JSON-safe dictionary of numeric/categorical metrics.
         start_ns: Optional exact integer nanosecond start (e.g. from `McapSlice`).
         end_ns: Optional exact integer nanosecond end (e.g. from `McapSlice`).
+        epoch_origin_ns: Optional Unix-epoch nanosecond offset applied when
+            shifting a boot-relative recording into an absolute clock domain.
+            Used by `foxglove_url()` to seek in the original recording timeline.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -502,13 +505,16 @@ class TimeWindow(DataModel):
     measurements: dict = Field(default_factory=dict)
     start_ns: int | None = Field(default=None, ge=_MIN_NS, le=_MAX_NS)
     end_ns: int | None = Field(default=None, ge=_MIN_NS, le=_MAX_NS)
+    epoch_origin_ns: int | None = Field(default=None, ge=_MIN_NS, le=_MAX_NS)
 
     @field_validator("file", mode="before")
     @classmethod
     def _coerce_file(cls, value: Any) -> Any:
         return _coerce_base_file(value)
 
-    @field_validator("start_s", "end_s", "start_ns", "end_ns", mode="before")
+    @field_validator(
+        "start_s", "end_s", "start_ns", "end_ns", "epoch_origin_ns", mode="before"
+    )
     @classmethod
     def _reject_bool_timestamp(cls, value: Any) -> Any:
         if isinstance(value, bool):
@@ -556,6 +562,10 @@ class TimeWindow(DataModel):
                 raise ValueError(
                     "start_s/end_s must be consistent with start_ns/end_ns"
                 )
+        if self.epoch_origin_ns is not None and self.clock not in ABSOLUTE_CLOCKS:
+            raise ValueError(
+                f"epoch_origin_ns requires an absolute clock, got clock={self.clock!r}"
+            )
         return self
 
     @property
@@ -624,17 +634,18 @@ class TimeWindow(DataModel):
                 f"got clock={clock!r}"
             )
 
-        offset_ns = 0
+        applied_origin_ns: int | None = None
         if epoch_origin_ns is not None:
             if isinstance(epoch_origin_ns, bool) or not isinstance(
                 epoch_origin_ns, int
             ):
                 raise TypeError("epoch_origin_ns must be an int")
-            offset_ns = epoch_origin_ns
+            applied_origin_ns = epoch_origin_ns
         elif epoch_origin_s is not None:
             origin = _validate_finite_number(epoch_origin_s, name="epoch_origin_s")
-            offset_ns = round(origin * 1_000_000_000)
+            applied_origin_ns = round(origin * 1_000_000_000)
 
+        offset_ns = applied_origin_ns or 0
         start_ns = slice.start + offset_ns
         end_ns = slice.end + offset_ns
         return cls(
@@ -644,6 +655,7 @@ class TimeWindow(DataModel):
             end_s=end_ns / 1e9,
             start_ns=start_ns,
             end_ns=end_ns,
+            epoch_origin_ns=applied_origin_ns,
             clock=clock,
             streams=_normalize_streams(streams, slice.topics),
             reason=reason,
@@ -793,9 +805,19 @@ class TimeWindow(DataModel):
         query_items.append(("ds", "remote-file"))
         query_items.append(("ds.url", target_url))
         if self.clock in ABSOLUTE_CLOCKS:
-            query_items.append(
-                ("time", _format_rfc3339(self.start_s, timestamp_ns=self.start_ns))
-            )
+            seek_ns: int | None
+            if self.epoch_origin_ns is not None:
+                if self.start_ns is not None:
+                    orig_ns = self.start_ns - self.epoch_origin_ns
+                    seek_ns = orig_ns
+                    seek_s = orig_ns / 1e9
+                else:
+                    seek_ns = None
+                    seek_s = self.start_s - (self.epoch_origin_ns / 1e9)
+            else:
+                seek_ns = self.start_ns
+                seek_s = self.start_s
+            query_items.append(("time", _format_rfc3339(seek_s, timestamp_ns=seek_ns)))
 
         return urlunsplit(
             (
@@ -1022,6 +1044,11 @@ def to_rerun(
         rec: Any = None
         try:
             rec = _open_rerun_recording(rr, application_id, recording_id)
+            if hasattr(rec, "is_enabled") and not rec.is_enabled():
+                raise RuntimeError(
+                    "Rerun logging is disabled (e.g. RERUN=off); "
+                    "cannot export .rrd recording"
+                )
             rec.save(str(tmp_path))
 
             for idx, window in enumerate(window_list):
@@ -1040,6 +1067,12 @@ def to_rerun(
             if hasattr(rec, "disconnect"):
                 rec.disconnect()
             rec = None
+
+            if not tmp_path.is_file() or os.path.getsize(tmp_path) == 0:
+                raise RuntimeError(
+                    "Rerun export produced an empty .rrd file; "
+                    "check whether Rerun logging is disabled"
+                )
         except BaseException:
             if rec is not None and hasattr(rec, "disconnect"):
                 with contextlib.suppress(Exception):
