@@ -320,15 +320,47 @@ def test_deterministic_video_chunks(tmp_path, test_session):
 
 
 def test_export_to_current_directory(tmp_path, test_session, monkeypatch):
+    import os
+
     chain = dc.read_lerobot(_v2_campaign(tmp_path / "src"), session=test_session)
     out = tmp_path / "out"
     out.mkdir()
     monkeypatch.chdir(out)
     alias = tmp_path / "alias"
     alias.symlink_to(out.parent, target_is_directory=True)
-    assert chain.to_lerobot(alias / out.name) == alias / out.name
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            os, "chdir", lambda *_a, **_kw: pytest.fail("os.chdir must not be called")
+        )
+        assert chain.to_lerobot(alias / out.name) == alias / out.name
     assert (Path(".") / "meta/info.json").is_file()
     assert (out / "meta/info.json").is_file()
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "s3://bucket/out",
+        "gs://bucket/out",
+        "az://container/out",
+        "http://example.com/out",
+        "https://example.com/out",
+    ],
+)
+def test_to_lerobot_rejects_remote_uris(tmp_path, test_session, monkeypatch, uri):
+    work = tmp_path / "work"
+    work.mkdir()
+    chain = dc.read_lerobot(_v2_campaign(tmp_path / "src"), session=test_session)
+    monkeypatch.chdir(work)
+    with pytest.raises(ValueError, match="Remote or URI path is not supported"):
+        chain.to_lerobot(uri)
+    assert list(work.iterdir()) == []
+
+    with pytest.raises(
+        ValueError, match="Remote or URI quarantine_path is not supported"
+    ):
+        chain.to_lerobot(work / "local_out", quarantine_path=uri)
+    assert list(work.iterdir()) == []
 
 
 def test_quarantine_validation_precedes_export(tmp_path, test_session, monkeypatch):

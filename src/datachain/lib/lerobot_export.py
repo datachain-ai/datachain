@@ -10,6 +10,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Literal
+from urllib.parse import urlsplit
 
 import numpy as np
 import pandas as pd
@@ -559,6 +560,58 @@ def _quarantine_target(
     return Path(stage) / "quarantine.jsonl", resolved, str(resolved)
 
 
+def _validate_local_path(path: str | os.PathLike[str], *, name: str = "path") -> Path:
+    raw = os.fspath(path)
+    if not isinstance(raw, str):
+        raise TypeError(
+            f"{name} must be a str or os.PathLike[str], got {type(path).__name__}"
+        )
+    parsed = urlsplit(raw)
+    if (
+        parsed.scheme
+        and len(parsed.scheme) > 1
+        and ("://" in raw or raw.lower().startswith(f"{parsed.scheme.lower()}:/"))
+    ):
+        raise ValueError(
+            f"Remote or URI {name} is not supported ({raw!r}); "
+            "pass a local filesystem path"
+        )
+    return Path(raw)
+
+
+def _install_dataset_in_place(
+    root: Path,
+    out: Path,
+    backup: Path,
+    overwrite: bool,
+    staged: tuple[Path, Path] | None,
+) -> None:
+    if out.is_symlink() or not out.is_dir() or (not overwrite and any(out.iterdir())):
+        raise FileExistsError(out)
+    backup.mkdir()
+    moved_new: list[str] = []
+    try:
+        for entry in list(out.iterdir()):
+            entry.rename(backup / entry.name)
+        for entry in list(root.iterdir()):
+            entry.rename(out / entry.name)
+            moved_new.append(entry.name)
+        if staged is not None:
+            dest, external = staged
+            if overwrite:
+                dest.replace(external)
+            else:
+                external.hardlink_to(dest)
+    except BaseException:
+        for name in moved_new:
+            installed = out / name
+            if installed.exists() or installed.is_symlink():
+                installed.rename(root / name)
+        for entry in list(backup.iterdir()):
+            entry.rename(out / entry.name)
+        raise
+
+
 def _install_dataset(
     root: Path,
     out: Path,
@@ -566,7 +619,9 @@ def _install_dataset(
     overwrite: bool,
     staged: tuple[Path, Path] | None,
 ) -> None:
-    current_dir = out.exists() and os.path.samefile(out, Path.cwd())
+    if out.exists() and os.path.samefile(out, Path.cwd()):
+        _install_dataset_in_place(root, out, backup, overwrite, staged)
+        return
     try:
         if out.exists():
             out.rename(backup)
@@ -597,8 +652,6 @@ def _install_dataset(
         ):
             raise FileExistsError(out) from exc
         raise
-    if current_dir:
-        os.chdir(out)
 
 
 def export_lerobot(
@@ -621,7 +674,9 @@ def export_lerobot(
         raise ValueError("chunks_size must be a positive integer")
     if quarantine_reason_col is not None and quarantine_chain is None:
         raise ValueError("quarantine_reason_col requires quarantine_chain")
-    out = Path(path).absolute()
+    out = _validate_local_path(path, name="path").absolute()
+    if quarantine_path is not None:
+        quarantine_path = _validate_local_path(quarantine_path, name="quarantine_path")
     if out.is_symlink() or (
         out.exists() and (not out.is_dir() or (not overwrite and any(out.iterdir())))
     ):

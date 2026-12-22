@@ -12,13 +12,6 @@ if TYPE_CHECKING:
         DataChainSkipException,
         SchemaDriftError,
     )
-    from datachain.lib.asof import (
-        AsofAlignment,
-        AsofDriftSummary,
-        asof_align,
-        asof_drift_summary,
-        asof_gap_windows,
-    )
     from datachain.lib.data_model import DataModel, DataType, is_chain_type
     from datachain.lib.dataset_description import DatasetDescription
     from datachain.lib.dc import (
@@ -97,8 +90,6 @@ _LAZY = {
     "AbstractUDF": "datachain.lib.utils:AbstractUDF",
     "Aggregator": "datachain.lib.udf:Aggregator",
     "ArrowRow": "datachain.lib.file:ArrowRow",
-    "AsofAlignment": "datachain.lib.asof:AsofAlignment",
-    "AsofDriftSummary": "datachain.lib.asof:AsofDriftSummary",
     "Audio": "datachain.lib.file:Audio",
     "AudioFile": "datachain.lib.file:AudioFile",
     "AudioFragment": "datachain.lib.file:AudioFragment",
@@ -142,9 +133,6 @@ _LAZY = {
     "VideoFragment": "datachain.lib.file:VideoFragment",
     "VideoFrame": "datachain.lib.file:VideoFrame",
     "ZipVFile": "datachain.lib.file:ZipVFile",
-    "asof_align": "datachain.lib.asof:asof_align",
-    "asof_drift_summary": "datachain.lib.asof:asof_drift_summary",
-    "asof_gap_windows": "datachain.lib.asof:asof_gap_windows",
     "bucket_status": "datachain.client:bucket_status",
     "checks": "datachain.checks",
     "create_project": "datachain.lib.projects:create",
@@ -186,8 +174,6 @@ __all__ = [
     "AbstractUDF",
     "Aggregator",
     "ArrowRow",
-    "AsofAlignment",
-    "AsofDriftSummary",
     "Audio",
     "AudioFile",
     "AudioFragment",
@@ -231,9 +217,6 @@ __all__ = [
     "VideoFragment",
     "VideoFrame",
     "ZipVFile",
-    "asof_align",
-    "asof_drift_summary",
-    "asof_gap_windows",
     "bucket_status",
     "checks",
     "create_project",

@@ -134,6 +134,64 @@ def _large_integers(values: np.ndarray) -> bool:
     )
 
 
+def _prepare_timestamp_pair(
+    target: np.ndarray,
+    source: np.ndarray,
+    tolerance: float | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int | float | None]:
+    integer_ts = target.dtype.kind in "iu" and source.dtype.kind in "iu"
+    if target.size == 0 or source.size == 0:
+        if integer_ts:
+            limit = np.iinfo(np.int64).max
+            out_dtype = np.dtype(
+                object if target.size > 0 and int(target[-1]) > limit else np.int64
+            )
+            return (
+                target,
+                source,
+                np.zeros(target.shape, dtype=out_dtype),
+                np.zeros(target.shape, dtype=out_dtype),
+                tolerance,
+            )
+        return (
+            target,
+            source,
+            np.full(target.shape, np.nan, dtype=np.float64),
+            np.full(target.shape, np.nan, dtype=np.float64),
+            tolerance,
+        )
+    if integer_ts:
+        low = min(int(target[0]), int(source[0]))
+        high = max(int(target[-1]), int(source[-1]))
+        # Use Python integers when a timestamp or difference could overflow int64.
+        limit = np.iinfo(np.int64).max
+        dtype = np.dtype(np.int64 if max(high, high - low) <= limit else object)
+        target = target.astype(dtype, copy=False)
+        source = source.astype(dtype, copy=False)
+        int_tol: int | None = None
+        if tolerance is not None:
+            int_tol = int(tolerance)  # Distances are integral clock ticks.
+            if dtype == np.int64:
+                int_tol = min(int_tol, limit)
+        return (
+            target,
+            source,
+            np.zeros(target.shape, dtype=dtype),
+            np.zeros(target.shape, dtype=dtype),
+            int_tol,
+        )
+    if _large_integers(target) or _large_integers(source):
+        raise ValueError("Mixed integer/float timestamps exceed float64 precision")
+    dtype = np.result_type(source.dtype, target.dtype, np.float64)
+    return (
+        target.astype(dtype),
+        source.astype(dtype),
+        np.full(target.shape, np.nan, dtype=np.float64),
+        np.full(target.shape, np.nan, dtype=np.float64),
+        tolerance,
+    )
+
+
 def asof_align(
     target_ts: ArrayLike,
     source_ts: ArrayLike,
@@ -150,10 +208,14 @@ def asof_align(
     the backward candidate on ties, including exact matches at duplicate times.
 
     Floating-point tolerances are compared to the computed residual, subject to
-    floating-point rounding. A match beyond tolerance has index -1 and a NaN
-    residual. Matched timestamps and residuals are returned as float64.
-    When source values are supplied, their leading axis indexes source samples
-    and unmatched rows receive fill_value.
+    floating-point rounding. A match beyond tolerance has index -1 and
+    ``valid_mask`` set to ``False``. When both ``target_ts`` and ``source_ts``
+    are integer arrays, ``matched_ts`` and ``dt`` preserve exact integer
+    precision (``int64``, or ``object`` if values or differences exceed
+    ``int64`` range) with ``0`` at unmatched positions. For floating-point
+    timestamps, ``matched_ts`` and ``dt`` are ``float64`` with ``NaN`` at
+    unmatched positions. When source values are supplied, their leading axis
+    indexes source samples and unmatched rows receive fill_value.
     """
     target, source = _timestamps(target_ts), _timestamps(source_ts)
     if direction not in ("backward", "forward", "nearest"):
@@ -162,30 +224,12 @@ def asof_align(
         raise ValueError("tolerance must be finite and non-negative")
     target_ts_array = target.copy()
     indices = np.full(target.size, -1, dtype=np.int64)
-    matched = np.full(target.shape, np.nan)
-    dt = np.full(target.shape, np.nan)
+    target, source, matched, dt, effective_tol = _prepare_timestamp_pair(
+        target, source, tolerance
+    )
     if target.size == 0 or source.size == 0:
         valid = np.zeros(target.shape, dtype=bool)
     else:
-        if target.dtype.kind in "iu" and source.dtype.kind in "iu":
-            low = min(int(target[0]), int(source[0]))
-            high = max(int(target[-1]), int(source[-1]))
-            # Use Python integers when a timestamp or difference could overflow int64.
-            limit = np.iinfo(np.int64).max
-            dtype = np.dtype(np.int64 if max(high, high - low) <= limit else object)
-            target, source = (
-                target.astype(dtype, copy=False),
-                source.astype(dtype, copy=False),
-            )
-            if tolerance is not None:
-                tolerance = int(tolerance)  # Distances are integral clock ticks.
-        else:
-            if _large_integers(target) or _large_integers(source):
-                raise ValueError(
-                    "Mixed integer/float timestamps exceed float64 precision"
-                )
-            dtype = np.result_type(source.dtype, target.dtype, np.float64)
-            target, source = target.astype(dtype), source.astype(dtype)
         if direction != "forward":
             indices = source.searchsorted(target, side="right") - 1
         if direction != "backward":
@@ -204,8 +248,8 @@ def asof_align(
                 )
         valid = (indices >= 0) & (indices < source.size)
         residual = target[valid] - source[indices[valid]]
-        if tolerance is not None:
-            within = np.abs(residual) <= tolerance
+        if effective_tol is not None:
+            within = np.abs(residual) <= effective_tol
             residual = residual[within]
             valid[valid] = within
         matched[valid] = source[indices[valid]]
