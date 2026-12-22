@@ -8,7 +8,7 @@
 - **`missing=`:** `"raise"` (default — fails on missing data/video), `"keep"` (`None` + diagnostics in `issues`), `"skip"` (drops incomplete rows with a warning).
 - **No `delta=True` in `read_lerobot()`** (explicit `delta=False` is allowed): `.save("episodes")` first, then `dc.read_dataset("episodes", delta=True, delta_on="uid")`.
 
-### Episode QA (`dc.checks.robotics`)
+**Episode QA (`dc.checks.robotics`):**
 
 - **API:** `dc.checks.robotics()` returns a `RoboticsCheck` per episode (`status`, `rules`, `windows: list[dc.TimeWindow]`, `abstained`); call `dc.checks.check_episode(frames, videos, ...)` directly for single-episode or custom checks. `uid` is auto-bound from the schema when present (pass `uid_col=` to override, or `False` to disable), and each `TimeWindow.file` pointer is populated from the originating video or frames file.
 - **Checks:** video checks (`frozen_camera`, `black_camera`, `blur_camera`) decode `num_frames=16` PTS-sampled frames per camera (reported intervals are sampled evidence); kinematic checks (`idle_head`, `idle_tail`, `gripper_noop`, `timestamp_drift`, `joint_spikes`, `action_chunk_boundary`) run on `frames`.
