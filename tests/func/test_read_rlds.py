@@ -677,3 +677,74 @@ def test_read_rlds_preserves_recorded_validity_flags(tmp_path, test_session):
 
     partial_subset = eps[1].read_steps(columns=["is_reward_valid"])
     assert [s["is_reward_valid"] for s in partial_subset] == [False, False, True]
+
+
+def test_read_rlds_directory_glob_filters_tfds_metadata(tmp_path, test_session):
+    oxe_root = tmp_path / "oxe"
+    for idx, name in enumerate(("ds_alpha", "ds_beta")):
+        ds_dir = oxe_root / name / "1.0.0"
+        ds_dir.mkdir(parents=True)
+        (ds_dir / "dataset_info.json").write_text(f'{{"name": "{name}"}}')
+        (ds_dir / "features.json").write_text("{}")
+        ep = _make_example_episode(2 + idx, instruction=f"task {name}", episode_id=idx)
+        (ds_dir / f"{name}-train.tfrecord-00000-of-00001").write_bytes(
+            write_tfrecords([ep])
+        )
+
+    for pattern in (
+        str(oxe_root / "ds_*" / "1.0.0") + "/",
+        str(oxe_root / "ds_*" / "1.0.0" / "*"),
+    ):
+        eps = list(
+            dc.read_rlds(pattern, session=test_session)
+            .order_by("episode.language_instruction")
+            .to_values("episode")
+        )
+        assert [e.language_instruction for e in eps] == [
+            "task ds_alpha",
+            "task ds_beta",
+        ]
+        assert [e.num_steps for e in eps] == [2, 3]
+
+
+def test_read_rlds_oxe_codepoints_inner_shape_and_binary_cap(tmp_path, test_session):
+    codepoints = [ord(c) for c in "push the blue block"] + [0] * 45
+    large_goal_img = b"\xff\xd8\xff\xe0" + b"\xef" * 16_384
+    ep_payload = encode_example(
+        {
+            "episode_metadata/goal_image": encode_bytes_feature([large_goal_img]),
+            "steps/is_first": encode_int64_feature([1, 0]),
+            "steps/is_last": encode_int64_feature([0, 1]),
+            "steps/observation/instruction": encode_int64_feature(codepoints * 2),
+            "steps/boxes/ragged_flat_values": encode_float_feature(
+                [float(i) for i in range(12)]
+            ),
+            "steps/boxes/ragged_row_lengths_0": encode_int64_feature([1, 2]),
+        }
+    )
+    shard = tmp_path / "oxe_lt.tfrecord"
+    shard.write_bytes(write_tfrecords([ep_payload]))
+
+    ep = dc.read_rlds(shard, session=test_session).to_values("episode")[0]
+    assert ep.issues == []
+    assert ep.language_instruction == "push the blue block"
+    assert ep.metadata()["episode_metadata/goal_image"] == {
+        "__bytes__": len(large_goal_img)
+    }
+    steps = ep.read_steps(columns=["boxes"])
+    assert [s["boxes"] for s in steps] == [
+        pytest.approx([0.0, 1.0, 2.0, 3.0]),
+        pytest.approx([4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0]),
+    ]
+
+    # Non-RLDS image TFRecord flags zero-step issue and caps image bytes
+    img_shard = tmp_path / "imagenet.tfrecord"
+    img_shard.write_bytes(
+        write_tfrecords(
+            [encode_example({"image/encoded": encode_bytes_feature([large_goal_img])})]
+        )
+    )
+    img_ep = dc.read_rlds(img_shard, session=test_session).to_values("episode")[0]
+    assert img_ep.num_steps == 0
+    assert any("no step features" in i for i in img_ep.issues)
+    assert img_ep.metadata()["image/encoded"] == {"__bytes__": len(large_goal_img)}

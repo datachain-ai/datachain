@@ -439,3 +439,124 @@ def test_build_steps_preserves_recorded_validity_flags():
     seq_steps = _build_steps(_decode_tf_record_proto(seq_payload), 2, None, True)
     assert [s["is_action_valid"] for s in seq_steps] == [False, True]
     assert [s["is_reward_valid"] for s in seq_steps] == [False, True]
+
+
+def test_summarize_oxe_language_table_int_codepoint_instruction():
+    def _encode_codepoints(text: str, width: int = 64) -> list[int]:
+        codes = [ord(ch) for ch in text]
+        return codes + [0] * (width - len(codes))
+
+    # Flat Example: zero-padded int64 codepoints repeated per step
+    step_codes = _encode_codepoints("push the blue block", width=64)
+    ex_payload = encode_example(
+        {
+            "steps/is_first": encode_int64_feature([1, 0, 0]),
+            "steps/is_last": encode_int64_feature([0, 0, 1]),
+            "steps/observation/instruction": encode_int64_feature(step_codes * 3),
+        }
+    )
+    ex_summary = _summarize_payload(ex_payload)
+    assert ex_summary["num_steps"] == 3
+    assert ex_summary["language_instruction"] == "push the blue block"
+    assert ex_summary["issues"] == []
+
+    # SequenceExample: full int64 codepoint list per step
+    seq_payload = encode_sequence_example(
+        context={},
+        feature_lists={
+            "is_first": [encode_int64_feature([1]), encode_int64_feature([0])],
+            "is_last": [encode_int64_feature([0]), encode_int64_feature([1])],
+            "observation/instruction": [
+                encode_int64_feature(_encode_codepoints("slide green star", width=32)),
+                encode_int64_feature(_encode_codepoints("slide green star", width=32)),
+            ],
+        },
+    )
+    seq_summary = _summarize_payload(seq_payload)
+    assert seq_summary["num_steps"] == 2
+    assert seq_summary["language_instruction"] == "slide green star"
+    assert seq_summary["issues"] == []
+
+
+def test_ragged_inner_shape_and_zero_lengths():
+    # Boxes of shape (4,) with row lengths [1, 2] -> 12 floats total
+    boxes = [float(i) for i in range(12)]
+    payload = encode_example(
+        {
+            "steps/is_first": encode_int64_feature([1, 0]),
+            "steps/is_last": encode_int64_feature([0, 1]),
+            "steps/boxes/ragged_flat_values": encode_float_feature(boxes),
+            "steps/boxes/ragged_row_lengths_0": encode_int64_feature([1, 2]),
+        }
+    )
+    summary = _summarize_payload(payload)
+    assert summary["num_steps"] == 2
+    assert summary["issues"] == []
+    steps = _build_steps(_decode_tf_record_proto(payload), 2, ["boxes"], False)
+    assert [s["boxes"] for s in steps] == [
+        pytest.approx([0.0, 1.0, 2.0, 3.0]),
+        pytest.approx([4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0]),
+    ]
+
+    # All-zero row lengths with empty values -> valid [[], []]
+    empty_ragged = encode_example(
+        {
+            "steps/is_first": encode_int64_feature([1, 0]),
+            "steps/boxes/ragged_flat_values": encode_float_feature([]),
+            "steps/boxes/ragged_row_lengths_0": encode_int64_feature([0, 0]),
+        }
+    )
+    empty_summary = _summarize_payload(empty_ragged)
+    assert empty_summary["issues"] == []
+    empty_steps = _build_steps(
+        _decode_tf_record_proto(empty_ragged), 2, ["boxes"], False
+    )
+    assert [s["boxes"] for s in empty_steps] == [[], []]
+
+    # Non-zero row lengths with empty values -> invalid
+    missing_vals = encode_example(
+        {
+            "steps/is_first": encode_int64_feature([1, 0]),
+            "steps/boxes/ragged_flat_values": encode_float_feature([]),
+            "steps/boxes/ragged_row_lengths_0": encode_int64_feature([1, 2]),
+        }
+    )
+    missing_summary = _summarize_payload(missing_vals)
+    assert any("Invalid ragged_row_lengths_0" in i for i in missing_summary["issues"])
+    missing_steps = _build_steps(
+        _decode_tf_record_proto(missing_vals), 2, ["boxes"], False
+    )
+    assert [s["boxes"] for s in missing_steps] == [None, None]
+
+
+def test_summarize_caps_large_binary_metadata_and_flags_zero_steps():
+    small_bin = b"\xff\xd8\xff\xe0" + b"\xab" * 100
+    large_bin = b"\xff\xd8\xff\xe0" + b"\xcd" * 10_000
+    payload = encode_example(
+        {
+            "episode_metadata/thumb": encode_bytes_feature([small_bin]),
+            "episode_metadata/goal_image": encode_bytes_feature([large_bin]),
+            "steps/is_first": encode_int64_feature([1, 0]),
+            "steps/is_last": encode_int64_feature([0, 1]),
+        }
+    )
+    summary = _summarize_payload(payload)
+    assert summary["num_steps"] == 2
+    assert summary["issues"] == []
+    meta = json.loads(summary["metadata_json"])
+    assert "__base64__" in meta["episode_metadata/thumb"]
+    assert meta["episode_metadata/goal_image"] == {"__bytes__": len(large_bin)}
+    assert len(summary["metadata_json"]) < 1000
+
+    # Non-RLDS image TFRecord with no step features -> num_steps=0 + issue
+    non_rlds = encode_example(
+        {
+            "image/encoded": encode_bytes_feature([large_bin]),
+            "image/label": encode_int64_feature([42]),
+        }
+    )
+    non_rlds_summary = _summarize_payload(non_rlds)
+    assert non_rlds_summary["num_steps"] == 0
+    assert any("no step features" in i for i in non_rlds_summary["issues"])
+    non_rlds_meta = json.loads(non_rlds_summary["metadata_json"])
+    assert non_rlds_meta["image/encoded"] == {"__bytes__": len(large_bin)}

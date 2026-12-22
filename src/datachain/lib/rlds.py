@@ -28,6 +28,7 @@ _HEADER_STRUCT = struct.Struct("<QI")
 _FOOTER_STRUCT = struct.Struct("<I")
 _MAX_RECORD_BYTES = 1 << 31  # 2 GiB safety cap per TFRecord frame
 _READ_CHUNK_SIZE = 8 * 1024 * 1024
+_MAX_METADATA_BINARY_BYTES = 4096
 _MAX_GROUP_DEPTH = 64
 _MAX_FIELD_NUM = (1 << 29) - 1
 
@@ -66,10 +67,13 @@ def _build_crc32c_table() -> tuple[int, ...]:
 _CRC32C_TABLE = _build_crc32c_table()
 _WARNED_PURE_CRC32C = False
 
+_google_crc32c: Any = None
 try:
-    import google_crc32c as _google_crc32c  # type: ignore[import-not-found]
+    import google_crc32c as _google_crc32c_mod  # type: ignore[import-not-found]
+
+    _google_crc32c = _google_crc32c_mod
 except ImportError:
-    _google_crc32c = None
+    pass
 
 
 def _crc32c_pure(data: bytes | bytearray | memoryview) -> int:
@@ -539,6 +543,8 @@ def _json_safe_feature(values: list[Any]) -> Any:
             try:
                 return v.decode("utf-8")
             except UnicodeDecodeError:
+                if len(v) > _MAX_METADATA_BINARY_BYTES:
+                    return {"__bytes__": len(v)}
                 return {"__base64__": base64.b64encode(v).decode("ascii")}
         if isinstance(v, float) and not math.isfinite(v):
             return None
@@ -548,28 +554,86 @@ def _json_safe_feature(values: list[Any]) -> Any:
     return converted[0] if len(converted) == 1 else converted
 
 
+def _decode_codepoints(values: Sequence[int]) -> str:
+    chars: list[str] = []
+    for code in values:
+        if code == 0:
+            break
+        if 0 < code <= 0x10FFFF:
+            chars.append(chr(code))
+    return "".join(chars).strip()
+
+
+def _decode_instruction_values(values: Sequence[Any]) -> str:
+    if not values:
+        return ""
+    first = values[0]
+    if isinstance(first, int) and not isinstance(first, bool):
+        return _decode_codepoints(values)
+    for item in values:
+        if item is not None and (text := _decode_text(item).strip()):
+            return text
+    return ""
+
+
+def _extract_instruction_from_values(
+    candidate: Sequence[Any], *, num_steps: int, is_sequence: bool
+) -> str:
+    if not candidate:
+        return ""
+    if is_sequence:
+        for step_vals in candidate:
+            if text := _decode_instruction_values(step_vals):
+                return text
+        return ""
+    first = candidate[0]
+    if isinstance(first, int) and not isinstance(first, bool):
+        count = len(candidate)
+        if num_steps > 0 and count >= num_steps and count % num_steps == 0:
+            step_len = count // num_steps
+            for step_idx in range(num_steps):
+                chunk = candidate[step_idx * step_len : (step_idx + 1) * step_len]
+                if text := _decode_codepoints(chunk):
+                    return text
+            return ""
+    return _decode_instruction_values(candidate)
+
+
 def _extract_language_instruction(
     step_values: dict[str, list[Any]],
     meta_features: dict[str, list[Any]],
+    *,
+    num_steps: int = 1,
+    is_sequence: bool = False,
 ) -> str:
-    candidates = [
-        *(step_values.get(k) for k in _INSTRUCTION_STEP_KEYS),
-        meta_features.get("episode_metadata/language_instruction"),
-        meta_features.get("episode_metadata/natural_language_instruction"),
-        meta_features.get("language_instruction"),
-    ]
-    for candidate in candidates:
-        if candidate:
-            for item in candidate:
-                if item is None:
-                    continue
-                if text := _decode_text(item).strip():
-                    return text
+    for key in _INSTRUCTION_STEP_KEYS:
+        if (candidate := step_values.get(key)) and (
+            text := _extract_instruction_from_values(
+                candidate, num_steps=num_steps, is_sequence=is_sequence
+            )
+        ):
+            return text
+    for meta_key in (
+        "episode_metadata/language_instruction",
+        "episode_metadata/natural_language_instruction",
+        "language_instruction",
+    ):
+        if (candidate := meta_features.get(meta_key)) and (
+            text := _extract_instruction_from_values(
+                candidate, num_steps=1, is_sequence=False
+            )
+        ):
+            return text
     return ""
 
 
 def _valid_row_lengths(rlen: list[int], num_steps: int, count: int) -> bool:
-    return len(rlen) == num_steps and all(x >= 0 for x in rlen) and sum(rlen) == count
+    if len(rlen) != num_steps or any(x < 0 for x in rlen):
+        return False
+    total = sum(rlen)
+    if total == 0:
+        return count == 0
+    return count > 0 and count % total == 0
 
 
 def _infer_num_steps_example(
@@ -729,9 +793,12 @@ def _summarize_payload(payload: bytes) -> dict[str, Any]:
                 step_keys_set.add(norm)
                 if norm in _SUMMARY_STEP_KEYS:
                     flist = _decode_feature_list_spans(buf, val_spans)
-                    summary_step_features[norm] = [
-                        item[0] if item else None for item in flist
-                    ]
+                    if norm in _INSTRUCTION_STEP_KEYS:
+                        summary_step_features[norm] = flist
+                    else:
+                        summary_step_features[norm] = [
+                            item[0] if item else None for item in flist
+                        ]
                     seq_norm_counts[norm] = len(flist)
                 else:
                     seq_norm_counts[norm] = _count_feature_list_spans(buf, val_spans)
@@ -748,11 +815,17 @@ def _summarize_payload(payload: bytes) -> dict[str, Any]:
             )
         )
 
+    if num_steps == 0:
+        issues.append("TFRecord contains no step features (num_steps=0)")
+
     meta_dict = {k: _json_safe_feature(v) for k, v in sorted(meta_features.items())}
     return {
         "num_steps": num_steps,
         "language_instruction": _extract_language_instruction(
-            summary_step_features, meta_features
+            summary_step_features,
+            meta_features,
+            num_steps=num_steps,
+            is_sequence=is_seq,
         ),
         "has_terminal": any(summary_step_features.get("is_terminal") or ()),
         "step_keys": sorted(step_keys_set),
@@ -799,11 +872,16 @@ def _split_ragged(
 ) -> list[list[Any]] | None:
     if not _valid_row_lengths(row_lengths, num_steps, len(values)):
         return None
+    total = sum(row_lengths)
+    if total == 0:
+        return [[] for _ in row_lengths]
+    inner = len(values) // total
     slices: list[list[Any]] = []
     pos = 0
     for r in row_lengths:
-        slices.append(values[pos : pos + r])
-        pos += r
+        span = r * inner
+        slices.append(values[pos : pos + span])
+        pos += span
     return slices
 
 

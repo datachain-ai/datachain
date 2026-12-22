@@ -8,6 +8,8 @@ from datachain.query import Session
 from .utils import configure_file_delta, normalize_reader_paths, validate_output_column
 
 if TYPE_CHECKING:
+    from datachain.dataset import StorageURI
+
     from .datachain import DataChain
 
 _TFRECORD_GLOBS = (
@@ -35,13 +37,19 @@ def _filter_tfrecord_files(
 
     catalog = chain.session.catalog
     has_directories = False
-    explicit_files: list[tuple[str, str]] = []
-    explicit_globs: list[tuple[str, str, tuple[str, ...]]] = []
+    explicit_files: list[tuple[StorageURI, str]] = []
+    explicit_globs: list[tuple[StorageURI, str, tuple[str, ...]]] = []
 
     for base, patterns in storage_sources(uris, recursive):
         source, rel_path = Client.parse_url(base)
         if patterns:
-            explicit_globs.append((source, rel_path, patterns))
+            file_patterns = tuple(
+                pat for pat in patterns if _segments(pat)[-1] not in ("*", "**")
+            )
+            if len(file_patterns) < len(patterns):
+                has_directories = True
+            if file_patterns:
+                explicit_globs.append((source, rel_path, file_patterns))
             continue
         client_cfg = catalog.source_client_configs.get(source, catalog.client_config)
         client = Client.get_client(base, catalog.cache, **client_cfg)
