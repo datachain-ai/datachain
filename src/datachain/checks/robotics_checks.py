@@ -315,9 +315,19 @@ def _camera_findings(rule, samples, camera_name, uid, source, threshold, minimum
             )
             scores.append(lap.var())
     values = np.asarray(scores)
+    abstained = []
+    sample_step = float(np.max(np.diff(t)))
+    if minimum > 0 and sample_step > minimum + 1e-9:
+        abstained.append(
+            f"{rule}: {camera_name}: sample_step_exceeds_min_duration "
+            f"({sample_step:.3g}s > {minimum:g}s)"
+        )
     windows = []
     for i, j in _runs(values < threshold):
-        end = t[j] if j < len(values) else samples.end
+        if j < len(values):
+            end = t[j] if rule == "frozen_camera" else t[j - 1]
+        else:
+            end = samples.end
         if end - t[i] < minimum:
             continue
         run = values[i:j]
@@ -335,7 +345,7 @@ def _camera_findings(rule, samples, camera_name, uid, source, threshold, minimum
             key = "luma" if rule == "black_camera" else "laplacian_var"
             metrics = {f"min_{key}": run.min(), f"mean_{key}": run.mean()}
         windows.append(_window(rule, uid, source, [camera_name], t[i], end, **metrics))
-    return _result(windows)
+    return _result(windows, abstained)
 
 
 def frozen_camera(
@@ -688,8 +698,20 @@ def _derivative(values, times, valid):
     return out, times[:-1] + 0.5 * dt, mask
 
 
+def _unwrap_angle_axes(q: np.ndarray) -> np.ndarray:
+    """Unwrap ±π circular angle discontinuities on axes bounded in [-π, π]."""
+    bound = np.pi + 1e-2
+    bounded = (q.min(axis=0) >= -bound) & (q.max(axis=0) <= bound)
+    if not np.any(bounded):
+        return q
+    out = q.copy()
+    out[:, bounded] = np.unwrap(q[:, bounded], discont=1.5 * np.pi, axis=0)
+    return out
+
+
 def _spike_derivatives(q, t, max_vel, max_jerk, peaks):
-    vel, tv, valid = _derivative(q, t, np.ones(len(t), dtype=bool))
+    q_unwrapped = _unwrap_angle_axes(q)
+    vel, tv, valid = _derivative(q_unwrapped, t, np.ones(len(t), dtype=bool))
     speed = np.abs(vel).max(axis=1)
     peaks["velocity"] = np.where(valid & (speed > max_vel), speed, 0.0)
     if max_jerk is None:
@@ -803,7 +825,7 @@ def action_chunk_boundary(
         return _result(abstained=[msg], errors=[msg])
     steps = np.abs(np.diff(a, axis=0)).max(axis=1)
     boundary = np.arange(1, len(t)) % chunk_size == 0
-    windows = []
+    windows: list[TimeWindow] = []
     total_windows = 0
     for i in np.flatnonzero(boundary & (steps > min_jump)):
         region = slice(max(0, i - chunk_size + 1), i + chunk_size)
@@ -1279,25 +1301,33 @@ class RoboticsCheckSpec(BoundSpec):
         # `hash_callable()` includes the full check config in checkpoint hashes.
         if len(cols) == 1:
 
-            def run(v0: Any, _id: str = cache_id) -> RoboticsCheck:
+            def run1(v0: Any, _id: str = cache_id) -> RoboticsCheck:
                 return self._evaluate_columns(resolved, (v0,), {})
-        elif len(cols) == 2:
 
-            def run(v0: Any, v1: Any, _id: str = cache_id) -> RoboticsCheck:
+            run1.__name__ = run1.__qualname__ = "checks_robotics"
+            return run1
+        if len(cols) == 2:
+
+            def run2(v0: Any, v1: Any, _id: str = cache_id) -> RoboticsCheck:
                 return self._evaluate_columns(resolved, (v0, v1), {})
-        elif len(cols) == 3:
 
-            def run(v0: Any, v1: Any, v2: Any, _id: str = cache_id) -> RoboticsCheck:
+            run2.__name__ = run2.__qualname__ = "checks_robotics"
+            return run2
+        if len(cols) == 3:
+
+            def run3(v0: Any, v1: Any, v2: Any, _id: str = cache_id) -> RoboticsCheck:
                 return self._evaluate_columns(resolved, (v0, v1, v2), {})
-        else:
 
-            def run(
-                v0: Any, v1: Any, v2: Any, v3: Any, _id: str = cache_id
-            ) -> RoboticsCheck:
-                return self._evaluate_columns(resolved, (v0, v1, v2, v3), {})
+            run3.__name__ = run3.__qualname__ = "checks_robotics"
+            return run3
 
-        run.__name__ = run.__qualname__ = "checks_robotics"
-        return run
+        def run4(
+            v0: Any, v1: Any, v2: Any, v3: Any, _id: str = cache_id
+        ) -> RoboticsCheck:
+            return self._evaluate_columns(resolved, (v0, v1, v2, v3), {})
+
+        run4.__name__ = run4.__qualname__ = "checks_robotics"
+        return run4
 
 
 def _parse_optional_col(

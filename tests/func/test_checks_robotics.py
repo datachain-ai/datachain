@@ -192,8 +192,8 @@ def _make_lerobot_camp(root, cam_key, *, black: bool = False):
     vid = root / f"videos/{cam_key}/chunk-000/file-000.mp4"
     with av.open(str(vid), "w") as c:
         s = c.add_stream("libx264", rate=10)
-        s.width = s.height = 16
-        s.pix_fmt = "yuv420p"
+        s.codec_context.width = s.codec_context.height = 16
+        s.codec_context.pix_fmt = "yuv420p"
         for i in range(5):
             arr = np.zeros((16, 16, 3), dtype=np.uint8)
             if not black:
@@ -279,8 +279,8 @@ def test_partial_video_fields_mapping_still_checks_aliased_cameras(
     for path, value in ((white, 220), (black, 0)):
         with av.open(str(path), "w") as c:
             s = c.add_stream("libx264", rate=10)
-            s.width = s.height = 16
-            s.pix_fmt = "yuv420p"
+            s.codec_context.width = s.codec_context.height = 16
+            s.codec_context.pix_fmt = "yuv420p"
             arr = np.full((16, 16, 3), value, dtype=np.uint8)
             for _ in range(6):
                 c.mux(s.encode(av.VideoFrame.from_ndarray(arr, "rgb24")))

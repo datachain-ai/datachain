@@ -40,7 +40,11 @@ def test_sampled_faults():
         checks=["frozen_camera", "black_camera", "blur_camera"],
     )
     assert qa.rules == ["frozen_camera", "black_camera", "blur_camera"]
-    assert [(w.start_s, w.end_s) for w in qa.windows] == [(1, 2.25), (1, 2.5), (1, 2.5)]
+    assert [(w.start_s, w.end_s) for w in qa.windows] == [
+        (1, 2.25),
+        (1, 2.25),
+        (1, 2.25),
+    ]
     assert qa.windows[0].measurements == {
         "frame_pairs": 5,
         "mean_abs_diff": 0,
@@ -59,7 +63,7 @@ def encode_clip(path, test_session, images, pts):
     av = pytest.importorskip("av")
     with av.open(str(path), "w") as container:
         stream = container.add_stream("mpeg4", rate=4)
-        stream.width = stream.height = 32
+        stream.codec_context.width = stream.codec_context.height = 32
         for stamp, (_, image) in zip(pts, images, strict=True):
             frame = av.VideoFrame.from_ndarray(image, format="gray")
             frame.pts = stamp
@@ -79,7 +83,7 @@ def test_encoded_vfr_fragment(tmp_path, test_session):
     file = encode_clip(tmp_path / "vfr.mp4", test_session, planted_images(), pts)
     targets = np.linspace(0, 4.5 - 1e-7, 36)
     assert (
-        black_camera(file, num_frames=36).windows[0].end_s == targets[targets >= 3][0]
+        black_camera(file, num_frames=36).windows[0].end_s == targets[targets < 3][-1]
     )
     clip = VideoFragment(video=file, start=0.5, end=3.5)
     key = "observation.images.wrist"
@@ -101,9 +105,9 @@ def test_encoded_vfr_fragment(tmp_path, test_session):
     freeze, dark, blur = qa.windows
     local = np.asarray(targets) - clip.start
     dark_start = local[local >= 0.5][0]
-    dark_end = local[local >= 2.5][0]
+    dark_end = local[local < 2.5][-1]
     assert dark_start <= freeze.start_s <= dark_start + 0.3
-    assert freeze.end_s == local[local < dark_end][-1]
+    assert freeze.end_s == dark_end
     assert (
         (dark.start_s, dark.end_s)
         == (blur.start_s, blur.end_s)
@@ -360,7 +364,7 @@ def test_blur_at_constant_brightness(tmp_path, test_session, encoded):
     times = np.linspace(0, 4 - 1e-7, 32) if encoded else np.arange(16) / 4
     assert (window.start_s, window.end_s) == (
         times[times >= 1][0],
-        times[times >= 2.5][0],
+        times[times < 2.5][-1],
     )
 
 
@@ -830,3 +834,115 @@ def test_autobind_uid_source_opt_out():
 
     with pytest.raises(ValueError, match="expected non-empty input column names"):
         dc.checks.robotics(uid_col=True)  # type: ignore[arg-type]
+
+
+def test_camera_sparse_sampling_abstains_and_flash_not_overstated(
+    tmp_path, test_session
+):
+    av = pytest.importorskip("av")
+    texture = planted_images()[0][1]
+    dark = np.zeros_like(texture)
+
+    def _make_60s_clip(path, black_range):
+        fps = 10
+        with av.open(str(path), "w") as container:
+            stream = container.add_stream("mpeg4", rate=fps)
+            stream.codec_context.width = stream.codec_context.height = 32
+            for idx in range(60 * fps):
+                t_s = idx / fps
+                img = (
+                    dark
+                    if black_range[0] <= t_s < black_range[1]
+                    else np.roll(texture, idx % 32, axis=1)
+                )
+                frame = av.VideoFrame.from_ndarray(img, format="gray")
+                frame.pts = idx
+                for packet in stream.encode(frame):
+                    container.mux(packet)
+            for packet in stream.encode():
+                container.mux(packet)
+        return VideoFile.at(path, session=test_session)
+
+    # (a) 3.7s blackout between sparse samples (t=4.1..7.8s, samples at 0, 4, 8, ...).
+    gap_clip = _make_60s_clip(tmp_path / "gap_60s.mp4", (4.1, 7.8))
+    qa_sparse = check_episode(
+        videos=gap_clip,
+        checks=["black_camera", "frozen_camera"],
+        num_frames=16,
+    )
+    assert qa_sparse.status == "pass"
+    assert any(
+        "black_camera" in a and "sample_step_exceeds_min_duration" in a
+        for a in qa_sparse.abstained
+    )
+    assert any(
+        "frozen_camera" in a and "sample_step_exceeds_min_duration" in a
+        for a in qa_sparse.abstained
+    )
+
+    qa_dense = check_episode(
+        videos=gap_clip,
+        checks=["black_camera", "frozen_camera"],
+        num_frames=300,
+    )
+    assert qa_dense.status == "fail"
+    assert qa_dense.abstained == []
+    assert "black_camera" in qa_dense.rules
+
+    # (b) 0.2s black flash landing directly on the t=8.0s sample.
+    flash_clip = _make_60s_clip(tmp_path / "flash_60s.mp4", (7.9, 8.1))
+    qa_flash_sparse = check_episode(
+        videos=flash_clip,
+        checks=["black_camera"],
+        num_frames=16,
+    )
+    assert qa_flash_sparse.status == "pass"
+    assert qa_flash_sparse.windows == []
+    assert any(
+        "sample_step_exceeds_min_duration" in a for a in qa_flash_sparse.abstained
+    )
+
+    qa_flash_dense = check_episode(
+        videos=flash_clip,
+        checks=["black_camera"],
+        num_frames=300,
+    )
+    assert qa_flash_dense.status == "pass"
+    assert qa_flash_dense.windows == []
+    assert qa_flash_dense.abstained == []
+
+
+def test_joint_spikes_unwraps_pi_angle_wrap_but_catches_real_spikes():
+    fps = 15.0
+    t = np.arange(150) / fps
+    # Smooth roll trajectory at ~0.27 rad/s crossing ±π multiple times.
+    raw_angle = 2.9 + 0.27 * t
+    wrapped_roll = (raw_angle + np.pi) % (2 * np.pi) - np.pi
+    # Verify raw finite-difference velocity would falsely exceed 90 rad/s.
+    assert np.max(np.abs(np.diff(wrapped_roll)) * fps) > 90.0
+
+    other_joint = 0.5 * np.sin(0.5 * t)
+    state = np.column_stack([wrapped_roll, other_joint])
+
+    # (a) Smooth ±π wrap must NOT trigger joint_spikes (velocity or jerk).
+    qa_wrap = joint_spikes(t, state, max_vel=10.0, max_jerk=100.0)
+    assert qa_wrap.status == "pass"
+    assert qa_wrap.windows == []
+    assert qa_wrap.abstained == []
+
+    # (b) Genuine mechanical spike of 50+ rad/s MUST still trigger joint_spikes.
+    spiked_in_range = state.copy()
+    spiked_in_range[60:, 1] += 3.5  # 3.5 * 15 = 52.5 rad/s (exceeds π bound)
+    qa_spike_unbounded = joint_spikes(t, spiked_in_range, max_vel=10.0)
+    assert qa_spike_unbounded.status == "fail"
+    assert qa_spike_unbounded.rules == ["joint_spikes"]
+    assert qa_spike_unbounded.windows[0].measurements["velocity"] > 50.0
+
+    # Also test a genuine 50+ rad/s spike whose values stay inside [-π, π].
+    spiked_bounded = np.column_stack([wrapped_roll, np.zeros_like(t)])
+    spiked_bounded[60:, 1] = 2.5  # jump of 2.5 rad at 15 fps = 37.5 rad/s
+    spiked_bounded[90:, 1] = -1.5  # jump of -4.0 rad at 15 fps = 60.0 rad/s
+    qa_spike_bounded = joint_spikes(t, spiked_bounded, max_vel=10.0)
+    assert qa_spike_bounded.status == "fail"
+    assert qa_spike_bounded.rules == ["joint_spikes"]
+    assert max(w.measurements["velocity"] for w in qa_spike_bounded.windows) > 55.0
