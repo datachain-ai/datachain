@@ -334,12 +334,10 @@ def test_skill_lerobot_qa_recipe_records_evidence_and_keeps_skipped_episodes(
     assert recipe["qa"].filter(dc.C("qa.status") == "error").count() == 0
     assert recipe["clean"].count() == 0
     assert len(recipe["windows"]) == sum(len(qa.windows) for _, qa in rows)
-    html = (tmp_path / "review.html").read_text(encoding="utf-8")
     uid0 = rows[0][0]
-    assert "blur_camera" in html
-    assert uid0 in html
-    assert TOP in html
-    assert WRIST in html
+    uid0_windows = [w for w in recipe["windows"] if w.uid == uid0]
+    assert any(w.reason == "blur_camera" for w in uid0_windows)
+    assert {s for w in uid0_windows for s in w.streams} >= {TOP, WRIST}
 
     (root / VIDEO_PATH.format(video_key=WRIST, chunk_index=0, file_index=1)).unlink()
     (call,) = re.findall(
@@ -742,8 +740,7 @@ def test_readme_quickstart_end_to_end(test_session_tmpfile, tmp_path, monkeypatc
     clean_eps = sorted(ns["clean"].to_values("episode_index"))
     assert clean_eps == [0, 1, 2, 3]
     assert len(ns["windows"]) >= 1
-    html = (tmp_path / "review.html").read_text(encoding="utf-8")
-    assert f"{root.as_uri()}:4" in html
+    assert any(w.uid == f"{root.as_uri()}:4" for w in ns["windows"])
 
     train_eps = sorted(ns["train"].to_values("episode_index"))
     assert len(train_eps) >= 1

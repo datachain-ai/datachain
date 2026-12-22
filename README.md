@@ -5,7 +5,7 @@
 [![Tests](https://github.com/datachain-ai/datachain/actions/workflows/tests.yml/badge.svg)](https://github.com/datachain-ai/datachain/actions/workflows/tests.yml)
 
 DataChain reads LeRobot (v2.0, v2.1, v3), MCAP / ROS 2, HDF5 and RLDS recordings in place on S3, GCS, Azure or local storage.
-`dc.checks.robotics` runs deterministic, PTS-sampled QA on LeRobot episodes, returning sampled `TimeWindow` evidence for HTML review and Rerun (and Foxglove for MCAP logs); clean episodes become versioned splits loaded into PyTorch or exported to LeRobot v3 with normalization stats recomputed for what you kept.
+`dc.checks.robotics` runs deterministic, PTS-sampled QA on LeRobot episodes, returning sampled `TimeWindow` evidence for inspection and Rerun (and Foxglove for MCAP logs); clean episodes become versioned splits loaded into PyTorch or exported to LeRobot v3 with normalization stats recomputed for what you kept.
 
 Working with RL rollouts or agent trajectories? See [rldbg](https://github.com/datachain-ai/rldbg).
 
@@ -15,7 +15,6 @@ Install with `pip install 'datachain[video,torch]'`.
 
 ```python
 import datachain as dc
-from datachain.lib.time_window import contact_sheet_html
 from datachain.toolkit import train_test_split
 
 # LeRobot v2.0, v2.1 or v3; missing="keep" sends missing files to QA instead of raising
@@ -28,9 +27,10 @@ qa = (
 
 windows = (
     qa.filter(dc.C("qa.status") == "fail")
-    .unnest("qa.windows", output="w").limit(50).to_values("w")
+    .unnest("qa.windows", output="w")
+    .limit(50)
+    .to_values("w")
 )
-contact_sheet_html(windows, output_path="review.html")
 
 clean = qa.filter(
     dc.func.and_(dc.C("qa.status") == "pass", dc.func.array.length("qa.abstained") == 0)
@@ -41,7 +41,7 @@ train = train.save("train_episodes", to="manifests/train").order_by("uid")
 dataset = train.settings(cache=True).to_pytorch_lerobot(compute_stats=True)
 ```
 
-`review.html` is a self-contained page of review cards (intervals, streams, reasons, measurements); pass `keyframes=` for thumbnails, or `to_rerun(windows, "review.rrd")` from `datachain.lib.time_window` (`rerun-sdk`) to scrub in Rerun.
+Each `TimeWindow` records the episode `uid`, `[start_s, end_s)` interval, affected `streams`, `reason`, and `measurements`; pass `windows` to `to_rerun(windows, "review.rrd")` from `datachain.lib.time_window` (`rerun-sdk`) to scrub flagged intervals in Rerun.
 
 - **Evidence, not scores:** each episode gets a `RoboticsCheck` — frozen, black or blurred cameras, idle head/tail, gripper no-ops, timestamp drift, joint spikes and action-chunk boundaries — with a `TimeWindow` per finding.
 - **Nothing passes silently:** I/O and codec failures set `status="error"` (or `"fail"` if another rule fired); inapplicable checks (missing column, short clip, or missing camera under `missing="keep"`) record in `qa.abstained`. Requiring `status == "pass"` and `len(qa.abstained) == 0` enforces full coverage; audit gaps with `qa.filter(dc.func.or_(dc.C("qa.status") == "error", dc.func.array.length("qa.abstained") > 0))`.

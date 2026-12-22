@@ -12,7 +12,6 @@ Episode QA: `dc.checks.robotics()` returns a `RoboticsCheck` per episode (`statu
 
 ```python
 import datachain as dc
-from datachain.lib.time_window import contact_sheet_html
 
 root = "s3://bucket/dataset"
 
@@ -28,7 +27,8 @@ windows = (
     .limit(50)
     .to_values("w")
 )
-contact_sheet_html(windows, output_path="review.html")  # keyframes= for thumbnails
+# Scrub in Rerun (pip install rerun-sdk):
+# from datachain.lib.time_window import to_rerun; to_rerun(windows, "review.rrd")
 incomplete = qa.filter(
     dc.func.or_(
         dc.C("qa.status") == "error",
@@ -102,7 +102,7 @@ clean.to_lerobot(
 - **Modes & optional `summary`:** without `duration`, emits `mcap` (`dc.McapFile`) + `summary` (`McapSummary`, or `McapSummary | None` under `missing="keep"` — filter on leaf fields like `dc.C("summary.messages") > 0`, never `dc.C("summary").isnot(None)`). With `duration`, emits `mcap` (`dc.McapSlice`) and disallows `missing="keep"`.
 - **Unfinalized & unindexed files:** `missing="raise"` (default) fails on missing summaries, `"skip"` drops with a warning, and `allow_full_scan=True` scans data sections (also pass `allow_full_scan=True` to `mcap.messages()` / `mcap.metadata()`). Avoid `duration=` on unindexed/`allow_full_scan=True` files — it causes `O(W * S)` full rescans; iterate `mcap.messages(topics, allow_full_scan=True)` once per file instead.
 - **ROS 2 decoding (no ROS install):** `messages()` returns raw `McapMessage` records by default (`decoder_factories=()`), and `msg.to_joint_state()` / `to_imu()` / `to_image()` / `to_diagnostics()` decode ROS 2 CDR on demand with a bundled pure-Python decoder into typed, saveable models from `datachain.lib.mcap_ros2` (`RosJointState`, `RosImu`, `RosImage`, `RosDiagnosticArray`; pass `decoder_factories=None` to `messages()` to also populate `msg.decoded` / `msg.decoded_json`).
-- **Evidence handoff:** `dc.TimeWindow.from_mcap_slice(part, reason=...)` builds a `TimeWindow` (`clock="log_ns"` default; pass `clock="episode"` for boot-relative logs). `window.foxglove_url(file_url="https://...")` needs an `http(s)://` URL (pass `file_url=` for local or `s3://` sources). `from datachain.lib.time_window import contact_sheet_html, to_rerun`: `contact_sheet_html(windows, "review.html")` renders a dependency-free review page; `to_rerun(windows, "review.rrd")` needs `rerun-sdk`.
+- **Evidence handoff:** `dc.TimeWindow.from_mcap_slice(part, reason=...)` builds a `TimeWindow` (`clock="log_ns"` default; pass `clock="episode"` for boot-relative logs). `window.foxglove_url(file_url="https://...")` needs an `http(s)://` URL (pass `file_url=` for local or `s3://` sources). `from datachain.lib.time_window import to_rerun`: `to_rerun(windows, "review.rrd")` exports flagged windows to a Rerun `.rrd` recording (`rerun-sdk`).
 - **Delta:** `delta=True` tracks `topics`, `duration`, `allow_full_scan`, and `missing` (changing any triggers a full recompute).
 
 ```python
