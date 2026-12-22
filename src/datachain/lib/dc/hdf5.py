@@ -12,7 +12,7 @@ from datachain.lib.udf import Generator
 from datachain.query import Session
 
 if TYPE_CHECKING:
-    from datachain.lib.hdf5 import Hdf5Episode
+    from datachain.lib.hdf5 import Hdf5Group
 
     from .datachain import DataChain
 
@@ -108,20 +108,20 @@ class _OptionsGenerator(Generator):
 
 def _hdf5_row_generator(
     profile: Literal["auto", "aloha", "robomimic", "isaac_lab", "generic"],
-    episode_group: str | None,
+    group: str | None,
     missing: Literal["raise", "keep", "skip"],
 ):
     from datachain.lib.hdf5 import (
-        Hdf5Episode,
         Hdf5FormatError,
+        Hdf5Group,
         Hdf5LayoutError,
-        _episode_uid,
-        read_episodes,
+        _group_uid,
+        read_groups,
     )
 
-    def rows(file: File) -> Iterator["Hdf5Episode"]:
+    def rows(file: File) -> Iterator["Hdf5Group"]:
         try:
-            episodes = read_episodes(file, profile, episode_group, missing=missing)
+            groups = read_groups(file, profile, group, missing=missing)
         except Hdf5FormatError as exc:
             if missing == "raise":
                 raise
@@ -131,15 +131,15 @@ def _hdf5_row_generator(
                 raise FileError(str(exc), file.source, file.path) from exc
             resolved, issue = exc.profile, f"{exc.kind}: {exc}"
         else:
-            yield from episodes
+            yield from groups
             return
         if missing == "skip":
             logger.warning(
                 "Skipping HDF5 file '%s/%s': %s", file.source, file.path, issue
             )
             return
-        yield Hdf5Episode(
-            uid=_episode_uid(file), file=file, profile=resolved, issues=[issue]
+        yield Hdf5Group(
+            uid=_group_uid(file), file=file, profile=resolved, issues=[issue]
         )
 
     return rows
@@ -149,56 +149,58 @@ def read_hdf5(
     path: str | os.PathLike[str] | Sequence[str | os.PathLike[str]],
     *,
     profile: Literal["auto", "aloha", "robomimic", "isaac_lab", "generic"] = "auto",
-    episode_group: str | None = None,
-    column: str = "episode",
+    group: str | None = None,
+    column: str = "hdf5",
     missing: Literal["raise", "keep", "skip"] = "raise",
     session: Session | None = None,
     settings: dict | None = None,
     **kwargs: Any,
 ) -> "DataChain":
-    """Generate a chain of robotics episodes from HDF5 files (`*.h5`, `*.hdf5`).
+    """Generate a chain of HDF5 groups from HDF5 files (`*.h5`, `*.hdf5`).
 
     Requires `pip install 'datachain[hdf5]'`.
 
-    Emits one `Hdf5Episode` row per episode. Only metadata (dataset paths,
-    shapes, dtypes, attributes, and the number of steps) is stored; dataset
-    values are read lazily with `Hdf5Episode.read_dataset()`, which opens the
-    file read-only for each call, so episodes are safe to use from forked
-    worker processes.
+    A general-purpose lazy HDF5 reader for scientific, ML, simulation, and
+    robotics data. Emits one `Hdf5Group` row per group (root `/` or subgroups).
+    Only metadata (dataset paths, shapes, dtypes, attributes, and leading-axis
+    length) is stored; dataset values are read lazily with
+    `Hdf5Group.read_dataset()`, which opens the file read-only for each call,
+    so groups are safe to use from forked worker processes.
 
-    Profiles describe where episodes live in a file:
+    Profiles control how groups are discovered in a file:
 
-    - `"aloha"`: one episode per file at `/` (`observations/*`, `action`).
-    - `"robomimic"`: one episode per `/data/<demo>` group (`obs/*`, `actions`,
+    - `"generic"`: one group at `/` with every dataset, or, with `group`, one
+      row per subgroup of that group (or the group itself when it holds
+      datasets but no subgroups).
+    - `"aloha"`: one group per file at `/` (`observations/*`, `action`).
+    - `"robomimic"`: one group per `/data/<demo>` subgroup (`obs/*`, `actions`,
       `rewards`, `dones`); `/data` attributes such as `env_args` are merged
-      into each episode's attributes.
-    - `"isaac_lab"`: one episode per `/data/<demo>` group (`actions`, `obs/*`,
+      into each group's attributes.
+    - `"isaac_lab"`: one group per `/data/<demo>` subgroup (`actions`, `obs/*`,
       `initial_state/*`, `states/*`), with the same attribute merging.
-    - `"generic"`: one episode at `/` with every dataset, or, with
-      `episode_group`, one episode per subgroup of that group (or the group
-      itself when it holds datasets but no subgroups).
-    - `"auto"` (default): detect the profile per file; `generic` when
-      `episode_group` is set.
+    - `"auto"` (default): detect the profile per file; `"generic"` when
+      `group` is set.
 
-    Episode groups are ordered naturally (`demo_2` before `demo_10`).
+    Subgroups are ordered naturally (`run_2` before `run_10`, `demo_2` before
+    `demo_10`).
 
     `missing` controls files that cannot be read as HDF5 (e.g. corrupt or
-    truncated) and files without the expected episode group:
+    truncated) and files without the expected group:
 
     - `"raise"` (default): raise `FileError`.
-    - `"keep"`: keep one episode row per such file with no datasets and the
+    - `"keep"`: keep one group row per such file with no datasets and the
       problem recorded in `issues`.
     - `"skip"`: omit those files with a warning.
 
     Parameters:
-        path: Storage path(s) or URI(s), e.g. `s3://bucket/episodes/`.
+        path: Storage path(s) or URI(s), e.g. `s3://bucket/data/`.
             Supports globs.
-        profile: Episode layout: `"auto"`, `"aloha"`, `"robomimic"`,
-            `"isaac_lab"`, or `"generic"`.
-        episode_group: Group whose subgroups are episodes (`generic` and
-            `auto` profiles only), e.g. `"/episodes"`.
-        column: Created column name. Defaults to `"episode"`.
-        missing: How to handle unreadable files or a missing episode group:
+        profile: Layout profile: `"auto"`, `"generic"`, `"aloha"`,
+            `"robomimic"`, or `"isaac_lab"`.
+        group: Group whose subgroups become rows (`generic` and `auto`
+            profiles only), e.g. `"/runs"`.
+        column: Created column name. Defaults to `"hdf5"`.
+        missing: How to handle unreadable files or a missing group:
             `"raise"` (default), `"keep"`, or `"skip"`.
         session: Session to use for the chain.
         settings: Settings to use for the chain.
@@ -206,21 +208,21 @@ def read_hdf5(
             `update=True`, `delta=True`; `versions="all"` is not supported).
 
     Returns:
-        DataChain: A chain with one `Hdf5Episode` column named `column`.
+        DataChain: A chain with one `Hdf5Group` column named `column`.
 
     Example:
         ```py
         import datachain as dc
 
-        chain = dc.read_hdf5("s3://bucket/robomimic/", profile="robomimic")
-        for (episode,) in chain.limit(1).to_iter("episode"):
-            actions = episode.read_dataset("actions", start=0, stop=10)
+        chain = dc.read_hdf5("s3://bucket/experiments/", group="/runs")
+        for (grp,) in chain.limit(1).to_iter("hdf5"):
+            values = grp.read_dataset("measurements", start=0, stop=100)
         ```
     """
     from datachain.lib.hdf5 import (
         HDF5_PROFILES,
         HDF5_SUFFIXES,
-        Hdf5Episode,
+        Hdf5Group,
         _normalize_group,
     )
 
@@ -234,12 +236,10 @@ def read_hdf5(
         )
     if missing not in ("raise", "keep", "skip"):
         raise ValueError(f"missing must be 'raise', 'keep', or 'skip', got {missing!r}")
-    if episode_group is not None:
+    if group is not None:
         if profile not in ("auto", "generic"):
-            raise ValueError(
-                "episode_group is only supported with profile='generic' or 'auto'"
-            )
-        episode_group = _normalize_group(episode_group)
+            raise ValueError("group is only supported with profile='generic' or 'auto'")
+        group = _normalize_group(group)
     _validate_output_column(column)
     if kwargs.get("versions") == "all":
         raise ValueError("versions='all' is not supported by read_hdf5()")
@@ -253,10 +253,10 @@ def read_hdf5(
         )
     )
 
-    options = (profile, episode_group, missing, column)
+    options = (profile, group, missing, column)
     _configure_hdf5_delta(chain, storage_uri, options, f"{column}.file.", kwargs)
 
-    rows = _hdf5_row_generator(profile, episode_group, missing)
+    rows = _hdf5_row_generator(profile, group, missing)
     return chain.gen(
-        _OptionsGenerator(rows, options=options), output={column: Hdf5Episode}
+        _OptionsGenerator(rows, options=options), output={column: Hdf5Group}
     )

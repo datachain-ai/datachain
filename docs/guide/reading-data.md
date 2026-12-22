@@ -399,34 +399,34 @@ ds = (
 loader = DataLoader(ds, batch_size=32, shuffle=True, num_workers=4)
 ```
 
-## HDF5 Episodes (`dc.read_hdf5`)
+## HDF5 Files (`dc.read_hdf5`)
 
-`dc.read_hdf5()` reads robotics episodes from HDF5 files (`*.h5`, `*.hdf5`) as one [`Hdf5Episode`](../references/data-types/hdf5.md) row per episode. It requires `pip install 'datachain[hdf5]'`.
+`dc.read_hdf5()` is a general-purpose lazy HDF5 reader for scientific, ML, simulation, and robotics data (`*.h5`, `*.hdf5`). It emits one [`Hdf5Group`](../references/data-types/hdf5.md) row per group (root `/` or subgroups via `group=`). It requires `pip install 'datachain[hdf5]'`.
 
-Profiles are auto-detected per file (`profile="auto"`): `aloha` (single episode at `/`), `robomimic` and `isaac_lab` (multi-episode containers under `/data/<demo>`), and `generic` (root group or subgroups of `episode_group=`). Only metadata (`uid`, `group_path`, `profile`, `num_steps`, `datasets`, `attrs`, `issues`) is indexed upfront, so filtering by step count or attributes runs in SQL without reading array payloads:
+Layout profiles are auto-detected per file (`profile="auto"`): `generic` (root `/` or subgroups of `group=`), plus built-in robotics layouts `aloha` (root `/`), `robomimic`, and `isaac_lab` (subgroups under `/data/<demo>`). Only metadata (`uid`, `group_path`, `profile`, `num_steps`, `datasets`, `attrs`, `issues`) is indexed upfront, so filtering by array length or attributes runs in SQL without reading array payloads:
 
 ```python
 import datachain as dc
 
-episodes = dc.read_hdf5("s3://bucket/robomimic/")
-long_demos = episodes.filter(
-    (dc.C("episode.num_steps") >= 100) & (dc.func.array.length("episode.issues") == 0)
+groups = dc.read_hdf5("s3://bucket/experiments/", group="/runs")
+valid = groups.filter(
+    (dc.C("hdf5.num_steps") >= 100) & (dc.func.array.length("hdf5.issues") == 0)
 )
 ```
 
-**Read bounded slices lazily in parallel with `ep.read_dataset()`.** Each call opens the HDF5 file read-only, reads only the requested slice along axis 0, and closes it again — no `h5py.File` handle is kept on models or inherited across forked worker processes:
+**Read bounded slices lazily in parallel with `grp.read_dataset()`.** Each call opens the HDF5 file read-only, reads only the requested slice along axis 0, and closes it again — no `h5py.File` handle is kept on models or inherited across forked worker processes:
 
 ```python
-def mean_action_norm(ep: dc.Hdf5Episode) -> float:
-    actions = ep.read_dataset("actions", start=0, stop=64)
-    return float((actions**2).sum(axis=-1).mean() ** 0.5)
+def mean_signal_norm(grp: dc.Hdf5Group) -> float:
+    values = grp.read_dataset("measurements", start=0, stop=64)
+    return float((values**2).sum(axis=-1).mean() ** 0.5)
 
 
-scored = long_demos.settings(parallel=8).map(norm=mean_action_norm, params=["episode"])
+scored = valid.settings(parallel=8).map(norm=mean_signal_norm, params=["hdf5"])
 ```
 
-- **Error handling:** By default (`missing="raise"`), corrupt files or missing episode groups raise `FileError`. Pass `missing="keep"` to retain rows with details in `episode.issues`, or `missing="skip"` to drop them with a warning.
-- **External links:** HDF5 `ExternalLink` targets and virtual datasets referencing external files (including nested or same-file virtual datasets targeting external links) cannot be resolved when streaming from remote storage or reading a relocated cache copy; accessing them with `read_dataset()` raises `FileError`. Dataset-level external links are recorded in `episode.issues`, while externally linked episode groups follow the `missing` policy (`"raise"`, `"keep"`, or `"skip"`).
+- **Error handling:** By default (`missing="raise"`), corrupt files or missing groups raise `FileError`. Pass `missing="keep"` to retain rows with details in `hdf5.issues`, or `missing="skip"` to drop them with a warning.
+- **External links:** HDF5 `ExternalLink` targets and virtual datasets referencing external files (including nested or same-file virtual datasets targeting external links) cannot be resolved when streaming from remote storage or reading a relocated cache copy; accessing them with `read_dataset()` raises `FileError`. Dataset-level external links are recorded in `hdf5.issues`, while externally linked subgroups follow the `missing` policy (`"raise"`, `"keep"`, or `"skip"`).
 
 ## SQL Databases
 

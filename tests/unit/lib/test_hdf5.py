@@ -10,7 +10,7 @@ import pytest
 import datachain as dc
 from datachain.lib import hdf5 as hdf5_lib
 from datachain.lib.file import File, FileChangedError, FileError, TextFile
-from datachain.lib.hdf5 import Hdf5DatasetMeta, Hdf5Episode
+from datachain.lib.hdf5 import Hdf5DatasetMeta, Hdf5Group
 
 h5py = pytest.importorskip("h5py")
 
@@ -85,7 +85,7 @@ def h5_dir(tmp_dir):
 
 def _episodes(uri, session, **kwargs):
     chain = dc.read_hdf5(uri, session=session, **kwargs)
-    return [ep for (ep,) in chain.order_by("episode.uid").to_iter("episode")]
+    return [ep for (ep,) in chain.order_by("hdf5.uid").to_iter("hdf5")]
 
 
 def _one(path, session, **kwargs):
@@ -141,7 +141,7 @@ def test_robomimic_episodes_sorted_naturally_with_merged_attrs(h5_dir, test_sess
     chain = dc.read_hdf5(
         (h5_dir / "robomimic.HDF5").as_uri(), profile="robomimic", session=test_session
     )
-    eps = list(chain.to_values("episode"))
+    eps = list(chain.to_values("hdf5"))
     eps.sort(key=lambda ep: hdf5_lib._natural_key(ep.group_path))
     assert [ep.group_path for ep in eps] == [
         "/data/demo_0",
@@ -167,9 +167,9 @@ def test_robomimic_episodes_sorted_naturally_with_merged_attrs(h5_dir, test_sess
     )
 
 
-def test_read_episodes_yields_natural_order(h5_dir, test_session):
+def test_read_groups_yields_natural_order(h5_dir, test_session):
     file = File(source=h5_dir.as_uri(), path="robomimic.HDF5")
-    eps = hdf5_lib.read_episodes(file)
+    eps = hdf5_lib.read_groups(file)
     assert [ep.group_path for ep in eps] == [
         "/data/demo_0",
         "/data/demo_1",
@@ -308,7 +308,7 @@ def test_dangling_links_raising_os_error_are_skipped(dangling_dir, monkeypatch):
         ("aloha.hdf5", ["/"]),
     ):
         file = File(source=dangling_dir.as_uri(), path=name)
-        eps = hdf5_lib.read_episodes(file)
+        eps = hdf5_lib.read_groups(file)
         assert [ep.group_path for ep in eps] == groups
         assert all(ep.issues == [] for ep in eps)
     with pytest.raises(KeyError):
@@ -350,12 +350,12 @@ def test_generic_root_episode(h5_dir, test_session):
 
 @pytest.mark.parametrize("group", ["/episodes", "episodes", "episodes/"])
 @pytest.mark.parametrize("profile", ["generic", "auto"])
-def test_generic_episode_group(h5_dir, test_session, group, profile):
+def test_generic_group(h5_dir, test_session, group, profile):
     eps = _episodes(
         (h5_dir / "generic.H5").as_uri(),
         test_session,
         profile=profile,
-        episode_group=group,
+        group=group,
     )
     by_group = {ep.group_path: ep for ep in eps}
     assert set(by_group) == {"/episodes/ep_1", "/episodes/ep_2", "/episodes/ep_10"}
@@ -369,9 +369,9 @@ def test_generic_episode_group(h5_dir, test_session, group, profile):
     np.testing.assert_array_equal(ep.read_dataset("signal"), [0, 1])
 
 
-def test_generic_episode_group_order(h5_dir):
+def test_generic_group_order(h5_dir):
     file = File(source=h5_dir.as_uri(), path="generic.H5")
-    eps = hdf5_lib.read_episodes(file, "generic", "/episodes")
+    eps = hdf5_lib.read_groups(file, "generic", "/episodes")
     assert [ep.group_path for ep in eps] == [
         "/episodes/ep_1",
         "/episodes/ep_2",
@@ -379,12 +379,12 @@ def test_generic_episode_group_order(h5_dir):
     ]
 
 
-def test_generic_episode_group_with_only_datasets(h5_dir, test_session):
+def test_generic_group_with_only_datasets(h5_dir, test_session):
     ep = _one(
         h5_dir / "generic.H5",
         test_session,
         profile="generic",
-        episode_group="/episodes/ep_2",
+        group="/episodes/ep_2",
     )
     assert (_rel(ep.uid, h5_dir), ep.group_path, ep.num_steps) == (
         "generic.H5::episodes/ep_2",
@@ -505,29 +505,29 @@ def test_read_dataset_accepts_numpy_integer_slice_args(slicing_episode):
 )
 def test_read_dataset_normalizes_group_path(h5_dir, group_path, expected):
     file = File(source=h5_dir.as_uri(), path="robomimic.HDF5")
-    ep = Hdf5Episode(uid="x", file=file, group_path=group_path)
+    ep = Hdf5Group(uid="x", file=file, group_path=group_path)
     assert ep.read_dataset("actions").shape == expected
 
 
 def test_read_dataset_empty_group_path_is_root(h5_dir):
     file = File(source=h5_dir.as_uri(), path="aloha.hdf5")
-    ep = Hdf5Episode(uid="x", file=file, group_path="")
+    ep = Hdf5Group(uid="x", file=file, group_path="")
     assert ep.read_dataset("action", stop=1).shape == (1, 14)
 
 
 @pytest.mark.parametrize(
     "group_path", ["/data/demo_99", "/data/demo_1/actions", "missing"]
 )
-def test_read_dataset_missing_or_non_group_episode(h5_dir, group_path):
+def test_read_dataset_missing_or_non_group(h5_dir, group_path):
     file = File(source=h5_dir.as_uri(), path="robomimic.HDF5")
-    ep = Hdf5Episode(uid="x", file=file, group_path=group_path)
-    with pytest.raises(KeyError, match="HDF5 episode group"):
+    ep = Hdf5Group(uid="x", file=file, group_path=group_path)
+    with pytest.raises(KeyError, match="HDF5 group"):
         ep.read_dataset("actions")
 
 
 def test_read_dataset_rejects_invalid_group_path(h5_dir):
     file = File(source=h5_dir.as_uri(), path="robomimic.HDF5")
-    ep = Hdf5Episode(uid="x", file=file, group_path="/data/../data/demo_0")
+    ep = Hdf5Group(uid="x", file=file, group_path="/data/../data/demo_0")
     with pytest.raises(ValueError, match="Invalid HDF5 group path"):
         ep.read_dataset("actions")
 
@@ -566,7 +566,7 @@ def test_read_dataset_through_stream_when_no_local_path(
         (np.arange(N * 14).reshape(N, 14) * 1.0)[1:3],
     )
     streamed = dc.read_hdf5((h5_dir / "robomimic.HDF5").as_uri(), session=test_session)
-    assert sorted(streamed.to_values("episode.num_steps")) == [3, 4, 5]
+    assert sorted(streamed.to_values("hdf5.num_steps")) == [3, 4, 5]
 
 
 def test_read_dataset_closes_file(h5_dir, test_session):
@@ -589,7 +589,7 @@ def broken_dir(tmp_dir):
 
 def test_corrupt_files_raise(broken_dir, test_session):
     with pytest.raises(FileError, match="cannot read HDF5 file"):
-        dc.read_hdf5(broken_dir.as_uri(), session=test_session).to_values("episode")
+        dc.read_hdf5(broken_dir.as_uri(), session=test_session).to_values("hdf5")
 
 
 def test_corrupt_files_skip(broken_dir, test_session, caplog):
@@ -620,16 +620,14 @@ def test_corrupt_files_keep(broken_dir, test_session):
         eps[0].read_dataset("action")
 
 
-def test_missing_episode_group(h5_dir, test_session, caplog):
+def test_missing_group(h5_dir, test_session, caplog):
     uri = (h5_dir / "aloha.hdf5").as_uri()
     with pytest.raises(FileError, match="missing HDF5 group '/episodes'"):
-        _episodes(uri, test_session, episode_group="/episodes")
+        _episodes(uri, test_session, group="/episodes")
     with caplog.at_level(logging.WARNING, logger="datachain"):
-        assert (
-            _episodes(uri, test_session, episode_group="episodes", missing="skip") == []
-        )
+        assert _episodes(uri, test_session, group="episodes", missing="skip") == []
     assert "missing HDF5 group" in caplog.text
-    (ep,) = _episodes(uri, test_session, episode_group="/episodes", missing="keep")
+    (ep,) = _episodes(uri, test_session, group="/episodes", missing="keep")
     assert (_rel(ep.uid, h5_dir), ep.profile, ep.datasets, ep.num_steps) == (
         "aloha.hdf5",
         "generic",
@@ -684,14 +682,10 @@ def test_parallel_read_hdf5(h5_dir, test_session_tmpfile):
         parallel=2
     )
     steps = chain.map(
-        rows=lambda episode: int(
-            episode.read_dataset(episode.dataset_keys()[0]).shape[0]
-        ),
+        rows=lambda hdf5: int(hdf5.read_dataset(hdf5.dataset_keys()[0]).shape[0]),
         output=int,
     )
-    assert sorted(steps.to_values("rows")) == sorted(
-        steps.to_values("episode.num_steps")
-    )
+    assert sorted(steps.to_values("rows")) == sorted(steps.to_values("hdf5.num_steps"))
 
 
 def test_missing_h5py_raises_actionable_error(h5_dir, test_session, monkeypatch):
@@ -700,7 +694,7 @@ def test_missing_h5py_raises_actionable_error(h5_dir, test_session, monkeypatch)
     with pytest.raises(ImportError, match=r"pip install 'datachain\[hdf5\]'"):
         ep.read_dataset("action")
     with pytest.raises(ImportError, match=r"datachain\[hdf5\]"):
-        hdf5_lib.read_episodes(ep.file)
+        hdf5_lib.read_groups(ep.file)
 
 
 def test_import_does_not_require_h5py():
@@ -708,8 +702,8 @@ def test_import_does_not_require_h5py():
         "import sys\n"
         "sys.modules['h5py'] = None\n"
         "import datachain as dc\n"
-        "from datachain.lib.hdf5 import Hdf5DatasetMeta, Hdf5Episode\n"
-        "assert dc.Hdf5Episode is Hdf5Episode\n"
+        "from datachain.lib.hdf5 import Hdf5DatasetMeta, Hdf5Group\n"
+        "assert dc.Hdf5Group is Hdf5Group\n"
         "assert not hasattr(dc, 'Hdf5DatasetMeta')\n"
         "assert Hdf5DatasetMeta is not None\n"
         "assert callable(dc.read_hdf5)\n"
@@ -723,13 +717,13 @@ def test_import_does_not_require_h5py():
 def test_filter_save_and_reload(h5_dir, test_session):
     (
         dc.read_hdf5(h5_dir.as_uri(), session=test_session)
-        .filter(dc.C("episode.profile") == "robomimic")
-        .filter(dc.C("episode.num_steps") >= 4)
-        .save("hdf5_episodes")
+        .filter(dc.C("hdf5.profile") == "robomimic")
+        .filter(dc.C("hdf5.num_steps") >= 4)
+        .save("hdf5_groups")
     )
-    chain = dc.read_dataset("hdf5_episodes", session=test_session)
-    assert chain.signals_schema.values["episode"] is Hdf5Episode
-    eps = list(chain.order_by("episode.uid").to_values("episode"))
+    chain = dc.read_dataset("hdf5_groups", session=test_session)
+    assert chain.signals_schema.values["hdf5"] is Hdf5Group
+    eps = list(chain.order_by("hdf5.uid").to_values("hdf5"))
     assert [_rel(ep.uid, h5_dir) for ep in eps] == [
         "robomimic.HDF5::data/demo_0",
         "robomimic.HDF5::data/demo_10",
@@ -751,19 +745,19 @@ def test_profile_literal_validation(h5_dir):
 
     file = File(source=h5_dir.as_uri(), path="aloha.hdf5")
     for profile in hdf5_lib.HDF5_PROFILES:
-        ep = Hdf5Episode(uid="x", file=file, profile=profile)
+        ep = Hdf5Group(uid="x", file=file, profile=profile)
         assert ep.profile == profile
     with pytest.raises(ValidationError):
-        Hdf5Episode(uid="x", file=file, profile="invalid")  # type: ignore[arg-type]
+        Hdf5Group(uid="x", file=file, profile="invalid")  # type: ignore[arg-type]
 
 
 def test_custom_column(h5_dir, test_session):
     chain = dc.read_hdf5(
-        (h5_dir / "aloha.hdf5").as_uri(), column="ep", session=test_session
+        (h5_dir / "aloha.hdf5").as_uri(), column="grp", session=test_session
     )
-    assert "episode" not in chain.signals_schema.values
-    assert chain.signals_schema.values["ep"] is Hdf5Episode
-    assert chain.to_values("ep.num_steps") == [N]
+    assert "hdf5" not in chain.signals_schema.values
+    assert chain.signals_schema.values["grp"] is Hdf5Group
+    assert chain.to_values("grp.num_steps") == [N]
 
 
 def test_read_hdf5_accepts_path_list(h5_dir, test_session):
@@ -780,8 +774,8 @@ def test_read_hdf5_accepts_path_list(h5_dir, test_session):
     [
         ({"profile": "lerobot"}, ValueError),
         ({"missing": "ignore"}, ValueError),
-        ({"profile": "aloha", "episode_group": "/episodes"}, ValueError),
-        ({"episode_group": "../up"}, ValueError),
+        ({"profile": "aloha", "group": "/episodes"}, ValueError),
+        ({"group": "../up"}, ValueError),
         ({"column": ""}, ValueError),
         ({"versions": "all"}, ValueError),
         ({"path": []}, ValueError),
@@ -806,14 +800,14 @@ def test_delta_processes_only_new_files(tmp_dir, test_session, mocker):
         ).save("hdf5_delta")
 
     first = save()
-    assert [_rel(u, root) for u in first.to_values("episode.uid")] == ["one.h5"]
-    scan = mocker.spy(hdf5_lib, "read_episodes")
+    assert [_rel(u, root) for u in first.to_values("hdf5.uid")] == ["one.h5"]
+    scan = mocker.spy(hdf5_lib, "read_groups")
     assert save().version == first.version
     scan.assert_not_called()
 
     _write_aloha(root / "two.h5", n=3)
     second = save()
-    assert sorted(_rel(u, root) for u in second.to_values("episode.uid")) == [
+    assert sorted(_rel(u, root) for u in second.to_values("hdf5.uid")) == [
         "one.h5",
         "two.h5",
     ]
@@ -821,7 +815,7 @@ def test_delta_processes_only_new_files(tmp_dir, test_session, mocker):
 
     regenerated = save(profile="generic")
     assert scan.call_count == 3
-    assert sorted(regenerated.to_values("episode.profile")) == ["generic", "generic"]
+    assert sorted(regenerated.to_values("hdf5.profile")) == ["generic", "generic"]
 
 
 def test_delta_recomputes_when_column_changes(tmp_dir, test_session, mocker):
@@ -836,18 +830,18 @@ def test_delta_recomputes_when_column_changes(tmp_dir, test_session, mocker):
         ).save("hdf5_delta_column")
 
     first = save()
-    assert sorted(_rel(u, root) for u in first.to_values("episode.uid")) == [
+    assert sorted(_rel(u, root) for u in first.to_values("hdf5.uid")) == [
         "one.h5",
         "two.h5",
     ]
-    scan = mocker.spy(hdf5_lib, "read_episodes")
+    scan = mocker.spy(hdf5_lib, "read_groups")
     assert save().version == first.version
     scan.assert_not_called()
 
-    renamed = save(column="ep")
+    renamed = save(column="grp")
     assert scan.call_count == 2
-    assert "episode" not in renamed.signals_schema.values
-    assert sorted(_rel(u, root) for u in renamed.to_values("ep.uid")) == [
+    assert "hdf5" not in renamed.signals_schema.values
+    assert sorted(_rel(u, root) for u in renamed.to_values("grp.uid")) == [
         "one.h5",
         "two.h5",
     ]
@@ -884,8 +878,8 @@ def test_open_hdf5_reads_local_file_without_catalog(h5_dir):
         assert at_source
         assert h5f.mode == "r"
         assert h5f["action"].shape == (N, 14)
-    episode = Hdf5Episode(uid=file.path, file=file)
-    assert episode.read_dataset("action", stop=1).shape == (1, 14)
+    group = Hdf5Group(uid=file.path, file=file)
+    assert group.read_dataset("action", stop=1).shape == (1, 14)
 
 
 def _rewrite_aloha(path, n):
@@ -1048,9 +1042,9 @@ def test_episode_uids_are_unique_across_sources(tmp_dir, test_session):
         ("", "episode.h5", "/data/demo_0", "episode.h5::data/demo_0"),
     ],
 )
-def test_episode_uid(source, path, group_path, uid):
+def test_group_uid(source, path, group_path, uid):
     file = File(source=source, path=path)
-    assert hdf5_lib._episode_uid(file, group_path) == uid
+    assert hdf5_lib._group_uid(file, group_path) == uid
 
 
 def test_profile_detection_checks_every_episode(tmp_dir, test_session):
@@ -1086,13 +1080,13 @@ def test_stream_opens_text_file_in_binary_mode(h5_dir, test_session, monkeypatch
     monkeypatch.setattr(hdf5_lib, "_local_path", lambda file: (None, False))
     file = TextFile(source=h5_dir.as_uri(), path="aloha.hdf5")
     file._set_stream(test_session.catalog)
-    (ep,) = hdf5_lib.read_episodes(file)
+    (ep,) = hdf5_lib.read_groups(file)
     assert ep.num_steps == N
     assert ep.read_dataset("action", stop=1).shape == (1, 14)
     chain = dc.read_hdf5(
         (h5_dir / "aloha.hdf5").as_uri(), type="text", session=test_session
     )
-    assert chain.to_values("episode.num_steps") == [N]
+    assert chain.to_values("hdf5.num_steps") == [N]
 
 
 def test_attrs_converts_extended_precision():
@@ -1106,11 +1100,11 @@ def test_nul_in_paths_is_rejected(slicing_episode, h5_dir):
     with pytest.raises(ValueError, match="Invalid HDF5 dataset key"):
         slicing_episode.read_dataset("action\x00typo")
     file = File(source=h5_dir.as_uri(), path="robomimic.HDF5")
-    ep = Hdf5Episode(uid="x", file=file, group_path="/data/demo_0\x00x")
+    ep = Hdf5Group(uid="x", file=file, group_path="/data/demo_0\x00x")
     with pytest.raises(ValueError, match="Invalid HDF5 group path"):
         ep.read_dataset("actions")
     with pytest.raises(ValueError, match="Invalid HDF5 group path"):
-        dc.read_hdf5(h5_dir.as_uri(), episode_group="/episodes\x00x")
+        dc.read_hdf5(h5_dir.as_uri(), group="/episodes\x00x")
 
 
 @pytest.mark.parametrize("key", ["action", "actions", "qpos", "observations/qpos"])
@@ -1248,7 +1242,7 @@ def test_streamed_open_passes_zero_block_size_and_bounds_bytes(
     monkeypatch.setattr(File, "open", _fake_open)
 
     file = File(source=tmp_dir.as_uri(), path="multi_demo.h5")
-    eps = hdf5_lib.read_episodes(file)
+    eps = hdf5_lib.read_groups(file)
     assert len(eps) == 30
     assert seen_block_sizes == [0]
     # Metadata scan must not amplify reads beyond file size (let alone 50 MiB/seek).
@@ -1296,7 +1290,7 @@ def test_transient_and_auth_errors_not_masked_by_missing(
             (h5_dir / "aloha.hdf5").as_uri(),
             session=test_session,
             missing=missing,
-        ).to_values("episode")
+        ).to_values("hdf5")
 
 
 @pytest.mark.parametrize("missing", ["skip", "keep"])
@@ -1336,7 +1330,7 @@ def test_mid_read_connection_error_propagates(
             (h5_dir / "aloha.hdf5").as_uri(),
             session=test_session,
             missing=missing,
-        ).to_values("episode")
+        ).to_values("hdf5")
 
 
 # --- Regression tests: recursive VDS validation (P0 #1) ---
@@ -1443,7 +1437,7 @@ def test_s3fs_transient_errors_during_open_propagate(
             (h5_dir / "aloha.hdf5").as_uri(),
             session=test_session,
             missing=missing,
-        ).to_values("episode")
+        ).to_values("hdf5")
     assert exc_info.value.errno == err_errno
 
 
@@ -1499,7 +1493,7 @@ def test_s3fs_transient_errors_during_metadata_traversal_propagate(
             path.as_uri(),
             session=test_session,
             missing=missing,
-        ).to_values("episode")
+        ).to_values("hdf5")
     assert exc_info.value.errno == err_errno
     assert state["reads"] >= 2
 
@@ -1634,7 +1628,7 @@ def test_non_utf8_vlen_attr_persists_in_sqlite(tmp_dir, test_session):
 
     dc.read_hdf5(path.as_uri(), session=test_session).save("hdf5_non_utf8_attrs")
     reloaded = dc.read_dataset("hdf5_non_utf8_attrs", session=test_session)
-    (ep,) = list(reloaded.to_values("episode"))
+    (ep,) = list(reloaded.to_values("hdf5"))
     assert ep.attrs["bad_vlen"] == "a\ufffd"
     assert ep.attrs["bad_fixed"] == "b\ufffd"
     assert ep.num_steps == 3

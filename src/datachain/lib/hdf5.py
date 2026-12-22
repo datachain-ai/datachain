@@ -1,10 +1,10 @@
-"""HDF5 robotics episodes (ALOHA, robomimic, Isaac Lab, generic layouts).
+"""General-purpose lazy HDF5 reader with auto-detected layouts.
 
-An `Hdf5Episode` points at one episode group inside an HDF5 file and carries
-only its metadata. Dataset values are read on demand: every read opens the
-file read-only, slices the requested rows, and closes it again, so no
-`h5py.File` handle is ever kept on a model, shared between calls, or
-inherited by forked worker processes.
+An `Hdf5Group` points at one group inside an HDF5 file (root `/` or a subgroup)
+and carries only its metadata. Dataset values are read on demand: every read
+opens the file read-only, slices the requested rows, and closes it again, so no
+`h5py.File` handle is ever kept on a model, shared between calls, or inherited
+by forked worker processes.
 """
 
 import errno
@@ -476,10 +476,10 @@ def _attrs_dict(node: Any) -> dict[str, Any]:
 
 
 class Hdf5DatasetMeta(DataModel):
-    """Shape and type metadata for one dataset inside an `Hdf5Episode`.
+    """Shape and type metadata for one dataset inside an `Hdf5Group`.
 
     Attributes:
-        path: Dataset path relative to the episode group (e.g. `"obs/agentview_image"`).
+        path: Dataset path relative to the group (e.g. `"obs/agentview_image"`).
         shape: Dataset dimensions as a list of integers (empty for scalars).
         dtype: NumPy dtype string (or `"unknown"` if unsupported).
         chunks: Chunk dimensions if the dataset is chunked, else `None`.
@@ -491,24 +491,26 @@ class Hdf5DatasetMeta(DataModel):
     chunks: list[int] | None = None
 
 
-class Hdf5Episode(DataModel):
-    """One episode group inside an HDF5 file.
+class Hdf5Group(DataModel):
+    """One group inside an HDF5 file.
 
-    `group_path` is `"/"` for single-episode files (e.g. ALOHA) and the
-    episode subgroup (e.g. `"/data/demo_0"`) for multi-episode containers.
-    Dataset values are not stored; use `read_dataset()` to read a bounded
-    slice on demand.
+    `group_path` is `"/"` for root-level files (e.g. generic or ALOHA) and the
+    subgroup path (e.g. `"/runs/run_0"` or `"/data/demo_0"`) for multi-group
+    containers. Dataset values are not stored; use `read_dataset()` to read a
+    bounded slice on demand.
 
     Attributes:
-        uid: Stable episode identifier combining file URI and group path.
+        uid: Stable group identifier combining file URI and group path.
         file: Underlying HDF5 `File` reference.
-        group_path: HDF5 group path for the episode (e.g. `"/"` or `"/data/demo_0"`).
-        profile: Resolved layout profile (`"aloha"`, `"robomimic"`, `"isaac_lab"`,
-            `"generic"`, or `"auto"` when an unreadable file is kept with
+        group_path: HDF5 group path (e.g. `"/"` or `"/data/demo_0"`).
+        profile: Resolved layout profile (`"generic"`, `"aloha"`, `"robomimic"`,
+            `"isaac_lab"`, or `"auto"` when an unreadable file is kept with
             `missing="keep"`).
-        num_steps: Number of time steps in the episode, or `None` if undetermined.
-        datasets: Metadata entries for all datasets in the episode group.
-        attrs: Episode attributes dictionary (with container attributes merged).
+        num_steps: Leading-axis length of the primary array dataset (or
+            `num_samples` attribute when present), or `None` if undetermined.
+        datasets: Metadata entries for all datasets in the group.
+        attrs: Group attributes dictionary (with parent container attributes
+            merged).
         issues: Diagnostics recorded during indexing (e.g. length mismatches,
             unsupported dtypes, or unresolved external links).
     """
@@ -529,14 +531,15 @@ class Hdf5Episode(DataModel):
         stop: int | None = None,
         step: int | None = None,
     ) -> "np.ndarray":
-        """Read dataset `key` (relative to the episode group) as a NumPy array.
+        """Read dataset `key` (relative to the group) as a NumPy array.
 
         With `start`/`stop`/`step`, only that hyperslab slice along the first
         axis is read from the file. Opens the file read-only for the duration
         of the call and closes it immediately.
 
         Parameters:
-            key: Dataset path relative to the episode group (e.g. `"actions"`).
+            key: Dataset path relative to the group (e.g. `"measurements"` or
+                `"actions"`).
             start: Optional inclusive start index along axis 0.
             stop: Optional exclusive stop index along axis 0.
             step: Optional positive stride along axis 0.
@@ -545,7 +548,7 @@ class Hdf5Episode(DataModel):
             NumPy array containing the full dataset or requested slice.
 
         Raises:
-            KeyError: If the episode group or dataset `key` does not exist.
+            KeyError: If the group or dataset `key` does not exist.
             ValueError: If `step <= 0`, or slicing a scalar or empty dataset.
             FileError: If the file cannot be read as HDF5, or if `key` resolves
                 through a streamed `ExternalLink` or virtual dataset mapping
@@ -565,7 +568,7 @@ class Hdf5Episode(DataModel):
             try:
                 group = _safe_get(h5f, group_path, h5py, at_source=at_source)
                 if not isinstance(group, h5py.Group):
-                    raise KeyError(f"HDF5 episode group {group_path!r} not found")
+                    raise KeyError(f"HDF5 group {group_path!r} not found")
                 ds = _safe_get(group, rel, h5py, at_source=at_source)
             except _ExternalLinkError as exc:
                 raise FileError(
@@ -595,7 +598,7 @@ class Hdf5Episode(DataModel):
             return np.asarray(ds[slice(start, stop, step)])
 
     def dataset_keys(self) -> list[str]:
-        """Return the paths of all datasets in the episode."""
+        """Return the paths of all datasets in the group."""
         return [d.path for d in self.datasets]
 
     def get_dataset_meta(self, key: str) -> Hdf5DatasetMeta | None:
@@ -605,7 +608,7 @@ class Hdf5Episode(DataModel):
 
 
 class Hdf5LayoutError(Exception):
-    """An expected episode group is missing from an HDF5 file."""
+    """An expected HDF5 group is missing from an HDF5 file."""
 
     def __init__(
         self,
@@ -813,12 +816,12 @@ def _detect_profile(h5f: Any, h5py: Any, *, at_source: bool = True) -> Hdf5Profi
     return "generic"
 
 
-def _episode_uid(file: File, group_path: str = "/") -> str:
+def _group_uid(file: File, group_path: str = "/") -> str:
     base = f"{file.source.removesuffix('/')}/{file.path}" if file.source else file.path
     return base if group_path == "/" else f"{base}::{group_path.lstrip('/')}"
 
 
-def _episode(
+def _group(
     file: File,
     group: Any,
     group_path: str,
@@ -827,15 +830,15 @@ def _episode(
     h5py: Any,
     *,
     at_source: bool = True,
-) -> Hdf5Episode:
+) -> Hdf5Group:
     group_attrs = _attrs_dict(group)
     attrs = {**parent_attrs, **group_attrs}
     metas, issues = _dataset_metas(group, h5py, at_source=at_source)
-    # Only the episode's own attributes describe its length: a container's
-    # ``num_samples`` (e.g. a total across demos) must not leak into it.
+    # Only the group's own attributes describe its length: a container's
+    # ``num_samples`` (e.g. a total across subgroups) must not leak into it.
     num_steps, step_issues = _num_steps(profile, metas, group_attrs)
-    return Hdf5Episode(
-        uid=_episode_uid(file, group_path),
+    return Hdf5Group(
+        uid=_group_uid(file, group_path),
         file=file,
         group_path=group_path,
         profile=profile,
@@ -846,7 +849,7 @@ def _episode(
     )
 
 
-def _container_episodes(
+def _container_groups(
     file: File,
     h5f: Any,
     container: str,
@@ -855,7 +858,7 @@ def _container_episodes(
     *,
     at_source: bool = True,
     missing: Literal["raise", "keep", "skip"] = "raise",
-) -> list[Hdf5Episode]:
+) -> list[Hdf5Group]:
     if container != "/":
         try:
             group = _safe_get(h5f, container, h5py, at_source=at_source)
@@ -880,7 +883,7 @@ def _container_episodes(
         and _has_datasets(group, h5py, at_source=at_source)
     ):
         return [
-            _episode(
+            _group(
                 file, group, container, profile, root_attrs, h5py, at_source=at_source
             )
         ]
@@ -893,10 +896,10 @@ def _container_episodes(
             file.source,
             file.path,
         ) from ext_err
-    entries: list[tuple[str, Hdf5Episode]] = [
+    entries: list[tuple[str, Hdf5Group]] = [
         (
             name,
-            _episode(
+            _group(
                 file,
                 group[name],
                 posixpath.join(container, name),
@@ -916,7 +919,7 @@ def _container_episodes(
         )
         if missing == "skip":
             logger.warning(
-                "Skipping HDF5 episode '%s/%s::%s': %s",
+                "Skipping HDF5 group '%s/%s::%s': %s",
                 file.source,
                 file.path,
                 group_path.lstrip("/"),
@@ -926,8 +929,8 @@ def _container_episodes(
         entries.append(
             (
                 name,
-                Hdf5Episode(
-                    uid=_episode_uid(file, group_path),
+                Hdf5Group(
+                    uid=_group_uid(file, group_path),
                     file=file,
                     group_path=group_path,
                     profile=profile,
@@ -937,46 +940,46 @@ def _container_episodes(
             )
         )
     entries.sort(key=lambda item: _natural_key(item[0]))
-    return [ep for _, ep in entries]
+    return [grp for _, grp in entries]
 
 
-def read_episodes(
+def read_groups(
     file: File,
     profile: Hdf5Profile = "auto",
-    episode_group: str | None = None,
+    group: str | None = None,
     *,
     missing: Literal["raise", "keep", "skip"] = "raise",
-) -> list[Hdf5Episode]:
-    """Read episode metadata from an HDF5 file.
+) -> list[Hdf5Group]:
+    """Read group metadata from an HDF5 file.
 
-    The file is opened and closed within this call; the returned episodes hold
+    The file is opened and closed within this call; the returned groups hold
     no open handles.
 
     Raises:
         FileError: If the file cannot be read as HDF5, or if an externally
-            linked episode group cannot be resolved when `missing="raise"`.
-        Hdf5LayoutError: If the expected episode group is missing.
+            linked group cannot be resolved when `missing="raise"`.
+        Hdf5LayoutError: If the expected group is missing.
     """
     h5py = _require_h5py()
-    group = _normalize_group(episode_group) if episode_group is not None else None
+    norm_group = _normalize_group(group) if group is not None else None
     with _open_hdf5(file) as (h5f, at_source):
         try:
             resolved = profile
             if profile == "auto":
                 resolved = (
                     "generic"
-                    if group is not None
+                    if norm_group is not None
                     else _detect_profile(h5f, h5py, at_source=at_source)
                 )
             container = (
                 _CONTAINER_GROUP
                 if resolved in ("robomimic", "isaac_lab")
-                else group
+                else norm_group
                 if resolved == "generic"
                 else None
             )
             if container is not None:
-                return _container_episodes(
+                return _container_groups(
                     file,
                     h5f,
                     container,
@@ -985,7 +988,7 @@ def read_episodes(
                     at_source=at_source,
                     missing=missing,
                 )
-            return [_episode(file, h5f, "/", resolved, {}, h5py, at_source=at_source)]
+            return [_group(file, h5f, "/", resolved, {}, h5py, at_source=at_source)]
         except (RuntimeError, KeyError) as exc:
             _raise_if_stream_error()
             raise Hdf5FormatError(

@@ -31,7 +31,7 @@ Never use: `from datachain import File, C, func`
 - `dc.read_csv()`, `dc.read_json()`, `dc.read_parquet()`, `dc.read_lance()` -- structured formats
 - `dc.read_mcap("s3://bucket/logs/", topics="/joint_states")` -- MCAP robotics logs, one row per file or time window (`McapFile` / `McapSlice`, `summary`)
 - `dc.read_lerobot("hf://datasets/lerobot/pusht")` -- LeRobot v3 robotics dataset, one row per episode with lazy `frames` and camera `VideoFragment`s
-- `dc.read_hdf5("s3://bucket/episodes/")` -- HDF5 robotics episodes (ALOHA, robomimic, Isaac Lab, generic), one `Hdf5Episode` row per episode with lazy `read_dataset()` slicing (requires `datachain[hdf5]`)
+- `dc.read_hdf5("s3://bucket/data/")` -- general-purpose lazy HDF5 reader returning `Hdf5Group` rows with lazy `read_dataset()` slicing (supports generic groups via `group=` plus `aloha`/`robomimic`/`isaac_lab` profiles, requires `datachain[hdf5]`)
 - `dc.read_storage("s3://bucket/*.zip").settings(prefetch=0).gen(file=process_zip)` -- partial byte-range ZIP reading via `ZipVFile` (`from datachain.lib.zip import process_zip`) without downloading full archives
 - `dc.read_database(query, connection_string)` -- relational databases
 - `dc.read_dataset("name", version="1.0.0")` -- an explicit saved version
