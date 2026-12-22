@@ -410,8 +410,7 @@ import datachain as dc
 
 episodes = dc.read_hdf5("s3://bucket/robomimic/")
 long_demos = episodes.filter(
-    (dc.C("episode.num_steps") >= 100)
-    & (dc.func.array.length("episode.issues") == 0)
+    (dc.C("episode.num_steps") >= 100) & (dc.func.array.length("episode.issues") == 0)
 )
 ```
 
@@ -423,9 +422,7 @@ def mean_action_norm(ep: dc.Hdf5Episode) -> float:
     return float((actions**2).sum(axis=-1).mean() ** 0.5)
 
 
-scored = long_demos.settings(parallel=8).map(
-    norm=mean_action_norm, params=["episode"]
-)
+scored = long_demos.settings(parallel=8).map(norm=mean_action_norm, params=["episode"])
 ```
 
 - **Error handling:** By default (`missing="raise"`), corrupt files or missing episode groups raise `FileError`. Pass `missing="keep"` to retain rows with details in `episode.issues`, or `missing="skip"` to drop them with a warning.
