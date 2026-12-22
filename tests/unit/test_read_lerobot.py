@@ -143,7 +143,6 @@ def test_tasks_jsonl_line_numbers():
 def test_read_lerobot_does_not_eagerly_materialize_data_or_video_files(
     tmp_dir, test_session, mocker
 ):
-    from datachain.data_storage.sqlite import SQLiteWarehouse
     from datachain.lib.lerobot import LeRobotGenerator
 
     camp = _make_minimal_lerobot_campaign(tmp_dir / "camp_lazy")
@@ -192,7 +191,6 @@ def test_read_lerobot_does_not_eagerly_materialize_data_or_video_files(
 
     mocker.patch.object(dc.DataChain, "to_values", spy_to_values)
     lookup_spy = mocker.spy(LeRobotGenerator, "_lookup_listing_files")
-    wh_lookup_spy = mocker.spy(test_session.catalog.warehouse, "lookup_listing_files")
 
     chain = dc.read_lerobot(camp, session=test_session)
     assert seen_files
@@ -205,24 +203,10 @@ def test_read_lerobot_does_not_eagerly_materialize_data_or_video_files(
     for spec in gen.campaigns.values():
         assert not hasattr(spec, "files")
     assert lookup_spy.call_count == 0
-    assert wh_lookup_spy.call_count == 0
 
     # Execution resolves data and video File handles lazily from the pinned listing.
     [(frames, videos)] = chain.to_list("frames", "videos")
     assert lookup_spy.call_count == 1
-    assert wh_lookup_spy.call_count == 1
-    if isinstance(test_session.catalog.warehouse, SQLiteWarehouse):
-        spec = next(iter(gen.campaigns.values()))
-        indexes = [
-            row[1]
-            for row in test_session.catalog.warehouse.db.execute_str(
-                f'PRAGMA index_list("{spec.listing_table}")'
-            ).fetchall()
-        ]
-        assert any(
-            idx.startswith("ix_dc_listing_") and idx.endswith("_src_path")
-            for idx in indexes
-        )
     assert frames.file.path.endswith("data/chunk-000/file-000.parquet")
     assert frames.file.size > 0
     assert frames.file.etag
@@ -238,9 +222,11 @@ def test_read_lerobot_does_not_eagerly_materialize_data_or_video_files(
     assert kept.to_values("episode_index") == [0]
     assert lookup_spy.call_count == 0
 
-    # Works with in_memory=True as well.
+    # Works with in_memory=True and parallel=2 as well.
     mem_chain = dc.read_lerobot(camp, in_memory=True)
     assert mem_chain.count() == 1
+    par_chain = dc.read_lerobot(camp, session=test_session, settings={"parallel": 2})
+    assert par_chain.count() == 1
 
 
 def test_read_episode_jsonl_single_remote_read(mocker):

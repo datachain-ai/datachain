@@ -299,11 +299,8 @@ def _load_campaign(uri: str, listing: "DataChain") -> _LoadedCampaign:
 
     step = listing._query.starting_step
     assert step is not None
-    warehouse = listing.session.catalog.warehouse
-    listing_table = warehouse.dataset_table_name(step.dataset, step.dataset_version)
-    listing_columns = warehouse.listing_lookup_columns(
-        step.dataset, step.dataset_version
-    )
+    listing_name = step.dataset.name
+    listing_version = step.dataset_version
 
     declared = info.get("total_episodes")
     total = count if type(declared) is int and declared == count else None
@@ -327,9 +324,9 @@ def _load_campaign(uri: str, listing: "DataChain") -> _LoadedCampaign:
         video_path=info.get("video_path"),
         tasks=tasks,
         video_keys=video_keys,
-        listing_table=listing_table,
+        listing_name=listing_name,
+        listing_version=listing_version,
         listing_source=marker.source,
-        listing_columns=listing_columns,
         is_v2=v2,
         chunks_size=info.get("chunks_size", 1000) if v2 else 1000,
     )
