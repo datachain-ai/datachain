@@ -258,9 +258,10 @@ def _samples(video, num_frames, bounds=None):
             raise ValueError("fragment extends past end of video")
         if not 0 <= start < end or not np.isfinite(end):
             raise ValueError("invalid video duration")
-        inset = min(1e-7, (end - start) / 2)
-        last = min(end - inset, np.nextafter(end, start))
-        targets = np.linspace(start, last, num_frames).tolist()
+        inset = min(1e-7, (end - start) / (2 * max(num_frames - 1, 1)))
+        grid = np.linspace(start, end, num_frames)
+        grid[-1] = min(end - inset, np.nextafter(end, start))
+        targets = grid.tolist()
         decoded = video_frames_at(file, targets)
         pts = np.asarray([stamp for stamp, _ in decoded])
         pairs = [
@@ -361,7 +362,7 @@ def _camera_findings(rule, samples, camera_name, uid, file, threshold, minimum):
             end = t[j] if rule == "frozen_camera" else t[j - 1]
         else:
             end = samples.end
-        if end - t[i] < minimum:
+        if end - t[i] < minimum - 1e-6:
             continue
         run = values[i:j]
         if rule == "frozen_camera":
@@ -731,10 +732,18 @@ def _derivative(values, times, valid):
     return out, times[:-1] + 0.5 * dt, mask
 
 
-def _unwrap_angle_axes(q: np.ndarray) -> np.ndarray:
+def _unwrap_angle_axes(
+    q: np.ndarray,
+    joint_limits: tuple[tuple[float, ...], tuple[float, ...]] | None = None,
+) -> np.ndarray:
     """Unwrap ±π circular angle discontinuities on axes bounded in [-π, π]."""
     bound = np.pi + 1e-2
     bounded = (q.min(axis=0) >= -bound) & (q.max(axis=0) <= bound)
+    if joint_limits is not None:
+        lower = np.asarray(joint_limits[0], dtype=np.float64)
+        upper = np.asarray(joint_limits[1], dtype=np.float64)
+        # Exclude axes whose explicit mechanical limits preclude wrapping across ±π.
+        bounded &= (lower <= -np.pi + 1e-6) & (upper >= np.pi - 1e-6)
     if not np.any(bounded):
         return q
     out = q.copy()
@@ -742,8 +751,8 @@ def _unwrap_angle_axes(q: np.ndarray) -> np.ndarray:
     return out
 
 
-def _spike_derivatives(q, t, max_vel, max_jerk, peaks):
-    q_unwrapped = _unwrap_angle_axes(q)
+def _spike_derivatives(q, t, max_vel, max_jerk, peaks, *, joint_limits=None):
+    q_unwrapped = _unwrap_angle_axes(q, joint_limits=joint_limits)
     vel, tv, valid = _derivative(q_unwrapped, t, np.ones(len(t), dtype=bool))
     speed = np.abs(vel).max(axis=1)
     peaks["velocity"] = np.where(valid & (speed > max_vel), speed, 0.0)
@@ -786,15 +795,19 @@ def joint_spikes(
         return _result(abstained=[msg], errors=[msg])
     # Attribute each violation to the transition ending at its sample.
     peaks = {}
+    parsed_limits: tuple[tuple[float, ...], tuple[float, ...]] | None = None
     if joint_limits is not None:
-        lower, upper = _joint_limits(joint_limits, q.shape[1])
+        parsed_limits = _joint_limits(joint_limits, q.shape[1])
+        lower, upper = parsed_limits
         excess = np.maximum(lower - q, q - upper).max(axis=1)
         peaks["joint_limit"] = np.maximum(excess[:-1], excess[1:])
     abstained = []
     errors = []
     try:
         with np.errstate(over="raise", invalid="raise", divide="raise"):
-            has_jerk = _spike_derivatives(q, t, max_vel, max_jerk, peaks)
+            has_jerk = _spike_derivatives(
+                q, t, max_vel, max_jerk, peaks, joint_limits=parsed_limits
+            )
     except FloatingPointError:
         msg = "joint_spikes: derivative exceeds float64 range"
         abstained.append(msg)
@@ -1124,6 +1137,9 @@ def _cameras(videos, lerobot_source: LeRobotSource | None = None):
             if unresolved is not None and key not in unresolved:
                 continue
             cameras[key] = getattr(videos, name)
+        if unresolved is not None:
+            for key in unresolved:
+                cameras.setdefault(key, None)
         return cameras
     return {"camera": videos} if videos is not None else {}
 

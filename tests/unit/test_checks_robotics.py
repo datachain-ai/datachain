@@ -81,7 +81,7 @@ def test_encoded_vfr_fragment(tmp_path, test_session):
     # The dark segment lasts 2s (from PTS 4 to PTS 12 at 4 Hz).
     pts = [0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 12, 13, 14, 15, 16, 17]
     file = encode_clip(tmp_path / "vfr.mp4", test_session, planted_images(), pts)
-    targets = np.linspace(0, 4.5 - 1e-7, 36)
+    targets = np.linspace(0, 4.5, 36)
     assert (
         black_camera(file, num_frames=36).windows[0].end_s == targets[targets < 3][-1]
     )
@@ -366,7 +366,7 @@ def test_blur_at_constant_brightness(tmp_path, test_session, encoded):
     )
     assert result.rules == ["blur_camera"]
     (window,) = result.windows
-    times = np.linspace(0, 4 - 1e-7, 32) if encoded else np.arange(16) / 4
+    times = np.linspace(0, 4, 32) if encoded else np.arange(16) / 4
     assert (window.start_s, window.end_s) == (
         times[times >= 1][0],
         times[times < 2.5][-1],
@@ -391,7 +391,7 @@ def test_stalled_vfr_fragment(tmp_path, test_session):
     )
     assert qa.rules == ["frozen_camera", "black_camera", "blur_camera"]
     freeze, black, blur = qa.windows
-    first_dark = (5 - 1e-7) / 9
+    first_dark = 5 / 9
     assert freeze.start_s == black.start_s == pytest.approx(first_dark)
     assert freeze.measurements["distinct_frames"] == 1
     assert freeze.measurements["stalled"] is True
@@ -978,3 +978,48 @@ def test_joint_spikes_unwraps_pi_angle_wrap_but_catches_real_spikes():
     assert qa_spike_bounded.status == "fail"
     assert qa_spike_bounded.rules == ["joint_spikes"]
     assert max(w.measurements["velocity"] for w in qa_spike_bounded.windows) > 55.0
+
+    # (c) Near-2π jump on a joint whose explicit limits preclude wrapping across ±π
+    # MUST NOT be unwrapped away.
+    qa_limited = joint_spikes(
+        [0, 0.1, 0.2, 0.3],
+        [-3, -3, 3, 3],
+        joint_limits=([-3], [3]),
+        max_vel=10,
+    )
+    assert qa_limited.status == "fail"
+    assert qa_limited.rules == ["joint_spikes"]
+    assert qa_limited.windows[0].measurements["velocity"] == pytest.approx(60.0)
+
+
+def test_encoded_camera_boundary_blackout_not_missed(tmp_path, test_session):
+    av = pytest.importorskip("av")
+    texture = planted_images()[0][1]
+    dark = np.zeros_like(texture)
+    fps = 10
+    path = tmp_path / "boundary_7_5s.mp4"
+    with av.open(str(path), "w") as container:
+        stream = container.add_stream("mpeg4", rate=fps)
+        stream.codec_context.width = stream.codec_context.height = 32
+        for idx in range(75):
+            t_s = idx / fps
+            img = dark if 1.0 <= t_s < 2.0 else np.roll(texture, idx % 32, axis=1)
+            frame = av.VideoFrame.from_ndarray(img, format="gray")
+            frame.pts = idx
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    clip = VideoFile.at(path, session=test_session)
+    qa = check_episode(
+        videos=clip,
+        checks=["black_camera"],
+        num_frames=16,
+        min_black_s=0.5,
+    )
+    assert qa.status == "fail"
+    assert qa.rules == ["black_camera"]
+    assert qa.abstained == []
+    assert len(qa.windows) == 1
+    assert qa.windows[0].start_s == pytest.approx(1.0)
+    assert qa.windows[0].end_s == pytest.approx(1.5)

@@ -357,3 +357,56 @@ def test_partial_video_fields_mapping_still_checks_aliased_cameras(
     assert [w.streams for w in qa.windows] == [["cam.right"]]
     assert qa.windows[0].file is not None
     assert qa.windows[0].file.path.endswith("right.mp4")
+
+
+def test_missing_declared_camera_records_abstention(tmp_path, test_session):
+    import json
+
+    import av
+    import numpy as np
+    from pydantic import BaseModel
+
+    from datachain.lib.file import VideoFile
+    from datachain.lib.lerobot import LeRobotSource
+
+    left_path = tmp_path / "left.mp4"
+    with av.open(str(left_path), "w") as c:
+        s = c.add_stream("libx264", rate=10)
+        s.codec_context.width = s.codec_context.height = 16
+        s.codec_context.pix_fmt = "yuv420p"
+        for i in range(6):
+            arr = np.full((16, 16, 3), (i * 40 + 40) % 255, dtype=np.uint8)
+            c.mux(s.encode(av.VideoFrame.from_ndarray(arr, "rgb24")))
+        c.mux(s.encode())
+
+    class LeftOnlyVideos(BaseModel):
+        left: VideoFile
+
+    source = LeRobotSource(
+        name="missing_right",
+        uri=str(tmp_path),
+        robot_type="arm",
+        codebase_version="v3.0",
+        fps=10.0,
+        features_json=json.dumps(
+            {
+                "left": {"dtype": "video"},
+                "right": {"dtype": "video"},
+            }
+        ),
+    )
+    videos = LeftOnlyVideos(left=VideoFile.at(left_path, session=test_session))
+    [qa] = (
+        dc.read_values(videos=[videos], source=[source], session=test_session)
+        .map(
+            qa=dc.checks.robotics(
+                frames_col=None,
+                checks=["black_camera"],
+                min_black_s=0.1,
+            )
+        )
+        .to_values("qa")
+    )
+    assert qa.status == "pass"
+    assert qa.error is None
+    assert qa.abstained == ["black_camera: right: missing video"]

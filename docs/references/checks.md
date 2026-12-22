@@ -59,7 +59,7 @@ black, or blurry cameras, idle episode heads/tails, gripper no-ops, timestamp
 drift, joint spikes, and action-chunk boundary jumps—without an LLM.
 
 Pass `dc.checks.robotics()` to `.map()` to get a `RoboticsCheck` column
-(`status`, `rules`, `details`, `windows`, `abstained`, `error`), or call
+(`status`, `rules`, `details`, `windows`, `total_windows`, `abstained`, `error`), or call
 `dc.checks.check_episode()` directly on a single episode.
 
 ```python
