@@ -342,6 +342,7 @@ import datachain as dc
 
 episodes = dc.read_lerobot(
     ["s3://bucket/campaign_a/", "s3://bucket/campaign_b/"],
+    missing="keep",
     anon=True,
 )
 long_ones = episodes.filter(dc.C("length") > 20 * dc.C("source.fps")).count()
