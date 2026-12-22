@@ -423,16 +423,14 @@ Layout profiles are auto-detected per file (`profile="auto"`): `generic` (root `
 **Filter on metadata first, then read array slices lazily with `Hdf5Group.read_dataset()`.** Each call opens the `.h5` file read-only, reads only the requested slice along axis 0, and closes it — no `h5py.File` handle is kept on models or inherited across forked worker processes:
 
 ```python
-valid = groups.filter(
-    (dc.C("hdf5.num_steps") >= 100) & (dc.func.array.length("hdf5.issues") == 0)
-)
-
-
 def mean_signal_norm(group: dc.Hdf5Group) -> float:
     values = group.read_dataset("measurements", start=0, stop=64)
     return float((values**2).sum(axis=-1).mean() ** 0.5)
 
 
+valid = groups.filter(
+    (dc.C("hdf5.num_steps") >= 100) & (dc.func.array.length("hdf5.issues") == 0)
+)
 scored = valid.settings(parallel=8).map(norm=mean_signal_norm, params=["hdf5"])
 ```
 
