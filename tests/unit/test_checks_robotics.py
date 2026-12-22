@@ -102,6 +102,8 @@ def test_encoded_vfr_fragment(tmp_path, test_session):
     assert qa.rules == ["frozen_camera", "black_camera", "blur_camera"]
     # Lossy compression can delay the first below-threshold pair by a frame or two.
     assert all(w.streams == [key] for w in qa.windows)
+    assert all(w.file is not None and w.file.path == file.path for w in qa.windows)
+    assert all(type(w.file) is dc.File for w in qa.windows)
     freeze, dark, blur = qa.windows
     local = np.asarray(targets) - clip.start
     dark_start = local[local >= 0.5][0]
@@ -241,6 +243,7 @@ def test_column_projection(tmp_path, test_session):
     )
     assert qa.rules == ["gripper_noop"]
     assert qa.windows[0].streams == ["grip"]
+    assert qa.windows[0].file == frames.file
     assert len(qa.abstained) == 1
 
 
@@ -289,12 +292,12 @@ def test_spec():
         frames_col="obs",
         videos_col=None,
         uid_col="id",
-        source_col="id",
         checks=["idle_head"],
     )
     assert spec.input_columns() == ["obs", "id"]
     qa = spec.evaluate({"timestamp": [0, 1], "observation.state": [1, 1]}, "abc")
-    assert qa.windows[0].uid == qa.windows[0].source == "abc"
+    assert qa.windows[0].uid == "abc"
+    assert qa.windows[0].file is None
     assert spec.identity() == spec.identity() and len(spec.identity()) == 64
     assert (
         dc.checks.robotics().identity() != dc.checks.robotics(min_idle_s=2).identity()
@@ -302,6 +305,8 @@ def test_spec():
     for bad in ({"checks": ["typo"]}, {"chunk_size": 1}, {"num_frames": 1}):
         with pytest.raises(ValueError):
             dc.checks.robotics(**bad)
+    with pytest.raises(TypeError, match="source_col"):
+        dc.checks.robotics(source_col="source")  # type: ignore[call-arg]
 
 
 def test_clean_episode_all_checks():
@@ -518,15 +523,11 @@ def test_duration_only_requires_increasing_video_times(times):
 def test_nullable_identifiers_and_bound_name():
     from datachain.lib.udf import BindContext, Mapper
 
-    spec = dc.checks.robotics(
-        checks=["idle_tail"], videos_col=None, uid_col="uid", source_col="source"
-    )
+    spec = dc.checks.robotics(checks=["idle_tail"], videos_col=None, uid_col="uid")
     run = spec.bind(BindContext(settings=None, target=Mapper))
     assert run.__name__ == run.__qualname__ == "checks_robotics"
-    (window,) = run(
-        {"timestamp": [0, 1], "observation.state": [0, 0]}, None, None
-    ).windows
-    assert (window.uid, window.source) == ("episode", "")
+    (window,) = run({"timestamp": [0, 1], "observation.state": [0, 0]}, None).windows
+    assert (window.uid, window.file) == ("episode", None)
 
 
 def test_gripper_index_on_single_axis():
@@ -690,24 +691,42 @@ def test_unknown_robotics_option(fn):
         fn(typo=42)
 
 
-def test_source_model_and_file(tmp_path, test_session):
-    source = LeRobotSource(
-        uri="s3://data/trial",
-        name="trial",
-        robot_type=None,
-        fps=30,
-        codebase_version="v3.0",
-        features_json="{}",
+def test_evidence_file_pointers(tmp_path, test_session):
+    frames_path = tmp_path / "frames.parquet"
+    pq.write_table(
+        pa.table({"timestamp": [0.0, 1.0], "observation.state": [1.0, 1.0]}),
+        frames_path,
     )
-    file = dc.File.at(tmp_path, session=test_session)
-    spec = dc.checks.robotics(
-        videos_col=None, source_col="source", checks=["idle_head"]
+    frames_file = dc.File.at(frames_path, session=test_session)
+    frames = LeRobotFrames(file=frames_file, start=0, end=2)
+
+    (w_lerobot,) = check_episode(frames, checks=["idle_head"]).windows
+    assert w_lerobot.file == frames_file
+
+    explicit_file = dc.File.at(frames_path, session=test_session)
+    (w_explicit,) = check_episode(
+        {"timestamp": [0.0, 1.0], "observation.state": [1.0, 1.0]},
+        file=explicit_file,
+        checks=["idle_head"],
+    ).windows
+    assert w_explicit.file == explicit_file
+
+    clip = encode_clip(
+        tmp_path / "black.mp4",
+        test_session,
+        [(i / 4, np.zeros((32, 32), np.uint8)) for i in range(8)],
+        range(8),
     )
-    for value, expected in [(source, source.uri), (file, file.get_fs_path())]:
-        (window,) = spec.evaluate(
-            {"timestamp": [0, 1], "observation.state": [1, 1]}, value
-        ).windows
-        assert window.source == expected
+    (w_video,) = black_camera(clip, num_frames=8).windows
+    assert w_video.file is not None
+    assert type(w_video.file) is dc.File
+    assert w_video.file.path == clip.path
+
+    frag = VideoFragment(video=clip, start=0.0, end=2.0)
+    (w_frag,) = check_episode(videos={"top": frag}, checks=["black_camera"]).windows
+    assert w_frag.file is not None
+    assert type(w_frag.file) is dc.File
+    assert w_frag.file.path == clip.path
 
 
 def test_identity_includes_algorithm_version(monkeypatch):
@@ -748,21 +767,30 @@ def test_checkpoint_hash_callable_varies_with_options():
         assert h_a1 == h_a2
         assert len({h_a1, h_b, h_c, h_d, h_e}) == 5
 
-    # Schema-resolved uid/source columns also change the bound callable hash.
+    # Schema-resolved uid and LeRobotSource columns change the bound callable hash,
+    # whereas non-LeRobotSource `source` columns (e.g. str / ArrowRow) are ignored.
     ctx_with_uid = BindContext(
         settings=None, target=Mapper, schema={"frames": object, "uid": str}
     )
-    ctx_with_both = BindContext(
+    ctx_with_str_source = BindContext(
         settings=None,
         target=Mapper,
         schema={"frames": object, "uid": str, "source": str},
+    )
+    ctx_with_lerobot_source = BindContext(
+        settings=None,
+        target=Mapper,
+        schema={"frames": object, "uid": str, "source": LeRobotSource},
     )
     spec_single = dc.checks.robotics(videos_col=None, checks=["idle_head"])
     assert hash_callable(spec_single.bind(ctx)) != hash_callable(
         spec_single.bind(ctx_with_uid)
     )
+    assert hash_callable(spec_single.bind(ctx_with_uid)) == hash_callable(
+        spec_single.bind(ctx_with_str_source)
+    )
     assert hash_callable(spec_single.bind(ctx_with_uid)) != hash_callable(
-        spec_single.bind(ctx_with_both)
+        spec_single.bind(ctx_with_lerobot_source)
     )
 
 
@@ -787,7 +815,7 @@ def test_abstained_vs_error_contract():
     assert bad.error is not None
 
     # RoboticsCheck state validator enforces windows consistency.
-    w = dc.TimeWindow(uid="ep", source="", start_s=0.0, end_s=1.0, reason="idle_head")
+    w = dc.TimeWindow(uid="ep", start_s=0.0, end_s=1.0, reason="idle_head")
     with pytest.raises(ValidationError, match="cannot have windows"):
         dc.checks.RoboticsCheck(status="pass", windows=[w])
     with pytest.raises(ValidationError, match="requires at least one window"):
@@ -805,32 +833,36 @@ def test_windows_capped_at_max():
     )
     assert qa.status == "fail"
     assert len(qa.windows) == _MAX_CHECK_WINDOWS
+    assert qa.total_windows == n - 1
     assert qa.details[-1] == f"... (+{n - 1 - _MAX_CHECK_WINDOWS} more)"
     assert qa.rules == ["timestamp_drift"]
 
 
-def test_autobind_uid_source_opt_out():
+def test_autobind_uid_opt_out_and_source_filtering():
     from datachain.lib.udf import BindContext, Mapper
 
-    schema = {"frames": object, "uid": str, "source": str}
-    ctx = BindContext(settings=None, target=Mapper, schema=schema)
+    schema_non_lr = {"frames": object, "uid": str, "source": str}
+    ctx_non_lr = BindContext(settings=None, target=Mapper, schema=schema_non_lr)
 
     default_spec = dc.checks.robotics(videos_col=None, checks=["idle_head"])
-    assert default_spec.bind_columns(ctx) == ["frames", "uid", "source"]
+    assert default_spec.bind_columns(ctx_non_lr) == ["frames", "uid"]
+
+    schema_lr = {"frames": object, "uid": str, "source": LeRobotSource}
+    ctx_lr = BindContext(settings=None, target=Mapper, schema=schema_lr)
+    assert default_spec.bind_columns(ctx_lr) == ["frames", "uid", "source"]
 
     for opt_out in (False, ""):
         spec = dc.checks.robotics(
             videos_col=None,
             uid_col=opt_out,
-            source_col=opt_out,
             checks=["idle_head"],
         )
-        assert spec.bind_columns(ctx) == ["frames"]
-        run = spec.bind(ctx)
+        assert spec.bind_columns(ctx_non_lr) == ["frames"]
+        run = spec.bind(ctx_non_lr)
         qa = run({"timestamp": [0.0, 2.0], "observation.state": [1.0, 1.0]})
         assert qa.status == "fail"
         assert qa.windows[0].uid == "episode"
-        assert qa.windows[0].source == ""
+        assert qa.windows[0].file is None
 
     with pytest.raises(ValueError, match="expected non-empty input column names"):
         dc.checks.robotics(uid_col=True)  # type: ignore[arg-type]

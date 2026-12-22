@@ -72,7 +72,9 @@ checked = (
     .save("pusht_qa")
 )
 
-clean = checked.filter(dc.C("qa.status") == "pass")
+passed = checked.filter(
+    (dc.C("qa.status") == "pass") & (dc.func.array.length("qa.abstained") == 0)
+)
 frozen = checked.filter(dc.func.array.contains("qa.rules", "frozen_camera"))
 ```
 

@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self
 
 import numpy as np
 import pyarrow as pa
-from pydantic import AliasChoices, BaseModel, Field, PrivateAttr, model_validator
+from pydantic import AliasChoices, BaseModel, Field, model_validator
 
 from datachain.checks.security import _cap_details
 from datachain.checks.types import Check
@@ -24,12 +24,14 @@ from datachain.lib.lerobot_common import (
     _fps_grid_violations,
     _match_video_fields,
 )
-from datachain.lib.time_window import TimeWindow, _serialize_measurements
+from datachain.lib.time_window import TimeWindow
 from datachain.lib.udf import BoundSpec
 from datachain.lib.utils import DataChainParamsError
 
 if TYPE_CHECKING:
     import pandas as pd
+
+    from datachain.lib.file import File
 
 CameraInput = VideoFile | VideoFragment | Sequence[tuple[float, np.ndarray]]
 EpisodeVideos = CameraInput | Mapping[str, CameraInput | None] | BaseModel
@@ -57,11 +59,13 @@ class RoboticsCheck(Check):
             Non-empty if and only if `status == "fail"`.
         abstained: Unique `"<rule>: <reason>"` entries for checks that could not
             be evaluated (missing optional signals, too few samples, or errors).
+        total_windows: Uncapped count of findings emitted for the episode (at
+            least `len(windows)`).
     """
 
     windows: list[TimeWindow] = Field(default_factory=list)
     abstained: list[str] = Field(default_factory=list)
-    _total_windows: int = PrivateAttr(default=0)
+    total_windows: int = Field(default=0, ge=0)
 
     @model_validator(mode="after")
     def _validate_robotics_state(self) -> Self:
@@ -74,6 +78,7 @@ class RoboticsCheck(Check):
             raise ValueError(
                 f"RoboticsCheck(status={self.status!r}) cannot have windows"
             )
+        self.total_windows = max(self.total_windows, len(self.windows))
         return self
 
 
@@ -106,29 +111,36 @@ def _result(
         if rules is not None
         else list(dict.fromkeys(w.reason for w in window_list))
     )
-    res = RoboticsCheck(
+    return RoboticsCheck(
         status="fail" if capped_windows else "error" if error_list else "pass",
         rules=fired_rules,
         details=details,
         windows=capped_windows,
         abstained=abstained_list,
+        total_windows=total,
         error="; ".join(error_list) if error_list else None,
     )
-    res._total_windows = total
-    return res
 
 
-def _window(rule, uid, source, streams, start, end, **metrics):
+def _window(rule, uid, file, streams, start, end, **metrics):
     return TimeWindow(
         uid="episode" if uid is None else str(uid),
-        source="" if source is None else str(source),
+        file=file,
         start_s=start,
         end_s=end,
         streams=streams,
         reason=rule,
         severity="fail",
-        measurements_json=_serialize_measurements(metrics),
+        measurements=metrics,
     )
+
+
+def _video_file(video: Any, fallback: File | None = None) -> File | None:
+    if isinstance(video, VideoFragment):
+        return video.video
+    if isinstance(video, VideoFile):
+        return video
+    return fallback
 
 
 def _runs(mask):
@@ -293,7 +305,7 @@ def _luma(image):
     return a @ [0.2126, 0.7152, 0.0722]
 
 
-def _camera(rule, video, camera_name, uid, source, num_frames, threshold, minimum):
+def _camera(rule, video, camera_name, uid, file, num_frames, threshold, minimum):
     num_frames = _validate_int("num_frames", num_frames, 2)
     _validate_threshold("threshold", threshold)
     _validate_threshold(f"min_{rule.removesuffix('_camera')}_s", minimum)
@@ -304,10 +316,18 @@ def _camera(rule, video, camera_name, uid, source, num_frames, threshold, minimu
     except Exception as exc:  # noqa: BLE001 - storage and optional codec failures
         msg = f"{rule}: {camera_name}: {exc}"
         return _result(abstained=[msg], errors=[msg])
-    return _camera_findings(rule, samples, camera_name, uid, source, threshold, minimum)
+    return _camera_findings(
+        rule,
+        samples,
+        camera_name,
+        uid,
+        _video_file(video, file),
+        threshold,
+        minimum,
+    )
 
 
-def _camera_findings(rule, samples, camera_name, uid, source, threshold, minimum):
+def _camera_findings(rule, samples, camera_name, uid, file, threshold, minimum):
     images, t = samples.images, samples.times
     if rule == "frozen_camera":
         scores = [np.abs(_pixels(b) - _pixels(a)).mean() for a, b in pairwise(images)]
@@ -357,7 +377,7 @@ def _camera_findings(rule, samples, camera_name, uid, source, threshold, minimum
         else:
             key = "luma" if rule == "black_camera" else "laplacian_var"
             metrics = {f"min_{key}": run.min(), f"mean_{key}": run.mean()}
-        windows.append(_window(rule, uid, source, [camera_name], t[i], end, **metrics))
+        windows.append(_window(rule, uid, file, [camera_name], t[i], end, **metrics))
     return _result(windows, abstained)
 
 
@@ -369,7 +389,7 @@ def frozen_camera(
     num_frames=16,
     camera_name="camera",
     uid="episode",
-    source="",
+    file: File | None = None,
 ) -> RoboticsCheck:
     """Flag consecutive low-difference pairs spanning at least min_frozen_s.
 
@@ -381,7 +401,7 @@ def frozen_camera(
         video,
         camera_name,
         uid,
-        source,
+        file,
         num_frames,
         threshold,
         min_frozen_s,
@@ -396,7 +416,7 @@ def black_camera(
     num_frames=16,
     camera_name="camera",
     uid="episode",
-    source="",
+    file: File | None = None,
 ) -> RoboticsCheck:
     """Find runs of low Rec. 709 mean luminance (0..255)."""
     return _camera(
@@ -404,7 +424,7 @@ def black_camera(
         video,
         camera_name,
         uid,
-        source,
+        file,
         num_frames,
         threshold,
         min_black_s,
@@ -419,7 +439,7 @@ def blur_camera(
     num_frames=16,
     camera_name="camera",
     uid="episode",
-    source="",
+    file: File | None = None,
 ) -> RoboticsCheck:
     """Find runs of low spatial Laplacian variance."""
     return _camera(
@@ -427,7 +447,7 @@ def blur_camera(
         video,
         camera_name,
         uid,
-        source,
+        file,
         num_frames,
         threshold,
         min_blur_s,
@@ -435,7 +455,7 @@ def blur_camera(
 
 
 def _idle(
-    rule, timestamps, state, signal_name, uid, source, motion_threshold, min_idle_s
+    rule, timestamps, state, signal_name, uid, file, motion_threshold, min_idle_s
 ):
     _validate_threshold("motion_threshold", motion_threshold)
     _validate_threshold("min_idle_s", min_idle_s)
@@ -465,7 +485,7 @@ def _idle(
                 _window(
                     rule,
                     uid,
-                    source,
+                    file,
                     [signal_name],
                     t[i],
                     t[j],
@@ -483,7 +503,7 @@ def idle_head(
     *,
     signal_name="observation.state",
     uid="episode",
-    source="",
+    file: File | None = None,
     motion_threshold=1e-3,
     min_idle_s=1.0,
 ) -> RoboticsCheck:
@@ -497,7 +517,7 @@ def idle_head(
         state,
         signal_name,
         uid,
-        source,
+        file,
         motion_threshold,
         min_idle_s,
     )
@@ -509,7 +529,7 @@ def idle_tail(
     *,
     signal_name="observation.state",
     uid="episode",
-    source="",
+    file: File | None = None,
     motion_threshold=1e-3,
     min_idle_s=1.0,
 ) -> RoboticsCheck:
@@ -523,7 +543,7 @@ def idle_tail(
         state,
         signal_name,
         uid,
-        source,
+        file,
         motion_threshold,
         min_idle_s,
     )
@@ -539,7 +559,7 @@ def gripper_noop(
     action_name="action",
     min_actuation=0.05,
     uid="episode",
-    source="",
+    file: File | None = None,
 ) -> RoboticsCheck:
     """Check gripper excursion and distinguish inactive from commanded-but-stuck."""
     return _gripper_result(
@@ -551,11 +571,11 @@ def gripper_noop(
         gripper_index,
         min_actuation,
         uid,
-        source,
+        file,
     )
 
 
-def _gripper_result(timestamps, signals, gripper_index, min_actuation, uid, source):
+def _gripper_result(timestamps, signals, gripper_index, min_actuation, uid, file):
     gripper_index = _validate_int("gripper_index", gripper_index)
     _validate_threshold("min_actuation", min_actuation)
     try:
@@ -584,7 +604,7 @@ def _gripper_result(timestamps, signals, gripper_index, min_actuation, uid, sour
                 _window(
                     "gripper_noop",
                     uid,
-                    source,
+                    file,
                     streams,
                     t[0],
                     t[-1],
@@ -608,7 +628,7 @@ def timestamp_drift(
     fps_tolerance_s=1e-4,
     signal_name="timestamp",
     uid="episode",
-    source="",
+    file: File | None = None,
 ) -> RoboticsCheck:
     """Check timestamp ordering, inter-sample gaps, optional FPS grid, and durations."""
     _validate_threshold("max_dt_ratio", max_dt_ratio)
@@ -640,7 +660,7 @@ def timestamp_drift(
         _window(
             "timestamp_drift",
             uid,
-            source,
+            file,
             [signal_name],
             t[i],
             max(t[i], t[i + 1]),
@@ -659,7 +679,7 @@ def timestamp_drift(
                 _window(
                     "timestamp_drift",
                     uid,
-                    source,
+                    file,
                     [signal_name],
                     t[prev],
                     max(t[prev], t[i]),
@@ -690,7 +710,7 @@ def timestamp_drift(
                     _window(
                         "timestamp_drift",
                         uid,
-                        source,
+                        file,
                         [camera, signal_name],
                         start,
                         max(end, start + duration),
@@ -746,7 +766,7 @@ def joint_spikes(
     max_jerk: float | None = None,
     signal_name="observation.state",
     uid="episode",
-    source="",
+    file: File | None = None,
 ) -> RoboticsCheck:
     """Check axis limits and derivatives on consecutive valid time intervals.
 
@@ -795,7 +815,7 @@ def joint_spikes(
             _window(
                 "joint_spikes",
                 uid,
-                source,
+                file,
                 [signal_name],
                 t[i : j + 1].min(),
                 t[i : j + 1].max(),
@@ -815,7 +835,7 @@ def action_chunk_boundary(
     min_jump=0.05,
     signal_name="action",
     uid="episode",
-    source="",
+    file: File | None = None,
 ) -> RoboticsCheck:
     """Compare boundary jumps with the median of nearby intra-chunk steps.
 
@@ -851,7 +871,7 @@ def action_chunk_boundary(
                     _window(
                         "action_chunk_boundary",
                         uid,
-                        source,
+                        file,
                         [signal_name],
                         t[i],
                         t[i + 1],
@@ -1158,29 +1178,39 @@ def _camera_results(videos, selected, opt, ctx, lerobot_source=None):
                 msg = f"{rule}: {name}: {exc}"
                 items.append(_result(abstained=[msg], errors=[msg]))
             continue
+        video_ctx = {**ctx, "file": _video_file(video, ctx.get("file"))}
         for rule, items in results.items():
             threshold, minimum = thresholds[rule]
             items.append(
                 _camera_findings(
-                    rule, samples, name, threshold=threshold, minimum=minimum, **ctx
+                    rule,
+                    samples,
+                    name,
+                    threshold=threshold,
+                    minimum=minimum,
+                    **video_ctx,
                 )
             )
     return results, durations
 
 
-def _evaluate(selected, opt, frames=None, videos=None, uid="episode", source=""):
-    lerobot_source = source if isinstance(source, LeRobotSource) else None
-    source_uri = source
-    if hasattr(source_uri, "uri"):
-        source_uri = source_uri.uri
-    elif hasattr(source_uri, "get_fs_path"):
-        source_uri = source_uri.get_fs_path()
-    ctx = {"uid": uid, "source": source_uri}
+def _evaluate(
+    selected,
+    opt,
+    frames=None,
+    videos=None,
+    uid="episode",
+    file: File | None = None,
+    lerobot_source: LeRobotSource | None = None,
+):
+    frames_file = frames.file if isinstance(frames, LeRobotFrames) else file
+    camera_ctx = {"uid": uid, "file": file}
+    kinematics_ctx = {"uid": uid, "file": frames_file}
     results = {}
     durations = {}
     if set(selected).intersection((*_VIDEO_NAMES, "timestamp_drift")):
         results, durations = _camera_results(
-            videos, selected, opt, ctx, lerobot_source=lerobot_source
+            videos, selected, opt, camera_ctx, lerobot_source=lerobot_source
         )
     kinematics = set(selected) - set(_VIDEO_NAMES)
     if kinematics:
@@ -1202,7 +1232,9 @@ def _evaluate(selected, opt, frames=None, videos=None, uid="episode", source="")
             for rule in kinematics:
                 try:
                     results[rule] = [
-                        _kinematics(rule, cols, durations, opt, ctx, lerobot_source)
+                        _kinematics(
+                            rule, cols, durations, opt, kinematics_ctx, lerobot_source
+                        )
                     ]
                 except Exception as exc:  # noqa: BLE001 - record error instead of crash
                     msg = f"{rule}: {exc}"
@@ -1213,7 +1245,7 @@ def _evaluate(selected, opt, frames=None, videos=None, uid="episode", source="")
         [a for item in ordered for a in item.abstained],
         [item.error for item in ordered if item.error],
         rules=[r for item in ordered for r in item.rules],
-        total_windows=sum(item._total_windows or len(item.windows) for item in ordered),
+        total_windows=sum(item.total_windows or len(item.windows) for item in ordered),
     )
 
 
@@ -1222,7 +1254,7 @@ def check_episode(
     videos: EpisodeVideos | None = None,
     *,
     uid: str | None = "episode",
-    source: str | None = "",
+    file: File | None = None,
     checks: Sequence[str] | None = None,
     **options: Any,
 ) -> RoboticsCheck:
@@ -1231,9 +1263,9 @@ def check_episode(
     Runs camera and/or kinematics checks in episode-local seconds and returns a
     `RoboticsCheck` with `status` (`"pass"`, `"fail"`, or `"error"`),
     `abstained` coverage gaps, `error` diagnostics, and at most 64 `windows`
-    per episode (overflow is noted in `details`). `status == "fail"` takes
-    precedence over `"error"` when findings were recorded; missing optional
-    signals abstain without failing.
+    per episode (overflow is noted in `details` and counted in
+    `total_windows`). `status == "fail"` takes precedence over `"error"` when
+    findings were recorded; missing optional signals abstain without failing.
 
     Parameters:
         frames: Episode tabular signals (`LeRobotFrames`, PyArrow `Table`,
@@ -1244,7 +1276,10 @@ def check_episode(
             `0..255` intensities; fragment timestamps are normalized to local
             seconds.
         uid: Episode identifier attached to emitted `TimeWindow`s.
-        source: Source URI or `LeRobotSource` attached to emitted `TimeWindow`s.
+        file: Fallback `File` pointer attached to emitted `TimeWindow`s when
+            the evidence input itself does not carry one. Camera checks prefer
+            `fragment.video` / `VideoFile` and kinematics checks prefer
+            `frames.file` when `frames` is a `LeRobotFrames`.
         checks: Subset of built-in check names to run (defaults to all 9):
             `frozen_camera`, `black_camera`, `blur_camera`, `idle_head`,
             `idle_tail`, `gripper_noop`, `timestamp_drift`, `joint_spikes`,
@@ -1266,7 +1301,7 @@ def check_episode(
 
     Returns:
         `RoboticsCheck` with `status`, `rules`, `details`, `windows` (capped at
-        64), `abstained`, and `error`.
+        64), `abstained`, `total_windows`, and `error`.
 
     Example:
         ```py
@@ -1278,7 +1313,7 @@ def check_episode(
         )
         ```
     """
-    return _evaluate(_selection(checks), _options(options), frames, videos, uid, source)
+    return _evaluate(_selection(checks), _options(options), frames, videos, uid, file)
 
 
 @dataclass(frozen=True)
@@ -1289,7 +1324,6 @@ class RoboticsCheckSpec(BoundSpec):
     checks: tuple[str, ...]
     options: _Options
     auto_uid: bool = True
-    auto_source: bool = True
 
     def _resolved_columns(self, ctx=None) -> tuple[tuple[str, str], ...]:
         cols = list(self.columns)
@@ -1298,8 +1332,13 @@ class RoboticsCheckSpec(BoundSpec):
             keys = {k for k, _ in cols}
             if self.auto_uid and "uid" not in keys and "uid" in schema:
                 cols.append(("uid", "uid"))
-            if self.auto_source and "source" not in keys and "source" in schema:
-                cols.append(("source", "source"))
+            source_type = schema.get("source")
+            if (
+                isinstance(source_type, type)
+                and issubclass(source_type, LeRobotSource)
+                and "lerobot_source" not in keys
+            ):
+                cols.append(("lerobot_source", "source"))
         return tuple(cols)
 
     def input_columns(self) -> list[str]:
@@ -1391,7 +1430,7 @@ class RoboticsCheckSpec(BoundSpec):
 def _parse_optional_col(
     value: str | Literal[False] | None,
 ) -> tuple[str | None, bool]:
-    """Return `(explicit_col, allow_auto_bind)` for `uid_col`/`source_col`."""
+    """Return `(explicit_col, allow_auto_bind)` for `uid_col`."""
     if value is None:
         return None, True
     if value is False or value == "":
@@ -1406,7 +1445,6 @@ def robotics(
     frames_col: str | None = "frames",
     videos_col: str | None = "videos",
     uid_col: str | Literal[False] | None = None,
-    source_col: str | Literal[False] | None = None,
     checks: Sequence[str] | None = None,
     **options: Any,
 ) -> RoboticsCheckSpec:
@@ -1414,10 +1452,13 @@ def robotics(
 
     Evaluates selected camera and kinematics checks per episode row, returning a
     `RoboticsCheck` column (`status` in `{"pass", "fail", "error"}`, `rules`,
-    `details`, `windows` capped at 64 per episode, `abstained`, `error`). When
-    `checks=None`, the default check set follows the bound input columns (video
-    checks only if `frames_col=None`; kinematics checks only if
-    `videos_col=None`; all 9 when both are set).
+    `details`, `windows` capped at 64 per episode, `abstained`,
+    `total_windows`, `error`). Emitted `TimeWindow`s carry the real evidence
+    `File` pointer (`fragment.video` / `VideoFile` for camera checks,
+    `frames.file` for `LeRobotFrames` kinematics checks). When `checks=None`,
+    the default check set follows the bound input columns (video checks only if
+    `frames_col=None`; kinematics checks only if `videos_col=None`; all 9 when
+    both are set).
 
     Parameters:
         frames_col: Column holding episode signals (`LeRobotFrames`, Arrow
@@ -1426,9 +1467,6 @@ def robotics(
         uid_col: Column for `TimeWindow.uid`. Defaults to `None` (auto-binds
             `"uid"` if present in the chain schema); pass `False` or `""` to
             disable auto-binding.
-        source_col: Column for `TimeWindow.source`. Defaults to `None`
-            (auto-binds `"source"` if present in the chain schema); pass `False`
-            or `""` to disable auto-binding.
         checks: Subset of built-in check names to run: `frozen_camera`,
             `black_camera`, `blur_camera`, `idle_head`, `idle_tail`,
             `gripper_noop`, `timestamp_drift`, `joint_spikes`,
@@ -1451,7 +1489,10 @@ def robotics(
             .map(qa=dc.checks.robotics(max_vel=10.0, min_frozen_s=1.0))
             .save("pusht_qa")
         )
-        clean = checked.filter(dc.C("qa.status") == "pass")
+        passed = checked.filter(
+            (dc.C("qa.status") == "pass")
+            & (dc.func.array.length("qa.abstained") == 0)
+        )
         ```
     """
     if frames_col is None and videos_col is None:
@@ -1462,14 +1503,12 @@ def robotics(
         elif videos_col is None:
             checks = tuple(name for name in _ALL if name not in _VIDEO_NAMES)
     uid_explicit, auto_uid = _parse_optional_col(uid_col)
-    source_explicit, auto_source = _parse_optional_col(source_col)
     columns = tuple(
         (key, col)
         for key, col in (
             ("frames", frames_col),
             ("videos", videos_col),
             ("uid", uid_explicit),
-            ("source", source_explicit),
         )
         if col is not None
     )
@@ -1480,5 +1519,4 @@ def robotics(
         _selection(checks),
         _options(options),
         auto_uid=auto_uid,
-        auto_source=auto_source,
     )

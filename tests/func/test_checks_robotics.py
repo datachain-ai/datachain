@@ -22,15 +22,18 @@ def test_persist_episode_evidence(tmp_path, test_session):
     spec = dc.checks.robotics(
         videos_col=None,
         uid_col="episode",
-        source_col="episode",
         checks=["idle_head", "action_chunk_boundary", "black_camera"],
     )
-    chain.map(qa=spec).save("robotics_qa_test")
+    mapped = chain.map(qa=spec)
+    ((qa_live,),) = mapped.to_list("qa")
+    mapped.save("robotics_qa_test")
     ((qa,),) = dc.read_dataset("robotics_qa_test", session=test_session).to_list("qa")
+    assert qa == qa_live
     assert isinstance(qa, RoboticsCheck)
     assert isinstance(qa, dc.checks.Check)
     assert qa.status == "fail"
     assert qa.rules == ["idle_head"]
+    assert qa.total_windows == 1
     assert [s.split(":")[0] for s in qa.abstained] == [
         "action_chunk_boundary",
         "black_camera",
@@ -38,12 +41,13 @@ def test_persist_episode_evidence(tmp_path, test_session):
     assert qa.error is None
     (window,) = qa.windows
     assert isinstance(window, dc.TimeWindow)
-    assert (window.uid, window.source, window.clock, window.severity) == (
-        "trial",
+    assert (window.uid, window.clock, window.severity) == (
         "trial",
         "episode",
         "fail",
     )
+    assert window.file == frames.file
+    assert type(window.file) is dc.File
     assert (window.start_s, window.end_s, window.streams) == (
         0,
         3,
@@ -54,6 +58,27 @@ def test_persist_episode_evidence(tmp_path, test_session):
     assert window.measurements == {"idle_s": 3, "max_delta": 0}
     fg_url = window.foxglove_url(file_url="https://example.com/trial.mcap")
     assert "ds=remote-file" in fg_url and "trial.mcap" in fg_url
+
+
+def test_persist_capped_windows_preserves_equality_and_total(tmp_path, test_session):
+    from datachain.checks.robotics_checks import _MAX_CHECK_WINDOWS
+
+    path = tmp_path / "capped.parquet"
+    pq.write_table(pa.table({"timestamp": [0.0] * 150}), path)
+    frames = LeRobotFrames(
+        file=dc.File.at(path, session=test_session), start=0, end=150
+    )
+    spec = dc.checks.robotics(videos_col=None, checks=["timestamp_drift"])
+    mapped = dc.read_values(frames=[frames], session=test_session).map(qa=spec)
+    ((qa_live,),) = mapped.to_list("qa")
+    mapped.save("robotics_qa_capped")
+    ((qa_reloaded,),) = dc.read_dataset(
+        "robotics_qa_capped", session=test_session
+    ).to_list("qa")
+    assert qa_reloaded == qa_live
+    assert len(qa_reloaded.windows) == _MAX_CHECK_WINDOWS
+    assert qa_reloaded.total_windows == 149
+    assert qa_reloaded.windows[0].file == frames.file
 
 
 def test_unsupported_frames_abstains_instead_of_crashing(test_session):
@@ -120,7 +145,7 @@ def test_robotics_auto_binds_uid_and_source_and_checks_fps_grid(tmp_path, test_s
     assert len(qa_single.windows) == 1
     w = qa_single.windows[0]
     assert w.uid == "file:///camp:0"
-    assert w.source == "file:///camp"
+    assert w.file == frames.file
     assert w.measurements["kind"] == "fps_grid_drift"
     assert w.measurements["frame_index"] == 1
 
@@ -239,6 +264,8 @@ def test_robotics_cold_reload_resolves_lerobot_cameras(
     assert qa_reloaded.status == "fail"
     assert qa_reloaded.abstained == []
     assert qa_reloaded.windows[0].streams == [cam_key]
+    assert qa_reloaded.windows[0].file is not None
+    assert qa_reloaded.windows[0].file.path.endswith(".mp4")
 
 
 def test_fps_grid_violations_tolerates_float32_long_episode():
@@ -268,9 +295,8 @@ def test_partial_video_fields_mapping_still_checks_aliased_cameras(
 
     import av
     import numpy as np
-    from pydantic import BaseModel, Field
+    from pydantic import BaseModel, ConfigDict, Field
 
-    from datachain.checks.robotics_checks import check_episode
     from datachain.lib.file import VideoFile
     from datachain.lib.lerobot import LeRobotSource
 
@@ -287,6 +313,8 @@ def test_partial_video_fields_mapping_still_checks_aliased_cameras(
             c.mux(s.encode())
 
     class PartialVideos(BaseModel):
+        model_config = ConfigDict(populate_by_name=True)
+
         left: VideoFile
         cam_right: VideoFile = Field(alias="cam.right")
         extra_cam: VideoFile
@@ -312,14 +340,20 @@ def test_partial_video_fields_mapping_still_checks_aliased_cameras(
             "extra_cam": VideoFile.at(black, session=test_session),
         }
     )
-    qa = check_episode(
-        None,
-        videos=videos,
-        source=source,
-        checks=["black_camera"],
-        min_black_s=0.1,
+    [qa] = (
+        dc.read_values(videos=[videos], source=[source], session=test_session)
+        .map(
+            qa=dc.checks.robotics(
+                frames_col=None,
+                checks=["black_camera"],
+                min_black_s=0.1,
+            )
+        )
+        .to_values("qa")
     )
     assert qa.status == "fail"
     assert qa.rules == ["black_camera"]
     assert qa.abstained == []
     assert [w.streams for w in qa.windows] == [["cam.right"]]
+    assert qa.windows[0].file is not None
+    assert qa.windows[0].file.path.endswith("right.mp4")
