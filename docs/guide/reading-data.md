@@ -399,6 +399,38 @@ ds = (
 loader = DataLoader(ds, batch_size=32, shuffle=True, num_workers=4)
 ```
 
+## HDF5 Episodes (`dc.read_hdf5`)
+
+`dc.read_hdf5()` reads robotics episodes from HDF5 files (`*.h5`, `*.hdf5`) as one [`Hdf5Episode`](../references/data-types/hdf5.md) row per episode. It requires `pip install 'datachain[hdf5]'`.
+
+Profiles are auto-detected per file (`profile="auto"`): `aloha` (single episode at `/`), `robomimic` and `isaac_lab` (multi-episode containers under `/data/<demo>`), and `generic` (root group or subgroups of `episode_group=`). Only metadata (`uid`, `group_path`, `profile`, `num_steps`, `datasets`, `attrs_json`, `issues`) is indexed upfront, so filtering by step count or attributes runs in SQL without reading array payloads:
+
+```python
+import datachain as dc
+
+episodes = dc.read_hdf5("s3://bucket/robomimic/")
+long_demos = episodes.filter(
+    (dc.C("episode.num_steps") >= 100)
+    & (dc.func.array.length("episode.issues") == 0)
+)
+```
+
+**Read bounded slices lazily in parallel with `ep.read_dataset()`.** Each call opens the HDF5 file read-only, reads only the requested slice along axis 0, and closes it again — no `h5py.File` handle is kept on models or inherited across forked worker processes:
+
+```python
+def mean_action_norm(ep: dc.Hdf5Episode) -> float:
+    actions = ep.read_dataset("actions", start=0, stop=64)
+    return float((actions**2).sum(axis=-1).mean() ** 0.5)
+
+
+scored = long_demos.settings(parallel=8).map(
+    norm=mean_action_norm, params=["episode"]
+)
+```
+
+- **Error handling:** By default (`missing="raise"`), corrupt files or missing episode groups raise `FileError`. Pass `missing="keep"` to retain rows with details in `episode.issues`, or `missing="skip"` to drop them with a warning.
+- **External links:** HDF5 `ExternalLink` targets and virtual datasets referencing external files cannot be resolved when streaming from remote storage or reading a relocated cache copy; accessing them with `read_dataset()` raises `FileError` (and external links are recorded in `episode.issues` during indexing).
+
 ## SQL Databases
 
 `read_database()` connects to any SQLAlchemy-compatible database:

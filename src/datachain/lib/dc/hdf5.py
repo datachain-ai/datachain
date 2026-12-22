@@ -158,6 +158,8 @@ def read_hdf5(
 ) -> "DataChain":
     """Generate a chain of robotics episodes from HDF5 files (`*.h5`, `*.hdf5`).
 
+    Requires `pip install 'datachain[hdf5]'`.
+
     Emits one `Hdf5Episode` row per episode. Only metadata (dataset paths,
     shapes, dtypes, attributes, and the number of steps) is stored; dataset
     values are read lazily with `Hdf5Episode.read_dataset()`, which opens the

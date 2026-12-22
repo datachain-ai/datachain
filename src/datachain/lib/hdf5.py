@@ -1,9 +1,9 @@
 """HDF5 robotics episodes (ALOHA, robomimic, Isaac Lab, generic layouts).
 
-An :class:`Hdf5Episode` points at one episode group inside an HDF5 file and
-carries only its metadata. Dataset values are read on demand: every read opens
-the file read-only, slices the requested rows, and closes it again, so no
-``h5py.File`` handle is ever kept on a model, shared between calls, or
+An `Hdf5Episode` points at one episode group inside an HDF5 file and carries
+only its metadata. Dataset values are read on demand: every read opens the
+file read-only, slices the requested rows, and closes it again, so no
+`h5py.File` handle is ever kept on a model, shared between calls, or
 inherited by forked worker processes.
 """
 
@@ -111,7 +111,7 @@ class _BlockCachedReader(io.RawIOBase):
 
     Avoids both single-block thrashing during HDF5 B-tree/metadata traversal
     and large default read-ahead blocks (e.g. 50 MiB on S3). Large contiguous
-    reads (> ``page_size``) bypass the page cache to fetch exact ranges in a
+    reads (> `page_size`) bypass the page cache to fetch exact ranges in a
     single request.
     """
 
@@ -399,7 +399,14 @@ def _attrs_dict(node: Any) -> dict[str, Any]:
 
 
 class Hdf5DatasetMeta(DataModel):
-    """Shape and type of one dataset inside an :class:`Hdf5Episode`."""
+    """Shape and type metadata for one dataset inside an `Hdf5Episode`.
+
+    Attributes:
+        path: Dataset path relative to the episode group (e.g. `"obs/agentview_image"`).
+        shape: Dataset dimensions as a list of integers (empty for scalars).
+        dtype: NumPy dtype string (or `"unknown"` if unsupported).
+        chunks: Chunk dimensions if the dataset is chunked, else `None`.
+    """
 
     path: str
     shape: list[int] = Field(default_factory=list)
@@ -410,10 +417,22 @@ class Hdf5DatasetMeta(DataModel):
 class Hdf5Episode(DataModel):
     """One episode group inside an HDF5 file.
 
-    ``group_path`` is ``"/"`` for single-episode files (e.g. ALOHA) and the
-    episode subgroup (e.g. ``"/data/demo_0"``) for multi-episode containers.
-    Dataset values are not stored; use :meth:`read_dataset` to read a bounded
+    `group_path` is `"/"` for single-episode files (e.g. ALOHA) and the
+    episode subgroup (e.g. `"/data/demo_0"`) for multi-episode containers.
+    Dataset values are not stored; use `read_dataset()` to read a bounded
     slice on demand.
+
+    Attributes:
+        uid: Stable episode identifier combining file URI and group path.
+        file: Underlying HDF5 `File` reference.
+        group_path: HDF5 group path for the episode (e.g. `"/"` or `"/data/demo_0"`).
+        profile: Resolved layout profile (`"aloha"`, `"robomimic"`, `"isaac_lab"`,
+            or `"generic"`).
+        num_steps: Number of time steps in the episode, or `None` if undetermined.
+        datasets: Metadata entries for all datasets in the episode group.
+        attrs_json: JSON-encoded episode attributes (with container attributes merged).
+        issues: Diagnostics recorded during indexing (e.g. length mismatches,
+            unsupported dtypes, or unresolved external links).
     """
 
     uid: str
@@ -432,10 +451,27 @@ class Hdf5Episode(DataModel):
         stop: int | None = None,
         step: int | None = None,
     ) -> "np.ndarray":
-        """Read dataset ``key`` (relative to the episode group) as a NumPy array.
+        """Read dataset `key` (relative to the episode group) as a NumPy array.
 
-        With ``start``/``stop``/``step``, only that slice along the first axis
-        is read from the file.
+        With `start`/`stop`/`step`, only that hyperslab slice along the first
+        axis is read from the file. Opens the file read-only for the duration
+        of the call and closes it immediately.
+
+        Parameters:
+            key: Dataset path relative to the episode group (e.g. `"actions"`).
+            start: Optional inclusive start index along axis 0.
+            stop: Optional exclusive stop index along axis 0.
+            step: Optional positive stride along axis 0.
+
+        Returns:
+            NumPy array containing the full dataset or requested slice.
+
+        Raises:
+            KeyError: If the episode group or dataset `key` does not exist.
+            ValueError: If `step <= 0`, or slicing a scalar or empty dataset.
+            FileError: If the file cannot be read as HDF5, or if `key` resolves
+                through a streamed `ExternalLink` or virtual dataset mapping
+                external files without the original local file.
         """
         import numpy as np
 
@@ -485,7 +521,7 @@ class Hdf5Episode(DataModel):
         return [d.path for d in self.datasets]
 
     def get_dataset_meta(self, key: str) -> Hdf5DatasetMeta | None:
-        """Return metadata for dataset ``key``, or ``None`` if it is absent."""
+        """Return metadata for dataset `key`, or `None` if it is absent."""
         rel = key.lstrip("/")
         return next((d for d in self.datasets if d.path == rel), None)
 
