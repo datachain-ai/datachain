@@ -119,7 +119,7 @@ from datachain.query.schema import (
     ColumnExpr,
     ColumnMeta,
 )
-from datachain.query.schema_sql import node_column, schema_columns
+from datachain.query.schema_sql import node_column, presence_predicate, schema_columns
 from datachain.utils import (
     checkpoints_enabled,
     env2bool,
@@ -2842,6 +2842,7 @@ class DataChain:
         inner: bool,
         full: bool,
         rname: str = "right_",
+        presence_pairs: Sequence[tuple[KeyPresence, KeyPresence]] = (),
     ) -> "tuple[Self, dict[str, str]]":
         """Join two chains directly on pre-resolved physical DB leaf columns."""
         if len(left_cols) != len(right_cols):
@@ -2852,10 +2853,19 @@ class DataChain:
             right_ds = right_ds.clone()
         lg, rg = self.signals_schema.graph, right_ds.signals_schema.graph
         lt, rt = self._query.table, right_ds._query.table
-        ops = [
+        ops: list[ColumnExpr] = [
             node_column(lg.by_db[lc], table=lt) == node_column(rg.by_db[rc], table=rt)
             for lc, rc in zip(left_cols, right_cols, strict=True)
         ]
+        for lp, rp in presence_pairs:
+            if lp is not None:
+                ops.append(
+                    presence_predicate(lp, lambda n: node_column(lg.by_db[n], table=lt))
+                )
+            if rp is not None:
+                ops.append(
+                    presence_predicate(rp, lambda n: node_column(rg.by_db[n], table=rt))
+                )
         return self._join_with_renames(right_ds, ops, inner, full, rname)
 
     @delta_disabled

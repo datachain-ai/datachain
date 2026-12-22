@@ -215,6 +215,24 @@ def test_no_discriminator_leakage_in_operations() -> None:
                 )
     assert not violations, f"Discriminator leaks in operations: {violations}"
 
+    diff_forbidden = {
+        "ArmGuard",
+        "tag_node",
+        "tagged_roots",
+        "enclosing_guard",
+        "guard_predicate",
+        "optional_tag_expr",
+    }
+    diff_leaks: list[str] = []
+    for path in sorted((SRC_ROOT / "diff").glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id in diff_forbidden:
+                diff_leaks.append(f"{path.name}:{node.lineno} {node.id}")
+            elif isinstance(node, ast.Attribute) and node.attr in diff_forbidden:
+                diff_leaks.append(f"{path.name}:{node.lineno} .{node.attr}")
+    assert not diff_leaks, f"diff/ must delegate tag/guard logic to L1/L2: {diff_leaks}"
+
 
 def _is_docstring_constant(tree: ast.AST, target: ast.Constant) -> bool:
     for node in ast.walk(tree):
