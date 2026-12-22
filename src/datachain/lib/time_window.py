@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import numpy as np
-from pydantic import ConfigDict, Field, field_validator, model_validator
+from pydantic import ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from datachain.lib.data_model import DataModel
 
@@ -92,6 +92,38 @@ def _normalize_streams(
 
 def _resolve_uid(file: File, uid: str | None) -> str:
     return uid if uid is not None else (file.get_file_stem() or file.path)
+
+
+def _resolve_source_uri(file: File) -> str:
+    """Resolve a full URI from a `File`, preserving its scheme when present."""
+    if file._catalog is not None and file.source:
+        return file._catalog.get_client(file.source).get_uri(file.path)
+    fs_path = file.get_fs_path()
+    if file.source.lower().startswith("file://"):
+        from datachain.fs.utils import path_to_fsspec_uri
+
+        return path_to_fsspec_uri(fs_path)
+    return fs_path
+
+
+def _validate_local_output_path(output_path: str | os.PathLike[str]) -> Path:
+    raw = os.fspath(output_path)
+    if not isinstance(raw, str):
+        raise TypeError(
+            f"output_path must be a str or os.PathLike[str], "
+            f"got {type(output_path).__name__}"
+        )
+    parsed = urlsplit(raw)
+    if (
+        parsed.scheme
+        and len(parsed.scheme) > 1
+        and ("://" in raw or raw.lower().startswith(f"{parsed.scheme.lower()}:/"))
+    ):
+        raise ValueError(
+            f"Remote or URI output_path is not supported ({raw!r}); "
+            "pass a local filesystem path"
+        )
+    return Path(raw)
 
 
 def _validate_finite_number(value: Any, *, name: str) -> float:
@@ -481,6 +513,7 @@ class TimeWindow(DataModel):
     measurements_json: str = "{}"
     start_ns: int | None = Field(default=None, ge=_MIN_NS, le=_MAX_NS)
     end_ns: int | None = Field(default=None, ge=_MIN_NS, le=_MAX_NS)
+    _source_file: File | None = PrivateAttr(default=None)
 
     @field_validator("start_s", "end_s", "start_ns", "end_ns", mode="before")
     @classmethod
@@ -624,9 +657,9 @@ class TimeWindow(DataModel):
 
         start_ns = slice.start + offset_ns
         end_ns = slice.end + offset_ns
-        return cls(
+        window = cls(
             uid=_resolve_uid(slice.mcap, uid),
-            source=slice.mcap.get_fs_path(),
+            source=_resolve_source_uri(slice.mcap),
             start_s=start_ns / 1e9,
             end_s=end_ns / 1e9,
             start_ns=start_ns,
@@ -637,6 +670,8 @@ class TimeWindow(DataModel):
             severity=severity,
             measurements_json=_serialize_measurements(measurements),
         )
+        window._source_file = slice.mcap
+        return window
 
     @classmethod
     def from_video_fragment(
@@ -676,9 +711,9 @@ class TimeWindow(DataModel):
                 f"epoch_origin_s requires an absolute clock, got clock={clock!r}"
             )
 
-        return cls(
+        window = cls(
             uid=_resolve_uid(fragment.video, uid),
-            source=fragment.video.get_fs_path(),
+            source=_resolve_source_uri(fragment.video),
             start_s=origin + start,
             end_s=origin + end,
             clock=clock,
@@ -687,11 +722,33 @@ class TimeWindow(DataModel):
             severity=severity,
             measurements_json=_serialize_measurements(measurements),
         )
+        window._source_file = fragment.video
+        return window
+
+    def _resolve_presigned_file_url(self, *, expires: int = 3600) -> str | None:
+        source_file = self._source_file
+        if (
+            source_file is None
+            or source_file._catalog is None
+            or not source_file.source
+        ):
+            return None
+        client = source_file._catalog.get_client(source_file.source)
+        try:
+            return client.url(
+                source_file.path,
+                expires=expires,
+                version_id=source_file.version or None,
+            )
+        except (TypeError, NotImplementedError):
+            return None
 
     def foxglove_url(
         self,
         base_url: str = "https://app.foxglove.dev",
         file_url: str | None = None,
+        *,
+        expires: int = 3600,
     ) -> str:
         """Build a Foxglove Studio `remote-file` deep link for this window.
 
@@ -699,13 +756,27 @@ class TimeWindow(DataModel):
         `https://` URL), and an RFC3339 UTC `time` seek parameter when
         `self.clock` is an absolute epoch clock (`"utc_epoch"` or `"log_ns"`).
 
+        When `file_url` is omitted and `self.source` is not an `http://` or
+        `https://` URL (for example `s3://` or `gs://`), if this window was
+        constructed from a catalog-backed `File`, a presigned URL is requested
+        from its storage client via `client.url(..., expires=expires)`.
+
         When `self.clock` is a relative or non-UTC clock (`"episode"` or
         `"header_stamp"`), `time` is omitted because a relative offset cannot be
         converted to an absolute RFC3339 seek timestamp without an external epoch
         origin.
         """
         parts = _validate_http_url(base_url, name="base_url")
-        target_url = self.source if file_url is None else file_url
+        if file_url is not None:
+            target_url = file_url
+        else:
+            target_url = self.source
+            try:
+                _validate_http_url(target_url, name="file_url")
+            except ValueError:
+                presigned = self._resolve_presigned_file_url(expires=expires)
+                if presigned is not None:
+                    target_url = presigned
         if not target_url or not target_url.strip():
             raise ValueError(
                 "A non-empty http:// or https:// source or file_url is required "
@@ -912,6 +983,8 @@ def to_rerun(
     Returns:
         `Path` to the written `.rrd` file.
     """
+    out_path = _validate_local_output_path(output_path)
+
     try:
         import rerun as rr
     except ImportError as exc:
@@ -924,7 +997,6 @@ def to_rerun(
         _prepare_rerun_inputs(windows, frames, scalars, clock)
     )
 
-    out_path = Path(output_path)
     with _atomic_output_path(out_path, suffix=".tmp.rrd") as tmp_path:
         rec: Any = None
         try:
@@ -993,6 +1065,9 @@ def contact_sheet_html(
         The rendered HTML document as a `str`.
     """
     _validate_http_url(foxglove_base_url, name="foxglove_base_url")
+    out_path = (
+        _validate_local_output_path(output_path) if output_path is not None else None
+    )
     window_list = list(windows)
     total = len(window_list)
     _validate_per_window_container(keyframes, total)
@@ -1154,8 +1229,8 @@ def contact_sheet_html(
         "</html>\n"
     )
 
-    if output_path is not None:
-        with _atomic_output_path(Path(output_path)) as tmp_path:
+    if out_path is not None:
+        with _atomic_output_path(out_path) as tmp_path:
             tmp_path.write_text(doc, encoding="utf-8")
 
     return doc
