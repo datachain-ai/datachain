@@ -83,24 +83,6 @@ loader = DataLoader(ds, batch_size=32, shuffle=True)
 
 Splits: `from datachain.toolkit import train_test_split`; `train, val = train_test_split(clean, [0.8, 0.2], seed=42)` — with several roots, add `by="source.uri"` to hold out whole campaigns (one root puts every episode in one split), or `strata="task"` for stratified episode splits.
 
-### Export & quarantine (`DataChain.to_lerobot`)
-
-`clean.to_lerobot(path, *, missing="raise", overwrite=False, chunks_size=1000, video_mode="auto", quarantine_chain=None, quarantine_path=None, quarantine_reason_col=None, source_revision=None)` writes selected episodes as a LeRobot v3 dataset with recomputed numeric stats and a manifest. Pass a disjoint `quarantine_chain` and `quarantine_reason_col` (e.g. `"qa"` or `"qa.rules"`) to emit a structured `quarantine.jsonl` audit log alongside the export:
-
-```python
-strict_pass = dc.func.and_(
-    dc.C("qa.status") == "pass",
-    dc.func.array.length("qa.abstained") == 0,
-)
-clean = qa.filter(strict_pass)
-rejected = qa.filter(dc.func.not_(strict_pass))
-clean.to_lerobot(
-    "exported_lerobot",
-    quarantine_chain=rejected,
-    quarantine_reason_col="qa",
-)
-```
-
 *Policy evals:* pass a single camera `dc.VideoFragment` column (e.g., `"videos.observation_images_wrist"`) directly to `dc.evals.judge(..., frames=12)`; for multi-camera prompts use `dc.llm.complete` with `{label: col}`. Compare independent campaigns **without** `on=` — never pair different campaigns by local `episode_index`.
 
 ## MCAP robot logs
@@ -153,14 +135,6 @@ windows = (
     .save("mcap_episode_windows")
 )
 ```
-
-## Timestamp alignment (`datachain.lib.asof`)
-
-Align multi-rate sensor streams to a sorted target clock in the same clock domain (`from datachain.lib.asof import AsofAlignment, AsofDriftSummary, asof_align, asof_drift_summary, asof_gap_windows`):
-
-- `aligned = asof_align(target_ts, source_ts, source_values=None, *, direction="backward", tolerance=None, fill_value=np.nan)` returns an `AsofAlignment` (`indices`, `matched_ts`, `dt`, `valid_mask`, `values`).
-- `asof_drift_summary(aligned)` (or `aligned.summary()`) returns a saveable `AsofDriftSummary` (`DataModel`: `count`, `valid_count`, `missing_count`, `missing_fraction`, `max_abs_dt`, `p95_abs_dt`, `median_abs_dt`, `mean_dt`), so it can be returned from `.map()` and saved.
-- `asof_gap_windows(target_ts, valid_mask, *, min_gap_duration=0.0, min_gap_samples=1, clock="episode", unit=None, streams="asof", reason="asof_alignment_gap", severity="warn", uid="", file=None)` (or `aligned.gap_windows(...)`) returns `list[dc.TimeWindow]`. Integer `log_ns` and `header_stamp` inputs default to `unit="ns"` and preserve exact nanosecond bounds (pass `unit="s"` or `"ns"` explicitly when needed; Foxglove wall-clock seeks require epoch-referenced `log_ns`).
 
 ## HDF5 groups & episodes
 

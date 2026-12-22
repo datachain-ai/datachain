@@ -117,7 +117,7 @@ datachain show droid_relaxed --limit 3
 
 | Format | Read with | Notes |
 |---|---|---|
-| **LeRobot (v2.0+)** | `dc.read_lerobot` | One row per episode; `to_pytorch_lerobot()` for training, `to_lerobot()` for v3 export |
+| **LeRobot (v2.0+)** | `dc.read_lerobot` | One row per episode; `to_pytorch_lerobot()` for training |
 | **ROS 2 / MCAP** | `dc.read_mcap` | Footer-indexed; typed `RosJointState` / `RosImu` / `RosImage` / `RosDiagnosticArray` |
 | **HDF5** | `dc.read_hdf5` | `profile="aloha"`, `"robomimic"`, `"isaac_lab"` or generic; fork-safe lazy reads (`datachain[hdf5]`) |
 | **RLDS / TFRecord** | `dc.read_rlds` | No TensorFlow needed: DROID, OXE, Bridge, TFDS shards |
