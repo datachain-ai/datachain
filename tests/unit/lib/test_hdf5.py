@@ -1109,3 +1109,218 @@ def test_generic_num_steps_prefers_canonical_step_keys(tmp_dir, test_session, ke
         f.create_dataset(key, data=np.zeros((25, 7)))
     ep = _one(path, test_session, profile="generic")
     assert ep.num_steps == 25
+
+
+# --- Regression tests: streamed ExternalLink (P0 #1) ---
+
+
+@pytest.fixture
+def external_link_dir(tmp_dir):
+    root = tmp_dir / "ext_links"
+    root.mkdir()
+    with h5py.File(root / "ep1.h5", "w") as f:
+        f.create_dataset("action", data=np.full((4, 2), 111.0))
+        f.create_dataset("g/val", data=np.full((4,), 222.0))
+    with h5py.File(root / "index.h5", "w") as f:
+        f.create_dataset("action", data=np.full((6, 2), 999.0))
+        f["other"] = h5py.ExternalLink("ep1.h5", "/action")
+        f["missing_ext"] = h5py.ExternalLink("nonexistent.h5", "/action")
+        f["root_ext"] = h5py.ExternalLink("ep1.h5", "/")
+        f["ext_group"] = h5py.ExternalLink("ep1.h5", "/g")
+        f["soft_to_ext"] = h5py.SoftLink("/other")
+        f["soft_via_ext"] = h5py.SoftLink("/ext_group/val")
+        f["cycle_a"] = h5py.SoftLink("/cycle_b")
+        f["cycle_b"] = h5py.SoftLink("/cycle_a")
+    return root
+
+
+def test_streamed_external_links_blocked_and_recorded(
+    external_link_dir, test_session, monkeypatch
+):
+    # Through a stream (at_source=False), external links must NOT resolve back
+    # into index.h5 (999s) or recurse on ExternalLink(..., "/").
+    monkeypatch.setattr(hdf5_lib, "_local_path", lambda file: (None, False))
+    ep = _one(external_link_dir / "index.h5", test_session)
+    assert ep.dataset_keys() == ["action"]
+    assert ep.num_steps == 6
+    np.testing.assert_array_equal(ep.read_dataset("action"), np.full((6, 2), 999.0))
+
+    issue_prefixes = {issue.split(": ", 2)[1] for issue in ep.issues}
+    assert {
+        "other",
+        "missing_ext",
+        "root_ext",
+        "ext_group",
+        "soft_to_ext",
+        "soft_via_ext",
+    }.issubset(issue_prefixes)
+    assert all(issue.startswith("external_link: ") for issue in ep.issues)
+
+    for key in (
+        "other",
+        "missing_ext",
+        "root_ext/action",
+        "ext_group/val",
+        "soft_to_ext",
+        "soft_via_ext",
+    ):
+        with pytest.raises(FileError, match="external HDF5 link"):
+            ep.read_dataset(key)
+
+    # Cyclic soft links do not hang or crash.
+    with pytest.raises(KeyError):
+        ep.read_dataset("cycle_a")
+
+
+def test_local_external_link_resolves_at_source(external_link_dir, test_session):
+    local_ep = _one(external_link_dir / "index.h5", test_session)
+    np.testing.assert_array_equal(
+        local_ep.read_dataset("other"), np.full((4, 2), 111.0)
+    )
+
+
+def test_cached_copy_external_link_raises_file_error(external_link_dir, test_session):
+    ep = _one(external_link_dir / "index.h5", test_session)
+    ep.file.ensure_cached()
+    with pytest.raises(FileError, match="external HDF5 link"):
+        ep.read_dataset("other")
+
+
+# --- Regression tests: bounded remote reads & block_size (P1 #1) ---
+
+
+def test_streamed_open_passes_zero_block_size_and_bounds_bytes(
+    tmp_dir, test_session, monkeypatch
+):
+    import io
+    from contextlib import contextmanager
+
+    path = tmp_dir / "multi_demo.h5"
+    with h5py.File(path, "w") as f:
+        data = f.create_group("data")
+        for i in range(30):
+            g = data.create_group(f"demo_{i}")
+            g.create_dataset("actions", data=np.ones((20, 7), dtype="float32"))
+            g.create_dataset(
+                "obs/img",
+                data=np.zeros((8, 64, 64, 3), dtype="uint8"),
+                chunks=(1, 64, 64, 3),
+            )
+
+    raw_bytes = path.read_bytes()
+    file_size = len(raw_bytes)
+    assert file_size > 2_000_000
+
+    seen_block_sizes: list[int | None] = []
+    stats = {"reads": 0, "bytes": 0}
+
+    class _CountingBytesIO(io.BytesIO):
+        def read(self, size=-1):
+            chunk = super().read(size)
+            stats["reads"] += 1
+            stats["bytes"] += len(chunk)
+            return chunk
+
+    @contextmanager
+    def _fake_open(self, mode="rb", *, block_size=None, **kwargs):
+        assert mode == "rb"
+        seen_block_sizes.append(block_size)
+        buf = _CountingBytesIO(raw_bytes)
+        try:
+            yield buf
+        finally:
+            buf.close()
+
+    monkeypatch.setattr(hdf5_lib, "_local_path", lambda file: (None, False))
+    monkeypatch.setattr(File, "open", _fake_open)
+
+    file = File(source=tmp_dir.as_uri(), path="multi_demo.h5")
+    eps = hdf5_lib.read_episodes(file)
+    assert len(eps) == 30
+    assert seen_block_sizes == [0]
+    # Metadata scan must not amplify reads beyond file size (let alone 50 MiB/seek).
+    assert stats["bytes"] < file_size
+
+    stats["reads"] = 0
+    stats["bytes"] = 0
+    arr = eps[15].read_dataset("obs/img", start=0, stop=2)
+    assert arr.shape == (2, 64, 64, 3)
+    assert seen_block_sizes == [0, 0]
+    # Reading 2 small frames (~24 KiB) should fetch far less than 1 MiB.
+    assert stats["bytes"] < 1024 * 1024
+
+
+# --- Regression tests: transient/auth/stale errors propagate (P1 #2) ---
+
+
+@pytest.mark.parametrize("missing", ["raise", "skip", "keep"])
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda f: PermissionError("access denied"),
+        lambda f: TimeoutError("read timed out"),
+        lambda f: ConnectionResetError("connection reset by peer"),
+        lambda f: FileChangedError(f.source, f.path, "etag changed"),
+    ],
+    ids=["permission", "timeout", "connection_reset", "file_changed"],
+)
+def test_transient_and_auth_errors_not_masked_by_missing(
+    h5_dir, test_session, monkeypatch, missing, exc_factory
+):
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _failing_open(self, mode="rb", **kwargs):
+        raise exc_factory(self)
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(hdf5_lib, "_local_path", lambda file: (None, False))
+    monkeypatch.setattr(File, "open", _failing_open)
+
+    expected_type = type(exc_factory(File(source="s3://b", path="a.h5")))
+    with pytest.raises(expected_type):
+        dc.read_hdf5(
+            (h5_dir / "aloha.hdf5").as_uri(),
+            session=test_session,
+            missing=missing,
+        ).to_values("episode")
+
+
+@pytest.mark.parametrize("missing", ["skip", "keep"])
+def test_mid_read_connection_error_propagates(
+    h5_dir, test_session, monkeypatch, missing
+):
+    from contextlib import contextmanager
+
+    class _MidReadFailingStream:
+        def read(self, size=-1):
+            raise ConnectionResetError("reset during read")
+
+        def seek(self, offset, whence=0):
+            return 0
+
+        def tell(self):
+            return 0
+
+        def readable(self):
+            return True
+
+        def seekable(self):
+            return True
+
+        def close(self):
+            pass
+
+    @contextmanager
+    def _failing_stream_open(self, mode="rb", **kwargs):
+        yield _MidReadFailingStream()
+
+    monkeypatch.setattr(hdf5_lib, "_local_path", lambda file: (None, False))
+    monkeypatch.setattr(File, "open", _failing_stream_open)
+
+    with pytest.raises(ConnectionResetError, match="reset during read"):
+        dc.read_hdf5(
+            (h5_dir / "aloha.hdf5").as_uri(),
+            session=test_session,
+            missing=missing,
+        ).to_values("episode")

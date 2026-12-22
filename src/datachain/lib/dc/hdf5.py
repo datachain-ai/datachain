@@ -113,6 +113,7 @@ def _hdf5_row_generator(
 ):
     from datachain.lib.hdf5 import (
         Hdf5Episode,
+        Hdf5FormatError,
         Hdf5LayoutError,
         _episode_uid,
         read_episodes,
@@ -121,7 +122,7 @@ def _hdf5_row_generator(
     def rows(file: File) -> Iterator["Hdf5Episode"]:
         try:
             episodes = read_episodes(file, profile, episode_group)
-        except FileError as exc:
+        except Hdf5FormatError as exc:
             if missing == "raise":
                 raise
             resolved, issue = profile, f"corrupt_hdf5: {exc.message}"
