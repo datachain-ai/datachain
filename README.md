@@ -15,57 +15,64 @@ Install with `pip install 'datachain[video,torch]'`.
 
 ```python
 import datachain as dc
+from datachain.lib.time_window import contact_sheet_html
 from datachain.toolkit import train_test_split
 
 # LeRobot v2.0, v2.1 or v3; missing="keep" sends missing files to QA instead of raising
 episodes = dc.read_lerobot("s3://robolake/droid/droid_100/", anon=True, missing="keep")
 qa = (
     episodes.settings(parallel=4, prefetch=0)
-    .map(qa=dc.checks.robotics(uid_col="uid", source_col="source"))
+    .map(qa=dc.checks.robotics())
     .save("episode_qa")
 )
 
-flagged = qa.filter(dc.C("qa.status") == "fail").to_values("qa")
-windows = [w for check in flagged for w in check.windows]
-dc.contact_sheet_html(windows, output_path="review.html")
+windows = (
+    qa.filter(dc.C("qa.status") == "fail")
+    .unnest("qa.windows", output="w").limit(50).to_values("w")
+)
+contact_sheet_html(windows, output_path="review.html")
 
-clean = qa.filter(dc.C("qa.status") == "pass")
+clean = qa.filter(
+    dc.func.and_(dc.C("qa.status") == "pass", dc.func.array.length("qa.abstained") == 0)
+)
 # episode-level split; for multi-campaign roots, by="source.uri" holds out campaigns
 train, val = train_test_split(clean, [0.8, 0.2], seed=42)
 train = train.save("train_episodes", to="manifests/train").order_by("uid")
 dataset = train.settings(cache=True).to_pytorch_lerobot(compute_stats=True)
 ```
 
-`review.html` is a self-contained page of review cards showing intervals, streams, reasons and measurements; pass
-`keyframes=` for embedded thumbnails, or call `dc.to_rerun(windows, "review.rrd")` (needs `rerun-sdk`) to scrub them in Rerun.
+`review.html` is a self-contained page of review cards (intervals, streams, reasons, measurements); pass `keyframes=` for thumbnails, or `to_rerun(windows, "review.rrd")` from `datachain.lib.time_window` (`rerun-sdk`) to scrub in Rerun.
 
-- **Evidence, not scores:** each episode gets a `RoboticsCheck` — frozen, black or blurred cameras, idle head/tail,
-  gripper no-ops, timestamp drift, joint spikes and action-chunk boundaries — with a `TimeWindow` per finding.
-- **Nothing passes silently:** a check that cannot run (missing camera, column or stream) is listed in `abstained`
-  (`status="error"`, or `"fail"` if another rule fired), so it never lands in `clean`. Audit those gaps with
-  `qa.filter(dc.func.array.length("qa.abstained") > 0)`.
-- **Saved, versioned selections:** `episode_qa` stays queryable in the local Dataset DB; `train_episodes` is a named,
-  versioned Parquet manifest under `manifests/train/`.
-- **Stats for what you kept:** `compute_stats=True` computes `dataset.meta.stats` from the retained frames (numeric
-  features; image/video pixels excluded). Without it, the loader merges usable per-episode JSONL summaries (or a
-  verified full-campaign summary) and returns `{}` rather than silently reusing a stale pre-filter `meta/stats.json`
-  — pass `compute_stats=True` for filtered LeRobot v3 datasets.
+- **Evidence, not scores:** each episode gets a `RoboticsCheck` — frozen, black or blurred cameras, idle head/tail, gripper no-ops, timestamp drift, joint spikes and action-chunk boundaries — with a `TimeWindow` per finding.
+- **Nothing passes silently:** I/O and codec failures set `status="error"` (or `"fail"` if another rule fired); inapplicable checks (missing column, short clip, or missing camera under `missing="keep"`) record in `qa.abstained`. Requiring `status == "pass"` and `len(qa.abstained) == 0` enforces full coverage; audit gaps with `qa.filter(dc.func.or_(dc.C("qa.status") == "error", dc.func.array.length("qa.abstained") > 0))`.
+- **Saved, versioned selections:** `episode_qa` stays queryable in the local Dataset DB; `train_episodes` is a named, versioned Parquet manifest under `manifests/train/`.
+- **Stats for what you kept:** `compute_stats=True` computes `dataset.meta.stats` from the retained frames (numeric features; pixels excluded). Without it, the loader merges usable per-episode JSONL summaries (or a verified full-campaign summary) and returns `{}` rather than silently reusing a stale pre-filter `meta/stats.json` — pass `compute_stats=True` for filtered LeRobot v3 datasets.
 
 ## ROS 2 / MCAP — zero-ROS decoding and Foxglove handoff
 
 ```python
-slices = dc.read_mcap("recordings/*.mcap", topics="/joint_states", duration=10)
-for part in slices.to_values("mcap"):
-    states = [msg.to_joint_state() for msg in part.messages()]
+import datachain as dc
+
+
+def velocity_spike(mcap: dc.McapSlice) -> dc.TimeWindow | None:
+    states = [msg.to_joint_state() for msg in mcap.messages()]
     if any(abs(v) > 3.0 for s in states for v in s.velocity):
-        window = dc.TimeWindow.from_mcap_slice(part, reason="velocity_spike")
-        url = f"https://files.example.com/{part.mcap.name}"
-        print(window.foxglove_url(file_url=url))
+        return dc.TimeWindow.from_mcap_slice(mcap, reason="velocity_spike")
+    return None
+
+
+spikes = (
+    dc.read_mcap("s3://my-bucket/recordings/", topics="/joint_states", duration=10)
+    .settings(parallel=True, prefetch=0)
+    .map(window=velocity_spike)
+    .filter(dc.C("window.reason") == "velocity_spike")
+    .save("velocity_spikes")
+)
+for window, path in spikes.limit(3).to_iter("window", "mcap.mcap.path"):
+    print(window.foxglove_url(file_url=f"https://files.example.com/{path}"))
 ```
 
-The bundled ROS 2 CDR decoder needs no ROS install: `to_joint_state()`, `to_imu()`, `to_image()`, `to_diagnostics()`.
-`foxglove_url()` needs an `http(s)://` URL, so pass `file_url=` for local paths or `s3://` sources.
-For boot-relative logs (not Unix epoch), pass `clock="episode"` to `from_mcap_slice()` so Foxglove opens the file without a misleading wall-clock seek.
+The bundled ROS 2 CDR decoder needs no ROS install: `to_joint_state()`, `to_imu()`, `to_image()`, `to_diagnostics()` (typed models in `datachain.lib.mcap_ros2`). `foxglove_url()` needs an `http(s)://` URL, so pass `file_url=` for local paths or `s3://` sources; pass `clock="episode"` to `from_mcap_slice()` for boot-relative logs.
 
 ## Revise without redoing
 
@@ -75,7 +82,7 @@ dc.read_lerobot("s3://my-bucket/droid/", update=True).save("droid_episodes")
 (
     dc.read_dataset("droid_episodes", delta=True, delta_on="uid")
     .settings(parallel=4, prefetch=0)
-    .map(qa=dc.checks.robotics(uid_col="uid", source_col="source"))
+    .map(qa=dc.checks.robotics())
     .save("droid_qa")
 )
 
@@ -83,17 +90,20 @@ dc.read_lerobot("s3://my-bucket/droid/", update=True).save("droid_episodes")
 idle_tail_only = dc.func.and_(
     dc.func.array.length("qa.rules") == 1,
     dc.func.array.contains("qa.rules", "idle_tail"),
-    dc.func.array.length("qa.abstained") == 0,
 )
 dc.read_dataset("droid_qa").filter(
-    dc.func.or_(dc.C("qa.status") == "pass", idle_tail_only)
+    dc.func.and_(
+        dc.func.array.length("qa.abstained") == 0,
+        dc.func.or_(dc.C("qa.status") == "pass", idle_tail_only),
+    )
 ).save("droid_relaxed")
 ```
 
 `update=True` re-lists the bucket so new uploads are seen. The first run is the baseline; after that,
 `read_dataset(..., delta=True, delta_on="uid")` checks only new or changed episodes.
-Changing the selection policy — tolerating a rule or excluding a campaign — is a SQL query over saved `droid_qa`
-(and per-camera window filtering is a fast Python `.map` over saved `qa.windows`), with no video re-decoding. A looser detection threshold is different: only threshold crossings are saved, so re-run the checks.
+Changing the selection policy — tolerating a rule, excluding a campaign, or filtering per-camera windows via
+`.unnest("qa.windows", output="w")` — is a SQL query over saved `droid_qa`, with no video re-decoding. A looser
+detection threshold is different: only threshold crossings are saved, so re-run the checks.
 The saved results, schema and producing code stay inspectable from a new shell or agent session:
 
 ```bash

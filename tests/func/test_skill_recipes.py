@@ -582,6 +582,7 @@ def test_skill_lerobot_pytorch_recipe(test_session_tmpfile, tmp_path):
 
     class QA(BaseModel):
         status: str
+        abstained: list[str] = []
 
     def qa(episode_index: int) -> QA:
         return QA(status="fail" if episode_index == 2 else "pass")
