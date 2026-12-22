@@ -12,8 +12,10 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
+import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
+from pydantic import BaseModel
 
 from datachain.lib.data_model import unwrap_optional
 from datachain.lib.lerobot_common import (
@@ -25,6 +27,7 @@ from datachain.lib.lerobot_common import (
     _Episode,
     _numeric_keys,
     _read_episodes,
+    _required_frame_cols,
     _task_ids,
     _task_vocabulary,
 )
@@ -45,12 +48,38 @@ def _parquet(path: Path, table: pa.Table) -> None:
     pq.write_table(table, path)
 
 
+def _last_playable_pts(container, stream, origin: float, target: float) -> float | None:
+    def _max_pts() -> float | None:
+        last: float | None = None
+        for frame in container.decode(stream):
+            if frame.pts is not None:
+                pts = float(frame.pts * stream.time_base) - origin
+                if last is None or pts > last:
+                    last = pts
+        return last
+
+    if target > 1.0 and stream.time_base:
+        seek_pts = (stream.start_time or 0) + int(
+            max(0.0, target - 1.0) / stream.time_base
+        )
+        try:
+            container.seek(seek_pts, stream=stream, backward=True)
+        except Exception:  # noqa: BLE001
+            container.seek(0)
+    last_pts = _max_pts()
+    if last_pts is None and target > 1.0:
+        container.seek(0)
+        last_pts = _max_pts()
+    return last_pts
+
+
 def _video(
     path: Path,
     src: str,
     frag: "VideoFragment",
     duration: float,
     mode: Literal["auto", "copy", "reencode"],
+    required_end: float | None = None,
 ) -> tuple[float, dict]:
     import av
 
@@ -67,12 +96,23 @@ def _video(
     with av.open(src) as video:
         stream = video.streams.video[0]
         origin = _stream_start_time(stream)
+        src_fps = _video_fps(stream) or 30.0
+        min_end = (
+            max(0.0, duration - 1.0 / src_fps) if required_end is None else required_end
+        )
+        tol = max(1e-3, 0.25 / src_fps)
+        stream_dur = (
+            float(stream.duration * stream.time_base)
+            if stream.duration is not None and stream.time_base
+            else None
+        )
         full_mp4 = (
             start == 0
             and "mp4" in video.format.name.split(",")
             and frag.video.get_file_ext().lower() == "mp4"
-            and stream.duration is not None
-            and duration + 1e-6 >= float(stream.duration * stream.time_base)
+            and stream_dur is not None
+            and stream_dur <= duration + 1e-6
+            and stream_dur >= min_end - tol
         )
         if full_mp4:
             shutil.copyfile(src, path)
@@ -137,13 +177,23 @@ def _video(
             )
     with av.open(str(path)) as written:
         stream = written.streams.video[0]
+        written_fps = _video_fps(stream) or src_fps
+        written_origin = _stream_start_time(stream)
+        verify_tol = max(1e-3, 0.25 / written_fps)
+        target_end = offset + min_end
+        last_pts = _last_playable_pts(written, stream, written_origin, target_end)
+        if last_pts is None or last_pts < target_end - verify_tol:
+            raise ValueError(
+                f"Video {frag.video.path} does not cover required frame timestamp "
+                f"{target_end:.3f}s (last playable PTS: {last_pts})"
+            )
         return offset, {
             "video.codec": stream.codec_context.name,
             "video.pix_fmt": stream.codec_context.pix_fmt,
             "video.width": stream.width,
             "video.height": stream.height,
             "video.channels": len(stream.format.components),
-            "video.fps": _video_fps(stream),
+            "video.fps": written_fps,
             "has_audio": bool(written.streams.audio),
         }
 
@@ -249,6 +299,7 @@ def _write_videos(
                     frag,
                     duration,
                     mode,
+                    required_end=max(0.0, (row["length"] - 1) / fps),
                 )
                 remaining[file_id] -= 1
                 if not remaining[file_id]:
@@ -285,6 +336,7 @@ def _write_dataset(
             raise ValueError(f"Invalid video key {key!r}")
     fps = selection.fps
     source_features = json.loads(sources[episodes[0].uri].features_json)
+    required_cols = _required_frame_cols(source_features)
     features: Features = {}
     tasks, indices, local = _task_vocabulary(episodes, sources, retained_only=True)
     stats: Stats = {}
@@ -297,6 +349,10 @@ def _write_dataset(
         table = _frame_table(
             ep, index, offset, fps, source_features, indices, local[ep.uri]
         )
+        if missing_features := sorted(required_cols - set(table.column_names)):
+            raise ValueError(
+                f"Missing frame features {missing_features} in episode {ep.uid}"
+            )
         current_features = _output_features(table, source_features)
         if features and features != current_features:
             raise ValueError(f"Incompatible frame features in episode {ep.uid}")
@@ -310,6 +366,8 @@ def _write_dataset(
             "tasks": [tasks[int(i)] for i in np.unique(table["task_index"])],
             "data/chunk_index": chunk,
             "data/file_index": file,
+            "meta/episodes/chunk_index": 0,
+            "meta/episodes/file_index": 0,
             "dataset_from_index": offset,
             "dataset_to_index": offset + len(table),
         }
@@ -329,14 +387,13 @@ def _write_dataset(
         )
     meta = root / "meta"
     _parquet(meta / "episodes/chunk-000/file-000.parquet", pa.Table.from_pylist(rows))
+    tasks_df = pd.DataFrame(
+        {"task_index": np.array(list(tasks), dtype=np.int64)},
+        index=pd.Index(list(tasks.values()), dtype="object"),
+    )
     _parquet(
         meta / "tasks.parquet",
-        pa.table(
-            {
-                "task_index": pa.array(list(tasks), type=pa.int64()),
-                "task": pa.array(list(tasks.values()), type=pa.string()),
-            }
-        ),
+        pa.Table.from_pandas(tasks_df, preserve_index=True),
     )
     robot_types = {s.robot_type for s in sources.values()}
     info = {
@@ -387,6 +444,8 @@ def _write_dataset(
 
 
 def _quarantine_value(value):
+    if isinstance(value, BaseModel):
+        return _quarantine_value(value.model_dump(mode="json"))
     if isinstance(value, float) and not np.isfinite(value):
         return None
     if isinstance(value, dict):
@@ -396,32 +455,57 @@ def _quarantine_value(value):
     return value
 
 
-def _quarantine(path: Path, chain: "DataChain | None", reason_col: str | None) -> int:
+def _quarantine_columns(chain: "DataChain", reason_col: str | None) -> dict[str, str]:
+    cols = {key: key for key in ("uid", "episode_index") if key in chain.schema}
+    if "source" in chain.schema and "uri" in getattr(
+        unwrap_optional(chain.schema["source"])[0], "model_fields", {}
+    ):
+        cols["source_uri"] = "source.uri"
+    if reason_col is None:
+        if "reason" in chain.schema:
+            reason_col = "reason"
+        elif "qa" in chain.schema and (
+            {"rules", "abstained"}
+            & set(getattr(unwrap_optional(chain.schema["qa"])[0], "model_fields", {}))
+        ):
+            cols["_qa"] = "qa"
+            if "issues" in chain.schema:
+                cols["_issues"] = "issues"
+        elif "issues" in chain.schema:
+            reason_col = "issues"
+    if reason_col is not None:
+        from datachain.lib.signal_schema import SignalResolvingError
+
+        try:
+            chain.signals_schema.get_column_type(reason_col, with_subtree=True)
+        except SignalResolvingError as exc:
+            raise ValueError(f"Unknown quarantine_reason_col {reason_col!r}") from exc
+        cols["reason"] = reason_col
+    if not cols:
+        raise ValueError("quarantine_chain has no episode or reason columns")
+    return cols
+
+
+def _quarantine(
+    path: Path, chain: "DataChain | None", reason_col: str | None
+) -> tuple[int, set[str]]:
     records = []
     if chain is not None:
-        cols = {key: key for key in ("uid", "episode_index") if key in chain.schema}
-        if "source" in chain.schema and "uri" in getattr(
-            unwrap_optional(chain.schema["source"])[0], "model_fields", {}
-        ):
-            cols["source_uri"] = "source.uri"
-        if reason_col is None:
-            reason_col = next(
-                (k for k in ("reason", "issues") if k in chain.schema), None
-            )
-        if reason_col is not None:
-            from datachain.lib.signal_schema import SignalResolvingError
-
-            try:
-                chain.signals_schema.get_column_type(reason_col, with_subtree=True)
-            except SignalResolvingError as exc:
-                raise ValueError(
-                    f"Unknown quarantine_reason_col {reason_col!r}"
-                ) from exc
-            cols["reason"] = reason_col
-        if not cols:
-            raise ValueError("quarantine_chain has no episode or reason columns")
+        cols = _quarantine_columns(chain, reason_col)
+        use_qa_default = "_qa" in cols
         for row in chain.to_iter(*cols.values()):
-            records.append(_quarantine_value(dict(zip(cols, row, strict=True))))
+            raw = dict(zip(cols, row, strict=True))
+            if use_qa_default:
+                qa = raw.pop("_qa")
+                issues = raw.pop("_issues", None)
+                reasons: list = []
+                if qa is not None:
+                    reasons.extend(getattr(qa, "rules", None) or ())
+                    reasons.extend(getattr(qa, "abstained", None) or ())
+                if not reasons and issues:
+                    reasons.extend(issues)
+                raw["reason"] = reasons
+            records.append(_quarantine_value(raw))
     records.sort(
         key=lambda r: (
             str(r.get("uid", "")),
@@ -435,7 +519,8 @@ def _quarantine(path: Path, chain: "DataChain | None", reason_col: str | None) -
             stream.write(
                 json.dumps(record, sort_keys=True, default=str, allow_nan=False) + "\n"
             )
-    return len(records)
+    uids = {str(r["uid"]) for r in records if r.get("uid") is not None}
+    return len(records), uids
 
 
 def _quarantine_target(
@@ -546,6 +631,7 @@ def export_lerobot(
         root = Path(tmp) / "dataset"
         name = None
         count = 0
+        quarantined_uids: set[str] = set()
         staged = None
         if quarantine_chain is not None or quarantine_path is not None:
             dest, external, name = _quarantine_target(
@@ -553,8 +639,16 @@ def export_lerobot(
             )
             if external is not None:
                 staged = dest, external
-            count = _quarantine(dest, quarantine_chain, quarantine_reason_col)
+            count, quarantined_uids = _quarantine(
+                dest, quarantine_chain, quarantine_reason_col
+            )
         manifest = _write_dataset(chain, root, missing, video_mode, chunks_size)
+        exported_uids = {ep["source_uid"] for ep in manifest["episodes"]}
+        if overlap := sorted(exported_uids & quarantined_uids):
+            raise ValueError(
+                "Overlapping UIDs between exported episodes and quarantine_chain: "
+                f"{overlap[:5]}"
+            )
         manifest.update(
             source_revision=source_revision,
             quarantined_count=count,

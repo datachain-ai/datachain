@@ -2713,7 +2713,9 @@ class DataChain:
             quarantine_path: Quarantine file path. Defaults to `quarantine.jsonl`
                 inside the dataset when a quarantine chain is supplied.
             quarantine_reason_col: Column containing the quarantine reason.
-                Defaults to `reason` or, if absent, `issues` when available.
+                Defaults to `reason`, then `qa` (a `RoboticsCheck` column's
+                `rules` and `abstained`), or `issues` when available. Pass this
+                explicitly if your check column has a different name.
             source_revision: Optional source revision recorded in the manifest.
         """
         from datachain.lib.lerobot_export import export_lerobot

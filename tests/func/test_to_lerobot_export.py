@@ -14,6 +14,17 @@ from datachain.lib.lerobot import _load_tasks
 from tests.func.test_read_lerobot import TOP, _frame_values, _make_dataset, _v2_campaign
 
 
+def _make_v3_dataset(root):
+    _make_dataset(root)
+    data = root / "data/chunk-000/file-000.parquet"
+    table = pq.read_table(data)
+    pq.write_table(
+        table.append_column("action", pa.array([[i, -i] for i in range(len(table))])),
+        data,
+    )
+    return root
+
+
 def _stats(root, values):
     stats = json.loads((root / "meta/stats.json").read_text())["action"]
     for key, fn in [
@@ -280,8 +291,7 @@ def test_invalid_export_options(tmp_path, test_session, kwargs):
 @pytest.mark.parametrize("mode", ["auto", "copy", "reencode"])
 def test_first_clip_of_shared_video(tmp_path, test_session, mode):
     av = pytest.importorskip("av")
-    src = tmp_path / "source"
-    _make_dataset(src)
+    src = _make_v3_dataset(tmp_path / "source")
     chain = dc.read_lerobot(src, session=test_session).filter(
         dc.C("episode_index") == 0
     )
@@ -428,8 +438,7 @@ def test_ffmpeg_failures(tmp_path, test_session, monkeypatch):
 
 @pytest.mark.parametrize("end", [0.4, 0.5, 0.6, 1.2])
 def test_invalid_fragment_duration(tmp_path, test_session, end):
-    src = tmp_path / "src"
-    _make_dataset(src)
+    src = _make_v3_dataset(tmp_path / "src")
     chain = dc.read_lerobot(src, session=test_session).filter(
         dc.C("episode_index") == 1
     )
@@ -444,8 +453,7 @@ def test_invalid_fragment_duration(tmp_path, test_session, end):
 def test_shared_video_inputs_are_opened_once(tmp_path, test_session, monkeypatch):
     from datachain.lib import video
 
-    src = tmp_path / "src"
-    _make_dataset(src)
+    src = _make_v3_dataset(tmp_path / "src")
     opened = []
     local_input = video._local_video_input
 
@@ -488,8 +496,7 @@ def test_full_matroska_odd_dimensions_export_as_mp4(tmp_path):
     ids=["last-frame-timestamp", "rounded-end"],
 )
 def test_video_timestamp_conventions(tmp_path, test_session, start, end):
-    src = tmp_path / "src"
-    _make_dataset(src)
+    src = _make_v3_dataset(tmp_path / "src")
     path = src / "meta/episodes/chunk-000/file-000.parquet"
     columns = pq.read_table(path).to_pydict()
     columns[f"videos/{TOP}/from_timestamp"][1] = start
@@ -551,3 +558,97 @@ def test_quarantine_nonfinite_reason(tmp_path, test_session):
         (out / "quarantine.jsonl").read_text(), parse_constant=pytest.fail
     )
     assert record == {"reason": [1.0, None, None, None]}
+
+
+def test_tasks_parquet_uses_pandas_string_index_and_episode_meta_coords(
+    tmp_path, test_session
+):
+    import pandas as pd
+
+    src = _v2_campaign(tmp_path / "src")
+    out = dc.read_lerobot(src, session=test_session).to_lerobot(tmp_path / "out")
+
+    # Upstream LeRobot reads tasks.parquet via pandas and uses tasks.iloc[idx].name
+    tasks_df = pd.read_parquet(out / "meta/tasks.parquet")
+    assert tasks_df.iloc[0].name == "fold"
+    assert int(tasks_df.iloc[0]["task_index"]) == 0
+    assert _load_tasks((out / "meta/tasks.parquet").read_bytes(), "tasks.parquet") == {
+        0: "fold"
+    }
+
+    # Upstream LeRobot resume path expects meta/episodes/{chunk_index,file_index}
+    ep_table = pq.read_table(out / "meta/episodes/chunk-000/file-000.parquet")
+    assert ep_table["meta/episodes/chunk_index"].to_pylist() == [0, 0]
+    assert ep_table["meta/episodes/file_index"].to_pylist() == [0, 0]
+
+
+def test_missing_declared_feature_fails_export(tmp_path, test_session):
+    # _make_dataset declares "action" in info.json without writing it to parquet.
+    src = tmp_path / "src"
+    _make_dataset(src)
+    chain = dc.read_lerobot(src, session=test_session).filter(
+        dc.C("episode_index") == 0
+    )
+    with pytest.raises(ValueError, match=r"Missing frame features \['action'\]"):
+        chain.to_lerobot(tmp_path / "out")
+
+
+def test_short_video_rejected_before_publish(tmp_path, test_session):
+    av = pytest.importorskip("av")
+    src = _v2_campaign(tmp_path / "src", video=True)
+    # Replace episode 0's 3-frame (0.3s) video with a 1-frame (0.1s) video
+    vid_path = next((src / "videos").rglob("episode_000000.mp4"))
+    with av.open(str(vid_path), "w") as container:
+        stream = container.add_stream("libx264", rate=10)
+        stream.width = stream.height = 16
+        stream.pix_fmt = "yuv420p"
+        frame = av.VideoFrame.from_ndarray(np.zeros((16, 16, 3), np.uint8), "rgb24")
+        container.mux(stream.encode(frame))
+        container.mux(stream.encode())
+    chain = dc.read_lerobot(src, session=test_session).filter(
+        dc.C("episode_index") == 0
+    )
+    with pytest.raises(ValueError, match="does not cover required frame timestamp"):
+        chain.to_lerobot(tmp_path / "out")
+
+
+def test_quarantine_robotics_check_and_overlap_rejected(tmp_path, test_session):
+    class _RoboticsCheckLike(dc.DataModel):
+        status: str
+        rules: list[str]
+        abstained: list[str]
+
+    src = _v2_campaign(tmp_path / "src")
+    chain = dc.read_lerobot(src, session=test_session)
+    kept = chain.filter(dc.C("episode_index") == 1)
+    rejected = chain.filter(dc.C("episode_index") == 0).map(
+        qa=lambda episode_index: _RoboticsCheckLike(
+            status="fail",
+            rules=["joint_spikes"],
+            abstained=["cameras: missing video"],
+        ),
+        output={"qa": _RoboticsCheckLike},
+    )
+    # Default reason extraction from qa.rules + qa.abstained
+    out1 = kept.to_lerobot(tmp_path / "out1", quarantine_chain=rejected)
+    [rec1] = [
+        json.loads(line)
+        for line in (out1 / "quarantine.jsonl").read_text().splitlines()
+    ]
+    assert rec1["reason"] == ["joint_spikes", "cameras: missing video"]
+
+    # Explicit quarantine_reason_col="qa" serializes Pydantic BaseModel as JSON dict
+    out2 = kept.to_lerobot(
+        tmp_path / "out2", quarantine_chain=rejected, quarantine_reason_col="qa"
+    )
+    [rec2] = [
+        json.loads(line)
+        for line in (out2 / "quarantine.jsonl").read_text().splitlines()
+    ]
+    assert isinstance(rec2["reason"], dict)
+    assert rec2["reason"]["status"] == "fail"
+    assert rec2["reason"]["rules"] == ["joint_spikes"]
+
+    # Overlapping UIDs between exported and quarantine_chain are rejected
+    with pytest.raises(ValueError, match="Overlapping UIDs"):
+        chain.to_lerobot(tmp_path / "out3", quarantine_chain=rejected)

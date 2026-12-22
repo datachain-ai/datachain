@@ -7,6 +7,7 @@ from pydantic import BaseModel
 # Models defined in datachain register on import; `get` imports them by name.
 BUILTIN_MODELS = {
     "ArrowRow": "datachain.lib.file",
+    "AsofDriftSummary": "datachain.lib.asof",
     "Audio": "datachain.lib.file",
     "AudioFile": "datachain.lib.file",
     "AudioFragment": "datachain.lib.file",

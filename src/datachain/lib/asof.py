@@ -1,6 +1,7 @@
 """Timestamp alignment for multi-rate sensor streams."""
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from math import floor, isfinite
 from numbers import Integral, Real
@@ -9,21 +10,21 @@ from typing import Any, Literal
 import numpy as np
 from numpy.typing import ArrayLike
 
+from datachain.lib.data_model import DataModel
 from datachain.lib.time_window import NON_NEGATIVE_CLOCKS, TimeWindow
 
 
-@dataclass(frozen=True)
-class AsofDriftSummary:
+class AsofDriftSummary(DataModel):
     """Coverage and signed and absolute timestamp residuals in clock units."""
 
-    count: int
-    valid_count: int
-    missing_count: int
-    missing_fraction: float
-    max_abs_dt: float | None
-    p95_abs_dt: float | None
-    median_abs_dt: float | None
-    mean_dt: float | None
+    count: int = 0
+    valid_count: int = 0
+    missing_count: int = 0
+    missing_fraction: float = 0.0
+    max_abs_dt: float | None = None
+    p95_abs_dt: float | None = None
+    median_abs_dt: float | None = None
+    mean_dt: float | None = None
 
 
 @dataclass(frozen=True)
@@ -47,11 +48,12 @@ class AsofAlignment:
         min_gap_duration: float = 0.0,
         min_gap_samples: int = 1,
         clock: str = "episode",
-        stream: str = "asof",
+        unit: Literal["s", "ns"] | None = None,
+        streams: str | Sequence[str] = "asof",
         reason: str = "asof_alignment_gap",
         severity: str = "warn",
-        source_uid: str = "",
-        source_uri: str = "",
+        uid: str = "",
+        source: str = "",
     ) -> list[TimeWindow]:
         """Return contiguous missing intervals on the target clock."""
         return asof_gap_windows(
@@ -60,11 +62,12 @@ class AsofAlignment:
             min_gap_duration=min_gap_duration,
             min_gap_samples=min_gap_samples,
             clock=clock,
-            stream=stream,
+            unit=unit,
+            streams=streams,
             reason=reason,
             severity=severity,
-            source_uid=source_uid,
-            source_uri=source_uri,
+            uid=uid,
+            source=source,
         )
 
 
@@ -158,26 +161,31 @@ def asof_align(
     if tolerance is not None and not _nonnegative(tolerance):
         raise ValueError("tolerance must be finite and non-negative")
     target_ts_array = target.copy()
-    if target.dtype.kind in "iu" and source.dtype.kind in "iu":
-        low = min((int(ts[0]) for ts in (target, source) if ts.size), default=0)
-        high = max((int(ts[-1]) for ts in (target, source) if ts.size), default=0)
-        # Use Python integers when a timestamp or difference could overflow int64.
-        limit = np.iinfo(np.int64).max
-        dtype = np.dtype(np.int64 if max(high, high - low) <= limit else object)
-        target, source = (
-            target.astype(dtype, copy=False),
-            source.astype(dtype, copy=False),
-        )
-        if tolerance is not None:
-            tolerance = int(tolerance)  # Distances are integral clock ticks.
-    else:
-        if _large_integers(target) or _large_integers(source):
-            raise ValueError("Mixed integer/float timestamps exceed float64 precision")
-        dtype = np.result_type(source.dtype, target.dtype, np.float64)
-        target, source = target.astype(dtype), source.astype(dtype)
     indices = np.full(target.size, -1, dtype=np.int64)
     matched = np.full(target.shape, np.nan)
-    if source.size:
+    dt = np.full(target.shape, np.nan)
+    if target.size == 0 or source.size == 0:
+        valid = np.zeros(target.shape, dtype=bool)
+    else:
+        if target.dtype.kind in "iu" and source.dtype.kind in "iu":
+            low = min(int(target[0]), int(source[0]))
+            high = max(int(target[-1]), int(source[-1]))
+            # Use Python integers when a timestamp or difference could overflow int64.
+            limit = np.iinfo(np.int64).max
+            dtype = np.dtype(np.int64 if max(high, high - low) <= limit else object)
+            target, source = (
+                target.astype(dtype, copy=False),
+                source.astype(dtype, copy=False),
+            )
+            if tolerance is not None:
+                tolerance = int(tolerance)  # Distances are integral clock ticks.
+        else:
+            if _large_integers(target) or _large_integers(source):
+                raise ValueError(
+                    "Mixed integer/float timestamps exceed float64 precision"
+                )
+            dtype = np.result_type(source.dtype, target.dtype, np.float64)
+            target, source = target.astype(dtype), source.astype(dtype)
         if direction != "forward":
             indices = source.searchsorted(target, side="right") - 1
         if direction != "backward":
@@ -190,18 +198,19 @@ def asof_align(
                     < target - source[indices]
                 )
                 indices = np.where(
-                    (indices < 0) | ((forward < source.size) & closer), forward, indices
+                    (indices < 0) | ((forward < source.size) & closer),
+                    forward,
+                    indices,
                 )
-    valid = (indices >= 0) & (indices < source.size)
-    residual = target[valid] - source[indices[valid]]
-    if tolerance is not None:
-        within = np.abs(residual) <= tolerance
-        residual = residual[within]
-        valid[valid] = within
-    matched[valid] = source[indices[valid]]
-    dt = np.full(target.shape, np.nan)
-    dt[valid] = residual
-    indices[~valid] = -1
+        valid = (indices >= 0) & (indices < source.size)
+        residual = target[valid] - source[indices[valid]]
+        if tolerance is not None:
+            within = np.abs(residual) <= tolerance
+            residual = residual[within]
+            valid[valid] = within
+        matched[valid] = source[indices[valid]]
+        dt[valid] = residual
+        indices[~valid] = -1
 
     aligned = None
     if source_values is not None:
@@ -221,14 +230,14 @@ def asof_drift_summary(alignment: AsofAlignment) -> AsofDriftSummary:
     missing = count - len(dt)
     absolute = np.abs(dt)
     return AsofDriftSummary(
-        count,
-        len(dt),
-        missing,
-        missing / count if count else 0.0,
-        float(absolute.max()) if dt.size else None,
-        float(np.percentile(absolute, 95)) if dt.size else None,
-        float(np.median(absolute)) if dt.size else None,
-        float(dt.mean()) if dt.size else None,
+        count=count,
+        valid_count=len(dt),
+        missing_count=missing,
+        missing_fraction=missing / count if count else 0.0,
+        max_abs_dt=float(absolute.max()) if dt.size else None,
+        p95_abs_dt=float(np.percentile(absolute, 95)) if dt.size else None,
+        median_abs_dt=float(np.median(absolute)) if dt.size else None,
+        mean_dt=float(dt.mean()) if dt.size else None,
     )
 
 
@@ -239,32 +248,39 @@ def asof_gap_windows(
     min_gap_duration: float = 0.0,
     min_gap_samples: int = 1,
     clock: str = "episode",
-    stream: str = "asof",
+    unit: Literal["s", "ns"] | None = None,
+    streams: str | Sequence[str] = "asof",
     reason: str = "asof_alignment_gap",
     severity: str = "warn",
-    source_uid: str = "",
-    source_uri: str = "",
+    uid: str = "",
+    source: str = "",
 ) -> list[TimeWindow]:
     """Return half-open missing intervals with durations in seconds.
 
-    A trailing gap extends by the median target spacing. On integer log_ns
+    A trailing gap extends by the median target spacing. On integer nanosecond
     clocks, a half-tick median rounds up to the next nanosecond. A single
     target has zero spacing.
 
     Parameters:
-        target_ts: Sorted target timestamps in the given clock's units.
+        target_ts: Sorted target timestamps in the given unit.
         valid_mask: One boolean per target. False marks a missing sample.
         min_gap_duration: Minimum interval duration in seconds, inclusive.
         min_gap_samples: Minimum number of consecutive missing samples, inclusive.
-        clock: TimeWindow clock. With `"log_ns"`, timestamps are nanoseconds
-            and integer inputs retain exact nanosecond bounds. Other clocks
-            use seconds.
-        stream: Stream name attached to each window.
+        clock: TimeWindow clock. With `"log_ns"`, or integer inputs on
+            `"header_stamp"`, timestamps default to nanoseconds and retain exact
+            nanosecond bounds. Other clocks default to seconds unless
+            `unit="ns"` is passed.
+        unit: Explicit timestamp unit (`"s"` or `"ns"`). Defaults to `"ns"` for
+            `clock="log_ns"` and for integer inputs on `clock="header_stamp"`,
+            and `"s"` otherwise.
+        streams: Stream name or sequence of stream names attached to each window.
         reason: Reason recorded for each gap.
         severity: Severity assigned to each gap.
-        source_uid: Source identifier stored in each window's `uid`.
-        source_uri: Source URI stored in each window's `source`.
+        uid: Source identifier stored in each window's `uid`.
+        source: Source URI stored in each window's `source`.
     """
+    if unit not in (None, "s", "ns"):
+        raise ValueError(f"Unknown unit {unit!r}; expected 's', 'ns', or None")
     ts = _timestamps(target_ts)
     if clock in NON_NEGATIVE_CLOCKS and ts.size and ts[0] < 0:
         raise ValueError(f"Timestamps must be non-negative for clock={clock!r}")
@@ -278,9 +294,14 @@ def asof_gap_windows(
         or min_gap_samples < 1
     ):
         raise ValueError("Invalid gap duration or sample threshold")
+    stream_list = [streams] if isinstance(streams, str) else list(streams)
     edges = np.flatnonzero(np.diff(np.r_[True, valid.astype(bool), True]))
-    scale = 10**9 if clock == "log_ns" else 1
-    exact_ns = clock == "log_ns" and ts.dtype.kind in "iu"
+    if unit is None:
+        is_ns = clock == "log_ns" or (clock == "header_stamp" and ts.dtype.kind in "iu")
+    else:
+        is_ns = unit == "ns"
+    scale = 10**9 if is_ns else 1
+    exact_ns = is_ns and ts.dtype.kind in "iu"
     tail_step = 0
     if ts.size > 1 and not valid[-1]:
         if ts.dtype.kind in "iu":
@@ -298,14 +319,14 @@ def asof_gap_windows(
         if count >= min_gap_samples and duration >= min_gap_duration:
             windows.append(
                 TimeWindow(
-                    uid=source_uid,
-                    source=source_uri,
+                    uid=uid,
+                    source=source,
                     start_s=begin / scale,
                     end_s=finish / scale,
                     start_ns=begin if exact_ns else None,
                     end_ns=finish if exact_ns else None,
                     clock=clock,
-                    streams=[stream],
+                    streams=stream_list,
                     severity=severity,
                     reason=reason,
                     measurements_json=json.dumps(

@@ -58,7 +58,7 @@ def test_gap_windows_and_fill(fill, dtype):
     assert result.values.dtype == dtype
     assert result.summary().missing_fraction == 5 / 9
     [gap] = result.gap_windows(
-        min_gap_duration=3, min_gap_samples=4, source_uid="u", source_uri="uri"
+        min_gap_duration=3, min_gap_samples=4, uid="u", source="uri"
     )
     assert (gap.uid, gap.source, gap.start_s, gap.end_s) == ("u", "uri", 3, 7)
     assert gap.measurements == {
@@ -78,7 +78,14 @@ def test_empty(target):
     assert result.values.dtype == np.float64
     assert not result.valid_mask.any()
     assert result.summary() == dc.AsofDriftSummary(
-        len(target), 0, len(target), float(bool(target)), None, None, None, None
+        count=len(target),
+        valid_count=0,
+        missing_count=len(target),
+        missing_fraction=float(bool(target)),
+        max_abs_dt=None,
+        p95_abs_dt=None,
+        median_abs_dt=None,
+        mean_dt=None,
     )
 
 
@@ -224,3 +231,56 @@ def test_nearest_uint64_above_int64_range():
     aligned = dc.asof_align(target, source, direction="nearest")
     np.testing.assert_array_equal(aligned.indices, [0, 1])
     np.testing.assert_array_equal(aligned.dt, [2, -1])
+
+
+def test_empty_source_with_epoch_ns_target():
+    base = 1_700_000_000_000_000_001
+    aligned = dc.asof_align([base, base + 1_000_000_000], [])
+    assert aligned.target_ts.dtype == np.int64
+    assert aligned.valid_mask.tolist() == [False, False]
+    assert aligned.indices.tolist() == [-1, -1]
+    [gap] = aligned.gap_windows(clock="log_ns", uid="u", source="s", streams=["/cam"])
+    assert gap.uid == "u"
+    assert gap.source == "s"
+    assert gap.streams == ["/cam"]
+    assert gap.start_ns == base
+    assert gap.end_ns == base + 2_000_000_000
+    assert gap.duration_s == pytest.approx(2.0)
+
+
+def test_header_stamp_ns_and_explicit_unit():
+    base = 1_700_000_000_000_000_000
+    header_ns = np.array([base, base + 1_000_000_000, base + 2_000_000_000])
+    [gap] = dc.asof_gap_windows(header_ns, [True, False, True], clock="header_stamp")
+    assert gap.start_ns == base + 1_000_000_000
+    assert gap.end_ns == base + 2_000_000_000
+    assert gap.duration_s == pytest.approx(1.0)
+    assert gap.start_s == pytest.approx((base + 1_000_000_000) / 1e9)
+
+    [ep_gap] = dc.asof_gap_windows(
+        header_ns, [True, False, True], clock="episode", unit="ns"
+    )
+    assert ep_gap.duration_s == pytest.approx(1.0)
+    assert ep_gap.start_ns == base + 1_000_000_000
+
+    [sec_gap] = dc.asof_gap_windows(
+        [10, 11, 12], [True, False, True], clock="header_stamp", unit="s"
+    )
+    assert sec_gap.duration_s == pytest.approx(1.0)
+    assert sec_gap.start_ns is None
+
+    with pytest.raises(ValueError, match="Unknown unit"):
+        dc.asof_gap_windows([1, 2], [True, False], unit="ms")
+
+
+def test_asof_drift_summary_is_datamodel(test_session):
+    assert issubclass(dc.AsofDriftSummary, dc.DataModel)
+    chain = dc.read_values(x=[1], session=test_session).map(
+        drift=lambda x: dc.asof_align([0.0, 0.1], [0.0, 0.09]).summary(),
+        output={"drift": dc.AsofDriftSummary},
+    )
+    [summary] = chain.to_values("drift")
+    assert isinstance(summary, dc.AsofDriftSummary)
+    assert summary.count == 2
+    assert summary.valid_count == 2
+    assert summary.missing_count == 0
