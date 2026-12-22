@@ -1,6 +1,6 @@
 ---
 name: datachain
-description: Query cloud or local data files, run Python/ML UDFs, build typed versioned datasets, process MCAP/LeRobot robotics recordings, and run LLM evals and deterministic checks with DataChain. Use when writing or debugging `datachain` / `dc.` pipelines, cataloging S3/GCS/Azure/local media or parquet files, running batched ML inference UDFs, building typed versioned datasets, slicing MCAP/LeRobot robotics recordings, or running LLM evals and deterministic checks.
+description: Query cloud or local data files, run Python/ML UDFs, build typed versioned datasets, process LeRobot/MCAP/HDF5/RLDS robotics recordings, and run LLM evals and deterministic checks with DataChain. Use when writing or debugging `datachain` / `dc.` pipelines, cataloging S3/GCS/Azure/local media or parquet files, running batched ML inference UDFs, building typed versioned datasets, slicing LeRobot/MCAP/HDF5/RLDS robotics recordings, or running LLM evals and deterministic checks.
 license: Apache-2.0
 ---
 
