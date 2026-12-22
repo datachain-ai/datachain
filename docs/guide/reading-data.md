@@ -426,7 +426,7 @@ scored = long_demos.settings(parallel=8).map(norm=mean_action_norm, params=["epi
 ```
 
 - **Error handling:** By default (`missing="raise"`), corrupt files or missing episode groups raise `FileError`. Pass `missing="keep"` to retain rows with details in `episode.issues`, or `missing="skip"` to drop them with a warning.
-- **External links:** HDF5 `ExternalLink` targets and virtual datasets referencing external files cannot be resolved when streaming from remote storage or reading a relocated cache copy; accessing them with `read_dataset()` raises `FileError` (and external links are recorded in `episode.issues` during indexing).
+- **External links:** HDF5 `ExternalLink` targets and virtual datasets referencing external files (including nested or same-file virtual datasets targeting external links) cannot be resolved when streaming from remote storage or reading a relocated cache copy; accessing them with `read_dataset()` raises `FileError`. Dataset-level external links are recorded in `episode.issues`, while externally linked episode groups follow the `missing` policy (`"raise"`, `"keep"`, or `"skip"`).
 
 ## SQL Databases
 

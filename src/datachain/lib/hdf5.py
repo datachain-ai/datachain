@@ -10,6 +10,7 @@ inherited by forked worker processes.
 import errno
 import io
 import json
+import logging
 import math
 import os
 import posixpath
@@ -18,6 +19,7 @@ import ssl
 from collections import OrderedDict, deque
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import Field
@@ -61,6 +63,8 @@ _TIME_INDEXED: dict[str, tuple[str, ...]] = {
 }
 
 
+logger = logging.getLogger("datachain")
+
 _READ_PAGE_SIZE = 64 * 1024
 _READ_MAX_PAGES = 128
 _MAX_LINK_DEPTH = 40
@@ -77,6 +81,9 @@ _NETWORK_ERRNOS = frozenset(
     for name in (
         "EACCES",
         "EPERM",
+        "EBUSY",
+        "EIO",
+        "EREMOTEIO",
         "ETIMEDOUT",
         "ECONNRESET",
         "ECONNREFUSED",
@@ -88,6 +95,10 @@ _NETWORK_ERRNOS = frozenset(
         "EPIPE",
     )
     if (e := getattr(errno, name, None)) is not None
+)
+
+_CURRENT_READER: ContextVar["_BlockCachedReader | None"] = ContextVar(
+    "_CURRENT_READER", default=None
 )
 
 
@@ -105,12 +116,18 @@ class _ExternalLinkError(Exception):
 
 
 def _should_propagate_os_error(exc: OSError) -> bool:
-    if isinstance(exc, _PROPAGATE_ERRORS):
-        return True
-    if exc.errno in _NETWORK_ERRNOS:
+    if isinstance(exc, _PROPAGATE_ERRORS) or exc.errno in _NETWORK_ERRNOS:
         return True
     cause = exc.__cause__ or exc.__context__
-    return isinstance(cause, _PROPAGATE_ERRORS)
+    if isinstance(cause, _PROPAGATE_ERRORS):
+        return True
+    return isinstance(cause, OSError) and cause.errno in _NETWORK_ERRNOS
+
+
+def _raise_if_stream_error() -> None:
+    reader = _CURRENT_READER.get()
+    if reader is not None and reader.last_error is not None:
+        raise reader.last_error
 
 
 class _BlockCachedReader(io.RawIOBase):
@@ -134,6 +151,22 @@ class _BlockCachedReader(io.RawIOBase):
         self._pos = 0
         self._size: int | None = None
         self._cache: OrderedDict[int, bytes] = OrderedDict()
+        self.last_error: BaseException | None = None
+
+    def _fh_seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        try:
+            return int(self._fh.seek(offset, whence))
+        except Exception as exc:
+            self.last_error = exc
+            raise
+
+    def _fh_read(self, size: int = -1) -> bytes:
+        try:
+            data: bytes = self._fh.read() if size < 0 else self._fh.read(size)
+            return data
+        except Exception as exc:
+            self.last_error = exc
+            raise
 
     def readable(self) -> bool:
         return True
@@ -151,7 +184,7 @@ class _BlockCachedReader(io.RawIOBase):
             new_pos = self._pos + offset
         elif whence == os.SEEK_END:
             if self._size is None:
-                self._size = int(self._fh.seek(0, os.SEEK_END))
+                self._size = self._fh_seek(0, os.SEEK_END)
             new_pos = self._size + offset
         else:
             raise ValueError(f"invalid whence: {whence}")
@@ -165,8 +198,8 @@ class _BlockCachedReader(io.RawIOBase):
         if page is not None:
             self._cache.move_to_end(page_idx)
             return page
-        self._fh.seek(page_idx * self._page_size)
-        page = self._fh.read(self._page_size)
+        self._fh_seek(page_idx * self._page_size)
+        page = self._fh_read(self._page_size)
         self._cache[page_idx] = page
         if len(self._cache) > self._max_pages:
             self._cache.popitem(last=False)
@@ -174,15 +207,15 @@ class _BlockCachedReader(io.RawIOBase):
 
     def read(self, size: int = -1) -> bytes:
         if size is None or size < 0:
-            self._fh.seek(self._pos)
-            data: bytes = self._fh.read()
+            self._fh_seek(self._pos)
+            data = self._fh_read()
             self._pos += len(data)
             return data
         if size == 0:
             return b""
         if size > self._page_size:
-            self._fh.seek(self._pos)
-            data = self._fh.read(size)
+            self._fh_seek(self._pos)
+            data = self._fh_read(size)
             self._pos += len(data)
             return data
         page_idx, offset = divmod(self._pos, self._page_size)
@@ -206,6 +239,7 @@ class _BlockCachedReader(io.RawIOBase):
 
     def close(self) -> None:
         self._cache.clear()
+        self.last_error = None
         super().close()
 
 
@@ -245,6 +279,7 @@ def _open_hdf5(file: File) -> Iterator[tuple[Any, bool]]:
     # Also yields whether the file was opened at its original local path: only
     # then do relative external links resolve against its directory.
     h5py = _require_h5py()
+    stream_err: BaseException | None = None
     try:
         local_path, at_source = _local_path(file)
         if local_path is not None:
@@ -254,19 +289,31 @@ def _open_hdf5(file: File) -> Iterator[tuple[Any, bool]]:
             with (
                 file.open(mode="rb", block_size=0) as fh,
                 _BlockCachedReader(fh) as reader,
-                h5py.File(reader, "r") as h5f,
             ):
-                yield h5f, False
-    except _PROPAGATE_ERRORS:
-        raise
-    except FileError:
-        raise
-    except OSError as exc:
-        if _should_propagate_os_error(exc):
+                token = _CURRENT_READER.set(reader)
+                try:
+                    with h5py.File(reader, "r") as h5f:
+                        yield h5f, False
+                finally:
+                    stream_err = reader.last_error
+                    reader.last_error = None
+                    _CURRENT_READER.reset(token)
+            if stream_err is not None:
+                raise stream_err
+    except BaseException as exc:
+        if stream_err is not None:
+            if exc is stream_err:
+                raise
+            raise stream_err from exc
+        if isinstance(exc, (_PROPAGATE_ERRORS, FileError)):
             raise
-        raise Hdf5FormatError(
-            f"cannot read HDF5 file: {exc}", file.source, file.path
-        ) from exc
+        if isinstance(exc, OSError):
+            if _should_propagate_os_error(exc):
+                raise
+            raise Hdf5FormatError(
+                f"cannot read HDF5 file: {exc}", file.source, file.path
+            ) from exc
+        raise
 
 
 def _normalize_group(group: str) -> str:
@@ -302,20 +349,24 @@ def _slice_arg(name: str, value: Any) -> int | None:
 
 def _raw_get(group: Any, name: str, *, getlink: bool = False) -> Any:
     try:
-        return group.get(name, getlink=True) if getlink else group.get(name)
+        result = group.get(name, getlink=True) if getlink else group.get(name)
     except _PROPAGATE_ERRORS:
         raise
     except OSError as exc:
+        _raise_if_stream_error()
         if _should_propagate_os_error(exc):
             raise
         return None
     except (KeyError, RuntimeError):
+        _raise_if_stream_error()
         return None
+    _raise_if_stream_error()
+    return result
 
 
 def _resolve_without_external(group: Any, name: str, h5py: Any) -> Any:
     cur = group.file if name.startswith("/") else group
-    remaining: deque[str] = deque(p for p in name.split("/") if p)
+    remaining: deque[str] = deque(p for p in name.split("/") if p and p != ".")
     seen: set[tuple[str, str, tuple[str, ...]]] = set()
     steps = 0
     while remaining:
@@ -333,7 +384,7 @@ def _resolve_without_external(group: Any, name: str, h5py: Any) -> Any:
             steps += 1
             if link.path.startswith("/"):
                 cur = cur.file
-            for tp in reversed([p for p in link.path.split("/") if p]):
+            for tp in reversed([p for p in link.path.split("/") if p and p != "."]):
                 remaining.appendleft(tp)
             continue
         obj = _raw_get(cur, part)
@@ -366,6 +417,19 @@ def _natural_key(name: str) -> tuple:
     return tuple(int(t) if t.isdigit() else t for t in re.split(r"(\d+)", name))
 
 
+def _sanitize_str(value: str) -> str:
+    try:
+        value.encode("utf-8")
+        return value
+    except UnicodeEncodeError:
+        try:
+            return value.encode("utf-8", errors="surrogateescape").decode(
+                "utf-8", errors="replace"
+            )
+        except UnicodeEncodeError:
+            return value.encode("utf-8", errors="replace").decode("utf-8")
+
+
 def _jsonable(value: Any) -> Any:  # noqa: PLR0911
     import numpy as np
 
@@ -374,18 +438,22 @@ def _jsonable(value: Any) -> Any:  # noqa: PLR0911
     if isinstance(value, np.generic):
         item = value.item()
         # Extended precision (e.g. ``np.longdouble``) has no Python equivalent.
-        return str(value) if isinstance(item, np.generic) else _jsonable(item)
+        if isinstance(item, np.generic):
+            return _sanitize_str(str(value))
+        return _jsonable(item)
     if isinstance(value, (bytes, bytearray)):
         return bytes(value).decode("utf-8", errors="replace")
     if isinstance(value, float):
         return value if math.isfinite(value) else str(value)
-    if value is None or isinstance(value, (bool, int, str)):
+    if isinstance(value, str):
+        return _sanitize_str(value)
+    if value is None or isinstance(value, (bool, int)):
         return value
     if isinstance(value, dict):
-        return {str(k): _jsonable(v) for k, v in value.items()}
+        return {_sanitize_str(str(k)): _jsonable(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_jsonable(v) for v in value]
-    return str(value)
+    return _sanitize_str(str(value))
 
 
 def _attrs_dict(node: Any) -> dict[str, Any]:
@@ -396,12 +464,14 @@ def _attrs_dict(node: Any) -> dict[str, Any]:
         except _PROPAGATE_ERRORS:
             raise
         except OSError as exc:
+            _raise_if_stream_error()
             if _should_propagate_os_error(exc):
                 raise
             value = f"<unreadable attribute: {exc}>"
         except (TypeError, ValueError) as exc:
+            _raise_if_stream_error()
             value = f"<unreadable attribute: {exc}>"
-        out[str(key)] = _jsonable(value)
+        out[_sanitize_str(str(key))] = _jsonable(value)
     return out
 
 
@@ -506,7 +576,7 @@ class Hdf5Episode(DataModel):
                 ) from exc
             if not isinstance(ds, h5py.Dataset):
                 raise KeyError(key)
-            if not at_source and _has_external_sources(ds):
+            if not at_source and _has_external_sources(ds, h5py):
                 raise FileError(
                     f"virtual HDF5 dataset {key!r} maps external files, which "
                     "cannot be resolved through a stream or relocated cache copy",
@@ -537,15 +607,38 @@ class Hdf5Episode(DataModel):
 class Hdf5LayoutError(Exception):
     """An expected episode group is missing from an HDF5 file."""
 
-    def __init__(self, message: str, profile: Hdf5Profile):
+    def __init__(
+        self,
+        message: str,
+        profile: Hdf5Profile,
+        *,
+        kind: str = "missing_group",
+    ):
         super().__init__(message)
         self.profile = profile
+        self.kind = kind
 
 
-def _has_external_sources(ds: Any) -> bool:
-    return bool(ds.is_virtual) and any(
-        src.file_name != "." for src in ds.virtual_sources()
-    )
+def _has_external_sources(ds: Any, h5py: Any, _visited: set[Any] | None = None) -> bool:
+    if not ds.is_virtual:
+        return False
+    if _visited is None:
+        _visited = set()
+    if ds.id in _visited:
+        return False
+    _visited.add(ds.id)
+    for src in ds.virtual_sources():
+        if src.file_name != ".":
+            return True
+        try:
+            target = _resolve_without_external(ds.file, src.dset_name, h5py)
+        except _ExternalLinkError:
+            return True
+        if not isinstance(target, h5py.Dataset) or _has_external_sources(
+            target, h5py, _visited
+        ):
+            return True
+    return False
 
 
 def _dataset_meta(path: str, obj: Any, issues: list[str]) -> Hdf5DatasetMeta:
@@ -554,12 +647,14 @@ def _dataset_meta(path: str, obj: Any, issues: list[str]) -> Hdf5DatasetMeta:
     except _PROPAGATE_ERRORS:
         raise
     except OSError as exc:
+        _raise_if_stream_error()
         if _should_propagate_os_error(exc):
             raise
         # e.g. H5T_UNIX_D32LE has no NumPy equivalent.
         dtype = "unknown"
         issues.append(f"unsupported_dtype: {path}: {exc}")
     except TypeError as exc:
+        _raise_if_stream_error()
         # e.g. H5T_UNIX_D32LE has no NumPy equivalent.
         dtype = "unknown"
         issues.append(f"unsupported_dtype: {path}: {exc}")
@@ -630,15 +725,22 @@ def _num_steps(
     return num_steps, issues
 
 
-def _subgroups(group: Any, h5py: Any, *, at_source: bool = True) -> list[str]:
-    names = [
-        n
-        for n in group
-        if isinstance(
-            _safe_get_skip_external(group, n, h5py, at_source=at_source), h5py.Group
-        )
-    ]
-    return sorted(names, key=_natural_key)
+def _subgroups_and_external(
+    group: Any, h5py: Any, *, at_source: bool = True
+) -> tuple[list[str], list[tuple[str, _ExternalLinkError]]]:
+    names: list[str] = []
+    external: list[tuple[str, _ExternalLinkError]] = []
+    for n in group:
+        try:
+            obj = _safe_get(group, n, h5py, at_source=at_source)
+        except _ExternalLinkError as exc:
+            external.append((n, exc))
+            continue
+        if isinstance(obj, h5py.Group):
+            names.append(n)
+    names.sort(key=_natural_key)
+    external.sort(key=lambda item: _natural_key(item[0]))
+    return names, external
 
 
 def _has_datasets(group: Any, h5py: Any, *, at_source: bool = True) -> bool:
@@ -660,12 +762,13 @@ def _mentions_isaac(attrs: dict[str, Any]) -> bool:
 def _detect_profile(h5f: Any, h5py: Any, *, at_source: bool = True) -> Hdf5Profile:
     data = _safe_get_skip_external(h5f, "data", h5py, at_source=at_source)
     if isinstance(data, h5py.Group):
-        demos = _subgroups(data, h5py, at_source=at_source)
+        demos, external_demos = _subgroups_and_external(data, h5py, at_source=at_source)
+        external_names = [name for name, _ in external_demos]
         data_attrs = _attrs_dict(data)
         mentions_isaac = _mentions_isaac(_attrs_dict(h5f)) or _mentions_isaac(
             data_attrs
         )
-        if demos:
+        if demos or external_names:
             # Check every episode (short-circuiting on the first decisive one):
             # a layout indicator may appear only in a later episode.
             if mentions_isaac or any(
@@ -677,7 +780,9 @@ def _detect_profile(h5f: Any, h5py: Any, *, at_source: bool = True) -> Hdf5Profi
                 return "isaac_lab"
             if (
                 any(n.startswith("demo_") for n in demos)
+                or any(n.startswith("demo_") for n in external_names)
                 or "env_args" in data_attrs
+                or "total" in data_attrs
                 or any(
                     _safe_get_skip_external(
                         data[n], "actions", h5py, at_source=at_source
@@ -749,19 +854,28 @@ def _container_episodes(
     h5py: Any,
     *,
     at_source: bool = True,
+    missing: Literal["raise", "keep", "skip"] = "raise",
 ) -> list[Hdf5Episode]:
-    group = (
-        _safe_get_skip_external(h5f, container, h5py, at_source=at_source)
-        if container != "/"
-        else h5f
-    )
+    if container != "/":
+        try:
+            group = _safe_get(h5f, container, h5py, at_source=at_source)
+        except _ExternalLinkError as exc:
+            raise Hdf5LayoutError(
+                f"external HDF5 link {container!r} targets {exc.filename!r}, which "
+                "cannot be resolved through a stream or relocated cache copy",
+                profile,
+                kind="external_link",
+            ) from exc
+    else:
+        group = h5f
     if not isinstance(group, h5py.Group):
         raise Hdf5LayoutError(f"missing HDF5 group {container!r}", profile)
     root_attrs = _attrs_dict(h5f)
     attrs = root_attrs if container == "/" else {**root_attrs, **_attrs_dict(group)}
-    names = _subgroups(group, h5py, at_source=at_source)
+    names, external = _subgroups_and_external(group, h5py, at_source=at_source)
     if (
         not names
+        and not external
         and profile == "generic"
         and _has_datasets(group, h5py, at_source=at_source)
     ):
@@ -770,22 +884,68 @@ def _container_episodes(
                 file, group, container, profile, root_attrs, h5py, at_source=at_source
             )
         ]
-    return [
-        _episode(
-            file,
-            group[name],
-            posixpath.join(container, name),
-            profile,
-            attrs,
-            h5py,
-            at_source=at_source,
+    if external and missing == "raise":
+        name, ext_err = external[0]
+        group_path = posixpath.join(container, name)
+        raise FileError(
+            f"external HDF5 link {group_path!r} targets {ext_err.filename!r}, which "
+            "cannot be resolved through a stream or relocated cache copy",
+            file.source,
+            file.path,
+        ) from ext_err
+    entries: list[tuple[str, Hdf5Episode]] = [
+        (
+            name,
+            _episode(
+                file,
+                group[name],
+                posixpath.join(container, name),
+                profile,
+                attrs,
+                h5py,
+                at_source=at_source,
+            ),
         )
         for name in names
     ]
+    for name, ext_err in external:
+        group_path = posixpath.join(container, name)
+        issue = (
+            f"external_link: {group_path}: cannot resolve external link to "
+            f"{ext_err.filename!r} without original local file"
+        )
+        if missing == "skip":
+            logger.warning(
+                "Skipping HDF5 episode '%s/%s::%s': %s",
+                file.source,
+                file.path,
+                group_path.lstrip("/"),
+                issue,
+            )
+            continue
+        entries.append(
+            (
+                name,
+                Hdf5Episode(
+                    uid=_episode_uid(file, group_path),
+                    file=file,
+                    group_path=group_path,
+                    profile=profile,
+                    attrs=attrs,
+                    issues=[issue],
+                ),
+            )
+        )
+    entries.sort(key=lambda item: _natural_key(item[0]))
+    return [ep for _, ep in entries]
 
 
 def read_episodes(
-    file: File, profile: Hdf5Profile = "auto", episode_group: str | None = None
+    file: File,
+    profile: Hdf5Profile = "auto",
+    episode_group: str | None = None,
+    *,
+    missing: Literal["raise", "keep", "skip"] = "raise",
 ) -> list[Hdf5Episode]:
     """Read episode metadata from an HDF5 file.
 
@@ -793,7 +953,8 @@ def read_episodes(
     no open handles.
 
     Raises:
-        FileError: If the file cannot be read as HDF5.
+        FileError: If the file cannot be read as HDF5, or if an externally
+            linked episode group cannot be resolved when `missing="raise"`.
         Hdf5LayoutError: If the expected episode group is missing.
     """
     h5py = _require_h5py()
@@ -816,10 +977,17 @@ def read_episodes(
             )
             if container is not None:
                 return _container_episodes(
-                    file, h5f, container, resolved, h5py, at_source=at_source
+                    file,
+                    h5f,
+                    container,
+                    resolved,
+                    h5py,
+                    at_source=at_source,
+                    missing=missing,
                 )
             return [_episode(file, h5f, "/", resolved, {}, h5py, at_source=at_source)]
         except (RuntimeError, KeyError) as exc:
+            _raise_if_stream_error()
             raise Hdf5FormatError(
                 f"cannot read HDF5 file: {exc}", file.source, file.path
             ) from exc

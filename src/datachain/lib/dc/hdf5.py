@@ -121,7 +121,7 @@ def _hdf5_row_generator(
 
     def rows(file: File) -> Iterator["Hdf5Episode"]:
         try:
-            episodes = read_episodes(file, profile, episode_group)
+            episodes = read_episodes(file, profile, episode_group, missing=missing)
         except Hdf5FormatError as exc:
             if missing == "raise":
                 raise
@@ -129,7 +129,7 @@ def _hdf5_row_generator(
         except Hdf5LayoutError as exc:
             if missing == "raise":
                 raise FileError(str(exc), file.source, file.path) from exc
-            resolved, issue = exc.profile, f"missing_group: {exc}"
+            resolved, issue = exc.profile, f"{exc.kind}: {exc}"
         else:
             yield from episodes
             return

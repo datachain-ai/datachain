@@ -1337,3 +1337,367 @@ def test_mid_read_connection_error_propagates(
             session=test_session,
             missing=missing,
         ).to_values("episode")
+
+
+# --- Regression tests: recursive VDS validation (P0 #1) ---
+
+
+@pytest.fixture
+def indirect_vds_dir(tmp_dir):
+    root = tmp_dir / "indirect_vds"
+    root.mkdir()
+    with h5py.File(root / "other.h5", "w") as f:
+        f.create_dataset("raw", data=np.array([11, 22], dtype="i8"))
+
+    vds_ext_link = h5py.VirtualLayout(shape=(2,), dtype="i8")
+    vds_ext_link[:] = h5py.VirtualSource(".", "ext_raw", shape=(2,))
+
+    inner_ext = h5py.VirtualLayout(shape=(2,), dtype="i8")
+    inner_ext[:] = h5py.VirtualSource("other.h5", "raw", shape=(2,))
+
+    nested_vds = h5py.VirtualLayout(shape=(2,), dtype="i8")
+    nested_vds[:] = h5py.VirtualSource(".", "inner_ext", shape=(2,))
+
+    unresolved_vds = h5py.VirtualLayout(shape=(2,), dtype="i8")
+    unresolved_vds[:] = h5py.VirtualSource(".", "does_not_exist", shape=(2,))
+
+    valid_soft_vds = h5py.VirtualLayout(shape=(2,), dtype="i8")
+    valid_soft_vds[:] = h5py.VirtualSource(".", "soft_local", shape=(2,))
+
+    with h5py.File(root / "index.h5", "w") as f:
+        f.create_dataset("raw", data=np.array([999, 999], dtype="i8"))
+        f["ext_raw"] = h5py.ExternalLink("other.h5", "/raw")
+        f["soft_local"] = h5py.SoftLink("/raw")
+        f.create_virtual_dataset("via_ext_link", vds_ext_link, fillvalue=-1)
+        f.create_virtual_dataset("inner_ext", inner_ext, fillvalue=-1)
+        f.create_virtual_dataset("nested_ext", nested_vds, fillvalue=-1)
+        f.create_virtual_dataset("unresolved", unresolved_vds, fillvalue=-1)
+        f.create_virtual_dataset("via_soft_local", valid_soft_vds, fillvalue=-1)
+    return root
+
+
+@pytest.mark.parametrize("key", ["via_ext_link", "nested_ext", "unresolved"])
+def test_streamed_indirect_external_vds_raises(
+    indirect_vds_dir, test_session, monkeypatch, key
+):
+    ep = _one(indirect_vds_dir / "index.h5", test_session)
+    monkeypatch.setattr(hdf5_lib, "_local_path", lambda file: (None, False))
+    with pytest.raises(FileError, match=f"virtual HDF5 dataset {key!r}"):
+        ep.read_dataset(key)
+    # Same-file virtual dataset via a local soft link still reads normally.
+    np.testing.assert_array_equal(ep.read_dataset("via_soft_local"), [999, 999])
+
+
+def test_local_indirect_vds_reads_at_source(indirect_vds_dir, test_session):
+    ep = _one(indirect_vds_dir / "index.h5", test_session)
+    np.testing.assert_array_equal(ep.read_dataset("via_ext_link"), [11, 22])
+    np.testing.assert_array_equal(ep.read_dataset("nested_ext"), [11, 22])
+
+
+# --- Regression tests: s3fs transient errors through HDF5 boundary (P1 #1) ---
+
+
+@pytest.mark.parametrize("missing", ["raise", "skip", "keep"])
+@pytest.mark.parametrize(
+    "err_errno,err_msg",
+    [
+        (hdf5_lib.errno.EBUSY, "SlowDown"),
+        (hdf5_lib.errno.EBUSY, "ServiceUnavailable"),
+        (hdf5_lib.errno.EIO, "InternalError"),
+    ],
+    ids=["slow_down", "service_unavailable", "internal_error"],
+)
+def test_s3fs_transient_errors_during_open_propagate(
+    h5_dir, test_session, monkeypatch, missing, err_errno, err_msg
+):
+    from contextlib import contextmanager
+
+    class _FailOnFirstReadStream:
+        def read(self, size=-1):
+            raise OSError(err_errno, err_msg)
+
+        def seek(self, offset, whence=0):
+            return 0
+
+        def tell(self):
+            return 0
+
+        def readable(self):
+            return True
+
+        def seekable(self):
+            return True
+
+        def close(self):
+            pass
+
+    @contextmanager
+    def _failing_open(self, mode="rb", **kwargs):
+        yield _FailOnFirstReadStream()
+
+    monkeypatch.setattr(hdf5_lib, "_local_path", lambda file: (None, False))
+    monkeypatch.setattr(File, "open", _failing_open)
+
+    with pytest.raises(OSError, match=err_msg) as exc_info:
+        dc.read_hdf5(
+            (h5_dir / "aloha.hdf5").as_uri(),
+            session=test_session,
+            missing=missing,
+        ).to_values("episode")
+    assert exc_info.value.errno == err_errno
+
+
+@pytest.mark.parametrize("missing", ["raise", "skip", "keep"])
+@pytest.mark.parametrize(
+    "err_errno,err_msg",
+    [
+        (hdf5_lib.errno.EBUSY, "SlowDown"),
+        (hdf5_lib.errno.EIO, "InternalError"),
+    ],
+    ids=["slow_down", "internal_error"],
+)
+def test_s3fs_transient_errors_during_metadata_traversal_propagate(
+    tmp_dir, test_session, monkeypatch, missing, err_errno, err_msg
+):
+    import io
+    from contextlib import contextmanager
+
+    # Write a large dataset first, then reopen in append mode so subsequent
+    # object headers live beyond page 0; opening succeeds on page 0 and
+    # metadata traversal triggers a later page fetch that fails.
+    path = tmp_dir / "multi_page.h5"
+    with h5py.File(path, "w") as f:
+        f.create_dataset("pad", data=np.zeros((256 * 1024,), dtype="uint8"))
+    with h5py.File(path, "a") as f:
+        f.create_dataset("action", data=np.ones((6, 14), dtype="float32"))
+        f.create_dataset("observations/qpos", data=np.ones((6, 14), dtype="float32"))
+    raw = path.read_bytes()
+    assert len(raw) > 2 * hdf5_lib._READ_PAGE_SIZE
+
+    state = {"reads": 0}
+
+    class _FailAfterHeaderStream(io.BytesIO):
+        def read(self, size=-1):
+            state["reads"] += 1
+            if state["reads"] >= 2:
+                raise OSError(err_errno, err_msg)
+            return super().read(size)
+
+    @contextmanager
+    def _failing_mid_traversal_open(self, mode="rb", **kwargs):
+        buf = _FailAfterHeaderStream(raw)
+        try:
+            yield buf
+        finally:
+            buf.close()
+
+    monkeypatch.setattr(hdf5_lib, "_local_path", lambda file: (None, False))
+    monkeypatch.setattr(File, "open", _failing_mid_traversal_open)
+
+    with pytest.raises(OSError, match=err_msg) as exc_info:
+        dc.read_hdf5(
+            path.as_uri(),
+            session=test_session,
+            missing=missing,
+        ).to_values("episode")
+    assert exc_info.value.errno == err_errno
+    assert state["reads"] >= 2
+
+
+# --- Regression tests: externally linked episode groups (P1 #2) ---
+
+
+@pytest.fixture
+def external_episode_dir(tmp_dir):
+    root = tmp_dir / "ext_episodes"
+    root.mkdir()
+    _write_robomimic(root / "backing.h5", demos=(("demo_0", 4), ("demo_1", 3)))
+
+    # Partial: demo_0 regular, demo_1 external link.
+    _write_robomimic(root / "partial.h5", demos=(("demo_0", 5),))
+    with h5py.File(root / "partial.h5", "a") as f:
+        f["data/demo_1"] = h5py.ExternalLink("backing.h5", "/data/demo_1")
+
+    # All-external with container attrs.
+    with h5py.File(root / "all_ext.h5", "w") as f:
+        data = f.create_group("data")
+        data.attrs["env_args"] = json.dumps({"env_name": "Lift"})
+        data["demo_0"] = h5py.ExternalLink("backing.h5", "/data/demo_0")
+        data["demo_1"] = h5py.ExternalLink("backing.h5", "/data/demo_1")
+
+    # All-external without container attrs (only demo_* external links).
+    with h5py.File(root / "all_ext_bare.h5", "w") as f:
+        data = f.create_group("data")
+        data["demo_0"] = h5py.ExternalLink("backing.h5", "/data/demo_0")
+
+    # Entire /data container is an external link.
+    with h5py.File(root / "ext_container.h5", "w") as f:
+        f["data"] = h5py.ExternalLink("backing.h5", "/data")
+
+    return root
+
+
+@pytest.mark.parametrize("profile", ["auto", "robomimic"])
+def test_streamed_partial_external_episode_group(
+    external_episode_dir, test_session, monkeypatch, caplog, profile
+):
+    monkeypatch.setattr(hdf5_lib, "_local_path", lambda file: (None, False))
+    uri = (external_episode_dir / "partial.h5").as_uri()
+
+    with pytest.raises(FileError, match=r"external HDF5 link '/data/demo_1'"):
+        _episodes(uri, test_session, profile=profile, missing="raise")
+
+    kept = _episodes(uri, test_session, profile=profile, missing="keep")
+    assert [(ep.group_path, ep.profile, ep.num_steps) for ep in kept] == [
+        ("/data/demo_0", "robomimic", 5),
+        ("/data/demo_1", "robomimic", None),
+    ]
+    assert kept[0].issues == []
+    assert len(kept[1].issues) == 1
+    assert kept[1].issues[0].startswith("external_link: /data/demo_1:")
+    assert kept[1].datasets == []
+    with pytest.raises(FileError, match="external HDF5 link"):
+        kept[1].read_dataset("actions")
+
+    with caplog.at_level(logging.WARNING, logger="datachain"):
+        skipped = _episodes(uri, test_session, profile=profile, missing="skip")
+    assert [(ep.group_path, ep.num_steps, ep.issues) for ep in skipped] == [
+        ("/data/demo_0", 5, [])
+    ]
+    assert "/data/demo_1" in caplog.text
+
+
+@pytest.mark.parametrize("filename", ["all_ext.h5", "all_ext_bare.h5"])
+@pytest.mark.parametrize("profile", ["auto", "robomimic"])
+def test_streamed_all_external_episode_groups(
+    external_episode_dir, test_session, monkeypatch, caplog, filename, profile
+):
+    monkeypatch.setattr(hdf5_lib, "_local_path", lambda file: (None, False))
+    uri = (external_episode_dir / filename).as_uri()
+
+    with pytest.raises(FileError, match=r"external HDF5 link '/data/demo_0'"):
+        _episodes(uri, test_session, profile=profile, missing="raise")
+
+    kept = _episodes(uri, test_session, profile=profile, missing="keep")
+    expected_groups = (
+        ["/data/demo_0", "/data/demo_1"]
+        if filename == "all_ext.h5"
+        else ["/data/demo_0"]
+    )
+    assert [ep.group_path for ep in kept] == expected_groups
+    assert all(ep.profile == "robomimic" for ep in kept)
+    assert all(
+        len(ep.issues) == 1
+        and ep.issues[0].startswith(f"external_link: {ep.group_path}:")
+        for ep in kept
+    )
+
+    with caplog.at_level(logging.WARNING, logger="datachain"):
+        skipped = _episodes(uri, test_session, profile=profile, missing="skip")
+    assert skipped == []
+    assert "/data/demo_0" in caplog.text
+
+
+def test_streamed_external_container_group(
+    external_episode_dir, test_session, monkeypatch, caplog
+):
+    monkeypatch.setattr(hdf5_lib, "_local_path", lambda file: (None, False))
+    uri = (external_episode_dir / "ext_container.h5").as_uri()
+
+    with pytest.raises(FileError, match=r"external HDF5 link '/data'"):
+        _episodes(uri, test_session, profile="robomimic", missing="raise")
+
+    (kept,) = _episodes(uri, test_session, profile="robomimic", missing="keep")
+    assert kept.profile == "robomimic"
+    assert len(kept.issues) == 1
+    assert kept.issues[0].startswith("external_link: ")
+
+    with caplog.at_level(logging.WARNING, logger="datachain"):
+        assert _episodes(uri, test_session, profile="robomimic", missing="skip") == []
+    assert "external_link:" in caplog.text
+
+
+# --- Regression tests: non-UTF-8 surrogate-escaped attributes (P1 #3) ---
+
+
+def test_non_utf8_vlen_attr_persists_in_sqlite(tmp_dir, test_session):
+    path = tmp_dir / "non_utf8.h5"
+    with h5py.File(path, "w") as f:
+        f.create_dataset("action", data=np.zeros((3, 2)))
+        f.attrs.create("bad_vlen", b"a\xff", dtype=h5py.string_dtype("utf-8"))
+        f.attrs["bad_fixed"] = np.bytes_(b"b\xfe")
+
+    # Verify h5py returns a surrogate-escaped str for bad_vlen on read.
+    with h5py.File(path, "r") as f:
+        raw_val = f.attrs["bad_vlen"]
+        assert isinstance(raw_val, str)
+
+    dc.read_hdf5(path.as_uri(), session=test_session).save("hdf5_non_utf8_attrs")
+    reloaded = dc.read_dataset("hdf5_non_utf8_attrs", session=test_session)
+    (ep,) = list(reloaded.to_values("episode"))
+    assert ep.attrs["bad_vlen"] == "a\ufffd"
+    assert ep.attrs["bad_fixed"] == "b\ufffd"
+    assert ep.num_steps == 3
+
+
+def test_jsonable_sanitizes_surrogates():
+    assert hdf5_lib._jsonable("a\udcff") == "a\ufffd"
+    assert hdf5_lib._jsonable("ok") == "ok"
+    assert hdf5_lib._jsonable("\ud800").encode("utf-8")
+
+
+# --- Regression tests: P2 polish (SoftLink "./" & LRU cache) ---
+
+
+def test_soft_link_with_dot_segment_resolves_when_streamed(
+    tmp_dir, test_session, monkeypatch
+):
+    path = tmp_dir / "dot_softlink.h5"
+    with h5py.File(path, "w") as f:
+        f.create_dataset("action", data=np.arange(6).reshape(3, 2))
+        f["alias"] = h5py.SoftLink("./action")
+
+    monkeypatch.setattr(hdf5_lib, "_local_path", lambda file: (None, False))
+    ep = _one(path, test_session)
+    assert ep.dataset_keys() == ["action", "alias"]
+    np.testing.assert_array_equal(ep.read_dataset("alias"), np.arange(6).reshape(3, 2))
+
+
+def test_block_cached_reader_lru_eviction_and_cross_page_read():
+    import io
+
+    data = bytes(range(256))
+    reads: list[tuple[int, int]] = []
+
+    class _TrackingBytesIO(io.BytesIO):
+        def read(self, size=-1):
+            pos = self.tell()
+            out = super().read(size)
+            reads.append((pos, len(out)))
+            return out
+
+    with hdf5_lib._BlockCachedReader(
+        _TrackingBytesIO(data), page_size=16, max_pages=2
+    ) as reader:
+        # Cross-page read spanning page 0 and page 1 (offsets 10..22).
+        reader.seek(10)
+        assert reader.read(12) == data[10:22]
+        assert reads == [(0, 16), (16, 16)]
+
+        # Touch page 0 so page 1 becomes LRU.
+        reader.seek(0)
+        assert reader.read(4) == data[0:4]
+        assert len(reads) == 2
+
+        # Read page 2 -> evicts page 1 (keeps pages 0 and 2).
+        reader.seek(32)
+        assert reader.read(4) == data[32:36]
+        assert len(reads) == 3
+
+        # Page 0 is still cached; page 1 must be re-fetched.
+        reader.seek(4)
+        assert reader.read(4) == data[4:8]
+        assert len(reads) == 3
+        reader.seek(16)
+        assert reader.read(4) == data[16:20]
+        assert len(reads) == 4
