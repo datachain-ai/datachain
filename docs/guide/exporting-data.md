@@ -148,7 +148,7 @@ for lazy map-style temporal window loading (`delta_timestamps`, `compute_stats=T
 
 ## LeRobot v3 Export & Quarantine
 
-`to_lerobot()` exports curated episode rows from `dc.read_lerobot()` to a **local** LeRobot v3 dataset directory, writing per-episode frame Parquet and camera MP4 files, recomputed numeric feature statistics (`meta/stats.json`), and a manifest recording source URIs, revision, and episode counts.
+`to_lerobot()` exports curated episode rows from `dc.read_lerobot()` to a local LeRobot v3 dataset directory with per-episode frame Parquet and camera MP4 files, recomputed numeric feature statistics (`meta/stats.json`), and a provenance manifest.
 
 ```python
 import datachain as dc
@@ -166,10 +166,10 @@ out_dir = clean.to_lerobot(
 )
 ```
 
-- **Local paths only:** Both `path` and `quarantine_path` must be local filesystem paths; remote URIs (such as `s3://` or `gs://`) raise `ValueError`.
-- **Video handling (`video_mode`):** Full episode MP4s are byte-copied in every mode. For partial clips cut from a shared video file, `"auto"` (default) and `"reencode"` use lossy FFmpeg re-encoding for exact clip boundaries, while `"copy"` stream-copies with keyframe pre-roll and records the timestamp offset.
-- **Quarantine sidecar (`quarantine_chain`):** Supply a chain of rejected episodes **disjoint from `self` by `uid`** to write a `quarantine.jsonl` sidecar (inside `path` by default, or at `quarantine_path`). Reasons are read from `quarantine_reason_col` (auto-detecting `reason`, `qa`, or `issues` when omitted).
-- **Recomputed stats:** Numeric frame feature statistics are recomputed from the exported episodes rather than copying stale pre-filter stats. If you want to train directly from a filtered chain without materializing a new dataset on disk, use [`to_pytorch_lerobot(compute_stats=True)`](../references/datachain.md#datachain.lib.dc.DataChain.to_pytorch_lerobot) instead.
+- **Local paths only:** `path` and `quarantine_path` must be local filesystem paths; remote URIs raise `ValueError`.
+- **Video handling (`video_mode`):** Full episode MP4s are byte-copied in every mode. For partial clips cut from a shared video, `"auto"` (default) and `"reencode"` re-encode with FFmpeg for exact clip boundaries, while `"copy"` stream-copies with keyframe pre-roll and records the timestamp offset.
+- **Quarantine sidecar (`quarantine_chain`):** Pass a chain of rejected episodes disjoint from `self` by `uid` to write `quarantine.jsonl` (inside `path` by default, or at `quarantine_path`). Reasons come from `quarantine_reason_col` (defaulting to `reason`, `qa`, or `issues`).
+- **No-export training:** To train directly from a filtered chain without writing to disk, use [`to_pytorch_lerobot(compute_stats=True)`](../references/datachain.md#datachain.lib.dc.DataChain.to_pytorch_lerobot).
 
 ## Train/Test Split and Stratified Sampling
 

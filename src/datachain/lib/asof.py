@@ -1,8 +1,6 @@
 """In-memory per-episode timestamp alignment for multi-rate sensor streams.
 
-This module is a temporary Python/NumPy workaround for aligning multi-rate
-sensor streams inside `.map()` or UDFs while DataChain's SQLite backend lacks
-native `ASOF JOIN`. Prefer native DB-level `ASOF JOIN` once supported.
+Temporary in-memory workaround for `.map()` / UDFs until SQL `ASOF JOIN` exists.
 """
 
 import json
@@ -260,10 +258,6 @@ def asof_align(
     fill_value: Any = np.nan,
 ) -> AsofAlignment:
     """Align source samples to sorted target timestamps in the same clock domain.
-
-    In-memory Python/NumPy per-episode alignment workaround for multi-rate
-    sensor streams while DataChain's SQLite backend lacks native `ASOF JOIN`;
-    intended for use inside `.map()` or UDFs.
 
     Backward alignment selects the last source sample at or before each target.
     Forward alignment selects the first at or after it. Nearest alignment favors

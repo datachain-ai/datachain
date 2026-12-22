@@ -1,11 +1,11 @@
 # ASOF Alignment
 
-`datachain.lib.asof` is an **in-memory Python/NumPy per-episode timestamp alignment workaround**
-for multi-rate sensor streams while DataChain's SQLite backend lacks native `ASOF JOIN`.
-Use it inside `.map()` or UDFs to align sensor streams (such as IMU, joint state, or
-camera timestamps) within a single episode, summarize clock drift, and emit
-[`TimeWindow`](data-types/timewindow.md) gap intervals until native DB-level `ASOF JOIN`
-is supported.
+`datachain.lib.asof` aligns multi-rate sensor streams (such as IMU, joint state, or
+camera timestamps) within a single episode inside `.map()` or UDFs, summarizes clock
+drift, and emits [`TimeWindow`](data-types/timewindow.md) gap intervals.
+
+> **Note:** This module is a temporary in-memory Python/NumPy workaround while
+> DataChain's SQLite backend lacks native `ASOF JOIN`.
 
 ```python
 import numpy as np

@@ -2697,9 +2697,7 @@ class DataChain:
 
         Each episode gets its own frame and camera files. The export recomputes
         statistics for numeric frame features and records source URIs and episode
-        counts in the manifest. Both `path` and `quarantine_path` must be local
-        filesystem paths (remote URIs raise `ValueError`), and `quarantine_chain`
-        must be disjoint from `self` by `uid`.
+        counts in the manifest.
 
         Parameters:
             path: Local output directory (remote URIs raise `ValueError`).
@@ -2711,7 +2709,7 @@ class DataChain:
             video_mode: Full MP4s are byte-copied in every mode. For partial
                 clips, `"auto"` and `"reencode"` both use lossy FFmpeg encoding.
                 `"copy"` keeps keyframe pre-roll and records the timestamp offset.
-            quarantine_chain: Rows to write to the quarantine JSONL file. Must be
+            quarantine_chain: Rows to write to the quarantine JSONL file; must be
                 disjoint from `self` by `uid`.
             quarantine_path: Local quarantine file path (remote URIs raise
                 `ValueError`). Defaults to `quarantine.jsonl` inside the dataset
