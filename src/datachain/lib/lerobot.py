@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from itertools import accumulate
 from types import UnionType
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Any, Literal, Union, get_args, get_origin
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -334,21 +334,17 @@ class LeRobotSource(DataModel):
         name: Campaign name derived from the root URI.
         robot_type: Robot identifier from `meta/info.json`, if present.
         fps: Recording frame rate in frames per second.
-        codebase_version: LeRobot dataset format version (e.g. `"v2.0"`, `"v2.1"`,
-            `"v3.0"`).
+        codebase_version: LeRobot dataset format version (e.g. `"v3.0"`).
         features_json: JSON-encoded `features` map from `meta/info.json`.
         tasks_file: Pointer to `meta/tasks.parquet` or `meta/tasks.jsonl`, if present.
         stats_file: Pointer to campaign-level `meta/stats.json`, if present.
         video_fields_json: JSON-encoded mapping of normalized `videos.*` column names
             to original LeRobot camera feature keys.
-        modality_file: Pointer to `meta/modality.json` (GR00T / v2), if present.
-        episodes_stats_file: Pointer to per-episode `meta/episodes_stats.jsonl` (v2.1),
-            if present.
+        modality_file: Pointer to `meta/modality.json`, if present.
+        episodes_stats_file: Pointer to per-episode `meta/episodes_stats.jsonl`, if
+            present.
         total_episodes: Total episode count declared in `meta/info.json`, if present.
     """
-
-    _version: ClassVar[int] = 2
-    _compat_versions: ClassVar[tuple[type[DataModel], ...]] = ()
 
     uri: str
     name: str
@@ -364,28 +360,6 @@ class LeRobotSource(DataModel):
     total_episodes: int | None = None
 
 
-class _LeRobotSourceV1(DataModel):
-    _version: ClassVar[int] = 1
-    _modelstore_base_name: ClassVar[str] = "LeRobotSource"
-    _compat_target: ClassVar[type[DataModel]] = LeRobotSource
-
-    uri: str
-    name: str
-    robot_type: str | None
-    fps: float
-    codebase_version: str
-    features_json: str
-    tasks_file: File | None = None
-    stats_file: File | None = None
-    video_fields_json: str = "{}"
-
-    def _to_compat(self) -> LeRobotSource:
-        return LeRobotSource.model_validate(self, from_attributes=True)
-
-
-LeRobotSource._compat_versions = (_LeRobotSourceV1,)
-
-
 class LeRobotFrames(DataModel):
     """An episode's frame range in one data parquet file.
 
@@ -393,9 +367,6 @@ class LeRobotFrames(DataModel):
     `dataset_from_index`/`dataset_to_index` (dataset-wide bounds) specifies the
     episode's slice. Reads verify against the frame identifiers when supplied.
     """
-
-    _version: ClassVar[int] = 2
-    _compat_versions: ClassVar[tuple[type[DataModel], ...]] = ()
 
     file: File
     start: int | None = None
@@ -631,32 +602,6 @@ class LeRobotFrames(DataModel):
                 f"Frame identifiers do not match {ids} in {self.file.path}"
             )
         return table
-
-
-class _LeRobotFramesV1(DataModel):
-    """Legacy `LeRobotFrames@v1` without `dataset_to_index`."""
-
-    _version: ClassVar[int] = 1
-    _modelstore_base_name: ClassVar[str] = "LeRobotFrames"
-    _compat_target: ClassVar[type[DataModel]] = LeRobotFrames
-
-    file: File
-    start: int
-    end: int
-    dataset_from_index: int | None = None
-    episode_index: int | None = None
-
-    def _to_compat(self) -> LeRobotFrames:
-        return LeRobotFrames(
-            file=self.file,
-            start=self.start,
-            end=self.end,
-            dataset_from_index=self.dataset_from_index,
-            episode_index=self.episode_index,
-        )
-
-
-LeRobotFrames._compat_versions = (_LeRobotFramesV1,)
 
 
 _FRAMES_TAG = arm_selector(LeRobotFrames)

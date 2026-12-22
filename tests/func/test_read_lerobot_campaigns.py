@@ -9,7 +9,6 @@ import pytest
 
 import datachain as dc
 from tests.func.test_read_lerobot import TOP, VIDEO_PATH, WRIST
-from tests.utils import skip_if_not_sqlite
 
 DATA_PATH = "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet"
 
@@ -865,103 +864,6 @@ def test_read_lerobot_container_metadata_and_incomplete_info(tmp_dir, test_sessi
     shard.unlink()
     with pytest.raises(ValueError, match=r"No meta/episodes/ parquet files"):
         dc.read_lerobot(null_dc, session=test_session, update=True)
-
-
-@skip_if_not_sqlite
-def test_lerobot_frames_v1_compat_dataset(tmp_dir, test_session, empty_model_store):
-    import sqlalchemy
-
-    from datachain.lib.lerobot import _LeRobotFramesV1
-    from datachain.lib.model_store import ModelStore
-
-    camp = _make_campaign(tmp_dir / "v1_compat", cameras=[TOP], lengths=[4, 3])
-    data_pq = camp / "data/chunk-000/file-000.parquet"
-    data_file = dc.read_storage(data_pq, session=test_session).to_values("file")[0]
-
-    f0 = dc.LeRobotFrames(
-        file=data_file, start=0, end=4, dataset_from_index=0, episode_index=0
-    )
-    f1 = dc.LeRobotFrames(
-        file=data_file, start=4, end=7, dataset_from_index=4, episode_index=1
-    )
-    dc.read_values(
-        id=[0, 1, 2],
-        frames=[f0, f1, None],
-        req_frames=[f0, f1, f0],
-        output={
-            "id": int,
-            "frames": dc.LeRobotFrames | None,
-            "req_frames": dc.LeRobotFrames,
-        },
-        session=test_session,
-    ).save("legacy_lerobot_v1")
-
-    # Mutate SQLite table and dataset version metadata to match pre-PR07
-    # `LeRobotFrames@v1` (no `dataset_to_index` column or field).
-    ds = test_session.catalog.get_dataset("legacy_lerobot_v1", versions=None)
-    ver = ds.get_version(ds.latest_version)
-    wh = test_session.catalog.warehouse
-    table_name = wh.dataset_table_name(ds, ver.version)
-    with wh.db.transaction():
-        wh.db.execute(
-            sqlalchemy.text(
-                f'ALTER TABLE "{table_name}" DROP COLUMN frames__dataset_to_index'
-            )
-        )
-        wh.db.execute(
-            sqlalchemy.text(
-                f'ALTER TABLE "{table_name}" DROP COLUMN req_frames__dataset_to_index'
-            )
-        )
-    if table_name in wh.db.metadata.tables:
-        wh.db.metadata.remove(wh.db.metadata.tables[table_name])
-
-    schema = dict(ver.feature_schema)
-    schema["frames"] = schema["frames"].replace("LeRobotFrames@v2", "LeRobotFrames@v1")
-    schema["req_frames"] = "LeRobotFrames@v1"
-    cts = dict(schema["_custom_types"])
-    v2_ct = dict(cts.pop("LeRobotFrames@v2"))
-    v1_fields = {k: v for k, v in v2_ct["fields"].items() if k != "dataset_to_index"}
-    v1_fields["start"] = "int"
-    v1_fields["end"] = "int"
-    v1_bases = [
-        ["LeRobotFrames@v1" if x == "LeRobotFrames@v2" else x for x in b]
-        for b in v2_ct.get("bases", [])
-    ]
-    cts["LeRobotFrames@v1"] = {
-        **v2_ct,
-        "name": "LeRobotFrames@v1",
-        "fields": v1_fields,
-        "bases": v1_bases,
-    }
-    schema["_custom_types"] = cts
-    new_ver_schema = {
-        k: (v() if isinstance(v, type) else v).to_dict()
-        for k, v in ver.schema.items()
-        if k not in ("frames__dataset_to_index", "req_frames__dataset_to_index")
-    }
-    test_session.catalog.metastore.update_dataset_version(
-        ds, ds.latest_version, feature_schema=schema, schema=new_ver_schema
-    )
-
-    ModelStore.store.clear()
-    reloaded = dc.read_dataset("legacy_lerobot_v1", session=test_session)
-    assert reloaded.schema["req_frames"] is _LeRobotFramesV1
-    assert ModelStore.get("LeRobotFrames", 1) is _LeRobotFramesV1
-    assert ModelStore.get("LeRobotFrames", 2) is dc.LeRobotFrames
-    assert len(reloaded.to_list()) == 3
-
-    rows = sorted(reloaded.to_list("id", "frames", "req_frames"), key=lambda r: r[0])
-    (_, opt0, req0), (_, opt1, req1), (_, opt2, req2) = rows
-    assert opt2 is None
-    for fr in (opt0, opt1, req0, req1, req2):
-        assert type(fr) is dc.LeRobotFrames
-        assert fr.dataset_to_index is None
-    assert opt0.length == 4
-    assert opt1.length == 3
-    assert opt0.to_arrow(columns=["index"])["index"].to_pylist() == [0, 1, 2, 3]
-    assert opt1.to_arrow(columns=["index"])["index"].to_pylist() == [4, 5, 6]
-    assert req0.to_arrow(columns=["index"])["index"].to_pylist() == [0, 1, 2, 3]
 
 
 def test_read_lerobot_cameraless_metadata_column_named_videos(tmp_dir, test_session):

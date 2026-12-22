@@ -333,7 +333,7 @@ windows = (
 
 ## LeRobot Datasets
 
-`dc.read_lerobot()` reads [LeRobot](https://github.com/huggingface/lerobot) v2.0, v2.1, and v3 datasets as one row per episode: episode metadata (`episode_index`, `length`, `task`, ...), campaign metadata (`source`: [`LeRobotSource`](../references/data-types/lerobot.md)), lazy per-frame data (`frames`: [`LeRobotFrames`](../references/data-types/lerobot.md)), a `VideoFragment` per camera under `videos`, and any missing-file diagnostics in `issues`. For v3 datasets, only `meta/info.json`, `meta/tasks.parquet`, and `meta/episodes/*.parquet` footers are read upfront (`meta/episodes/*.parquet` shards are read lazily on execution so `.filter()` and `.select()` push down and skip untouched shards); for v2.0/v2.1 datasets, `meta/episodes.jsonl`, `meta/tasks.jsonl`, and `meta/episodes_stats.jsonl` (when present) are used. Videos and frame data are loaded lazily on access. Names are normalized like `read_parquet` columns (e.g. `observation.image` → `videos.observation_image`).
+`dc.read_lerobot()` reads [LeRobot](https://github.com/huggingface/lerobot) v2.0+ datasets as one row per episode: episode metadata (`episode_index`, `length`, `task`, ...), campaign metadata (`source`: [`LeRobotSource`](../references/data-types/lerobot.md)), lazy per-frame data (`frames`: [`LeRobotFrames`](../references/data-types/lerobot.md)), a `VideoFragment` per camera under `videos`, and any missing-file diagnostics in `issues`. Only dataset and episode metadata are read upfront; frame data and videos load lazily on access (`.filter()` and `.select()` push down when reading Parquet episode shards). Names are normalized like `read_parquet` columns (e.g. `observation.image` → `videos.observation_image`).
 
 **Filter episodes and combine campaigns without touching videos or frame data:**
 
@@ -405,7 +405,7 @@ ds = (
 loader = DataLoader(ds, batch_size=32, shuffle=True, num_workers=4)
 ```
 
-Filtered LeRobot v3 datasets return `ds.meta.stats == {}` by default rather than reusing stale pre-filter campaign stats; pass `compute_stats=True` to compute exact numeric stats lazily on first access to `ds.meta.stats`.
+By default (`compute_stats=False`), `ds.meta.stats` reuses existing stats only when valid for the selection (otherwise `{}`); pass `compute_stats=True` to compute numeric stats lazily on first access.
 
 ## SQL Databases
 
