@@ -60,7 +60,9 @@ drift, joint spikes, and action-chunk boundary jumps—without an LLM.
 
 Pass `dc.checks.robotics()` to `.map()` to get a `RoboticsCheck` column
 (`status`, `rules`, `details`, `windows`, `total_windows`, `abstained`, `error`), or call
-`dc.checks.check_episode()` directly on a single episode.
+`dc.checks.check_episode()` directly on a single episode. Camera sampling
+defaults to adaptive `num_frames=None` (minimum 16 frames, scaled per camera to
+cover the smallest positive `min_*_s` threshold up to 512 frames).
 
 ```python
 import datachain as dc

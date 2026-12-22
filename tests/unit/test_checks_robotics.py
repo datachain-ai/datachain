@@ -851,6 +851,26 @@ def test_autobind_uid_opt_out_and_source_filtering():
     ctx_lr = BindContext(settings=None, target=Mapper, schema=schema_lr)
     assert default_spec.bind_columns(ctx_lr) == ["frames", "uid", "source"]
 
+    from typing import Optional
+
+    for optional_lr in (
+        LeRobotSource | None,
+        Optional[LeRobotSource],  # noqa: UP045
+    ):
+        ctx_opt_lr = BindContext(
+            settings=None,
+            target=Mapper,
+            schema={"frames": object, "uid": str, "source": optional_lr},
+        )
+        assert default_spec.bind_columns(ctx_opt_lr) == ["frames", "uid", "source"]
+
+    ctx_mixed_union = BindContext(
+        settings=None,
+        target=Mapper,
+        schema={"frames": object, "uid": str, "source": LeRobotSource | str},
+    )
+    assert default_spec.bind_columns(ctx_mixed_union) == ["frames", "uid"]
+
     for opt_out in (False, ""):
         spec = dc.checks.robotics(
             videos_col=None,
@@ -1023,3 +1043,47 @@ def test_encoded_camera_boundary_blackout_not_missed(tmp_path, test_session):
     assert len(qa.windows) == 1
     assert qa.windows[0].start_s == pytest.approx(1.0)
     assert qa.windows[0].end_s == pytest.approx(1.5)
+
+
+def test_adaptive_num_frames_default_healthy_16s_video(tmp_path, test_session):
+    av = pytest.importorskip("av")
+    texture = planted_images()[0][1]
+    fps = 10
+    path = tmp_path / "healthy_16s.mp4"
+    with av.open(str(path), "w") as container:
+        stream = container.add_stream("mpeg4", rate=fps)
+        stream.codec_context.width = stream.codec_context.height = 32
+        for idx in range(16 * fps):
+            img = np.roll(texture, idx % 32, axis=1)
+            frame = av.VideoFrame.from_ndarray(img, format="gray")
+            frame.pts = idx
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    clip = VideoFile.at(path, session=test_session)
+
+    # Default check_episode() and robotics() adapt num_frames to cover min_black_s=0.5
+    # on a 16s clip without abstaining.
+    qa_episode = check_episode(
+        videos=clip,
+        checks=["frozen_camera", "black_camera", "blur_camera"],
+    )
+    assert qa_episode.status == "pass"
+    assert qa_episode.abstained == []
+    assert qa_episode.windows == []
+
+    spec = dc.checks.robotics(frames_col=None)
+    qa_spec = spec.evaluate(clip)
+    assert qa_spec.status == "pass"
+    assert qa_spec.abstained == []
+    assert qa_spec.windows == []
+
+    # Explicit num_frames=16 still preserves sparse-sampling abstention on >7.5s clips.
+    qa_explicit = check_episode(
+        videos=clip,
+        checks=["frozen_camera", "black_camera"],
+        num_frames=16,
+    )
+    assert qa_explicit.status == "pass"
+    assert any("sample_step_exceeds_min_duration" in a for a in qa_explicit.abstained)

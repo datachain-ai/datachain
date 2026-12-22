@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, fields
 from itertools import pairwise
 from numbers import Integral
-from typing import TYPE_CHECKING, Any, Literal, Self
+from types import UnionType
+from typing import TYPE_CHECKING, Any, Literal, Self, Union, get_args, get_origin
 
 import numpy as np
 import pyarrow as pa
@@ -39,6 +41,8 @@ EpisodeVideos = CameraInput | Mapping[str, CameraInput | None] | BaseModel
 
 _ROBOTICS_CHECK_VERSION = 1
 _MAX_CHECK_WINDOWS = 64
+_DEFAULT_NUM_FRAMES = 16
+_MAX_AUTO_NUM_FRAMES = 512
 
 
 class _AbstainError(Exception):
@@ -919,7 +923,7 @@ class _Options:
     gripper_state_col: str | None = None
     gripper_action_col: str | None = None
     gripper_index: int = -1
-    num_frames: int = 16
+    num_frames: int | None = None
     frozen_threshold: float = 1.0
     black_threshold: float = 10.0
     blur_threshold: float = 50.0
@@ -946,6 +950,7 @@ class _Options:
             if value is None and name in (
                 "gripper_state_col",
                 "gripper_action_col",
+                "num_frames",
                 "max_dt_s",
                 "max_jerk",
             ):
@@ -1144,6 +1149,24 @@ def _cameras(videos, lerobot_source: LeRobotSource | None = None):
     return {"camera": videos} if videos is not None else {}
 
 
+def _resolve_num_frames(
+    num_frames: int | None,
+    duration: float | None,
+    minimums: Sequence[float],
+) -> int:
+    if num_frames is not None:
+        return num_frames
+    if duration is None or not _finite_number(duration) or duration <= 0:
+        return _DEFAULT_NUM_FRAMES
+    positive = [m for m in minimums if m > 0]
+    if not positive:
+        return _DEFAULT_NUM_FRAMES
+    ratio = float(duration) / min(positive)
+    if not math.isfinite(ratio) or ratio >= _MAX_AUTO_NUM_FRAMES - 1:
+        return _MAX_AUTO_NUM_FRAMES
+    return min(_MAX_AUTO_NUM_FRAMES, max(_DEFAULT_NUM_FRAMES, math.ceil(ratio) + 1))
+
+
 def _camera_results(videos, selected, opt, ctx, lerobot_source=None):
     durations = {}
     results = {rule: [] for rule in selected if rule in _VIDEO_NAMES}
@@ -1177,7 +1200,12 @@ def _camera_results(videos, selected, opt, ctx, lerobot_source=None):
                     else bounds[2]
                 )
             if results:
-                samples = _samples(video, opt.num_frames, bounds)
+                num_frames = _resolve_num_frames(
+                    opt.num_frames,
+                    durations.get(name),
+                    [thresholds[rule][1] for rule in results],
+                )
+                samples = _samples(video, num_frames, bounds)
                 if not bounds:
                     durations[name] = samples.end - samples.times[0]
             elif not bounds and cameras:
@@ -1305,9 +1333,12 @@ def check_episode(
               `state_col="observation.state"`, `action_col="action"`,
               `gripper_state_col=None`, `gripper_action_col=None`,
               `gripper_index=-1`.
-            - Camera: `num_frames=16`, `frozen_threshold=1.0`,
-              `black_threshold=10.0`, `blur_threshold=50.0`,
-              `min_frozen_s=1.0`, `min_black_s=0.5`, `min_blur_s=0.0`.
+            - Camera: `num_frames=None` (adaptive: minimum 16, scaled per
+              camera to cover the smallest positive `min_*_s` threshold up to
+              512 frames; pass an explicit `int >= 2` to fix the frame count),
+              `frozen_threshold=1.0`, `black_threshold=10.0`,
+              `blur_threshold=50.0`, `min_frozen_s=1.0`, `min_black_s=0.5`,
+              `min_blur_s=0.0`.
             - Kinematics: `motion_threshold=1e-3`, `min_idle_s=1.0`,
               `min_actuation=0.05`, `max_dt_s=None`, `max_dt_ratio=2.5`,
               `min_gap_excess_s=0.001`, `max_duration_mismatch_s=0.5`,
@@ -1332,6 +1363,17 @@ def check_episode(
     return _evaluate(_selection(checks), _options(options), frames, videos, uid, file)
 
 
+def _is_lerobot_source_type(annotation: Any) -> bool:
+    if isinstance(annotation, type):
+        return issubclass(annotation, LeRobotSource)
+    if get_origin(annotation) in (Union, UnionType):
+        non_none = [arg for arg in get_args(annotation) if arg is not type(None)]
+        return bool(non_none) and all(
+            isinstance(arg, type) and issubclass(arg, LeRobotSource) for arg in non_none
+        )
+    return False
+
+
 @dataclass(frozen=True)
 class RoboticsCheckSpec(BoundSpec):
     """A configured row-wise robotics QA check (`dc.checks.robotics()`) for `.map()`."""
@@ -1349,11 +1391,7 @@ class RoboticsCheckSpec(BoundSpec):
             if self.auto_uid and "uid" not in keys and "uid" in schema:
                 cols.append(("uid", "uid"))
             source_type = schema.get("source")
-            if (
-                isinstance(source_type, type)
-                and issubclass(source_type, LeRobotSource)
-                and "lerobot_source" not in keys
-            ):
+            if _is_lerobot_source_type(source_type) and "lerobot_source" not in keys:
                 cols.append(("lerobot_source", "source"))
         return tuple(cols)
 
@@ -1488,11 +1526,13 @@ def robotics(
             `gripper_noop`, `timestamp_drift`, `joint_spikes`,
             `action_chunk_boundary`.
         **options: Check column names and thresholds forwarded to
-            `check_episode()` (e.g., `num_frames=16`, `frozen_threshold=1.0`,
-            `black_threshold=10.0`, `blur_threshold=50.0`, `min_frozen_s=1.0`,
-            `min_idle_s=1.0`, `max_vel=10.0`, `joint_limits=None`,
-            `chunk_size=16`, `timestamp_col="timestamp"`,
-            `state_col="observation.state"`, `action_col="action"`).
+            `check_episode()` (e.g., `num_frames=None` — adaptive minimum 16,
+            scaled per camera to cover `min_*_s` up to 512 frames —
+            `frozen_threshold=1.0`, `black_threshold=10.0`,
+            `blur_threshold=50.0`, `min_frozen_s=1.0`, `min_idle_s=1.0`,
+            `max_vel=10.0`, `joint_limits=None`, `chunk_size=16`,
+            `timestamp_col="timestamp"`, `state_col="observation.state"`,
+            `action_col="action"`).
 
     Returns:
         `RoboticsCheckSpec` for `.map()`, producing a `RoboticsCheck` column.
