@@ -693,6 +693,7 @@ def _v2_campaign(root, *, version="v2.1", base=0, video=False):
     info = {
         "codebase_version": version,
         "chunks_size": 1,
+        "total_episodes": 2,
         "features": features,
         "fps": FPS,
         "data_path": V2_DATA,

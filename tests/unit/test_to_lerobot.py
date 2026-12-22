@@ -31,6 +31,7 @@ def _make_campaign(root, *, with_video=False):
         "codebase_version": "v3.0",
         "robot_type": "aloha",
         "fps": 10.0,
+        "total_episodes": 2,
         "features": features,
         "data_path": "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet",
         "video_path": (
@@ -201,7 +202,7 @@ def test_to_pytorch_lerobot_missing_videos(tmp_dir, test_session, caplog):
 
 @pytest.mark.parametrize("shape", [(), (2,), (2, 3)])
 def test_merge_stats_unequal_counts_and_empty_group(shape):
-    from datachain.lib.lerobot_dataset import _merge_stats
+    from datachain.lib.lerobot_common import _merge_stats
 
     values = np.arange(7 * int(np.prod(shape))).reshape(7, *shape) + 1.0e8
     total = {}
@@ -257,7 +258,7 @@ def test_saved_filtered_legacy_stats(tmp_dir, test_session, caplog):
 @pytest.mark.parametrize("field", ["mean", "std", "min", "max"])
 @pytest.mark.parametrize("bad", [float("nan"), float("inf")])
 def test_merge_stats_rejects_nonfinite(field, bad):
-    from datachain.lib.lerobot_dataset import _merge_stats
+    from datachain.lib.lerobot_common import _merge_stats
 
     entry = {key: [1] for key in ("mean", "std", "min", "max", "count")}
     entry[field] = [bad]
@@ -267,7 +268,13 @@ def test_merge_stats_rejects_nonfinite(field, bad):
 
 @pytest.mark.parametrize(
     ("chunks_size", "declared", "expected"),
-    [(None, None, 2), (1000.0, 1, None), (None, 3, None), (1000.0, 2.0, None)],
+    [
+        (None, 2, 2),
+        (None, None, None),
+        (1000.0, 1, None),
+        (None, 3, None),
+        (1000.0, 2.0, None),
+    ],
 )
 def test_v3_optional_info(tmp_dir, test_session, chunks_size, declared, expected):
     root = _make_campaign(tmp_dir / "v3")
@@ -293,6 +300,7 @@ def test_conflicting_total_episodes(tmp_dir, test_session):
     first = dc.read_lerobot(root, session=test_session).save("two_episodes")
     shard = root / "meta/episodes/chunk-000/file-000.parquet"
     pq.write_table(pq.read_table(shard).slice(0, 1), shard)
+    _patch_json(root / "meta/info.json", lambda info: info.update(total_episodes=1))
     second = dc.read_lerobot(root, session=test_session, update=True)
     with pytest.raises(ValueError, match="different total_episodes"):
         first.union(second).to_pytorch_lerobot()

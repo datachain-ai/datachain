@@ -42,6 +42,7 @@ def _campaign(root, tasks=("pick", "place"), base=0, cameras=(), stats=None):
                 "codebase_version": "v3.0",
                 "fps": FPS,
                 "robot_type": "arm",
+                "total_episodes": 3,
                 "features": features,
                 "data_path": DATA,
                 "video_path": VIDEO,
@@ -546,7 +547,7 @@ def test_snapshot_conflicts_and_mixed_singleton_shapes(tmp_path, test_session):
 
 
 def test_columns_extension_array_casting_and_metadata():
-    from datachain.lib.lerobot_dataset import _columns
+    from datachain.lib.lerobot_common import _columns
 
     class _Array2DType(pa.ExtensionType):
         def __init__(self):
@@ -733,6 +734,7 @@ def test_episode_lru_eviction_metadata_compat_and_missing_task(tmp_path, test_se
                 "codebase_version": "v3.0",
                 "fps": FPS,
                 "robot_type": "arm",
+                "total_episodes": 3,
                 "features": features,
                 "data_path": DATA,
                 "video_path": VIDEO,
@@ -821,7 +823,7 @@ def test_episode_lru_eviction_metadata_compat_and_missing_task(tmp_path, test_se
 def test_episode_and_camera_metadata_validation(tmp_path, test_session):
     from types import SimpleNamespace
 
-    from datachain.lib.lerobot_dataset import _resolve_video_fields
+    from datachain.lib.lerobot_common import _resolve_video_fields
 
     # Camera schema validation on missing videos, column alias, or field mapping.
     root = _campaign(tmp_path / "cam", cameras=[TOP])
@@ -1353,3 +1355,91 @@ def test_optional_meta_stats_with_missing_shard_columns(tmp_path, test_session):
             values.astype(np.float64).reshape(-1, 1)
         ).items():
             np.testing.assert_allclose(summary[field], result, rtol=1e-14)
+
+
+def test_missing_total_episodes_skips_unverified_campaign_stats(
+    tmp_path, test_session, caplog
+):
+    x = np.arange(6)
+    root = _campaign(tmp_path / "partial", stats={"action": _action_stats(x)})
+    _patch_json(root / "meta/info.json", lambda info: info.pop("total_episodes", None))
+    chain = dc.read_lerobot(root, session=test_session)
+    sources = chain.to_values("source")
+    assert all(s.total_episodes is None for s in sources)
+    ds = chain.to_pytorch_lerobot()
+    assert ds.meta.stats == {}
+    assert "Cannot verify full campaign coverage" in caplog.text
+
+
+@pytest.mark.parametrize("compute_stats", [False, True])
+def test_video_only_id_only_parquet_preserves_episode_lengths(
+    tmp_path, test_session, compute_stats
+):
+    import av
+
+    root = tmp_path / f"video_only_{compute_stats}"
+    (root / "meta/episodes/chunk-000").mkdir(parents=True)
+    (root / "data/chunk-000").mkdir(parents=True)
+    video_path = root / "videos/observation.images.top/chunk-000/file-000.mp4"
+    video_path.parent.mkdir(parents=True)
+    with av.open(str(video_path), "w") as container:
+        stream = container.add_stream("libx264", rate=FPS)
+        stream.width = stream.height = 16
+        stream.pix_fmt = "yuv420p"
+        for i in range(5):
+            arr = np.full((16, 16, 3), 20 + i * 10, dtype=np.uint8)
+            container.mux(stream.encode(av.VideoFrame.from_ndarray(arr, "rgb24")))
+        container.mux(stream.encode())
+
+    features = {
+        "observation.images.top": {"dtype": "video", "shape": [16, 16, 3]},
+        "timestamp": {"dtype": "float32", "shape": [1]},
+        "frame_index": {"dtype": "int64", "shape": [1]},
+        "index": {"dtype": "int64", "shape": [1]},
+        "episode_index": {"dtype": "int64", "shape": [1]},
+    }
+    info = {
+        "codebase_version": "v3.0",
+        "fps": FPS,
+        "total_episodes": 2,
+        "total_frames": 5,
+        "data_path": DATA,
+        "video_path": VIDEO,
+        "features": features,
+    }
+    (root / "meta/info.json").write_text(json.dumps(info))
+    pq.write_table(
+        pa.table({"index": [0, 1, 2, 3, 4], "episode_index": [0, 0, 1, 1, 1]}),
+        root / "data/chunk-000/file-000.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "episode_index": [0, 1],
+                "length": [2, 3],
+                "tasks": [["t0"], ["t0"]],
+                "data/chunk_index": [0, 0],
+                "data/file_index": [0, 0],
+                "dataset_from_index": [0, 2],
+                "dataset_to_index": [2, 5],
+                "videos/observation.images.top/chunk_index": [0, 0],
+                "videos/observation.images.top/file_index": [0, 0],
+                "videos/observation.images.top/from_timestamp": [0.0, 2 / FPS],
+                "videos/observation.images.top/to_timestamp": [2 / FPS, 5 / FPS],
+            }
+        ),
+        root / "meta/episodes/chunk-000/file-000.parquet",
+    )
+
+    chain = dc.read_lerobot(root, session=test_session)
+    for reverse in (False, True):
+        ds = chain.to_pytorch_lerobot(compute_stats=compute_stats)
+        assert len(ds) == 5
+        indices = [4, 3, 2, 1, 0] if reverse else [0, 1, 2, 3, 4]
+        items = {i: ds[i] for i in indices}
+        assert [int(items[i]["episode_index"]) for i in range(5)] == [0, 0, 1, 1, 1]
+        assert [int(items[i]["frame_index"]) for i in range(5)] == [0, 1, 0, 1, 2]
+        assert [int(items[i]["index"]) for i in range(5)] == [0, 1, 2, 3, 4]
+        if compute_stats:
+            np.testing.assert_array_equal(ds.meta.stats["frame_index"]["count"], [5])
+            np.testing.assert_array_equal(ds.meta.stats["timestamp"]["count"], [5])
