@@ -18,7 +18,7 @@ DataChain's API is organized into several modules:
     - [ZipVFile](./data-types/zipvfile.md) - Virtual file reader for members inside ZIP archives
     - [ZarrStore](./data-types/zarrstore.md) - Zarr store, array, and lazy selection models
     - [McapFile](./data-types/mcapfile.md) - MCAP robotics recording file and slice models
-    - [LeRobot](./data-types/lerobot.md) - LeRobot v2.0, v2.1, and v3 robotics episode source and frame models
+    - [LeRobot](./data-types/lerobot.md) - LeRobot robotics episode source and frame models
     - [TimeWindow](./data-types/timewindow.md) - Evidence time window with Foxglove and Rerun viewer handoff
     - [ArrowRow](./data-types/arrowrow.md) - Working with Arrow-supported file
     - [BBox](./data-types/bbox.md) - Bounding box data type

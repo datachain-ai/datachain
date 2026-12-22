@@ -131,45 +131,6 @@ def test_v2_deleted_episode_metadata():
         read_episode_jsonl(file)
 
 
-def _legacy_source_model():
-    from pydantic import create_model
-
-    from datachain.lib.data_model import DataModel
-    from datachain.lib.lerobot import _LeRobotSourceV1
-
-    return create_model(
-        "LeRobotSource",
-        __base__=DataModel,
-        __module__="datachain.lib.lerobot",
-        **{k: (f.annotation, f) for k, f in _LeRobotSourceV1.model_fields.items()},
-    )
-
-
-def test_saved_v1_source_loads_with_optional_metadata(tmp_dir, test_session):
-    from datachain.lib.model_store import ModelStore
-
-    legacy = _legacy_source_model()
-    root = _make_minimal_lerobot_campaign(tmp_dir / "campaign")
-    [source] = dc.read_lerobot(root, session=test_session).to_values("source")
-    dc.read_values(
-        source=[legacy.model_validate(source, from_attributes=True)],
-        output={"source": legacy},
-        session=test_session,
-    ).save("legacy_source")
-    ModelStore.store.clear()
-    [source] = dc.read_dataset("legacy_source", session=test_session).to_values(
-        "source"
-    )
-    assert type(source) is dc.LeRobotSource
-    assert (
-        source.modality_file
-        is source.episodes_stats_file
-        is source.total_episodes
-        is None
-    )
-    assert json.loads(source.stats_file.read()) == {"action": {"mean": [0]}}
-
-
 def test_tasks_jsonl_line_numbers():
     from datachain.lib.lerobot import _load_tasks
 

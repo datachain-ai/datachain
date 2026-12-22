@@ -30,7 +30,7 @@ Never use: `from datachain import File, C, func`
 - `dc.read_storage("s3://bucket/path/", type="image")` -- files from cloud storage
 - `dc.read_csv()`, `dc.read_json()`, `dc.read_parquet()`, `dc.read_lance()` -- structured formats
 - `dc.read_mcap("s3://bucket/logs/", topics="/joint_states")` -- MCAP robotics logs, one row per file or time window (`McapFile` / `McapSlice`, `summary`)
-- `dc.read_lerobot("hf://datasets/lerobot/pusht")` -- LeRobot v2.0/v2.1/v3 robotics dataset, one row per episode with lazy `frames` and camera `VideoFragment`s
+- `dc.read_lerobot("hf://datasets/lerobot/pusht")` -- LeRobot v2.0+ robotics dataset, one row per episode with lazy `frames` and camera `VideoFragment`s
 - `dc.read_storage("s3://bucket/*.zip").settings(prefetch=0).gen(file=process_zip)` -- partial byte-range ZIP reading via `ZipVFile` (`from datachain.lib.zip import process_zip`) without downloading full archives
 - `dc.read_database(query, connection_string)` -- relational databases
 - `dc.read_dataset("name", version="1.0.0")` -- an explicit saved version
@@ -68,7 +68,7 @@ Never use: `from datachain import File, C, func`
 - `.persist()` -- anonymous cache for branching
 - `.to_pandas()`, `.to_parquet()`, `.to_lance()`, `.to_csv()`, `.to_json()` -- export formats
 - `.to_pytorch(transform=..., tokenizer=...)` -- iterable PyTorch Dataset for a DataLoader
-- `.to_pytorch_lerobot(delta_timestamps=..., compute_stats=True)` -- lazy map-style PyTorch Dataset over `read_lerobot()` episodes with temporal windows (pass `compute_stats=True` for filtered v3 datasets)
+- `.to_pytorch_lerobot(delta_timestamps=..., compute_stats=True)` -- lazy map-style PyTorch Dataset over `read_lerobot()` episodes with temporal windows
 - `.to_storage("s3://output/")` -- write files to storage (`dc.TreeFile` preserves relative paths)
 - `.to_database("table", "connection_string")` -- write to a relational database
 
