@@ -959,7 +959,13 @@ def test_read_parquet_columns_fetches_ranges_in_process_when_prefetch_budget_ful
         [end - start for url, start, end in http_requests if url.endswith(name)]
         for name in ("part0.parquet", "part1.parquet")
     ]
-    assert sorted(sizes) == [[65536, 77, 77], [65536, 65536, 77, 77]]
+    chunk = (
+        pq.read_metadata(tmp_path / "part0.parquet")
+        .row_group(0)
+        .column(0)
+        .total_compressed_size
+    )
+    assert sorted(sizes) == [[65536, chunk, chunk], [65536, 65536, chunk, chunk]]
 
 
 def test_read_parquet_columns_releases_budget_on_failed_range_fetch(

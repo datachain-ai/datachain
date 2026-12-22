@@ -67,7 +67,10 @@ def _required_frame_cols(features: Features) -> set[str]:
     return {
         k
         for k, f in features.items()
-        if f["dtype"] != "video" and k not in _IDS and k not in _OPTIONAL_META_COLS
+        if f["dtype"] != "video"
+        and k not in _IDS
+        and k not in _OPTIONAL_META_COLS
+        and k != "task"
     }
 
 
@@ -403,6 +406,7 @@ def _read_episodes(
     fields_cache: dict[tuple[str, str, type[Any]], dict[str, str]] = {}
 
     with closing(chain.to_iter(*cols, "source")) as raw_rows:
+        row: tuple[Any, ...]
         for row in raw_rows:
             if not has_videos:
                 row = (*row[:4], None, row[4])
