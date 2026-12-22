@@ -20,6 +20,7 @@ from datachain.lib.mcap_ros2 import (
     RosImage,
     RosImu,
     RosJointState,
+    RosKeyValue,
     _CdrReader,
     _normalize_schema_name,
     extract_ros2_header,
@@ -458,12 +459,13 @@ def test_extract_header_from_dict_and_object():
     ],
 )
 def test_extract_header_without_header(decoded):
-    assert extract_ros2_header(decoded) == (0, "")
+    assert extract_ros2_header(decoded) == (None, "")
 
 
 @pytest.mark.parametrize(
     "sec,nanosec,expected",
     [
+        (0, 0, (0, "f")),
         (0, 999_999_999, (999_999_999, "f")),
         (1, 0, (1_000_000_000, "f")),
         (-(1 << 31), 0, (-(1 << 31) * 1_000_000_000, "f")),
@@ -473,11 +475,11 @@ def test_extract_header_without_header(decoded):
             (((1 << 31) - 1) * 1_000_000_000 + 999_999_999, "f"),
         ),
         (-3, 500, (-3 * 1_000_000_000 + 500, "f")),
-        (0, 1_000_000_000, (0, "")),
-        (0, -1, (0, "")),
-        (1 << 31, 0, (0, "")),
-        (-(1 << 31) - 1, 0, (0, "")),
-        (10**30, 0, (0, "")),
+        (0, 1_000_000_000, (None, "")),
+        (0, -1, (None, "")),
+        (1 << 31, 0, (None, "")),
+        (-(1 << 31) - 1, 0, (None, "")),
+        (10**30, 0, (None, "")),
     ],
 )
 def test_extract_header_validates_time_bounds(sec, nanosec, expected):
@@ -486,11 +488,11 @@ def test_extract_header_validates_time_bounds(sec, nanosec, expected):
 
 
 def test_extract_header_with_partial_or_malformed_header():
-    assert extract_ros2_header({"header": {"frame_id": "f"}}) == (0, "f")
+    assert extract_ros2_header({"header": {"frame_id": "f"}}) == (None, "f")
     bad_stamp = {"header": {"stamp": {"sec": "1", "nanosec": 2}, "frame_id": 3}}
-    assert extract_ros2_header(bad_stamp) == (0, "")
+    assert extract_ros2_header(bad_stamp) == (None, "")
     bool_stamp = {"header": {"stamp": {"sec": True, "nanosec": 0}}}
-    assert extract_ros2_header(bool_stamp) == (0, "")
+    assert extract_ros2_header(bool_stamp) == (None, "")
 
 
 def test_serialize_decoded_json_omits_byte_buffers():
@@ -651,6 +653,8 @@ def test_message_to_image():
     msg = message("sensor_msgs/msg/Image", ros2_cdr.image(2, 3, "bgr8", 12, data))
     img = msg.to_image()
     assert img == RosImage(
+        topic="/t",
+        log_time=1,
         header_stamp_ns=5_000_000_006,
         frame_id="camera",
         height=2,
@@ -674,6 +678,7 @@ def test_ros_image_does_not_persist_raw_pixel_data():
     assert "data" not in dumped
     assert dumped["data_len"] == len(data)
     reloaded_img = RosImage(**dumped)
+    assert reloaded_img == img
     assert reloaded_img.data == b""
     assert reloaded_img.data_len == len(data)
     with pytest.raises(ValueError, match="image pixel data is not loaded"):
@@ -692,16 +697,17 @@ def test_message_to_diagnostics():
                 name="motor",
                 message="ok",
                 hardware_id="hw-1",
-                values_json=(
-                    '[{"key":"temp","value":"41.5"},{"key":"rpm","value":"1200"}]'
-                ),
+                values=[
+                    RosKeyValue(key="temp", value="41.5"),
+                    RosKeyValue(key="rpm", value="1200"),
+                ],
             ),
             RosDiagnosticStatus(
                 header_stamp_ns=7_000_000_008,
                 level=2,
                 name="battery",
                 message="low voltage",
-                values_json="[]",
+                values=[],
             ),
         ],
     )
@@ -779,7 +785,25 @@ def test_decoded_is_parsed_from_decoded_json_and_cached():
 
 def test_new_message_fields_default_to_empty():
     msg = message("sensor_msgs/msg/Imu", ros2_cdr.imu())
-    assert (msg.decoded_json, msg.header_stamp_ns, msg.frame_id) == ("", 0, "")
+    assert (msg.decoded_json, msg.header_stamp_ns, msg.frame_id) == ("", None, "")
+
+
+def test_message_equality_ignores_transient_decoder_state():
+    msg1 = decoded_message("sensor_msgs/msg/JointState", ros2_cdr.joint_state())
+    msg2 = reloaded(msg1)
+    assert msg1 == msg2
+    # Accessing .decoded populates _decoded_json_cache without breaking equality.
+    assert msg2.decoded == msg1.decoded
+    assert msg1 == msg2
+
+    # Custom live _decoded object also does not break value equality.
+    custom1 = message("x", b"{}", encoding="json")
+    custom1.decoded_json = '{"a":1}'
+    custom1._decoded = SimpleNamespace(a=1)
+    custom2 = reloaded(custom1)
+    assert custom1 == custom2
+    assert custom2.decoded == {"a": 1}
+    assert custom1 == custom2
 
 
 def test_ros_models_not_exported_at_top_level():
@@ -788,6 +812,7 @@ def test_ros_models_not_exported_at_top_level():
         "RosJointState",
         "RosImu",
         "RosImage",
+        "RosKeyValue",
         "RosDiagnosticStatus",
         "RosDiagnosticArray",
     ):
@@ -1250,11 +1275,11 @@ def test_diagnostic_values_keep_repeated_keys_in_order():
         ros2_cdr.diagnostic_array(statuses=statuses),
     )
     (status,) = msg.to_diagnostics().statuses
-    assert json.loads(status.values_json) == [
-        {"key": "temp", "value": "41"},
-        {"key": "temp", "value": "43"},
+    assert status.values == [
+        RosKeyValue(key="temp", value="41"),
+        RosKeyValue(key="temp", value="43"),
     ]
-    assert RosDiagnosticStatus().values_json == "[]"
+    assert RosDiagnosticStatus().values == []
 
 
 IMAGE_PIXELS = bgr_padded_data()
@@ -1405,7 +1430,14 @@ def test_typed_conversion_ignores_non_bundled_cached_decode():
     assert msg.decoded == {"name": ["other"]}
 
 
-ROS_MODELS = [RosJointState, RosImu, RosImage, RosDiagnosticStatus, RosDiagnosticArray]
+ROS_MODELS = [
+    RosJointState,
+    RosImu,
+    RosImage,
+    RosKeyValue,
+    RosDiagnosticStatus,
+    RosDiagnosticArray,
+]
 
 
 @pytest.mark.parametrize("model", ROS_MODELS, ids=lambda m: m.__name__)
@@ -1451,6 +1483,7 @@ def test_ros_models_restore_in_a_fresh_interpreter():
             "joint": RosJointState,
             "imu": RosImu,
             "image": RosImage,
+            "kv": RosKeyValue,
             "status": RosDiagnosticStatus,
             "diag": RosDiagnosticArray,
         }

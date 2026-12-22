@@ -297,7 +297,7 @@ fast = speeds.filter(dc.C("speed") > 2.0)
 
 Times are nanoseconds.
 
-Messages and typed sensor readings save like any other signal: emit `dc.McapMessage` rows or typed models from `datachain.lib.mcap_ros2` via `to_joint_state()`, `to_imu()`, `to_image()`, and `to_diagnostics()`. `RosImage` stores only lightweight image metadata in SQL (never raw pixel blobs); call `msg.to_image().to_rgb()` in memory for a NumPy RGB array:
+Messages and typed sensor readings save like any other signal: emit `dc.McapMessage` rows or typed models from `datachain.lib.mcap_ros2` via `to_joint_state()`, `to_imu()`, `to_image()`, and `to_diagnostics()`. `RosImage` stores lightweight image metadata and a pointer back to the source `McapFile` in SQL (never raw pixel blobs), so `frame.to_rgb()` works both in memory and lazily after chained `.map()` operations or `.save()` / `dc.read_dataset()`:
 
 ```python
 from datachain.lib.mcap_ros2 import RosImage
@@ -311,6 +311,8 @@ def camera_frames(mcap: dc.McapFile):
 frames = dc.read_mcap("s3://bucket/logs/").gen(
     frame=camera_frames, output={"frame": RosImage}
 )
+# Lazily decodes pixels from the source MCAP on demand (no pixel BLOBs in SQL):
+means = frames.map(mean_rgb=lambda frame: float(frame.to_rgb().mean()))
 ```
 
 By default (`missing="raise"`), `read_mcap()` raises `FileError` on recordings without a complete summary (e.g. crashed before finalizing or written without statistics). Pass `allow_full_scan=True` to `dc.read_mcap()` — and to `mcap.messages(allow_full_scan=True)` or `mcap.metadata(allow_full_scan=True)` — to scan those files from the start (slower, since the whole file is read), `missing="skip"` to drop them with a warning, or `missing="keep"` (when `duration` is not set) to keep them in the chain with `summary=None`.

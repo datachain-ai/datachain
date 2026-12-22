@@ -19,6 +19,7 @@ from datachain.lib.mcap_ros2 import (
     RosImage,
     RosImu,
     RosJointState,
+    RosKeyValue,
 )
 from tests import ros2_cdr
 from tests.ros2_cdr import BGR_PADDED_PIXELS, CDR_BE, PL_CDR_LE, bgr_padded_data
@@ -119,7 +120,7 @@ def test_messages_auto_decode_ros2_cdr(bag, allow_full_scan):
     for topic in ("/meta", "/raw_cdr"):
         undecoded = first[topic]
         assert undecoded.decoded is None
-        assert (undecoded.decoded_json, undecoded.header_stamp_ns) == ("", 0)
+        assert (undecoded.decoded_json, undecoded.header_stamp_ns) == ("", None)
         assert undecoded.frame_id == ""
 
 
@@ -142,7 +143,7 @@ def test_messages_default_does_not_decode_eagerly(bag):
     assert len(msgs) == 12
     for msg in msgs:
         assert msg.decoded is None
-        assert (msg.decoded_json, msg.header_stamp_ns, msg.frame_id) == ("", 0, "")
+        assert (msg.decoded_json, msg.header_stamp_ns, msg.frame_id) == ("", None, "")
     first = by_topic(msgs[:6])
     assert first["/joint_states"].to_joint_state().name == ["j1", "j2"]
     assert first["/imu/data"].to_imu().frame_id == "imu_link"
@@ -153,14 +154,14 @@ def test_messages_default_does_not_decode_eagerly(bag):
     ]
     decoded = first["/joint_states"].decode_ros2()
     assert decoded["name"] == ["j1", "j2"]
-    assert first["/joint_states"].header_stamp_ns == 0
+    assert first["/joint_states"].header_stamp_ns is None
     assert first["/joint_states"].decoded is None
 
 
 def test_empty_decoder_factories_disable_decoding(bag):
     for msg in bag.messages(decoder_factories=()):
         assert msg.decoded is None
-        assert (msg.decoded_json, msg.header_stamp_ns, msg.frame_id) == ("", 0, "")
+        assert (msg.decoded_json, msg.header_stamp_ns, msg.frame_id) == ("", None, "")
 
 
 def test_typed_conversion_of_undecoded_message_keeps_it_undecoded(bag):
@@ -206,7 +207,7 @@ def test_explicit_decoder_factories_populate_saved_fields(bag):
         bag.messages("/meta", end=T0 + 5 * SEC, decoder_factories=[_UpperJson()])
     )
     assert raw.decoded == b'{"ROBOT":"R1"}'
-    assert (raw.decoded_json, raw.header_stamp_ns) == ("", 0)
+    assert (raw.decoded_json, raw.header_stamp_ns) == ("", None)
 
     (parsed,) = list(
         bag.messages("/meta", end=T0 + 5 * SEC, decoder_factories=[_JsonDict()])
@@ -228,7 +229,7 @@ def test_decode_ros2_ignores_custom_decoded_value(bag):
     decoded = msg.decode_ros2()
     assert decoded["name"] == ["j1", "j2"]
     assert msg.decoded_json == ""
-    assert (msg.header_stamp_ns, msg.frame_id) == (0, "")
+    assert (msg.header_stamp_ns, msg.frame_id) == (None, "")
     assert msg.decoded == b"RAW"
 
 
@@ -349,14 +350,16 @@ def test_typed_models_round_trip(bag_dir, test_session):
         len(bgr_padded_data()),
         b"",
     )
-    with pytest.raises(ValueError, match="image pixel data is not loaded"):
-        image.to_rgb()
+    assert image.mcap is not None
+    assert image.topic == "/camera/image_raw"
+    assert image.log_time == T0 + 2 * SEC
+    assert image.to_rgb().tolist() == expected_rgb()
     assert [s.level for s in diag.statuses] == [0, 2]
-    assert json.loads(diag.statuses[0].values_json) == [
-        {"key": "temp", "value": "41.5"},
-        {"key": "rpm", "value": "1200"},
+    assert diag.statuses[0].values == [
+        RosKeyValue(key="temp", value="41.5"),
+        RosKeyValue(key="rpm", value="1200"),
     ]
-    assert diag.statuses[1].values_json == "[]"
+    assert diag.statuses[1].values == []
     assert reloaded.to_values("image.width") == [3]
     assert reloaded.to_values("image.data_len") == [len(bgr_padded_data())]
     assert reloaded.to_values("joint.position") == [[0.5, -1.25]]
@@ -430,7 +433,7 @@ def test_undecodable_cdr_channels_stay_undecoded(
     assert [m.topic for m in msgs] == [t[0] for t in UNDECODABLE_TOPICS]
     for msg in msgs:
         assert msg.decoded is None, msg.topic
-        assert (msg.decoded_json, msg.header_stamp_ns, msg.frame_id) == ("", 0, "")
+        assert (msg.decoded_json, msg.header_stamp_ns, msg.frame_id) == ("", None, "")
     with pytest.raises(ValueError, match="expected a CDR"):
         msgs[1].to_imu()
     with pytest.raises(ValueError, match="encapsulation"):
@@ -537,7 +540,7 @@ def test_unfinalized_bag_scan_without_decoding(unfinalized_bag, scan_calls):
     assert len(msgs) == 12
     for msg in msgs:
         assert msg.decoded is None
-        assert (msg.decoded_json, msg.header_stamp_ns, msg.frame_id) == ("", 0, "")
+        assert (msg.decoded_json, msg.header_stamp_ns, msg.frame_id) == ("", None, "")
 
 
 def test_unfinalized_bag_scan_with_explicit_factories(unfinalized_bag, scan_calls):
@@ -605,9 +608,9 @@ def test_diagnostic_repeated_keys_round_trip(tmp_dir, test_session):
     (status,) = dc.read_dataset("ros_dup_keys", session=test_session).to_values(
         "status"
     )
-    assert json.loads(status.values_json) == [
-        {"key": "temp", "value": "41"},
-        {"key": "temp", "value": "43"},
+    assert status.values == [
+        RosKeyValue(key="temp", value="41"),
+        RosKeyValue(key="temp", value="43"),
     ]
 
 
@@ -775,3 +778,82 @@ def test_non_bundled_decoder_preserves_live_decoded_object_and_falls_back_on_rel
     }
     reloaded_floats = McapMessage.model_validate(floats.model_dump())
     assert reloaded_floats.decoded == {"data": [1.0, None, None]}
+
+
+def test_ros_image_lazy_to_rgb_chained_map_without_saving(bag_dir, test_session):
+    shapes = (
+        dc.read_mcap(bag_dir.as_uri(), session=test_session)
+        .gen(img=emit_images, params=["mcap"], output={"img": RosImage})
+        .map(shape=lambda img: list(img.to_rgb().shape), output={"shape": list[int]})
+        .to_values("shape")
+    )
+    assert shapes == [[2, 3, 3], [2, 3, 3]]
+
+
+def test_ros_image_lazy_to_rgb_after_save_and_read_dataset(bag_dir, test_session):
+    chain = dc.read_mcap(bag_dir.as_uri(), session=test_session).gen(
+        img=emit_images, params=["mcap"], output={"img": RosImage}
+    )
+    in_memory = chain.order_by("img.log_time").to_values("img")
+    chain.save("ros_images_lazy")
+
+    reloaded = dc.read_dataset("ros_images_lazy", session=test_session)
+    images = reloaded.order_by("img.log_time").to_values("img")
+    assert len(images) == 2
+    for before, after in zip(in_memory, images, strict=True):
+        assert after == before
+        assert after.data == b""
+        assert after.to_rgb().tolist() == expected_rgb()
+        assert after == before
+
+
+def test_ros_image_lazy_to_rgb_disambiguates_duplicate_log_time(tmp_dir, test_session):
+    img_a = ros2_cdr.image(1, 1, "rgb8", 3, bytes([10, 20, 30]))
+    img_b = ros2_cdr.image(1, 1, "rgb8", 3, bytes([40, 50, 60]))
+    buf = io.BytesIO()
+    w = McapWriter(buf, chunk_size=256, use_statistics=True)
+    w.start(profile="ros2")
+    sid = w.register_schema("sensor_msgs/msg/Image", "ros2msg", b"")
+    ch = w.register_channel("/camera/image_raw", "cdr", sid)
+    w.add_message(ch, log_time=T0, data=img_a, publish_time=T0)
+    w.add_message(ch, log_time=T0, data=img_b, publish_time=T0)
+    w.finish()
+    (tmp_dir / "dup_time.mcap").write_bytes(buf.getvalue())
+
+    dc.read_mcap(tmp_dir.as_uri(), session=test_session).gen(
+        img=emit_images, params=["mcap"], output={"img": RosImage}
+    ).save("ros_images_dup_time")
+    reloaded = (
+        dc.read_dataset("ros_images_dup_time", session=test_session)
+        .order_by("img.message_index")
+        .to_values("img")
+    )
+    assert [img.message_index for img in reloaded] == [0, 1]
+    assert reloaded[0].to_rgb().tolist() == [[[10, 20, 30]]]
+    assert reloaded[1].to_rgb().tolist() == [[[40, 50, 60]]]
+
+
+def test_epoch_zero_header_stamp_distinct_from_undecoded(tmp_dir, test_session):
+    epoch_zero_joint = ros2_cdr.joint_state(sec=0, nanosec=0, frame_id="epoch0")
+    topics = [
+        (
+            "/joint_epoch0",
+            "sensor_msgs/msg/JointState",
+            "ros2msg",
+            "cdr",
+            epoch_zero_joint,
+            0,
+        ),
+        ("/meta", "Meta", "jsonschema", "json", META, 1),
+    ]
+    (tmp_dir / "epoch0.mcap").write_bytes(ros2_bag_bytes(topics, repeats=1))
+    dc.read_mcap(tmp_dir.as_uri(), session=test_session).gen(
+        msg=emit_messages, params=["mcap"], output={"msg": McapMessage}
+    ).save("mcap_epoch0")
+    reloaded = dc.read_dataset("mcap_epoch0", session=test_session)
+    msgs = by_topic(reloaded.to_values("msg"))
+    assert msgs["/joint_epoch0"].header_stamp_ns == 0
+    assert msgs["/meta"].header_stamp_ns is None
+    assert reloaded.filter(dc.C("msg.header_stamp_ns").is_not(None)).to_values(
+        "msg.topic"
+    ) == ["/joint_epoch0"]

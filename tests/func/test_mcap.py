@@ -129,7 +129,7 @@ def test_messages_in_log_time_order(mcap_file):
         "schema_name": "A",
         "schema_encoding": "jsonschema",
         "decoded_json": "",
-        "header_stamp_ns": 0,
+        "header_stamp_ns": None,
         "frame_id": "",
     }
     assert (first_b.topic, first_b.data, first_b.schema_name) == ("/b", b"b0", "")

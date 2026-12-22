@@ -11,9 +11,22 @@ from typing import TYPE_CHECKING, Any, NamedTuple, TypeGuard, TypeVar
 from pydantic import Field, PrivateAttr
 
 from datachain.lib.data_model import DataModel
+from datachain.lib.mcap import McapFile
 
 if TYPE_CHECKING:
     import numpy as np
+
+__all__ = [
+    "Ros2CdrDecoderFactory",
+    "RosDiagnosticArray",
+    "RosDiagnosticStatus",
+    "RosImage",
+    "RosImu",
+    "RosJointState",
+    "RosKeyValue",
+    "extract_ros2_header",
+    "serialize_decoded_json",
+]
 
 _HEADER_SIZE = 4
 # Plain CDR only (CDR_BE, CDR_LE); parameter-list and XCDR2 kinds are rejected.
@@ -309,24 +322,24 @@ def _is_int(value: Any) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def extract_ros2_header(decoded: Any) -> tuple[int, str]:
+def extract_ros2_header(decoded: Any) -> tuple[int | None, str]:
     """Return `(header_stamp_ns, frame_id)` of a decoded ROS 2 message.
 
     Accepts dicts and attribute-style objects (e.g. from `mcap_ros2`). A
-    missing header gives `(0, "")` and a missing stamp gives `(0, frame_id)`.
+    missing header gives `(None, "")` and a missing stamp gives `(None, frame_id)`.
     A malformed stamp (`sec` outside signed 32 bits, `nanosec` outside
-    `[0, 1e9)`, or non-integers) makes the whole header invalid: `(0, "")`.
+    `[0, 1e9)`, or non-integers) makes the whole header invalid: `(None, "")`.
     """
     if decoded is None or isinstance(decoded, (str, bytes, bytearray, memoryview)):
-        return 0, ""
+        return None, ""
     header = _field(decoded, "header")
     if header is None:
-        return 0, ""
+        return None, ""
     frame_id = _field(header, "frame_id")
     frame_id = frame_id if isinstance(frame_id, str) else ""
     stamp = _field(header, "stamp")
     if stamp is None:
-        return 0, frame_id
+        return None, frame_id
     sec = _field(stamp, "sec")
     nanosec = _field(stamp, "nanosec")
     if not (
@@ -335,7 +348,7 @@ def extract_ros2_header(decoded: Any) -> tuple[int, str]:
         and _INT32_MIN <= sec <= _INT32_MAX
         and 0 <= nanosec < 1_000_000_000
     ):
-        return 0, ""
+        return None, ""
     return sec * 1_000_000_000 + nanosec, frame_id
 
 
@@ -600,16 +613,22 @@ _RGB_ENCODINGS: dict[str, tuple[int, tuple[int, ...] | None]] = {
 }
 
 
-class RosImage(DataModel):
+class RosImage(DataModel):  # noqa: PLW1641
     """A `sensor_msgs/msg/Image` message with lightweight persisted metadata.
 
     Raw pixel bytes (`data`) are kept in memory only and are **not** persisted
     to SQLite/ClickHouse when saving a dataset, avoiding multi-megabyte BLOB
-    columns in the metadata warehouse. Use `msg.to_image().to_rgb()` in memory
-    (e.g. inside a `.map()` / `.gen()` UDF) or export frames to object storage
-    as `ImageFile`.
+    columns in the metadata warehouse. Instead, `RosImage` stores a typed
+    pointer back to its source `mcap` (`mcap`, `topic`, `log_time`,
+    `message_index`) so `to_rgb()` works both in memory and lazily after
+    chained `.map()` / `.gen()` operations or `.save()` + `read_dataset()`.
 
     Attributes:
+        mcap: Source MCAP file for lazy pixel reloading, or `None` if created
+            without a backing file.
+        topic: Channel topic of the image message.
+        log_time: Message log time in nanoseconds.
+        message_index: Zero-based index among messages sharing `(topic, log_time)`.
         header_stamp_ns: Header stamp, in nanoseconds.
         frame_id: Header frame.
         height: Image height, in rows.
@@ -620,6 +639,10 @@ class RosImage(DataModel):
         data_len: Length of the raw pixel buffer, in bytes.
     """
 
+    mcap: McapFile | None = None
+    topic: str = ""
+    log_time: int = 0
+    message_index: int = 0
     header_stamp_ns: int = 0
     frame_id: str = ""
     height: int = 0
@@ -628,38 +651,83 @@ class RosImage(DataModel):
     step: int = 0
     is_bigendian: int = 0
     data_len: int = 0
-    _data: bytes = PrivateAttr(default=b"")
+    _data: bytes | None = PrivateAttr(default=None)
 
-    def __init__(self, *, data: bytes = b"", **kwargs: Any) -> None:
-        raw = bytes(data) if data else b""
-        if raw and "data_len" not in kwargs:
+    def __init__(self, *, data: bytes | None = None, **kwargs: Any) -> None:
+        raw = None if data is None else bytes(data)
+        if raw is not None and "data_len" not in kwargs:
             kwargs["data_len"] = len(raw)
         super().__init__(**kwargs)
         self._data = raw
 
+    def __eq__(self, other: object) -> bool:
+        if type(self) is not type(other):
+            return NotImplemented
+        return self.__dict__ == other.__dict__
+
+    def __getstate__(self) -> dict[Any, Any]:
+        state = super().__getstate__()
+        if self.mcap is not None and (priv := state.get("__pydantic_private__")):
+            state = dict(state)
+            state["__pydantic_private__"] = {**priv, "_data": None}
+        return state
+
     @property
     def data(self) -> bytes:
         """In-memory raw pixel rows (`step` bytes each); not persisted to SQL."""
-        return self._data
+        return b"" if self._data is None else self._data
+
+    def _load_data(self) -> bytes:
+        if self._data is not None:
+            return self._data
+        if self.mcap is None:
+            if self.data_len > 0:
+                raise ValueError(
+                    "image pixel data is not loaded and no source mcap is attached "
+                    "(create RosImage via msg.to_image() from an McapFile or pass "
+                    "data= in memory)"
+                )
+            return b""
+        if not self.topic:
+            raise ValueError("cannot lazily load RosImage pixel data without a topic")
+        if self.message_index < 0:
+            raise ValueError(
+                f"invalid message_index {self.message_index}: must be non-negative"
+            )
+        msgs = self.mcap.messages(
+            topics=[self.topic],
+            start=self.log_time,
+            end=self.log_time + 1,
+            decoder_factories=(),
+            allow_full_scan=True,
+        )
+        msg = next(islice(msgs, self.message_index, None), None)
+        if msg is None:
+            raise ValueError(
+                f"no message found for topic {self.topic!r} at "
+                f"log_time={self.log_time} (index {self.message_index}) "
+                f"in {self.mcap.path!r}"
+            )
+        decoded = msg.decode_ros2()
+        raw = bytes(_field(decoded, "data") or b"")
+        self._data = raw
+        return raw
 
     def to_rgb(self) -> "np.ndarray":
         """Return the image as a `(height, width, 3)` `uint8` RGB array.
 
         Supports `rgb8`, `bgr8`, `rgba8`, `bgra8`, `mono8` and `8UC1`; row
         padding beyond `width` pixels is dropped and alpha is discarded.
-        `data` must be loaded in memory and be exactly `height * step` bytes.
-        Raises `ValueError` if pixel data is not loaded (e.g. after reloading a
-        saved dataset), on unsupported encodings (including `8UC3`, whose
-        channel order is unspecified), or on inconsistent sizes.
+        If pixel bytes are not already in memory (e.g. after a chained `.map()`,
+        `.gen()`, or `.save()` + `read_dataset()`), lazily re-reads the message
+        from `self.mcap` at `(self.topic, self.log_time, self.message_index)`.
+        Raises `ValueError` if pixel data is not loaded and `self.mcap` is
+        `None`, on unsupported encodings (including `8UC3`, whose channel order
+        is unspecified), or on inconsistent sizes.
         """
         import numpy as np
 
-        if not self._data and self.data_len > 0:
-            raise ValueError(
-                "image pixel data is not loaded (RosImage does not persist raw "
-                "pixel bytes to SQL; decode pixels in memory with "
-                "msg.to_image().to_rgb() or export to ImageFile)"
-            )
+        raw = self._load_data()
         if self.encoding == "8UC3":
             raise ValueError(
                 "image encoding '8UC3' has an unspecified channel order; "
@@ -679,18 +747,29 @@ class RosImage(DataModel):
                 f"image step {self.step} is smaller than width * channels ({row_bytes})"
             )
         size = self.height * self.step
-        if len(self._data) != size:
+        if len(raw) != size:
             raise ValueError(
-                f"image data has {len(self._data)} bytes, expected height * step "
-                f"= {size}"
+                f"image data has {len(raw)} bytes, expected height * step = {size}"
             )
-        rows = np.frombuffer(self._data, dtype=np.uint8, count=size)
+        rows = np.frombuffer(raw, dtype=np.uint8, count=size)
         pixels = rows.reshape(self.height, self.step)[:, :row_bytes].reshape(
             self.height, self.width, channels
         )
         if order is None:
             return np.repeat(pixels, 3, axis=2)
         return np.ascontiguousarray(pixels[:, :, list(order)])
+
+
+class RosKeyValue(DataModel):
+    """A `diagnostic_msgs/msg/KeyValue` entry.
+
+    Attributes:
+        key: Entry key.
+        value: Entry value.
+    """
+
+    key: str = ""
+    value: str = ""
 
 
 class RosDiagnosticStatus(DataModel):
@@ -703,8 +782,7 @@ class RosDiagnosticStatus(DataModel):
         name: Component name.
         message: Status description.
         hardware_id: Hardware identifier.
-        values_json: JSON array of the status's `{"key": ..., "value": ...}`
-            entries, in order (keys may repeat).
+        values: Status key-value entries, in order (keys may repeat).
     """
 
     header_stamp_ns: int = 0
@@ -712,7 +790,7 @@ class RosDiagnosticStatus(DataModel):
     name: str = ""
     message: str = ""
     hardware_id: str = ""
-    values_json: str = "[]"
+    values: list[RosKeyValue] = Field(default_factory=list)
 
 
 class RosDiagnosticArray(DataModel):
@@ -731,7 +809,10 @@ class RosDiagnosticArray(DataModel):
 
 def _header_fields(decoded: Any) -> dict[str, Any]:
     stamp_ns, frame_id = extract_ros2_header(decoded)
-    return {"header_stamp_ns": stamp_ns, "frame_id": frame_id}
+    return {
+        "header_stamp_ns": 0 if stamp_ns is None else stamp_ns,
+        "frame_id": frame_id,
+    }
 
 
 def _joint_state_from(decoded: Any) -> RosJointState:
@@ -776,7 +857,7 @@ def _diagnostic_status_from(
     status: Any, header_stamp_ns: int = 0
 ) -> RosDiagnosticStatus:
     values = [
-        {"key": str(_field(kv, "key")), "value": str(_field(kv, "value"))}
+        RosKeyValue(key=str(_field(kv, "key")), value=str(_field(kv, "value")))
         for kv in _field(status, "values") or ()
     ]
     return RosDiagnosticStatus(
@@ -785,7 +866,7 @@ def _diagnostic_status_from(
         name=str(_field(status, "name") or ""),
         message=str(_field(status, "message") or ""),
         hardware_id=str(_field(status, "hardware_id") or ""),
-        values_json=json.dumps(values, separators=(",", ":")),
+        values=values,
     )
 
 

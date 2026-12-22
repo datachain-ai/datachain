@@ -37,6 +37,7 @@ BUILTIN_MODELS = {
     "RosImage": "datachain.lib.mcap_ros2",
     "RosImu": "datachain.lib.mcap_ros2",
     "RosJointState": "datachain.lib.mcap_ros2",
+    "RosKeyValue": "datachain.lib.mcap_ros2",
     "Score": "datachain.evals.types",
     "Segment": "datachain.model.segment",
     "Sys": "datachain.lib.dc.utils",
