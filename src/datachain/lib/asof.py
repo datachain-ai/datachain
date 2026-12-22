@@ -1,6 +1,6 @@
 """In-memory per-episode timestamp alignment for multi-rate sensor streams.
 
-Temporary in-memory workaround for `.map()` / UDFs until SQL `ASOF JOIN` exists.
+Temporary in-memory workaround for `.map()` / UDFs until native `ASOF JOIN` lands.
 """
 
 from collections.abc import Sequence
