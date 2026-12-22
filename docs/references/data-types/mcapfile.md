@@ -16,6 +16,9 @@
 
 ::: datachain.lib.mcap.McapMessage
 
+!!! note "Diffing `McapMessage` and `RosImage` chains"
+    `mcap` is optional (`McapFile | None`) on both `McapMessage` and `RosImage`, so `diff(..., deleted=True)` rejects keying on a subfield like `"msg.mcap.path"` or `"frame.mcap.path"`. Key on required fields — `on=["msg.topic", "msg.log_time"]` for `McapMessage` or `on=["frame.topic", "frame.log_time", "frame.message_index"]` for `RosImage` (paired with a top-level file key if combining multiple recordings) — or pass `deleted=False` / use `subtract()`. Deleted rows carry only the key fields, so read them by field (`msg.topic`): reading `msg` or `frame` itself raises `ValidationError`.
+
 ## ROS 2 sensor models
 
 `messages()` skips eager decoding by default (`decoder_factories=()`). Convert
