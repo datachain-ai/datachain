@@ -2697,10 +2697,12 @@ class DataChain:
 
         Each episode gets its own frame and camera files. The export recomputes
         statistics for numeric frame features and records source URIs and episode
-        counts in the manifest.
+        counts in the manifest. Both `path` and `quarantine_path` must be local
+        filesystem paths (remote URIs raise `ValueError`), and `quarantine_chain`
+        must be disjoint from `self` by `uid`.
 
         Parameters:
-            path: Local output directory.
+            path: Local output directory (remote URIs raise `ValueError`).
             missing: Raise on incomplete episodes by default. Use `"skip"` to
                 omit them and record their UIDs in the manifest.
             overwrite: Allow replacement of a nonempty output directory and an
@@ -2709,14 +2711,34 @@ class DataChain:
             video_mode: Full MP4s are byte-copied in every mode. For partial
                 clips, `"auto"` and `"reencode"` both use lossy FFmpeg encoding.
                 `"copy"` keeps keyframe pre-roll and records the timestamp offset.
-            quarantine_chain: Rows to write to the quarantine JSONL file.
-            quarantine_path: Quarantine file path. Defaults to `quarantine.jsonl`
-                inside the dataset when a quarantine chain is supplied.
+            quarantine_chain: Rows to write to the quarantine JSONL file. Must be
+                disjoint from `self` by `uid`.
+            quarantine_path: Local quarantine file path (remote URIs raise
+                `ValueError`). Defaults to `quarantine.jsonl` inside the dataset
+                when a quarantine chain is supplied.
             quarantine_reason_col: Column containing the quarantine reason.
                 Defaults to `reason`, then `qa` (a `RoboticsCheck` column's
                 `rules` and `abstained`), or `issues` when available. Pass this
                 explicitly if your check column has a different name.
             source_revision: Optional source revision recorded in the manifest.
+
+        Returns:
+            Path to the written local LeRobot v3 dataset directory.
+
+        Example:
+            ```python
+            import datachain as dc
+
+            episodes = dc.read_lerobot("hf://datasets/lerobot/pusht", anon=True)
+            clean = episodes.filter(dc.func.array.length("issues") == 0)
+            bad = episodes.filter(dc.func.array.length("issues") > 0)
+            out_dir = clean.to_lerobot(
+                "./curated_pusht",
+                quarantine_chain=bad,
+                quarantine_reason_col="issues",
+                overwrite=True,
+            )
+            ```
         """
         from datachain.lib.lerobot_export import export_lerobot
 

@@ -1,4 +1,9 @@
-"""Timestamp alignment for multi-rate sensor streams."""
+"""In-memory per-episode timestamp alignment for multi-rate sensor streams.
+
+This module is a temporary Python/NumPy workaround for aligning multi-rate
+sensor streams inside `.map()` or UDFs while DataChain's SQLite backend lacks
+native `ASOF JOIN`. Prefer native DB-level `ASOF JOIN` once supported.
+"""
 
 import json
 from collections.abc import Sequence
@@ -15,7 +20,21 @@ from datachain.lib.time_window import NON_NEGATIVE_CLOCKS, TimeWindow
 
 
 class AsofDriftSummary(DataModel):
-    """Coverage and signed and absolute timestamp residuals in clock units."""
+    """Coverage and signed/absolute timestamp residuals in clock units.
+
+    Residuals follow the sign convention `dt = target_ts - matched_ts`.
+
+    Attributes:
+        count: Total number of target timestamps.
+        valid_count: Number of target timestamps with a valid match.
+        missing_count: Number of unmatched target timestamps.
+        missing_fraction: Fraction of unmatched targets (`missing_count / count`,
+            or `0.0` when `count == 0`).
+        max_abs_dt: Maximum `|dt|` across matched targets, or `None` if none matched.
+        p95_abs_dt: 95th percentile of `|dt|` across matched targets, or `None`.
+        median_abs_dt: Median of `|dt|` across matched targets, or `None`.
+        mean_dt: Mean signed residual `dt` across matched targets, or `None`.
+    """
 
     count: int = 0
     valid_count: int = 0
@@ -29,7 +48,25 @@ class AsofDriftSummary(DataModel):
 
 @dataclass(frozen=True)
 class AsofAlignment:
-    """Source indices, timestamps and values aligned to the target clock."""
+    """Source indices, timestamps, and values aligned to the target clock.
+
+    Residuals follow the sign convention `dt = target_ts - matched_ts`.
+    Unmatched positions have `indices == -1`, `valid_mask == False`, and
+    sentinel values of `0` in `matched_ts`/`dt` for integer timestamps or
+    `NaN` for floating-point timestamps.
+
+    Attributes:
+        target_ts: Copy of the sorted target timestamps.
+        indices: Matched source index per target, or `-1` where unmatched.
+        matched_ts: Matched source timestamp per target (`0` for integer
+            timestamps or `NaN` for float timestamps where unmatched).
+        dt: Signed residual `target_ts - matched_ts` per target (`0` for integer
+            timestamps or `NaN` for float timestamps where unmatched).
+        valid_mask: Boolean mask indicating whether each target matched within
+            tolerance.
+        values: Aligned `source_values` array with unmatched rows filled by
+            `fill_value`, or `None` when `source_values` was omitted.
+    """
 
     target_ts: np.ndarray
     indices: np.ndarray
@@ -224,19 +261,54 @@ def asof_align(
 ) -> AsofAlignment:
     """Align source samples to sorted target timestamps in the same clock domain.
 
+    In-memory Python/NumPy per-episode alignment workaround for multi-rate
+    sensor streams while DataChain's SQLite backend lacks native `ASOF JOIN`;
+    intended for use inside `.map()` or UDFs.
+
     Backward alignment selects the last source sample at or before each target.
     Forward alignment selects the first at or after it. Nearest alignment favors
     the backward candidate on ties, including exact matches at duplicate times.
 
-    Floating-point tolerances are compared to the computed residual, subject to
-    floating-point rounding. A match beyond tolerance has index -1 and
-    ``valid_mask`` set to ``False``. When both ``target_ts`` and ``source_ts``
-    are integer arrays, ``matched_ts`` and ``dt`` preserve exact integer
-    precision (``int64``, or ``object`` if values or differences exceed
-    ``int64`` range) with ``0`` at unmatched positions. For floating-point
-    timestamps, ``matched_ts`` and ``dt`` are ``float64`` with ``NaN`` at
-    unmatched positions. When source values are supplied, their leading axis
-    indexes source samples and unmatched rows receive fill_value.
+    Residuals follow `dt = target_ts - matched_ts`. Floating-point tolerances
+    are compared to the computed residual, subject to floating-point rounding.
+    A match beyond tolerance has index `-1` and `valid_mask` set to `False`.
+    When both `target_ts` and `source_ts` are integer arrays, `matched_ts` and
+    `dt` preserve exact integer precision (`int64`, or `object` if values or
+    differences exceed `int64` range) with `0` at unmatched positions. For
+    floating-point timestamps, `matched_ts` and `dt` are `float64` with `NaN`
+    at unmatched positions.
+
+    Parameters:
+        target_ts: Sorted 1-D finite real target timestamps.
+        source_ts: Sorted 1-D finite real source timestamps in the same clock
+            domain as `target_ts`.
+        source_values: Optional array whose leading axis indexes `source_ts`.
+            Unmatched rows receive `fill_value`.
+        direction: Match direction: `"backward"` (default), `"forward"`, or
+            `"nearest"`.
+        tolerance: Optional maximum allowed `|target_ts - matched_ts|` in clock
+            units (must be finite and non-negative).
+        fill_value: Fill value placed at unmatched positions in `values`.
+
+    Returns:
+        An `AsofAlignment` containing matched indices, timestamps, signed
+        residuals `dt`, `valid_mask`, and optional aligned `values`.
+
+    Example:
+        ```python
+        import numpy as np
+        from datachain.lib.asof import asof_align
+
+        aligned = asof_align(
+            target_ts=np.array([0.0, 0.1, 0.2]),
+            source_ts=np.array([0.0, 0.09, 0.25]),
+            source_values=np.array([10.0, 20.0, 30.0]),
+            direction="backward",
+            tolerance=0.05,
+        )
+        summary = aligned.summary()
+        gaps = aligned.gap_windows(min_gap_duration=0.05)
+        ```
     """
     target, source = _timestamps(target_ts), _timestamps(source_ts)
     if direction not in ("backward", "forward", "nearest"):

@@ -142,6 +142,35 @@ ds = (
 loader = DataLoader(ds, batch_size=16)
 ```
 
+For LeRobot robotics episodes loaded with `dc.read_lerobot()`, use
+[`to_pytorch_lerobot()`](../references/datachain.md#datachain.lib.dc.DataChain.to_pytorch_lerobot)
+for lazy map-style temporal window loading (`delta_timestamps`, `compute_stats=True`).
+
+## LeRobot v3 Export & Quarantine
+
+`to_lerobot()` exports curated episode rows from `dc.read_lerobot()` to a **local** LeRobot v3 dataset directory, writing per-episode frame Parquet and camera MP4 files, recomputed numeric feature statistics (`meta/stats.json`), and a manifest recording source URIs, revision, and episode counts.
+
+```python
+import datachain as dc
+
+episodes = dc.read_lerobot("hf://datasets/lerobot/pusht", anon=True)
+clean = episodes.filter(dc.func.array.length("issues") == 0)
+bad = episodes.filter(dc.func.array.length("issues") > 0)
+
+out_dir = clean.to_lerobot(
+    "./curated_pusht",
+    video_mode="auto",
+    quarantine_chain=bad,
+    quarantine_reason_col="issues",
+    overwrite=True,
+)
+```
+
+- **Local paths only:** Both `path` and `quarantine_path` must be local filesystem paths; remote URIs (such as `s3://` or `gs://`) raise `ValueError`.
+- **Video handling (`video_mode`):** Full episode MP4s are byte-copied in every mode. For partial clips cut from a shared video file, `"auto"` (default) and `"reencode"` use lossy FFmpeg re-encoding for exact clip boundaries, while `"copy"` stream-copies with keyframe pre-roll and records the timestamp offset.
+- **Quarantine sidecar (`quarantine_chain`):** Supply a chain of rejected episodes **disjoint from `self` by `uid`** to write a `quarantine.jsonl` sidecar (inside `path` by default, or at `quarantine_path`). Reasons are read from `quarantine_reason_col` (auto-detecting `reason`, `qa`, or `issues` when omitted).
+- **Recomputed stats:** Numeric frame feature statistics are recomputed from the exported episodes rather than copying stale pre-filter stats. If you want to train directly from a filtered chain without materializing a new dataset on disk, use [`to_pytorch_lerobot(compute_stats=True)`](../references/datachain.md#datachain.lib.dc.DataChain.to_pytorch_lerobot) instead.
+
 ## Train/Test Split and Stratified Sampling
 
 ```python

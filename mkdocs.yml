@@ -155,6 +155,7 @@ nav:
           - Evals: references/evals.md
           - Checks: references/checks.md
           - Toolkit: references/toolkit.md
+          - ASOF Alignment: references/asof.md
       - 📖 CLI Reference:
           - Overview: commands/index.md
           - Commands:

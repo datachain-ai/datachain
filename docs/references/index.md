@@ -31,3 +31,4 @@ DataChain's API is organized into several modules:
 - [Checks](./checks.md) - Fast deterministic data and safety checks
 - [Torch](./torch.md) - PyTorch data loading utilities
 - [Toolkit](./toolkit.md) - Functions for common DS/ML operations
+- [ASOF Alignment](./asof.md) - In-memory per-episode timestamp alignment for multi-rate sensor streams
