@@ -1,11 +1,8 @@
-import hashlib
-import os
 import secrets
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from functools import partial, wraps
-from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, cast
+from typing import TYPE_CHECKING, NoReturn, TypeVar, cast
 
-import attrs
 from pydantic import Field
 from sqlalchemy import BindParameter
 from sqlalchemy.sql.visitors import iterate, replacement_traverse
@@ -15,7 +12,6 @@ from datachain.error import DataChainSkipException
 # Resolve the parent package before func.base to keep import-lock ordering consistent.
 from datachain.func import base
 from datachain.lib.data_model import DataModel, DataType
-from datachain.lib.udf import Generator
 from datachain.lib.utils import DataChainParamsError
 from datachain.query.schema import ColumnExpr
 from datachain.utils import getenv_bool
@@ -156,94 +152,3 @@ class SysRand(DataModel):
     """
 
     rand: int = Field(default_factory=partial(secrets.randbits, 63))
-
-
-def validate_output_column(column: Any) -> str:
-    """Validate an output column name for file-backed readers."""
-    if (
-        not isinstance(column, str)
-        or not column
-        or not column.isidentifier()
-        or column == "sys"
-    ):
-        raise ValueError(f"Invalid column name: {column!r}")
-    return column
-
-
-def normalize_reader_paths(
-    path: str | os.PathLike[str] | Sequence[str | os.PathLike[str]],
-    what: str,
-) -> str | list[str]:
-    """Normalize a single path or sequence of paths to str / list[str]."""
-    if isinstance(path, (bytes, bytearray)):
-        raise TypeError("path must be a string, PathLike, or sequence of paths")
-    if isinstance(path, (str, os.PathLike)):
-        uri = os.fspath(path)
-        if not isinstance(uri, str):
-            raise TypeError("path must resolve to a string path")
-        return uri
-    uris: list[str] = []
-    for p in path:
-        if isinstance(p, (bytes, bytearray)) or not isinstance(p, (str, os.PathLike)):
-            raise TypeError("path entries must be strings or PathLike objects")
-        uri = os.fspath(p)
-        if not isinstance(uri, str):
-            raise TypeError("path entries must resolve to string paths")
-        uris.append(uri)
-    if not uris:
-        raise ValueError(f"At least one {what} path is required")
-    return uris
-
-
-def _map_delta_key(key: str, prefix: str) -> str:
-    if key == "file":
-        return prefix.rstrip(".")
-    if key.startswith("file."):
-        return prefix + key.removeprefix("file.")
-    return key
-
-
-def configure_file_delta(
-    chain: "DataChain",
-    storage_uri: str | list[str],
-    options: tuple,
-    prefix: str,
-    kwargs: Mapping[str, Any],
-) -> None:
-    """Attach option hash and rewritten `file.*` right_on keys to delta sources."""
-    if not kwargs.get("delta"):
-        return
-    from .storage_pattern import storage_sources
-
-    uris = storage_uri if isinstance(storage_uri, list) else [storage_uri]
-    recursive = kwargs.get("recursive", True)
-    selection = (tuple(storage_sources(uris, recursive)), bool(recursive))
-    params_hash = hashlib.sha256(
-        repr((*options, selection)).encode("utf-8")
-    ).hexdigest()
-    delta_result_on = kwargs.get("delta_result_on")
-    for src in chain._query.delta_sources():
-        if (spec := src.delta_spec) is not None:
-            updates: dict[str, Any] = {"params_hash": params_hash}
-            if delta_result_on is None and spec.right_on is None:
-                updates["right_on"] = (
-                    _map_delta_key(spec.on, prefix)
-                    if isinstance(spec.on, str)
-                    else tuple(_map_delta_key(k, prefix) for k in spec.on)
-                )
-            src.delta_spec = attrs.evolve(spec, **updates)
-
-
-class _OptionsGenerator(Generator):
-    """Zero-prefetch Generator wrapping a row closure and hashing its options."""
-
-    prefetch_max_size = 0
-
-    def __init__(self, rows, options: tuple):
-        super().__init__()
-        self.process = rows  # type: ignore[method-assign]
-        self.options = repr(options)
-
-    def hash(self, include_body: bool = True) -> str:
-        base = super().hash(include_body)
-        return hashlib.sha256((base + self.options).encode()).hexdigest()

@@ -1,18 +1,15 @@
+import hashlib
 import logging
 import os
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from functools import reduce
 from typing import TYPE_CHECKING, Any, Literal
 
-from datachain.lib.file import File, FileError
-from datachain.query import Session
+import attrs
 
-from .utils import (
-    _OptionsGenerator,
-    configure_file_delta,
-    normalize_reader_paths,
-    validate_output_column,
-)
+from datachain.lib.file import File, FileError
+from datachain.lib.udf import Generator
+from datachain.query import Session
 
 if TYPE_CHECKING:
     from datachain.lib.hdf5 import Hdf5Episode
@@ -20,6 +17,93 @@ if TYPE_CHECKING:
     from .datachain import DataChain
 
 logger = logging.getLogger("datachain")
+
+
+def _validate_output_column(column: Any) -> str:
+    if (
+        not isinstance(column, str)
+        or not column
+        or not column.isidentifier()
+        or column == "sys"
+    ):
+        raise ValueError(f"Invalid column name: {column!r}")
+    return column
+
+
+def _normalize_hdf5_paths(
+    path: str | os.PathLike[str] | Sequence[str | os.PathLike[str]],
+) -> str | list[str]:
+    if isinstance(path, (bytes, bytearray)):
+        raise TypeError("path must be a string, PathLike, or sequence of paths")
+    if isinstance(path, (str, os.PathLike)):
+        uri = os.fspath(path)
+        if not isinstance(uri, str):
+            raise TypeError("path must resolve to a string path")
+        return uri
+    uris: list[str] = []
+    for p in path:
+        if isinstance(p, (bytes, bytearray)) or not isinstance(p, (str, os.PathLike)):
+            raise TypeError("path entries must be strings or PathLike objects")
+        uri = os.fspath(p)
+        if not isinstance(uri, str):
+            raise TypeError("path entries must resolve to string paths")
+        uris.append(uri)
+    if not uris:
+        raise ValueError("At least one HDF5 path is required")
+    return uris
+
+
+def _map_delta_key(key: str, prefix: str) -> str:
+    if key == "file":
+        return prefix.rstrip(".")
+    if key.startswith("file."):
+        return prefix + key.removeprefix("file.")
+    return key
+
+
+def _configure_hdf5_delta(
+    chain: "DataChain",
+    storage_uri: str | list[str],
+    options: tuple,
+    prefix: str,
+    kwargs: Mapping[str, Any],
+) -> None:
+    if not kwargs.get("delta"):
+        return
+    from .storage_pattern import storage_sources
+
+    uris = storage_uri if isinstance(storage_uri, list) else [storage_uri]
+    recursive = kwargs.get("recursive", True)
+    selection = (tuple(storage_sources(uris, recursive)), bool(recursive))
+    params_hash = hashlib.sha256(
+        repr((*options, selection)).encode("utf-8")
+    ).hexdigest()
+    delta_result_on = kwargs.get("delta_result_on")
+    for src in chain._query.delta_sources():
+        if (spec := src.delta_spec) is not None:
+            updates: dict[str, Any] = {"params_hash": params_hash}
+            if delta_result_on is None and spec.right_on is None:
+                updates["right_on"] = (
+                    _map_delta_key(spec.on, prefix)
+                    if isinstance(spec.on, str)
+                    else tuple(_map_delta_key(k, prefix) for k in spec.on)
+                )
+            src.delta_spec = attrs.evolve(spec, **updates)
+
+
+class _OptionsGenerator(Generator):
+    """Zero-prefetch Generator wrapping a row closure and hashing its options."""
+
+    prefetch_max_size = 0
+
+    def __init__(self, rows, options: tuple):
+        super().__init__()
+        self.process = rows  # type: ignore[method-assign]
+        self.options = repr(options)
+
+    def hash(self, include_body: bool = True) -> str:
+        base = super().hash(include_body)
+        return hashlib.sha256((base + self.options).encode()).hexdigest()
 
 
 def _hdf5_row_generator(
@@ -153,11 +237,11 @@ def read_hdf5(
                 "episode_group is only supported with profile='generic' or 'auto'"
             )
         episode_group = _normalize_group(episode_group)
-    validate_output_column(column)
+    _validate_output_column(column)
     if kwargs.get("versions") == "all":
         raise ValueError("versions='all' is not supported by read_hdf5()")
 
-    storage_uri = normalize_reader_paths(path, "HDF5")
+    storage_uri = _normalize_hdf5_paths(path)
     chain = read_storage(storage_uri, session=session, settings=settings, **kwargs)
     chain = chain.filter(
         reduce(
@@ -167,7 +251,7 @@ def read_hdf5(
     )
 
     options = (profile, episode_group, missing, column)
-    configure_file_delta(chain, storage_uri, options, f"{column}.file.", kwargs)
+    _configure_hdf5_delta(chain, storage_uri, options, f"{column}.file.", kwargs)
 
     rows = _hdf5_row_generator(profile, episode_group, missing)
     return chain.gen(

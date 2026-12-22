@@ -32,6 +32,14 @@ _STEP_KEYS: dict[str, tuple[str, ...]] = {
     "aloha": ("action", "observations/qpos"),
     "robomimic": ("actions", "obs/"),
     "isaac_lab": ("actions", "obs/"),
+    "generic": (
+        "action",
+        "actions",
+        "observations/qpos",
+        "qpos",
+        "obs/",
+        "observations/",
+    ),
 }
 # Datasets (exact keys, or prefixes ending in "/") indexed by time step.
 _TIME_INDEXED: dict[str, tuple[str, ...]] = {

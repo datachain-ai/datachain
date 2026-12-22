@@ -708,8 +708,10 @@ def test_import_does_not_require_h5py():
         "import sys\n"
         "sys.modules['h5py'] = None\n"
         "import datachain as dc\n"
-        "from datachain.lib.hdf5 import Hdf5Episode\n"
+        "from datachain.lib.hdf5 import Hdf5DatasetMeta, Hdf5Episode\n"
         "assert dc.Hdf5Episode is Hdf5Episode\n"
+        "assert not hasattr(dc, 'Hdf5DatasetMeta')\n"
+        "assert Hdf5DatasetMeta is not None\n"
         "assert callable(dc.read_hdf5)\n"
     )
     proc = subprocess.run(  # noqa: S603
@@ -1096,3 +1098,14 @@ def test_nul_in_paths_is_rejected(slicing_episode, h5_dir):
         ep.read_dataset("actions")
     with pytest.raises(ValueError, match="Invalid HDF5 group path"):
         dc.read_hdf5(h5_dir.as_uri(), episode_group="/episodes\x00x")
+
+
+@pytest.mark.parametrize("key", ["action", "actions", "qpos", "observations/qpos"])
+def test_generic_num_steps_prefers_canonical_step_keys(tmp_dir, test_session, key):
+    path = tmp_dir / "calib_and_traj.h5"
+    with h5py.File(path, "w") as f:
+        # Alphabetically earlier non-trajectory calibration matrix.
+        f.create_dataset("a_camera_intrinsics", data=np.eye(3))
+        f.create_dataset(key, data=np.zeros((25, 7)))
+    ep = _one(path, test_session, profile="generic")
+    assert ep.num_steps == 25

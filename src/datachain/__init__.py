@@ -71,7 +71,7 @@ if TYPE_CHECKING:
         VideoFrame,
         ZipVFile,
     )
-    from datachain.lib.hdf5 import Hdf5DatasetMeta, Hdf5Episode
+    from datachain.lib.hdf5 import Hdf5Episode
     from datachain.lib.lerobot import LeRobotFrames, LeRobotSource
     from datachain.lib.mcap import McapFile, McapSlice
     from datachain.lib.model_store import ModelStore
@@ -112,7 +112,6 @@ _LAZY = {
     "FileError": "datachain.lib.file:FileError",
     "FileRow": "datachain.lib.file:FileRow",
     "Generator": "datachain.lib.udf:Generator",
-    "Hdf5DatasetMeta": "datachain.lib.hdf5:Hdf5DatasetMeta",
     "Hdf5Episode": "datachain.lib.hdf5:Hdf5Episode",
     "Image": "datachain.lib.file:Image",
     "ImageFile": "datachain.lib.file:ImageFile",
@@ -198,7 +197,6 @@ __all__ = [
     "FileError",
     "FileRow",
     "Generator",
-    "Hdf5DatasetMeta",
     "Hdf5Episode",
     "Image",
     "ImageFile",
