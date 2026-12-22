@@ -16,7 +16,6 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.dataset as pa_ds
 import pyarrow.parquet as pq
-import sqlalchemy as sa
 from pyarrow.fs import PyFileSystem
 
 from datachain.data_storage.codec import to_json_text
@@ -50,7 +49,6 @@ _FRAME_CTRL_COLS = (
     "dataset_to_index",
 )
 _TASK_CTRL_COLS = ("tasks", "task", "task_index")
-_LISTING_LOOKUP_BATCH = 500
 
 
 def _path_coords(c: int, fi: int) -> dict[str, int]:
@@ -338,8 +336,8 @@ class LeRobotSource(DataModel):
         features_json: JSON-encoded `features` map from `meta/info.json`.
         tasks_file: Pointer to `meta/tasks.parquet` or `meta/tasks.jsonl`, if present.
         stats_file: Pointer to campaign-level `meta/stats.json`, if present.
-        video_fields_json: JSON-encoded mapping of normalized `videos.*` column names
-            to original LeRobot camera feature keys.
+        video_fields_json: JSON-encoded mapping of original LeRobot camera feature keys
+            to normalized `videos.*` field names.
         modality_file: Pointer to `meta/modality.json`, if present.
         episodes_stats_file: Pointer to per-episode `meta/episodes_stats.jsonl`, if
             present.
@@ -714,7 +712,6 @@ class LeRobotGenerator(Generator):
         self._file_cache: dict[tuple[str, str], tuple[Any, ...] | None] = {}
         self._video_cache: dict[tuple[str, str], tuple[Any, ...] | None] = {}
         self._source_cache: dict[str, tuple[Any, ...]] = {}
-        self._listing_tables: dict[tuple[str, tuple[str, ...]], sa.Table] = {}
         self._validators: dict[str, Any] | None = None
         self._json_kinds_cache: dict[str, tuple[bool, ...]] = {}
 
@@ -727,7 +724,6 @@ class LeRobotGenerator(Generator):
             "_file_cache",
             "_video_cache",
             "_source_cache",
-            "_listing_tables",
             "_validators",
             "_json_kinds_cache",
         ):
@@ -819,52 +815,15 @@ class LeRobotGenerator(Generator):
             self._json_kinds_cache[name] = _col_json_kinds(name, anno)
         return self._json_kinds_cache[name]
 
-    def _get_listing_table(self, warehouse: Any, camp: CampaignSpec) -> sa.Table:
-        key = (camp.listing_table, camp.listing_columns)
-        if key not in self._listing_tables:
-            all_cols = warehouse.dataset_row_cls.listing_columns()
-            if camp.listing_columns:
-                allowed = set(camp.listing_columns)
-                cols = [c for c in all_cols if c.name in allowed]
-            else:
-                cols = all_cols
-            table = sa.Table(camp.listing_table, sa.MetaData(), *cols)
-            if (
-                getattr(getattr(warehouse.db, "dialect", None), "name", None)
-                == "sqlite"
-            ):
-                idx_name = (
-                    "ix_lr_"
-                    + hashlib.sha256(camp.listing_table.encode()).hexdigest()[:16]
-                    + "_src_path"
-                )
-                idx = sa.Index(idx_name, table.c.file__source, table.c.file__path)
-                try:
-                    warehouse.db.execute(sa.schema.CreateIndex(idx, if_not_exists=True))
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug(
-                        "Could not create listing lookup index %s: %s", idx_name, exc
-                    )
-            self._listing_tables[key] = table
-        return self._listing_tables[key]
-
     def _lookup_listing_files(
         self, warehouse: Any, camp: CampaignSpec, paths: Sequence[str]
     ) -> dict[str, File]:
-        table = self._get_listing_table(warehouse, camp)
-        field_names = [c.name.removeprefix("file__") for c in table.columns]
-        found: dict[str, File] = {}
-        for start in range(0, len(paths), _LISTING_LOOKUP_BATCH):
-            chunk = paths[start : start + _LISTING_LOOKUP_BATCH]
-            stmt = sa.select(*table.columns).where(
-                table.c.file__source == camp.listing_source,
-                table.c.file__is_latest == sa.true(),
-                table.c.file__path.in_(chunk),
-            )
-            for row in warehouse.dataset_rows_select(stmt):
-                file_obj = File(**dict(zip(field_names, row, strict=True)))
-                found[file_obj.path] = file_obj
-        return found
+        return warehouse.lookup_listing_files(
+            camp.listing_table,
+            camp.listing_source,
+            paths,
+            columns=camp.listing_columns or None,
+        )
 
     def _prefetch_batch_files(
         self,
