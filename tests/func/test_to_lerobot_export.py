@@ -1016,3 +1016,71 @@ def test_uid_validation_symmetric_non_null_string(tmp_path, test_session):
     null_chain = dc.read_values(session=test_session, **cols)
     with pytest.raises(ValueError, match="null 'uid'"):
         null_chain.to_lerobot(tmp_path / "out_e_null")
+
+
+def test_overwrite_rejects_untracked_stale_episode_shards(tmp_path, test_session):
+    # Create a 2-shard v3 dataset (no _manifest.json) with 3 episodes:
+    # shard 0 holds episode 0; shard 1 holds episodes 1 & 2.
+    src = _make_v3_dataset(tmp_path / "v3_two_shards")
+    assert not (src / "_manifest.json").exists()
+    shard0 = src / "meta/episodes/chunk-000/file-000.parquet"
+    shard1 = src / "meta/episodes/chunk-000/file-001.parquet"
+    t0 = pq.read_table(shard0)
+    t1 = pq.read_table(shard1).select(t0.column_names)
+    ep_table = pa.concat_tables([t0, t1])
+    assert len(ep_table) == 3
+    pq.write_table(ep_table.slice(0, 1), shard0)
+    pq.write_table(ep_table.slice(1, 2), shard1)
+
+    chain = dc.read_lerobot(src, session=test_session)
+    assert chain.count() == 3
+
+    # Filtering to episode 0 and exporting over itself with overwrite=True must
+    # raise ValueError instead of silently resurrecting episodes 1 & 2.
+    with pytest.raises(ValueError, match="stale episode shards"):
+        chain.filter(dc.C("episode_index") == 0).to_lerobot(src, overwrite=True)
+
+    # Original dataset must remain untouched.
+    assert shard0.exists() and shard1.exists()
+    assert dc.read_lerobot(src, session=test_session).count() == 3
+
+
+def test_slight_negative_start_timestamp_normalized(tmp_path, test_session):
+    src = _v2_campaign(tmp_path / "src")
+    ep_path = next((src / "data").rglob("episode_000001.parquet"))
+    ep_table = pq.read_table(ep_path)
+    ts_idx = ep_table.schema.get_field_index("timestamp")
+    pq.write_table(
+        ep_table.set_column(
+            ts_idx,
+            "timestamp",
+            pa.array([-5e-5, 0.1 - 5e-5, 0.2 - 5e-5], type=pa.float64()),
+        ),
+        ep_path,
+    )
+    out = (
+        dc.read_lerobot(src, session=test_session)
+        .filter(dc.C("episode_index") == 1)
+        .to_lerobot(tmp_path / "out")
+    )
+    [frames] = dc.read_lerobot(out, session=test_session).to_values("frames")
+    ts = frames.to_arrow()["timestamp"].to_pylist()
+    assert ts[0] == 0.0
+    np.testing.assert_allclose(ts, [0.0, 0.1, 0.2])
+
+    # Larger negative start timestamp (< -1e-4) must still be rejected.
+    bad_src = _v2_campaign(tmp_path / "bad_src")
+    bad_path = next((bad_src / "data").rglob("episode_000001.parquet"))
+    bad_table = pq.read_table(bad_path)
+    pq.write_table(
+        bad_table.set_column(
+            bad_table.schema.get_field_index("timestamp"),
+            "timestamp",
+            pa.array([-1e-3, 0.1 - 1e-3, 0.2 - 1e-3], type=pa.float64()),
+        ),
+        bad_path,
+    )
+    with pytest.raises(ValueError, match="Negative starting frame timestamp"):
+        dc.read_lerobot(bad_src, session=test_session).filter(
+            dc.C("episode_index") == 1
+        ).to_lerobot(tmp_path / "out_bad")

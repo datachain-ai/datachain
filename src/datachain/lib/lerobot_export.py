@@ -310,7 +310,7 @@ def _frame_table(
                 f"Negative starting frame timestamp {times[0]} in {ep.uid}"
             )
         if len(times) > 0 and (
-            (ep.frames.start is not None and ep.frames.start > 0) or times[0] > 0.0
+            (ep.frames.start is not None and ep.frames.start > 0) or times[0] != 0.0
         ):
             updates["timestamp"] = (times - times[0]).astype(raw_ts.dtype, copy=False)
     else:
@@ -838,6 +838,23 @@ def _rollback_install(
             pass
 
 
+def _check_stale_episode_shards(out: Path, known_files: set[Path]) -> None:
+    meta_dir = out / "meta"
+    episodes_dir = meta_dir / "episodes"
+    if meta_dir.is_symlink() or episodes_dir.is_symlink() or not episodes_dir.is_dir():
+        return
+    stale = sorted(
+        p.relative_to(out).as_posix()
+        for p in episodes_dir.rglob("*.parquet")
+        if p.is_file() and p.relative_to(out) not in known_files
+    )
+    if stale:
+        raise ValueError(
+            f"Cannot safely overwrite {out}: overwriting would leave stale "
+            f"episode shards in meta/episodes/: {stale}"
+        )
+
+
 def _install_dataset_in_place(
     root: Path,
     out: Path,
@@ -852,6 +869,8 @@ def _install_dataset_in_place(
     new_paths = [Path(*PurePosixPath(rel).parts) for rel in written_files]
     new_set = set(new_paths)
     prev_set = set(prev_owned)
+    if overwrite:
+        _check_stale_episode_shards(out, prev_set | new_set)
     to_backup = sorted(prev_set | new_set)
     for rel in to_backup:
         _validate_target_path(out, rel, creating=rel in new_set)
