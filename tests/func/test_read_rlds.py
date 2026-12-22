@@ -541,3 +541,139 @@ def test_read_rlds_tfds_sibling_ragged_and_nested_ragged(tmp_path, test_session)
     assert [
         s["observation/ragged_row_lengths_sensor"] for s in ordinary_ep.read_steps()
     ] == [7, 8]
+
+
+def test_read_rlds_extensionless_brace_and_mixed_dir_file(tmp_path, test_session):
+    # Single extensionless TFRecord file (local path and file:// URI)
+    ep0 = _make_example_episode(2, instruction="extensionless", episode_id=0)
+    shard0 = tmp_path / "shard-000"
+    shard0.write_bytes(write_tfrecords([ep0]))
+
+    for target in (shard0, shard0.as_uri()):
+        eps = list(dc.read_rlds(target, session=test_session).to_values("episode"))
+        assert len(eps) == 1
+        assert eps[0].language_instruction == "extensionless"
+
+    # Brace pattern matching extensionless shards
+    for i in range(1, 3):
+        ep = _make_example_episode(2, instruction=f"brace-{i}", episode_id=i)
+        (tmp_path / f"shard-00{i}").write_bytes(write_tfrecords([ep]))
+
+    brace_eps = list(
+        dc.read_rlds(str(tmp_path / "shard-{000..002}"), session=test_session)
+        .order_by("episode.uid")
+        .to_values("episode")
+    )
+    assert [e.language_instruction for e in brace_eps] == [
+        "extensionless",
+        "brace-1",
+        "brace-2",
+    ]
+
+    # Mixed [directory, explicit_file]: must NOT accidentally match a same-named
+    # non-TFRecord file nested inside the directory.
+    mixed_dir = tmp_path / "mixed_dir"
+    (mixed_dir / "sub").mkdir(parents=True)
+    ep_dir = _make_example_episode(3, instruction="from-dir", episode_id=10)
+    (mixed_dir / "train.tfrecord-00000-of-00001").write_bytes(write_tfrecords([ep_dir]))
+    (mixed_dir / "sub" / "shard-000").write_bytes(b"not a tfrecord")
+
+    mixed_eps = list(
+        dc.read_rlds([mixed_dir, shard0], session=test_session)
+        .order_by("episode.language_instruction")
+        .to_values("episode")
+    )
+    assert [e.language_instruction for e in mixed_eps] == [
+        "extensionless",
+        "from-dir",
+    ]
+
+
+def test_read_rlds_remote_single_object_uri_not_filtered(monkeypatch, test_session):
+    from datachain.client import Client
+    from datachain.lib import listing as listing_lib
+    from datachain.lib.dc.rlds import _filter_tfrecord_files
+    from datachain.lib.file import File
+
+    monkeypatch.setattr(Client, "get_client", staticmethod(lambda *a, **kw: object()))
+
+    # Remote single extensionless file & brace-expanded remote files are NOT filtered
+    remote_files = [
+        File(source="s3://bucket", path="shard-000"),
+        File(source="gs://bucket", path="episodes.rlds"),
+    ]
+    chain = dc.read_values(file=remote_files, session=test_session)
+    monkeypatch.setattr(listing_lib, "names_object", lambda _client, _uri: True)
+
+    kept_single = _filter_tfrecord_files(
+        chain, ["s3://bucket/shard-000"], recursive=True
+    )
+    assert len(list(kept_single.to_values("file"))) == 2
+
+    kept_brace = _filter_tfrecord_files(
+        chain, ["s3://bucket/shard-{000..001}"], recursive=True
+    )
+    assert len(list(kept_brace.to_values("file"))) == 2
+
+    # Remote directory prefix IS filtered to TFRecord globs
+    dir_files = [
+        File(source="s3://bucket", path="droid/dataset_info.json"),
+        File(source="s3://bucket", path="droid/train.tfrecord-00000-of-00001"),
+    ]
+    dir_chain = dc.read_values(file=dir_files, session=test_session)
+    monkeypatch.setattr(listing_lib, "names_object", lambda _client, _uri: False)
+    filtered = _filter_tfrecord_files(dir_chain, ["s3://bucket/droid/"], recursive=True)
+    assert [f.path for f in filtered.to_values("file")] == [
+        "droid/train.tfrecord-00000-of-00001"
+    ]
+
+
+def test_read_rlds_preserves_recorded_validity_flags(tmp_path, test_session):
+    shard = tmp_path / "explicit_validity.tfrecord"
+    shard.write_bytes(
+        write_tfrecords(
+            [
+                encode_example(
+                    {
+                        "steps/is_first": encode_int64_feature([1, 0, 0]),
+                        "steps/is_last": encode_int64_feature([0, 0, 1]),
+                        "steps/is_action_valid": encode_int64_feature([0, 1, 1]),
+                        "steps/is_reward_valid": encode_int64_feature([0, 0, 1]),
+                        "steps/reward": encode_float_feature([0.0, 0.0, 1.0]),
+                    }
+                ),
+                encode_example(
+                    {
+                        "steps/is_first": encode_int64_feature([1, 0, 0]),
+                        "steps/is_last": encode_int64_feature([0, 0, 1]),
+                        "steps/is_reward_valid": encode_int64_feature([0, 0, 1]),
+                    }
+                ),
+            ]
+        )
+    )
+    eps = list(
+        dc.read_rlds(shard, session=test_session)
+        .order_by("episode.record_index")
+        .to_values("episode")
+    )
+    assert len(eps) == 2
+
+    # Both recorded flags preserved for columns=None and explicit column subsets
+    all_steps = eps[0].read_steps()
+    assert [s["is_action_valid"] for s in all_steps] == [False, True, True]
+    assert [s["is_reward_valid"] for s in all_steps] == [False, False, True]
+
+    subset_steps = eps[0].read_steps(
+        columns=["is_action_valid", "steps/is_reward_valid"]
+    )
+    assert [s["is_action_valid"] for s in subset_steps] == [False, True, True]
+    assert [s["is_reward_valid"] for s in subset_steps] == [False, False, True]
+
+    # Partial: recorded is_reward_valid preserved, absent is_action_valid synthesized
+    partial_steps = eps[1].read_steps()
+    assert [s["is_action_valid"] for s in partial_steps] == [True, True, False]
+    assert [s["is_reward_valid"] for s in partial_steps] == [False, False, True]
+
+    partial_subset = eps[1].read_steps(columns=["is_reward_valid"])
+    assert [s["is_reward_valid"] for s in partial_subset] == [False, False, True]

@@ -1,9 +1,7 @@
-import glob
 import os
 from collections.abc import Sequence
 from functools import reduce
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import unquote, urlparse
 
 from datachain.query import Session
 
@@ -24,14 +22,47 @@ _TFRECORD_GLOBS = (
 )
 
 
-def _local_file_path(uri: str) -> str | None:
-    if "://" not in uri:
-        return uri if os.path.isfile(uri) else None
-    parsed = urlparse(uri)
-    if parsed.scheme == "file":
-        local_path = unquote(parsed.path)
-        return local_path if os.path.isfile(local_path) else None
-    return None
+def _filter_tfrecord_files(
+    chain: "DataChain",
+    uris: list[str],
+    recursive: bool | None,
+) -> "DataChain":
+    from datachain.client import Client
+    from datachain.lib.listing import names_object
+
+    from .datachain import C
+    from .storage_pattern import _glob, _segments, storage_sources
+
+    catalog = chain.session.catalog
+    has_directories = False
+    explicit_files: list[tuple[str, str]] = []
+    explicit_globs: list[tuple[str, str, tuple[str, ...]]] = []
+
+    for base, patterns in storage_sources(uris, recursive):
+        source, rel_path = Client.parse_url(base)
+        if patterns:
+            explicit_globs.append((source, rel_path, patterns))
+            continue
+        client_cfg = catalog.source_client_configs.get(source, catalog.client_config)
+        client = Client.get_client(base, catalog.cache, **client_cfg)
+        if names_object(client, base):
+            explicit_files.append((source, rel_path))
+        else:
+            has_directories = True
+
+    if not has_directories:
+        return chain
+
+    p = C("file.path")
+    preds: list[Any] = [p.glob(pattern) for pattern in _TFRECORD_GLOBS]
+    for source, rel_path in explicit_files:
+        preds.append((C("file.source") == source) & (p == rel_path))
+    for source, prefix, patterns in explicit_globs:
+        prefix_head = f"{prefix.rstrip('/')}/" if prefix else ""
+        for pat in patterns:
+            glob_pat = prefix_head + _glob(_segments(pat))
+            preds.append((C("file.source") == source) & p.glob(glob_pat))
+    return chain.filter(reduce(lambda a, b: a | b, preds))
 
 
 def read_rlds(
@@ -88,7 +119,6 @@ def read_rlds(
     """
     from datachain.lib.rlds import RldsEpisode, RldsGenerator
 
-    from .datachain import C
     from .storage import read_storage
 
     if compression not in ("auto", "none", "gzip"):
@@ -105,19 +135,7 @@ def read_rlds(
     chain = read_storage(storage_uri, session=session, settings=settings, **kwargs)
 
     uris = [storage_uri] if isinstance(storage_uri, str) else storage_uri
-    local_files = [_local_file_path(u) for u in uris]
-    if not all(
-        glob.has_magic(u) or lp is not None
-        for u, lp in zip(uris, local_files, strict=True)
-    ):
-        p = C("file.path")
-        preds = [p.glob(pattern) for pattern in _TFRECORD_GLOBS]
-        for lp in local_files:
-            if lp is not None:
-                fname = os.path.basename(lp)
-                preds.append(p == fname)
-                preds.append(p.glob(f"*/{fname}"))
-        chain = chain.filter(reduce(lambda a, b: a | b, preds))
+    chain = _filter_tfrecord_files(chain, uris, kwargs.get("recursive", True))
 
     configure_file_delta(
         chain, storage_uri, (column, compression, missing), f"{column}.file.", kwargs

@@ -389,3 +389,53 @@ def test_ragged_unicode_suffix_and_literal_flat_values_key():
     summary_flat = _summarize_payload(literal_flat_payload)
     assert summary_flat["num_steps"] == 2
     assert summary_flat["issues"] == []
+
+
+def test_build_steps_preserves_recorded_validity_flags():
+    ex_payload = encode_example(
+        {
+            "steps/is_first": encode_int64_feature([1, 0, 0]),
+            "steps/is_last": encode_int64_feature([0, 0, 1]),
+            "steps/is_action_valid": encode_int64_feature([0, 1, 1]),
+            "steps/is_reward_valid": encode_int64_feature([0, 0, 1]),
+        }
+    )
+    ex_steps = _build_steps(_decode_tf_record_proto(ex_payload), 3, None, True)
+    assert [s["is_action_valid"] for s in ex_steps] == [False, True, True]
+    assert [s["is_reward_valid"] for s in ex_steps] == [False, False, True]
+
+    # Partial: only is_reward_valid recorded; is_action_valid falls back to not is_last
+    partial_payload = encode_example(
+        {
+            "steps/is_first": encode_int64_feature([1, 0, 0]),
+            "steps/is_last": encode_int64_feature([0, 0, 1]),
+            "steps/is_reward_valid": encode_int64_feature([0, 0, 1]),
+        }
+    )
+    partial_steps = _build_steps(
+        _decode_tf_record_proto(partial_payload), 3, None, True
+    )
+    assert [s["is_action_valid"] for s in partial_steps] == [True, True, False]
+    assert [s["is_reward_valid"] for s in partial_steps] == [False, False, True]
+
+    # SequenceExample with recorded validity flags
+    seq_payload = encode_sequence_example(
+        context={},
+        feature_lists={
+            "is_last": [
+                encode_int64_feature([0]),
+                encode_int64_feature([1]),
+            ],
+            "is_action_valid": [
+                encode_int64_feature([0]),
+                encode_int64_feature([1]),
+            ],
+            "is_reward_valid": [
+                encode_int64_feature([0]),
+                encode_int64_feature([1]),
+            ],
+        },
+    )
+    seq_steps = _build_steps(_decode_tf_record_proto(seq_payload), 2, None, True)
+    assert [s["is_action_valid"] for s in seq_steps] == [False, True]
+    assert [s["is_reward_valid"] for s in seq_steps] == [False, True]

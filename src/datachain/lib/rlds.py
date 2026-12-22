@@ -41,7 +41,9 @@ _STANDARD_SCALAR_STEP_KEYS = (
     "reward",
     "discount",
 )
-_BOOL_STEP_KEYS = frozenset({"is_first", "is_last", "is_terminal"})
+_BOOL_STEP_KEYS = frozenset(
+    {"is_first", "is_last", "is_terminal", "is_action_valid", "is_reward_valid"}
+)
 _INSTRUCTION_STEP_KEYS = (
     "language_instruction",
     "observation/natural_language_instruction",
@@ -843,11 +845,17 @@ def _attach_validity_flags(
     step_idx: int,
     num_steps: int,
     requested_norm: list[str] | None,
+    *,
+    present_keys: set[str] | frozenset[str] = frozenset(),
 ) -> None:
     valid = (not bool(is_last)) if is_last is not None else (step_idx < num_steps - 1)
-    if requested_norm is None or "is_action_valid" in requested_norm:
+    if "is_action_valid" not in present_keys and (
+        requested_norm is None or "is_action_valid" in requested_norm
+    ):
         row["is_action_valid"] = valid
-    if requested_norm is None or "is_reward_valid" in requested_norm:
+    if "is_reward_valid" not in present_keys and (
+        requested_norm is None or "is_reward_valid" in requested_norm
+    ):
         row["is_reward_valid"] = valid
 
 
@@ -861,6 +869,7 @@ def _build_steps(
     if parsed.is_sequence_example:
         seq_data = {_normalize_step_key(k): v for k, v in parsed.feature_lists.items()}
         scalar_flags = {k: _is_scalar_feature_list(v) for k, v in seq_data.items()}
+        present_keys = set(seq_data)
         out_keys = (
             list(requested_norm) if requested_norm is not None else sorted(seq_data)
         )
@@ -895,10 +904,9 @@ def _build_steps(
                     )
                     if src_key == flat_key:
                         ragged_flat_keys.add(flat_key)
+        present_keys = (set(ex_data) - ragged_flat_keys) | set(ragged_map)
         out_keys = (
-            list(requested_norm)
-            if requested_norm is not None
-            else sorted((set(ex_data) - ragged_flat_keys) | set(ragged_map))
+            list(requested_norm) if requested_norm is not None else sorted(present_keys)
         )
 
         def value_at(k: str, t: int) -> Any:
@@ -909,10 +917,19 @@ def _build_steps(
 
     steps: list[dict[str, Any]] = []
     for t in range(num_steps):
-        row = {k: value_at(k, t) for k in out_keys if k not in _SYNTHETIC_STEP_KEYS}
+        row = {
+            k: value_at(k, t)
+            for k in out_keys
+            if k in present_keys or k not in _SYNTHETIC_STEP_KEYS
+        }
         if need_validity:
             _attach_validity_flags(
-                row, value_at("is_last", t), t, num_steps, requested_norm
+                row,
+                value_at("is_last", t),
+                t,
+                num_steps,
+                requested_norm,
+                present_keys=present_keys,
             )
         steps.append(row)
     return steps
@@ -957,41 +974,49 @@ class RldsEpisode(DataModel):
         Parameters:
             columns: Optional step key or subset of step keys to decode (e.g.
                 `["action", "reward", "observation/state"]` or with `steps/`
-                prefix). When `None`, all step features plus strict RLDS
-                `is_action_valid` and `is_reward_valid` flags (`not is_last`, or
-                `step_index < num_steps - 1` when `is_last` is absent; note that
-                some OXE/DROID datasets store terminal reward on the final step)
-                are returned.
+                prefix). When `None`, all step features are returned; recorded
+                `is_action_valid` and `is_reward_valid` values are preserved
+                when present in the TFRecord, and synthesized as `not is_last`
+                (or `step_index < num_steps - 1` when `is_last` is absent) only
+                when absent.
         """
         if self.issues and self.num_steps == 0:
             raise FileError(self.issues[0], self.file.source, self.file.path)
 
+        step_keys_set = set(self.step_keys)
         requested_norm: list[str] | None = None
         if columns is not None:
             col_list = [columns] if isinstance(columns, str) else list(columns)
             if not col_list:
                 return [{} for _ in range(self.num_steps)]
             requested_norm = [_normalize_step_key(c) for c in col_list]
-            known = set(self.step_keys) | _SYNTHETIC_STEP_KEYS
+            known = step_keys_set | _SYNTHETIC_STEP_KEYS
             if unknown := [c for c in requested_norm if c not in known]:
                 raise KeyError(
                     f"Unknown RLDS step column(s) {unknown!r} for {self.uid}; "
                     f"available: {self.step_keys}"
                 )
 
-        need_validity = requested_norm is None or bool(
-            _SYNTHETIC_STEP_KEYS.intersection(requested_norm)
+        synthetic_needed = (
+            _SYNTHETIC_STEP_KEYS - step_keys_set
+            if requested_norm is None
+            else (_SYNTHETIC_STEP_KEYS & set(requested_norm)) - step_keys_set
         )
+        need_validity = bool(synthetic_needed)
         include_features: set[str] | None = None
         include_feature_lists: set[str] | None = None
         if requested_norm is not None:
-            decode_norm = {k for k in requested_norm if k not in _SYNTHETIC_STEP_KEYS}
+            decode_norm = {
+                k
+                for k in requested_norm
+                if k not in _SYNTHETIC_STEP_KEYS or k in step_keys_set
+            }
             for k in list(decode_norm):
                 companion = f"{k}{_RAGGED_SUFFIX}"
-                if companion in self.step_keys:
+                if companion in step_keys_set:
                     decode_norm.add(companion)
                 flat_companion = f"{k}{_RAGGED_FLAT_SUFFIX}"
-                if flat_companion in self.step_keys:
+                if flat_companion in step_keys_set:
                     decode_norm.add(flat_companion)
             if need_validity:
                 decode_norm.add("is_last")

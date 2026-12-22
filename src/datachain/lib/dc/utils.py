@@ -15,7 +15,6 @@ from datachain.error import DataChainSkipException
 # Resolve the parent package before func.base to keep import-lock ordering consistent.
 from datachain.func import base
 from datachain.lib.data_model import DataModel, DataType
-from datachain.lib.udf import Generator
 from datachain.lib.utils import DataChainParamsError
 from datachain.query.schema import ColumnExpr
 from datachain.utils import getenv_bool
@@ -232,18 +231,3 @@ def configure_file_delta(
                     else tuple(_map_delta_key(k, prefix) for k in spec.on)
                 )
             src.delta_spec = attrs.evolve(spec, **updates)
-
-
-class _OptionsGenerator(Generator):
-    """Zero-prefetch Generator wrapping a row closure and hashing its options."""
-
-    prefetch_max_size = 0
-
-    def __init__(self, rows, options: tuple):
-        super().__init__()
-        self.process = rows  # type: ignore[method-assign]
-        self.options = repr(options)
-
-    def hash(self, include_body: bool = True) -> str:
-        base = super().hash(include_body)
-        return hashlib.sha256((base + self.options).encode()).hexdigest()
