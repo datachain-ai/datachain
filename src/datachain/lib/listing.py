@@ -1,91 +1,81 @@
+import asyncio
+import atexit
 import functools
 import glob
+import itertools
 import logging
 import os
-import posixpath
+import pickle
 import re
-from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
-from dataclasses import dataclass
+import sys
+import time
+from collections.abc import AsyncGenerator, Iterable, Iterator, Sequence
+from contextlib import ExitStack, aclosing, contextmanager, suppress
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, TypeVar, cast
+from hashlib import blake2b
+from typing import TYPE_CHECKING, Literal, TypeVar
 
 from fsspec.asyn import get_loop, sync
-from sqlalchemy.sql.expression import or_, true
+from sqlalchemy import and_, bindparam, case, false, or_, true
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.sql.functions import FunctionElement
 
 import datachain.fs.utils as fsutils
 from datachain.asyn import iter_over_async
 from datachain.client import Client
-from datachain.error import ClientError, DatasetNotFoundError
+from datachain.client.fsspec import _SCAN_STATE, ScanState
+from datachain.client.ranges import LIST_WORKERS, NoKeysError
+from datachain.error import (
+    ClientError,
+    ConcurrentDatasetModificationError,
+    DatasetNotFoundError,
+)
 from datachain.lib.convert.flatten import flatten
 from datachain.lib.file import File, FileRow
-from datachain.query.schema import C, Column
+from datachain.query.schema import Column
 from datachain.sql.functions import path as pathfunc
-from datachain.utils import uses_glob
+from datachain.sql.types import Boolean
+from datachain.utils import TIME_ZERO, parent_path, safe_closing, uses_glob
 
 if TYPE_CHECKING:
-    from sqlalchemy import ColumnElement
+    from collections.abc import Callable
+
+    from sqlalchemy import BindParameter, ColumnElement
 
     from datachain.catalog import Catalog
-    from datachain.client.fsspec import RangeListedClient
-    from datachain.dataset import DatasetRecord
+    from datachain.data_storage.codec import RowCodec
+    from datachain.dataset import DatasetRecord, DatasetVersion
     from datachain.lib.dc import DataChain
+    from datachain.lib.listing_filter import RowFilter
+    from datachain.project import Project
+    from datachain.query.dataset import DatasetQuery
     from datachain.query.session import Session
 
 LISTING_TTL = 4 * 60 * 60  # cached listing lasts 4 hours
 LISTING_PREFIX = "lst__"  # listing datasets start with this name
 LISTING_BATCH_SIZE = 50_000  # rows per insert: listing rows are small
+RESERVATION_TOUCH_INTERVAL = 300
+# a listing version's content_hash: this prefix, its row count and rows_digest sum
+LISTING_DIGEST = "listing-v2"
+NAIVE_TIME_ZERO = TIME_ZERO.replace(tzinfo=None)
+VERSIONS_COMPLETE = ":versions-complete"
 # listing of current objects only, read_storage(versions=False)
 CURRENT_LISTING_PREFIX = f"{LISTING_PREFIX}current__"
+# Full listings end in "/" and escape "_x"; filtered names end in "/_x_filter_<hash>".
+FILTER_MARK = "_x_filter_"
+_FILTERED = re.compile(rf"(?<=/){FILTER_MARK}[0-9a-f]{{32}}$")
+
+Versions = bool | Literal["all"]
+
+_PageT = TypeVar("_PageT")
+MAX_CONCURRENT_SCANS = 2 * LIST_WORKERS
 
 D = TypeVar("D", bound="DataChain")
 
 # Disable warnings for remote errors in clients
 logging.getLogger("aiobotocore.credentials").setLevel(logging.CRITICAL)
 logging.getLogger("gcsfs").setLevel(logging.CRITICAL)
-
-
-def calc_fingerprint(session: "Session", dataset: "DatasetRecord", version: str) -> int:
-    """Return an order-independent fingerprint of a listing version.
-
-    Each file adds its path, its version id (or etag if it has none), its size and
-    whether it is the latest version. The etag is added too, unless the storage
-    never replaces the bytes at a version id.
-    """
-    # Inline imports: lib.listing sits below lib.dc / query.dataset / func in the
-    # import graph (catalog.catalog imports this module during init), so hoisting
-    # any of these triggers a circular import.
-    from datachain.func.aggregate import xor_agg
-    from datachain.func.conditional import case
-    from datachain.func.string import string_hash
-    from datachain.lib.dc.datachain import DataChain
-    from datachain.lib.dc.utils import Sys
-    from datachain.lib.settings import Settings
-    from datachain.lib.signal_schema import SignalSchema
-    from datachain.query.dataset import DatasetQuery
-
-    query = DatasetQuery(
-        name=dataset.name,
-        version=version,
-        session=session,
-        include_incomplete=True,
-    )
-    signal_schema = SignalSchema({"sys": Sys, "file": File})
-    chain = DataChain(query, Settings(), signal_schema)
-
-    identifier = case(
-        (C("file.version") != "", C("file.version")),
-        else_=C("file.etag"),
-    )
-    client_cls = Client.get_implementation(listing_uri_from_name(dataset.name))
-    etag = () if client_cls.PINNED_VERSION_IS_IMMUTABLE else (C("file.etag"),)
-    return chain.group_by(  # type: ignore[return-value]
-        fp=xor_agg(
-            string_hash(
-                C("file.path"), identifier, C("file.size"), C("file.is_latest"), *etag
-            )
-        ),
-    ).to_values("fp")[0]
 
 
 def listing_dataset_expired(lst_ds) -> bool:
@@ -98,84 +88,280 @@ def listing_dataset_expired(lst_ds) -> bool:
     return datetime.now(UTC) > expires
 
 
-def list_pages(uri: str, cache, client_config=None) -> Iterator[Sequence[tuple]]:
-    """Pages of ``FileRow`` rows of every object under the ``uri`` prefix."""
-    config = client_config or {}
-    client = Client.get_client(uri, cache, **config)  # type: ignore[arg-type]
-    _, path = Client.parse_url(uri)
-    pages = client.scandir(path.rstrip("/"))
-    for page in iter_over_async(pages, get_loop()):
-        yield [*map(file_row, page)] if page and isinstance(page[0], File) else page
+def list_pages(
+    uri: str,
+    cache,
+    client_config=None,
+    encode: "PageEncoder | None" = None,
+    *,
+    scope: "ListScope | None" = None,
+    client: "Client | None" = None,
+    scan_state: "ScanState | None" = None,
+) -> Iterator:
+    """Pages of ``FileRow`` rows of every object under the ``uri`` prefix, or
+    with ``encode``, ``StoredPage``s: listing children encode the pages they
+    parse, and this process the rest. An ``encode`` that keeps only some rows
+    lists only the part of the prefix that can hold them, where a client can."""
+    if client is None:
+        client = Client.get_client(uri, cache, **(client_config or {}))  # type: ignore[arg-type]
+    with safe_closing(
+        iter_over_async(
+            scan_pages(client, uri, scope, encode, scan_state=scan_state), get_loop()
+        )
+    ) as pages:
+        for page in pages:
+            yield listing_page(page, encode)
 
 
-def list_scope_pages(
-    uri: str, scope: "ListScope", cache, client_config=None
-) -> Iterator[Sequence[tuple]]:
-    """Pages of ``FileRow`` rows of the keys ``scope`` holds in the storage of
-    ``uri``, whose client lists parts of a folder (S3, GCS, Azure)."""
-    config = client_config or {}
-    client = cast("RangeListedClient", Client.get_client(uri, cache, **config))  # type: ignore[arg-type]
-    method = "level" if scope.one_level and client.LISTS_LEVELS else "prefix"
-    return _scope_pages(client, scope, method)
+def listing_page(page, encode=None):
+    if isinstance(page, StoredPage):
+        return page
+    if isinstance(page, list) and page and isinstance(page[0], File):
+        page = [*map(file_row, page)]
+    return encode(page) if encode else page
 
 
-def _scope_pages(client, scope: "ListScope", method: str) -> Iterator[Sequence[tuple]]:
-    pages = client.scandir(scope.prefix, method=method)
+def _base_encoder(encode: "PageEncoder | None") -> "PageEncoder | None":
+    return replace(encode, keep=None) if encode is not None and encode.keep else encode
+
+
+def scan_pages(
+    client: Client,
+    uri: str,
+    scope: "ListScope | None" = None,
+    encode: "PageEncoder | None" = None,
+    *,
+    scan_state: "ScanState | None" = None,
+    **kwargs,
+) -> AsyncGenerator:
+    """Pages of the keys of ``uri`` that ``scope`` holds, all of them if None.
+    With ``encode``, listing children encode pages and store only the rows
+    ``encode.keep`` passes, narrowing ``scope`` when the caller gave none."""
+    from datachain.client.fsspec import RangeListedClient
+
+    base = _base_encoder(encode)
+    if client.encode_page != base:
+        client.encode_page = base
+    if not isinstance(client, RangeListedClient):
+        _, path = Client.parse_url(uri)
+        pages = client.scandir(path.removesuffix("/"), **kwargs)
+    else:
+        if encode is not None and encode.keep:
+            kwargs["keep"] = encode.keep
+            if scope is None:
+                _, path = Client.parse_url(uri)
+                narrowed = ListScope.of(
+                    path, encode.keep.path_conditions(), client.match_glob
+                )
+                scope = None if narrowed == ListScope.of(path) else narrowed
+        if scope is None:
+            _, path = Client.parse_url(uri)
+            pages = client.scandir(path.removesuffix("/"), **kwargs)
+        else:
+            method = "level" if scope.one_level and client.LISTS_LEVELS else "prefix"
+            if scope.glob:
+                kwargs["glob"] = scope.glob
+
+            async def scoped():
+                try:
+                    async with aclosing(
+                        client.scandir(scope.prefix, method=method, **kwargs)
+                    ) as inner:
+                        async for page in inner:
+                            yield page
+                except NoKeysError:
+                    # An empty scoped scan is valid if its containing folder exists.
+                    if scope.folder and not await client.has_keys(scope.folder):
+                        raise FileNotFoundError(
+                            f"Unable to resolve remote path: {scope.folder}"
+                        ) from None
+
+            pages = scoped()
+
+    if scan_state is None:
+        return pages
+
+    async def tracked():
+        async with aclosing(pages) as inner:
+            ait = inner.__aiter__()
+            while True:
+                token = _SCAN_STATE.set(scan_state)
+                try:
+                    page = await ait.__anext__()
+                except StopAsyncIteration:
+                    return
+                finally:
+                    _SCAN_STATE.reset(token)
+                yield page
+
+    return tracked()
+
+
+class ListingClients:
+    def __init__(self):
+        self._clients: dict[str, list[tuple[dict, PageEncoder | None, Client]]] = {}
+
+    def get(
+        self,
+        uri: str,
+        cache,
+        config: dict,
+        encode: "PageEncoder | None" = None,
+    ) -> Client:
+        base = _base_encoder(encode)
+        storage, _ = Client.parse_url(uri)
+        group = self._clients.setdefault(storage, [])
+        for existing, existing_encode, client in group:
+            if existing == config and client.cache is cache and existing_encode == base:
+                return client
+        client = Client.get_client(uri, cache, **config)  # type: ignore[arg-type]
+        if base is not None:
+            client.encode_page = base
+        group.append((config, base, client))
+        return client
+
+
+def _stop_scans(loop, stop):
+    if sys.is_finalizing() or not loop.is_running():
+        return
+    stopped = asyncio.run_coroutine_threadsafe(stop(), loop)
     try:
-        yield from iter_over_async(pages, get_loop())
-    except FileNotFoundError:  # nothing under the prefix: fine in a folder
-        _check_folder(client, scope.folder)
+        on_loop = asyncio.get_running_loop() is loop
+    except RuntimeError:
+        on_loop = False
+    if not on_loop:
+        stopped.result()
 
 
-def _check_folder(client, folder: str) -> None:
-    """Raise, as a listing of ``folder`` would, when it holds no keys. The probe
-    also raises the backend's error for a missing bucket, when ``folder`` is
-    its root."""
-    has_keys = sync(get_loop(), client.has_keys, folder)  # a missing bucket raises
-    if folder and not has_keys:
-        raise FileNotFoundError(f"Unable to resolve remote path: {folder}")
+async def _produce_scan(
+    index: int,
+    stream: AsyncGenerator[_PageT, None],
+    queue: asyncio.Queue,
+    tasks: dict[int, asyncio.Task],
+    end: object,
+) -> None:
+    try:
+        async with aclosing(stream):
+            async for page in stream:
+                await queue.put((index, page))
+    except GeneratorExit:
+        raise
+    except BaseException as exc:
+        task = asyncio.current_task()
+        if isinstance(exc, asyncio.CancelledError) and task and task.cancelling():
+            raise
+        await queue.put((index, exc))
+    else:
+        await queue.put((index, end))
+    finally:
+        tasks.pop(index, None)
+
+
+def list_many_pages(
+    streams: Iterable[AsyncGenerator[_PageT, None]],
+    *,
+    emit_end: bool = False,
+) -> Iterator[tuple[int, _PageT | None]]:
+    """Merge bounded prefix scans, opening each stream on the caller's thread."""
+    pending = enumerate(streams)
+    first = list(itertools.islice(pending, MAX_CONCURRENT_SCANS))
+    if not first:
+        return
+    queue: asyncio.Queue = asyncio.Queue(len(first))
+    # Owned exclusively by ``loop`` (iothread[0]).
+    tasks: dict[int, asyncio.Task] = {}
+    closed = False
+    active = len(first)
+    end = object()
+    loop = get_loop()
+
+    async def start(entries):
+        if closed:
+            for _, stream in entries:
+                await stream.aclose()
+            return
+        for index, stream in entries:
+            tasks[index] = asyncio.create_task(
+                _produce_scan(index, stream, queue, tasks, end)
+            )
+
+    async def stop():
+        nonlocal closed
+        closed = True
+        running = list(tasks.values())
+        for task in running:
+            task.cancel()
+        if running:
+            await asyncio.gather(*running, return_exceptions=True)
+
+    close = functools.partial(_stop_scans, loop, stop)
+    atexit.register(close)
+    try:
+        sync(loop, start, first)
+        while active:
+            fetch = asyncio.run_coroutine_threadsafe(queue.get(), loop)
+            try:
+                index, page = fetch.result()
+            finally:
+                fetch.cancel()
+            if isinstance(page, BaseException):
+                raise page
+            if page is end:
+                active -= 1
+                if emit_end:
+                    yield index, None
+                if entry := next(pending, None):
+                    active += 1
+                    sync(loop, start, [entry])
+            else:
+                yield index, page
+    finally:
+        atexit.unregister(close)
+        close()
 
 
 @dataclass(frozen=True)
 class ListScope:
     """What a URI's listing must read of its ``folder``: the keys that start
-    with ``prefix``, only those with no delimiter past it if ``one_level``."""
+    with ``prefix``, only those with no delimiter past it if ``one_level``. Keys
+    that the server-side ``glob`` does not match may be left out."""
 
     folder: str
     prefix: str
     one_level: bool
+    glob: str | None = None
+
+    @classmethod
+    def of(cls, path: str, conditions=(), match_glob=lambda _: None) -> "ListScope":
+        """The part of the folder ``path`` that holds the paths that pass all of
+        ``conditions``: ``eq``, ``parent`` or ``glob``. Its prefix ends a folder."""
+        folder = list_folder(path)
+        prefix = folder = f"{folder}/" if folder else ""
+        level, globs = None, [""]
+        for op, value in conditions:
+            if op == "parent":
+                level = f"{value}/" if value else ""
+            elif op == "glob":
+                globs.append(match_glob(value) or "")
+            head = re.split(r"[*?[]", value, maxsplit=1)[0] if op == "glob" else value
+            head = head[: head.rfind("/") + 1]
+            if head.startswith(prefix):
+                prefix = head
+        # One level only of keys inside "<folder>/": a backend that ends a
+        # folder at "\\" as well reads some keys outside it as the folder's.
+        one_level = level is not None and prefix.startswith(level)
+        # one server-side glob: the longest, which keeps the fewest keys
+        return cls(folder, prefix, one_level, max(globs, key=len) or None)
 
 
 def file_row(file: File) -> FileRow:
     return FileRow(*flatten(file))
 
 
-def list_bucket(uri: str, cache, client_config=None) -> Callable:
-    """A generator function, for ``gen()``, of the rows of ``list_pages``."""
-
-    def list_func() -> Iterator[File]:  # FileRow rows
-        for page in list_pages(uri, cache, client_config):
-            yield from page  # type: ignore[misc]
-
-    list_func.__name__ = "read_storage"
-
-    return list_func
-
-
-def get_file_info(uri: str, cache, client_config=None) -> File:
-    """
-    Wrapper to return File object by its URI
-    """
-    client = Client.get_client(uri, cache, **(client_config or {}))  # type: ignore[arg-type]
-    _, path = Client.parse_url(uri)
-    return client.get_file_info(path)
-
-
 def ls(
     dc: D,
     path: str,
     recursive: bool | None = True,
-    column="file",
 ) -> D:
     """
     Return files by some path from DataChain instance which contains bucket listing.
@@ -183,81 +369,99 @@ def ls(
     If recursive is set to False, only first level children will be returned by
     specified path
     """
-    return select_paths(dc, PathFilter.ls(path, recursive), column)
+    return select_paths(dc, PathFilter.ls(path, recursive))
 
 
-def select_paths(dc: D, paths: "PathFilter", column: str = "file") -> D:
-    """The latest files of a listing chain whose paths ``paths`` selects."""
-    dc = dc.filter(Column(f"{column}.is_latest") == true())
-    for condition in paths.sql(Column(f"{column}.path")):
+def select_paths(dc: D, paths: "PathFilter", latest: bool = True) -> D:
+    """Select paths from a listing, optionally keeping only current files."""
+    if latest:
+        dc = dc.filter(Column("file.is_latest") == true())
+    for condition in paths.sql(Column("file.path")):
         dc = dc.filter(condition)
     return dc
 
 
+def list_folder(path: str) -> str:
+    return path.lstrip("/").removesuffix("/")
+
+
 @dataclass(frozen=True)
 class PathFilter:
-    """The paths of a listing that a URI selects: any of ``any_of`` and all of
-    ``all_of``, each an ``(op, value)`` with op ``eq``, ``glob`` or ``parent``.
+    """The paths of a listing that a URI selects: those that pass one of
+    ``any_of`` and, if there are ``alternatives``, all conditions of one of
+    them. A condition is an ``(op, value)``: op ``eq`` is a path, ``parent``
+    its folder, ``glob`` SQLite's GLOB, whose ``*`` crosses ``/``, and
+    ``pattern`` a glob matched folder by folder, whose ``**`` is any folders.
     ``read_storage`` applies it in SQL, ``dc.list_storage`` in Python."""
 
     any_of: tuple[tuple[str, str], ...] = ()
-    all_of: tuple[tuple[str, str], ...] = ()
+    alternatives: tuple[tuple[tuple[str, str], ...], ...] = ()
 
     @classmethod
     def ls(cls, path: str, recursive: bool | None) -> "PathFilter":
         if not recursive:
-            return cls(any_of=(("parent", path.lstrip("/").rstrip("/*")),))
+            return cls(any_of=(("parent", list_folder(path)),))
         if not path or path == "/":
             return cls()
         if uses_glob(path):
             return cls(any_of=(("glob", path),))
-        return cls(any_of=(("eq", path), ("glob", path.rstrip("/") + "/*")))
-
-    def glob(self, pattern: str) -> "PathFilter":
-        return PathFilter(self.any_of, (*self.all_of, ("glob", pattern)))
+        return cls(any_of=(("eq", path), ("glob", path.removesuffix("/") + "/*")))
 
     def sql(self, path: Column) -> "list[ColumnElement]":
-        """One condition per filter step: ``any_of`` combined, then each of
-        ``all_of``. The steps feed chain hashes, so their split is kept."""
+        """One condition per filter step: ``any_of`` joined, then those of the
+        one alternative, or one for all of them. The steps feed chain hashes,
+        so their split is kept."""
 
         def cond(op: str, value: str) -> "ColumnElement":
             if op == "eq":
                 return path == value
             if op == "glob":
-                return path.glob(value)
+                return path.glob(_inline(value))
+            if op == "pattern":
+                regex = _pattern_regex(value, atomic=False)
+                if regex is None:
+                    return false()
+                atomic = _pattern_regex(value, atomic=True)
+                return _PatternMatch(path, f"^{regex}$", _inline(f"^{atomic}\\Z"))
             return pathfunc.parent(path) == value
 
         steps = [or_(*(cond(*c) for c in self.any_of))] if self.any_of else []
-        return steps + [cond(*c) for c in self.all_of]
+        if len(self.alternatives) == 1:
+            return steps + [cond(*c) for c in self.alternatives[0]]
+        if self.alternatives:
+            # A CASE stays flat: SQLite parses a chain of ORs into a tree as
+            # deep as it is long, and refuses one deeper than 1000.
+            whens = [(and_(*(cond(*c) for c in a)), true()) for a in self.alternatives]
+            steps.append(case(*whens, else_=false()))
+        return steps
 
     def matcher(self) -> "Callable[[str], bool]":
         """The filter as a function of a path, built once for many rows."""
 
-        def check(op: str, value: str) -> "Callable[[str], bool]":
+        def check(op: str, value: str) -> "Callable[[str], object]":
             if op == "eq":
                 return value.__eq__
             if op == "glob":
-                regex = _glob_regex(value)
-                return lambda path: regex is not None and bool(regex.fullmatch(path))
-            return lambda path: _parent(path) == value
+                return _glob_regex(value).fullmatch
+            if op == "pattern":
+                return _pattern_matcher(value).fullmatch
+            return lambda path: parent_path(path) == value
 
         any_of = [check(*c) for c in self.any_of]
-        all_of = [check(*c) for c in self.all_of]
+        alternatives = [[check(*c) for c in a] for a in self.alternatives]
         return lambda path: (
             (not any_of or any(c(path) for c in any_of))
-            and all(c(path) for c in all_of)
+            and (not alternatives or any(all(c(path) for c in a) for a in alternatives))
         )
 
 
-def _parent(path: str) -> str:
-    """SQLite's ``path_parent``: the path without its name and the slashes
-    before it."""
-    return path.rstrip(path.replace("/", "")).rstrip("/")
+_NOTHING = "(?!)"  # a regex that matches nothing
 
 
 @functools.lru_cache(maxsize=256)
-def _glob_parts(pattern: str) -> "list[str] | None":
-    """SQLite's GLOB split at ``*`` into regexes; None matches nothing."""
+def _glob_parts(pattern: str, one_folder: bool = False) -> "list[str] | None":
+    """SQLite's GLOB split at ``*`` into regexes; None matches nothing. With
+    ``one_folder``, ``?`` and ``[...]`` never match ``/``."""
     parts: list[list[str]] = []
     out: list[str] = []
     i, n = 0, len(pattern)
@@ -268,7 +472,7 @@ def _glob_parts(pattern: str) -> "list[str] | None":
             parts.append(out)
             out = []
         elif c == "?":
-            out.append(".")
+            out.append("[^/]" if one_folder else ".")
         elif c == "[":
             negate = i < n and pattern[i] == "^"
             j = i + negate
@@ -279,10 +483,12 @@ def _glob_parts(pattern: str) -> "list[str] | None":
             while j < n and pattern[j] != "]":
                 c = pattern[j]
                 if c == "-" and prior and j + 1 < n and pattern[j + 1] != "]":
-                    if prior <= pattern[j + 1]:
-                        members.append(
-                            f"{re.escape(prior)}-{re.escape(pattern[j + 1])}"
-                        )
+                    ranges = [(prior, pattern[j + 1])]
+                    if one_folder and not negate and prior <= "/" <= pattern[j + 1]:
+                        ranges = [(prior, "."), ("0", pattern[j + 1])]
+                    members += [
+                        f"{re.escape(a)}-{re.escape(b)}" for a, b in ranges if a <= b
+                    ]
                     prior = None
                     j += 2
                 else:
@@ -291,6 +497,8 @@ def _glob_parts(pattern: str) -> "list[str] | None":
                     j += 1
             if j >= n:
                 return None
+            if one_folder and negate:
+                members.append("/")
             out.append(f"[{'^' if negate else ''}{''.join(members)}]")
             i = j + 1
         else:
@@ -299,24 +507,88 @@ def _glob_parts(pattern: str) -> "list[str] | None":
     return ["".join(p) for p in parts]
 
 
-@functools.lru_cache(maxsize=256)
-def _glob_regex(pattern: str) -> "re.Pattern | None":
-    """SQLite's GLOB as a regex; None matches nothing. ``(?>...)`` keeps the
-    leftmost match of each part between stars, so matching stays linear."""
-    parts = _glob_parts(pattern)
-    if parts is None:
-        return None
+def _atomic_join(parts: list[str], star: str) -> str:
+    """``parts`` joined by ``star``, each part between stars kept at its
+    leftmost match by ``(?>...)``, so that matching stays linear."""
     head, *rest = parts
-    if rest:
-        *middle, tail = rest
-        head += "".join(f"(?>.*?{m})" for m in middle) + f".*{tail}"
-    return re.compile(head, re.DOTALL)
+    if not rest:
+        return head
+    *middle, tail = rest
+    return head + "".join(f"(?>{star}?{m})" for m in middle) + f"{star}{tail}"
+
+
+@functools.lru_cache(maxsize=256)
+def _glob_regex(pattern: str) -> re.Pattern:
+    """SQLite's GLOB as a regex."""
+    parts = _glob_parts(pattern)
+    return re.compile(
+        _NOTHING if parts is None else _atomic_join(parts, ".*"), re.DOTALL
+    )
+
+
+@functools.lru_cache(maxsize=256)
+def _pattern_regex(pattern: str, atomic: bool) -> "str | None":
+    """A glob ``pattern`` matched folder by folder, as a regex; None matches
+    nothing. ``*``, ``?`` and ``[...]`` stay in one folder and ``**`` is any
+    folders. The plain form is RE2's too. The ``atomic`` one, for Python's
+    ``re``, keeps each part between stars, and each run of folders between
+    two ``**``, at its leftmost match, so that matching stays linear."""
+    runs: list[list[str]] = [[]]
+    for segment in pattern.split("/"):
+        if segment == "**":
+            runs.append([])
+            continue
+        parts = _glob_parts(segment, one_folder=True)
+        if parts is None:
+            return None
+        runs[-1].append(_atomic_join(parts, "[^/]*") if atomic else "[^/]*".join(parts))
+    head, *rest = runs
+    if not rest:
+        return "/".join(head)
+    *middle, tail = rest
+    regex = "".join(f"{s}/" for s in head)
+    for run in middle:
+        folders = "".join(f"{s}/" for s in run)
+        regex += f"(?>(?:[^/]*/)*?{folders})" if atomic else f"(?:[^/]*/)*{folders}"
+    return f"{regex}(?:[^/]*/)*" + ("/".join(tail) if tail else "[^/]*")
+
+
+@functools.lru_cache(maxsize=256)
+def _pattern_matcher(pattern: str) -> re.Pattern:
+    regex = _pattern_regex(pattern, atomic=True)
+    return re.compile(_NOTHING if regex is None else regex)
+
+
+def _inline(value: str) -> "BindParameter":
+    """``value`` written into SQLite's SQL rather than bound: a URI can expand
+    to more patterns than old SQLite binds (999). ClickHouse binds GLOBs anew,
+    and gets only the RE2 regex, which stays bound."""
+    return bindparam(None, value, literal_execute=True)
+
+
+class _PatternMatch(FunctionElement):
+    """Whether a path matches a regex, given in RE2's form and in the one that
+    Python's ``re`` matches in linear time: SQLite's REGEXP is Python's."""
+
+    type = Boolean()
+    inherit_cache = True
+
+
+@compiles(_PatternMatch)
+def _compile_pattern_match(element, compiler, **kwargs):
+    path, regex, _ = element.clauses.clauses
+    return compiler.process(path.op("REGEXP", is_comparison=True)(regex), **kwargs)
+
+
+@compiles(_PatternMatch, "sqlite")
+def _compile_pattern_match_sqlite(element, compiler, **kwargs):
+    path, _, regex = element.clauses.clauses
+    return compiler.process(path.op("REGEXP", is_comparison=True)(regex), **kwargs)
 
 
 def glob_match(path: str, pattern: str) -> bool:
     """SQLite's GLOB."""
-    regex = _glob_regex(pattern)
-    return regex is not None and regex.fullmatch(path) is not None
+    return _glob_regex(pattern).fullmatch(path) is not None
 
 
 _DS_ENCODE_RE = re.compile(r"[^a-zA-Z0-9_/:\-]")
@@ -390,18 +662,17 @@ def parse_listing_uri(uri: str, versions: bool = True) -> tuple[str, str, str]:
     """
     storage_uri, path = Client.parse_url(uri)
     if uses_glob(path):
-        lst_uri_path = posixpath.dirname(path)
+        # up to the last "/": "d//*.txt" is listed under "d//"
+        lst_uri_path = path[: path.rfind("/") + 1]
     else:
         if path:
-            storage_uri, path = Client.parse_url(f"{uri.rstrip('/')}/")
+            storage_uri, path = Client.parse_url(
+                uri if uri.endswith("/") else f"{uri}/"
+            )
         lst_uri_path = path
 
     lst_uri = f"{storage_uri}/{lst_uri_path.lstrip('/')}"
-    ds_name = (
-        f"{LISTING_PREFIX}{storage_uri}/{posixpath.join(lst_uri_path, '').lstrip('/')}"
-    )
-
-    ds_name = _sanitize_ds_name(ds_name)
+    ds_name = _sanitize_ds_name(f"{LISTING_PREFIX}{lst_uri}")
     if not versions:
         ds_name = CURRENT_LISTING_PREFIX + ds_name.removeprefix(LISTING_PREFIX)
 
@@ -412,7 +683,8 @@ def listing_name_prefixes(prefix: str) -> list[str]:
     """Listing-name prefixes that match a storage URI prefix, one per mode."""
     if prefix.startswith(LISTING_PREFIX):
         return [prefix]
-    return [LISTING_PREFIX + prefix, CURRENT_LISTING_PREFIX + prefix]
+    encoded = _sanitize_ds_name(prefix)
+    return [LISTING_PREFIX + encoded, CURRENT_LISTING_PREFIX + encoded]
 
 
 def is_listing_dataset(name: str) -> bool:
@@ -420,15 +692,25 @@ def is_listing_dataset(name: str) -> bool:
     return name.startswith(LISTING_PREFIX)
 
 
+def filtered_listing_name(name: str, keep: "RowFilter") -> str:
+    """The name of the listing ``name`` that holds only the rows ``keep`` passes."""
+    conditions = repr(keep.conditions).encode(errors="surrogatepass")
+    return f"{name}{FILTER_MARK}{blake2b(conditions, digest_size=16).hexdigest()}"
+
+
+def is_filtered_listing(name: str) -> bool:
+    return _FILTERED.search(name) is not None
+
+
 def listing_uri_from_name(dataset_name: str) -> str:
     """Returns clean storage URI from listing dataset name.
 
-    Strips the ``lst__`` prefix and reverses the ``_xHH`` encoding
-    applied by :func:`_sanitize_ds_name`.
+    Strips the ``lst__`` prefix and the suffix of a filtered listing, and
+    reverses the ``_xHH`` encoding applied by :func:`_sanitize_ds_name`.
     """
     if not is_listing_dataset(dataset_name):
         raise ValueError(f"Dataset {dataset_name} is not a listing")
-    name = dataset_name.removeprefix(CURRENT_LISTING_PREFIX)
+    name = _FILTERED.sub("", dataset_name).removeprefix(CURRENT_LISTING_PREFIX)
     return _desanitize_ds_name(name.removeprefix(LISTING_PREFIX))
 
 
@@ -504,7 +786,7 @@ def get_listing(
     # - if an exact listing exists it will have the same name as `ds_name`
     #   anyway below
     if listings and not update:
-        listing = max(listings, key=lambda ls: ls.created_at)
+        listing = max(listings, key=lambda ls: ls.finished_at or ls.created_at)
 
     # `list_path` filters the listing's rows, so it has to be written the way
     # those rows store their paths - and that differs by backend. Cloud rows
@@ -526,18 +808,110 @@ def get_listing(
 
 
 def ensure_listing(
-    name: str, catalog: "Catalog", write: Callable | None, *, update: bool = False
+    name: str,
+    catalog: "Catalog",
+    write: "ListingWrite | Callable | None",
+    *,
+    update: bool = False,
 ) -> "DatasetRecord":
     """Create or refresh the selected snapshot only when needed."""
-    try:
-        dataset = catalog.get_dataset(name, versions=None, include_incomplete=False)
-    except DatasetNotFoundError:
-        dataset = None
-    if dataset is None or update or listing_dataset_expired(dataset):
-        assert write is not None
-        write()
-        dataset = catalog.get_dataset(name, versions=None, include_incomplete=False)
-    return dataset
+    if dataset := cached_listing(name, catalog, update=update):
+        return dataset
+    assert write is not None
+    return write() or catalog.get_dataset(name, versions=None, include_incomplete=False)
+
+
+def cached_listing(
+    name: str, catalog: "Catalog", *, update: bool
+) -> "DatasetRecord | None":
+    if not update:
+        try:
+            dataset = catalog.get_dataset(name, versions=None, include_incomplete=False)
+        except DatasetNotFoundError:
+            return None
+        if not listing_dataset_expired(dataset):
+            return dataset
+    return None
+
+
+def rows_digest(rows: Iterable[tuple], with_etag: bool) -> int:
+    """The order-independent sum of a 128-bit hash per ``FileRow`` row: its
+    source, path, version id (or, without one, its etag and ``last_modified``
+    in microseconds), size, whether it is the latest version, MD5 when
+    available, and its etag when ``with_etag``."""
+    total = 0
+    for source, path, size, version, etag, is_latest, modified, _, md5, deleted in rows:
+        if not version:
+            zero = NAIVE_TIME_ZERO if modified.tzinfo is None else TIME_ZERO
+            version = f"{etag}\0{(modified - zero) // timedelta.resolution}"
+        elif version == "null":
+            identity = str(modified) if deleted else etag
+            version = f"null\0{identity}"
+        key = f"{source}\0{path}\0{version}\0{size}\0{is_latest:d}"
+        if deleted:
+            key += "\0d"
+        if md5:
+            key += f"\0{md5}"
+        if with_etag:
+            key += f"\0{etag}"
+        digest = blake2b(key.encode(errors="surrogatepass"), digest_size=16)
+        total += int.from_bytes(digest.digest())
+    return total
+
+
+class StoredPage:
+    """A page of listing rows in the warehouse's stored form, and their
+    ``rows_digest``: made where the page was parsed, inserted as it is."""
+
+    def __init__(self, rows: list[tuple], digest: int) -> None:
+        self._rows: list[tuple] | bytes = rows
+        self.digest = digest
+        self.size = len(rows)
+
+    @property
+    def rows(self) -> list[tuple]:
+        if isinstance(rows := self._rows, bytes):
+            self._rows = rows = pickle.loads(rows)  # noqa: S301
+        return rows
+
+    def __len__(self) -> int:
+        return self.size
+
+    def __getstate__(self) -> tuple[bytes, int, int]:
+        return pickle.dumps(self.rows, protocol=5), self.digest, self.size
+
+    def __setstate__(self, state: tuple[bytes, int, int]) -> None:
+        self._rows, self.digest, self.size = state
+
+
+@dataclass(frozen=True)
+class PageEncoder:
+    """``FileRow`` rows to a ``StoredPage``; listing children run it."""
+
+    codec: "RowCodec"
+    with_etag: bool
+    keep: "RowFilter | None" = None  # the rows to store; all of them if None
+
+    def __call__(self, rows: Sequence[tuple]) -> StoredPage:
+        if self.keep is not None:
+            rows = [*filter(self.keep.matcher(), rows)]
+        stored = list(map(self.codec.encode, rows))
+        return StoredPage(stored, rows_digest(rows, self.with_etag))
+
+
+@dataclass(frozen=True)
+class ListingWrite:
+    """A listing to store: of the prefix ``uri`` as ``name``, all of its rows or
+    those that ``keep`` passes, of a filtered listing."""
+
+    uri: str
+    name: str
+    session: "Session"
+    config: dict
+    keep: "RowFilter | None" = None
+
+    def __call__(self) -> "DatasetRecord | None":
+        return write_listing(self.uri, self.name, self.session, self.config, self.keep)
 
 
 def ensure_session_listing(
@@ -545,27 +919,13 @@ def ensure_session_listing(
     session: "Session",
     client_config: dict,
     prepared: dict[str, str],
-    *,
-    column: str = "file",
-    file_type: type[File] = File,
-    settings: dict | None = None,
-    in_memory: bool = False,
 ) -> str:
     """Return the name of the session temp dataset that lists the prefix
     ``uri``, writing it once per ``prepared``."""
     name = prepared.get(uri)
     if name is None:
         name = session.generate_temp_dataset_name()
-        write_listing(
-            uri,
-            name,
-            session,
-            client_config,
-            column=column,
-            file_type=file_type,
-            settings=settings,
-            in_memory=in_memory,
-        )
+        write_listing(uri, name, session, client_config)
         prepared[uri] = name
     return name
 
@@ -575,48 +935,375 @@ def write_listing(
     ds_name: str,
     session: "Session",
     client_config: dict,
-    *,
-    column: str = "file",
-    file_type: type[File] = File,
-    settings: dict | None = None,
-    in_memory: bool = False,
+    keep: "RowFilter | None" = None,
+) -> "DatasetRecord | None":
+    """Store the prefix as a snapshot, renewing the TTL if its content is unchanged."""
+    client = Client.get_client(uri, session.catalog.cache, **client_config)
+    scan_state = ScanState()
+    with _listing_writer(
+        uri, ds_name, session, keep, client=client, scan_state=scan_state
+    ) as (encode, insert, result):
+        with safe_closing(
+            list_pages(
+                uri,
+                session.catalog.cache,
+                client_config,
+                encode,
+                client=client,
+                scan_state=scan_state,
+            )
+        ) as pages:
+            insert(pages)
+    return result()
+
+
+def write_listings(
+    writes: Sequence[ListingWrite],
+) -> Iterator[tuple[ListingWrite, "DatasetRecord | None"]]:
+    if len(writes) < 2:
+        for write in writes:
+            yield write, write()
+        return
+
+    clients = ListingClients()
+    encoders: dict[tuple[int, bool], PageEncoder] = {}
+    writers = min(len(writes), MAX_CONCURRENT_SCANS)
+    sinks = {}
+    with ExitStack() as stack:
+
+        def streams():
+            for index, write in enumerate(writes):
+                warehouse = write.session.catalog.warehouse
+                with_etag = not Client.get_implementation(
+                    write.uri
+                ).PINNED_VERSION_IS_IMMUTABLE
+                enc_key = (id(warehouse), with_etag)
+                if (encode := encoders.get(enc_key)) is None:
+                    columns = warehouse.dataset_row_cls.listing_columns()
+                    encode = encoders[enc_key] = PageEncoder(
+                        warehouse.row_codec(columns), with_etag
+                    )
+                client = clients.get(
+                    write.uri, write.session.catalog.cache, write.config, encode=encode
+                )
+                scan_state = ScanState()
+                reservation = stack.enter_context(ExitStack())
+                encode, insert, result = reservation.enter_context(
+                    _listing_writer(
+                        write.uri,
+                        write.name,
+                        write.session,
+                        write.keep,
+                        writers,
+                        client=client,
+                        encode=encode,
+                        scan_state=scan_state,
+                    )
+                )
+                sinks[index] = reservation, encode, insert, result
+                yield scan_pages(
+                    client,
+                    write.uri,
+                    encode=encode,
+                    queue_size=2,
+                    scan_state=scan_state,
+                )
+
+        with safe_closing(list_many_pages(streams(), emit_end=True)) as pages:
+            for index, page in pages:
+                reservation, encode, insert, result = sinks[index]
+                if page is not None:
+                    insert((listing_page(page, encode),))
+                    continue
+                reservation.close()
+                del sinks[index]
+                yield writes[index], result()
+
+
+def _listing_to_read(
+    node: "DatasetQuery", keep: "RowFilter | None"
+) -> "tuple[str, RowFilter | None] | None":
+    """The listing to move to: the whole one, or the one that holds the
+    rows ``keep`` passes when no whole one is there to reuse. None to stay."""
+    name, step = node.list_ds_name, node.starting_step
+    if not name or (step and step.dataset.name == name):
+        return None
+    pinned = node.listing_keep
+    if step and keep and pinned and {*pinned.conditions} <= {*keep.conditions}:
+        # stays on its filtered listing: a save hashes and reads one listing
+        return None
+    if (
+        keep
+        and isinstance(node.listing_fn, ListingWrite)
+        and name not in node.listing_ds
+        and not cached_listing(name, node.catalog, update=node.update)
+    ):
+        filtered = filtered_listing_name(name, keep)
+        if node.catalog.warehouse.fits_dataset_name(filtered):
+            return filtered, keep
+    return name, None
+
+
+def resolve_listings(
+    leaves: Iterable[tuple["DatasetQuery", "RowFilter | None"]],
 ) -> None:
-    """Store the listing of the prefix ``uri``, whole, as the listing dataset
-    ``ds_name``: the snapshot ``read_storage`` reads and reuses.
-    """
-    from datachain.query.session import Session
+    """Resolve query leaves once per snapshot before compiling their SQL."""
+    waiting: dict[tuple[int, str], list[DatasetQuery]] = {}
+    writes: list[ListingWrite] = []
+    write_index: dict[tuple[int, str], int] = {}
+    for node, keep in leaves:
+        if (listing := _listing_to_read(node, keep)) is None:
+            node._check_complete_listing()
+            continue
+        name, keep = listing
+        key = (id(node.catalog.metastore), name)
+        known, write = node.listing_ds.get(name), node.listing_fn
+        if not known and key in waiting and isinstance(write, ListingWrite):
+            waiting[key].append(node)
+            if node.require_complete_listing:
+                writes[write_index[key]] = replace(write, name=name, keep=keep)
+            continue
+        if known or not isinstance(write, ListingWrite):
+            node._read_listing(
+                known or ensure_listing(name, node.catalog, write, update=node.update),
+                keep,
+            )
+        elif cached := cached_listing(name, node.catalog, update=node.update):
+            node._read_listing(cached, keep)
+        else:
+            waiting[key] = [node]
+            write_index[key] = len(writes)
+            writes.append(replace(write, name=name, keep=keep))
 
-    from .dc.records import create_records_dataset
+    with safe_closing(write_listings(writes)) as results:
+        for write, result in results:
+            catalog = write.session.catalog
+            dataset = result or catalog.get_dataset(
+                write.name, versions=None, include_incomplete=False
+            )
+            for node in waiting[id(catalog.metastore), write.name]:
+                node._read_listing(dataset, write.keep)
 
-    namespace = session.catalog.metastore.system_namespace_name
-    project = session.catalog.metastore.listing_project_name
-    list_func = list_bucket(uri, session.catalog.cache, client_config=client_config)
-    # content_hash=None because hash_callable doesn't capture list_func's
-    # closure (which holds the URI and the client config) -- auto-hashing
-    # the seed would let the UDF checkpoint cache return a stale listing
-    # across URIs/runs.
-    # The seed is needed only while writing this snapshot. Clean it up now rather
-    # than keeping its catalog alive until the caller's (possibly global) exit.
-    writer = Session("listing", catalog=session.catalog)
+
+@contextmanager
+def _listing_batches(warehouse, table, columns, writers):
+    names = [c.name for c in columns]
+    store = functools.partial(warehouse.insert_stored_rows, table, names)
+    if not writers:
+        yield lambda rows: store(rows, LISTING_BATCH_SIZE)
+        return
+
+    size = min(LISTING_BATCH_SIZE, max(10_000, LISTING_BATCH_SIZE // writers))
+    names.append("sys__id")
+    block: list[tuple] = []
+    next_id = itertools.count(1)
+
+    def insert(rows):
+        for row in rows:
+            block.append((*row, next(next_id)))
+            if len(block) == size:
+                store(block, size)
+                block.clear()
+
+    yield insert
+    if block:
+        store(block, size)
+
+
+def _listing_encoder(
+    uri: str, warehouse, columns, keep: "RowFilter | None" = None
+) -> PageEncoder:
+    with_etag = not Client.get_implementation(uri).PINNED_VERSION_IS_IMMUTABLE
+    return PageEncoder(warehouse.row_codec(columns), with_etag, keep)
+
+
+def _scan_versions_complete(
+    client: "Client | None", scan_state: "ScanState | None"
+) -> bool:
+    if scan_state is not None and scan_state.versions_complete is not None:
+        return scan_state.versions_complete
+    return bool(getattr(client, "_versions_complete", False))
+
+
+@contextmanager
+def _listing_writer(
+    uri: str,
+    ds_name: str,
+    session: "Session",
+    keep: "RowFilter | None" = None,
+    writers: int = 0,
+    *,
+    client: "Client | None" = None,
+    encode: "PageEncoder | None" = None,
+    scan_state: "ScanState | None" = None,
+):
+    from datachain import semver
+    from datachain.data_storage.metastore import LISTING_GC_MIN_AGE_SECONDS
+    from datachain.dataset import DEFAULT_DATASET_VERSION, DatasetStatus
+    from datachain.lib.signal_schema import SignalSchema
+
+    catalog = session.catalog
+    metastore, warehouse = catalog.metastore, catalog.warehouse
+    project = metastore.get_project(
+        metastore.listing_project_name, metastore.system_namespace_name, create=True
+    )
+    columns = warehouse.dataset_row_cls.listing_columns()
+    encode = (
+        replace(encode, keep=keep)
+        if encode is not None
+        else _listing_encoder(uri, warehouse, columns, keep)
+    )
+    job = session.get_job()
+    job_id = job.id if job else None
+    touched = time.monotonic()
+    dataset = catalog.create_dataset(
+        ds_name,
+        project,
+        columns=columns,
+        feature_schema=SignalSchema({"file": File}).serialize(),
+        listing=True,
+        update_version="major",
+        description=keep.describe() if keep else None,
+        job_id=job_id,
+        query_script=job.query if job else "",
+    )
+    version = dataset.versions[0].version
+    count = total = 0
+
+    def rows(pages: Iterable[StoredPage]) -> Iterator[tuple]:
+        nonlocal count, total, touched
+        for page in pages:
+            count += len(page)
+            total += page.digest
+            yield from page.rows
+            if time.monotonic() - touched > RESERVATION_TOUCH_INTERVAL:
+                if (
+                    metastore.update_dataset_version(
+                        dataset,
+                        version,
+                        expected_status=DatasetStatus.CREATED,
+                        expected_job_id=job_id,
+                        created_at=datetime.now(UTC),
+                    )
+                    is None
+                ):
+                    raise ConcurrentDatasetModificationError(
+                        f"Listing {dataset.name}@{version} was removed while running"
+                    )
+                touched = time.monotonic()
+
+    table = None
     try:
-        (
-            create_records_dataset(
-                [{"seed": 0}],
-                schema={"seed": int},
-                content_hash=None,
-                session=writer,
-                settings=settings,
-                in_memory=in_memory,
+        if job:
+            metastore.link_dataset_version_to_job(
+                dataset.versions[0].id, job.id, is_creator=True
             )
-            .settings(
-                prefetch=0,
-                batch_size=LISTING_BATCH_SIZE,
-                namespace=namespace,
-                project=project,
-            )
-            .gen(list_func, output={column: file_type})
-            # for internal listing datasets, we always bump major version
-            .save(ds_name, listing=True, update_version="major")
+        table_name = warehouse.dataset_table_name(dataset, version)
+        table = warehouse.create_dataset_rows_table(
+            f"{table_name}__{dataset.versions[0].uuid[:8]}", columns=columns
         )
+        result = None
+        try:
+            with _listing_batches(warehouse, table, columns, writers) as insert:
+                yield encode, lambda pages: insert(rows(pages)), lambda: result
+        except Exception as e:
+            if not warehouse.db.has_table(table.name):
+                raise ConcurrentDatasetModificationError(
+                    f"Listing {dataset.name}@{version} was removed while running"
+                ) from e
+            raise
+        content_hash = _listing_content_hash(
+            count, total, _scan_versions_complete(client, scan_state)
+        )
+        latest = _latest_version(catalog, ds_name, project)
+        if latest:
+            prev_ds, prev_ver = latest
+            ver_val = dataset.versions[0].version_value
+            fence = (
+                max(prev_ver.version_value, semver.value(prev_ver.sources))
+                if prev_ver.sources
+                else prev_ver.version_value
+            )
+            older_publishing = any(
+                prev_ver.version_value < v.version_value < ver_val
+                and v.status == DatasetStatus.CREATED
+                and v.content_hash is not None
+                for v in prev_ds.all_versions
+            )
+            same_rows = (prev_ver.content_hash or "").removesuffix(
+                VERSIONS_COMPLETE
+            ) == content_hash.removesuffix(VERSIONS_COMPLETE)
+            can_renew = not is_filtered_listing(ds_name) or (
+                prev_ver.finished_at is not None
+                and prev_ver.finished_at
+                > datetime.now(UTC) - timedelta(seconds=LISTING_GC_MIN_AGE_SECONDS / 2)
+            )
+            if (
+                fence > ver_val
+                or (
+                    same_rows
+                    and not older_publishing
+                    and can_renew
+                    and metastore.update_dataset_version(
+                        prev_ds,
+                        prev_ver.version,
+                        expected_status=DatasetStatus.COMPLETE,
+                        finished_at=datetime.now(UTC),
+                        sources=version,
+                        content_hash=content_hash,
+                    )
+                    is not None
+                )
+            ) and catalog.release_reservation(dataset, version, job_id):
+                return
+        if (
+            metastore.update_dataset_version(
+                dataset,
+                version,
+                expected_status=DatasetStatus.CREATED,
+                expected_job_id=job_id,
+                content_hash=content_hash,
+            )
+            is None
+        ):
+            raise ConcurrentDatasetModificationError(
+                f"Could not save {dataset.name}@{version}: "
+                "the version was removed or modified before save completed."
+            )
+        warehouse.rename_table(table, table_name)
+        completed = catalog.complete_dataset_version(
+            dataset, version, expected_job_id=job_id
+        )
+        if version == DEFAULT_DATASET_VERSION:
+            result = completed
+    except BaseException:
+        with suppress(Exception):
+            catalog.release_reservation(dataset, version, job_id)
+        raise
     finally:
-        writer._close()
+        if table is not None:
+            warehouse.db.drop_table(table, if_exists=True)
+
+
+def _listing_content_hash(count: int, total: int, versions_complete: bool) -> str:
+    digest = f"{LISTING_DIGEST}:{count}:{total % (1 << 128):032x}"
+    if versions_complete:
+        return f"{digest}{VERSIONS_COMPLETE}"
+    return digest
+
+
+def _latest_version(
+    catalog: "Catalog", name: str, project: "Project"
+) -> "tuple[DatasetRecord, DatasetVersion] | None":
+    """The listing ``name`` and its latest complete version, if it has one."""
+    try:
+        dataset = catalog.get_dataset(
+            name,
+            namespace_name=project.namespace.name,
+            project_name=project.name,
+            versions=None,
+        )
+    except DatasetNotFoundError:
+        return None
+    version = dataset.latest_complete_version
+    return (dataset, dataset.get_version(version)) if version else None

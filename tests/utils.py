@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tarfile
 from collections.abc import Callable
+from contextlib import contextmanager
+from datetime import date
 from string import printable
 from tarfile import DIRTYPE, TarInfo
 from time import sleep, time
@@ -15,12 +17,17 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 from PIL import Image
+from sqlalchemy.engine.default import DefaultDialect
+from upath.implementations.cloud import CloudPath
 
 import datachain as dc
 from datachain.catalog.catalog import Catalog
+from datachain.config import Config, ConfigLevel
 from datachain.dataset import DatasetDependency, DatasetRecord
 from datachain.lib.tar import process_tar
 from datachain.query import C
+from datachain.remote.credentials import Login, add_login, load_logins
+from datachain.utils import STUDIO_URL
 
 DEFAULT_TREE: dict[str, Any] = {
     "description": "Cats and Dogs",
@@ -47,10 +54,39 @@ LARGE_TREE: dict[str, Any] = {
     },
 }
 
-NUM_TREE = {f"{i:06d}": f"{i}" for i in range(1024)}
+# Used by test_udf_after_limit (.limit(100)); 256 keeps limit coverage while
+# avoiding 1,024 loopback HTTP PUTs that exhaust Windows ephemeral ports.
+NUM_TREE = {f"{i:06d}": f"{i}" for i in range(256)}
+
+
+async def listing_pages(client, prefix="", lo="", hi=None):
+    pages, token = [], None
+    while True:
+        page = await client._list_page(prefix, lo, token, hi)
+        pages.append(page)
+        if (token := page.token) is None:
+            return pages
+
+
+def _tree_files(tree, prefix=""):
+    for key, value in tree.items():
+        name = f"{prefix}{key}"
+        if isinstance(value, dict):
+            yield from _tree_files(value, f"{name}/")
+        elif isinstance(value, str):
+            yield name, value.encode("utf-8")
+        elif isinstance(value, bytes):
+            yield name, value
+        else:
+            raise TypeError(f"{value=}")
 
 
 def instantiate_tree(path, tree):
+    if isinstance(path, CloudPath):
+        files = {str(path / name): data for name, data in _tree_files(tree)}
+        path.fs.pipe(files, batch_size=8)
+        return
+
     for key, value in tree.items():
         if isinstance(value, str):
             (path / key).write_text(value)
@@ -113,6 +149,8 @@ def create_tar_dataset(session, uri: str, ds_name: str) -> dc.DataChain:
     tar_entries = chain.filter(C("file.path").glob("*.tar")).gen(file=process_tar)
     return chain.union(tar_entries).save(ds_name)
 
+
+posix_only = pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
 
 skip_if_not_sqlite = pytest.mark.skipif(
     os.environ.get("DATACHAIN_METASTORE") is not None
@@ -337,21 +375,102 @@ def reset_session_job_state():
 
     from datachain.query.session import Session
 
-    # Unregister atexit hook if registered
-    if Session._JOB_FINALIZE_HOOK is not None:
-        try:
-            atexit.unregister(Session._JOB_FINALIZE_HOOK)
-        except ValueError:
-            # Hook was already unregistered
-            pass
-        Session._JOB_FINALIZE_HOOK = None
+    atexit.unregister(Session._finalize_job_at_exit)
 
     # Clear job state (class-level attributes)
     Session._CURRENT_JOB = None
     Session._JOB_STATUS = None
     Session._OWNS_JOB = None
     Session._JOB_HOOKS_REGISTERED = False
+    Session._JOB_SESSION = None
 
     # Clear DATACHAIN_JOB_ID env var to allow new job creation on next run
     # This is important for studio/SaaS mode where job_id comes from env var
     os.environ.pop("DATACHAIN_JOB_ID", None)
+
+
+def set_studio(level: ConfigLevel, **values: str) -> None:
+    """Replace the `[studio]` section of the config at this level."""
+    with Config(level).edit() as conf:
+        conf["studio"] = values
+
+
+def saved_tokens() -> list[str]:
+    return [login.token for login in load_logins()]
+
+
+def studio_login(
+    token: str = "isat_access_token",  # noqa: S107
+    default_team: str | None = None,
+    url: str = STUDIO_URL,
+    teams: list[str] | None = None,
+    expires: date | None = None,
+    name: str | None = None,
+) -> None:
+    """Save a Studio login and, if given, the default team in the user's config."""
+    add_login(Login(url=url, token=token, teams=teams, name=name, expires=expires))
+    if default_team is not None:
+        with Config(ConfigLevel.GLOBAL).edit() as conf:
+            studio = conf.get("studio", {})
+            studio["team"] = default_team
+            conf["studio"] = studio
+
+
+def assert_registered_preview(chain: dc.DataChain) -> list[dict]:
+    from datachain import json
+
+    assert chain.name is not None
+    assert chain.version is not None
+    version = chain.session.catalog.get_dataset(
+        chain.name, versions=[chain.version], include_preview=True
+    ).get_version(chain.version)
+    query = chain.settings(sys=True).limit(20)._query
+    with query.as_iterable() as rows:
+        first = [dict(zip(rows.columns, r, strict=True)) for r in rows]
+    assert version.preview == (
+        json.loads(json.dumps(first, serialize_bytes=True)) or None
+    )
+    return version.preview or []
+
+
+def nest_parquet(path, **kwargs) -> None:
+    # Rewrites a flat DataChain Parquet file in format 3: each model as a struct.
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    def nest(columns: dict) -> pa.Table:
+        groups: dict[str, dict] = {}
+        for name, column in columns.items():
+            head, _, rest = name.partition(".")
+            groups.setdefault(head, {})[rest] = column
+        return pa.table(
+            {
+                head: group[""] if "" in group else nest(group).to_struct_array()
+                for head, group in groups.items()
+            }
+        )
+
+    table = pq.read_table(path)
+    metadata = {**table.schema.metadata, b"DataChain format version": b"3"}
+    nested = nest({n: table[n] for n in table.column_names})
+    pq.write_table(nested.replace_schema_metadata(metadata), path, **kwargs)
+
+
+def clickhouse_dialect() -> DefaultDialect:
+    """Return the real ClickHouse SQLAlchemy dialect when installed, else a stub."""
+    try:
+        from clickhouse_sqlalchemy.drivers.base import ClickHouseDialect
+    except ImportError:
+        return type(
+            "_ClickHouseTestDialect", (DefaultDialect,), {"name": "clickhouse"}
+        )()
+    return ClickHouseDialect()
+
+
+@contextmanager
+def unnarrowed():
+    from datachain.query import pushdown
+
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(pushdown, "build_request", lambda *_, **__: None)
+        yield

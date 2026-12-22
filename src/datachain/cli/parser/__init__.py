@@ -56,12 +56,7 @@ def get_parser() -> ArgumentParser:  # noqa: PLR0915
         help=argparse.SUPPRESS,
     )
 
-    subp = parser.add_subparsers(
-        title="Available Commands",
-        metavar="command",
-        dest="command",
-        help=f"Use `{parser.prog} command --help` for command-specific help",
-    )
+    subp = parser.add_commands(dest="command")
     parse_cp = subp.add_parser(
         "cp",
         parents=[parent_parser],
@@ -146,18 +141,17 @@ def get_parser() -> ArgumentParser:  # noqa: PLR0915
         aliases=["ds"],
         parents=[parent_parser],
         description="Commands for managing datasets.",
+        help="List, inspect and manage datasets",
         formatter_class=CustomHelpFormatter,
     )
     add_anon_arg(datasets_parser)
-    datasets_subparser = datasets_parser.add_subparsers(
-        dest="datasets_cmd",
-        help="Use `datachain dataset CMD --help` to display command-specific help",
-    )
+    datasets_subparser = datasets_parser.add_commands(dest="datasets_cmd")
 
     parse_pull = datasets_subparser.add_parser(
         "pull",
         parents=[parent_parser],
         description="Pull specific dataset version from Studio.",
+        help="Pull a dataset version from Studio",
         formatter_class=CustomHelpFormatter,
     )
     parse_pull.add_argument(
@@ -205,6 +199,7 @@ def get_parser() -> ArgumentParser:  # noqa: PLR0915
         "edit",
         parents=[parent_parser],
         description="Edit dataset metadata.",
+        help="Edit dataset name, description or attributes",
         formatter_class=CustomHelpFormatter,
     )
     parse_edit_dataset.add_argument("name", type=str, help="Dataset name")
@@ -234,6 +229,7 @@ def get_parser() -> ArgumentParser:  # noqa: PLR0915
         "ls",
         parents=[parent_parser],
         description="List datasets.",
+        help="List saved datasets and versions",
         formatter_class=CustomHelpFormatter,
     )
     datasets_ls_parser.add_argument(
@@ -278,10 +274,86 @@ def get_parser() -> ArgumentParser:  # noqa: PLR0915
         help="Include removed datasets in the output",
     )
 
+    describe_parser = datasets_subparser.add_parser(
+        "describe",
+        parents=[parent_parser],
+        description="Describe a dataset, its versions, dependencies and saved code.",
+        help="Inspect a dataset, its versions, dependencies and saved code",
+        formatter_class=CustomHelpFormatter,
+    )
+    describe_parser.add_argument("name", help="Dataset name, optionally name@version")
+    describe_parser.add_argument(
+        "--studio", action="store_true", help="Read Studio instead of the local copy"
+    )
+    describe_parser.add_argument(
+        "--json", action="store_true", dest="json_output", help="Print structured JSON"
+    )
+
+    register_parser = datasets_subparser.add_parser(
+        "register",
+        parents=[parent_parser],
+        description=(
+            "Register existing files or a Lance table as a dataset without copying."
+        ),
+        help="Register existing files as a dataset without copying",
+        formatter_class=CustomHelpFormatter,
+    )
+    register_parser.add_argument("name", help="Dataset name, optionally name@version")
+    register_parser.add_argument(
+        "uris",
+        nargs="+",
+        metavar="URI",
+        help="File, directory, glob, or Lance table path/URI to register",
+    )
+    register_parser.add_argument(
+        "--version", help="Explicit dataset version (e.g. 1.0.0)"
+    )
+    register_parser.add_argument(
+        "--format",
+        choices=["parquet", "lance", "csv", "tsv"],
+        help="File format (inferred from extensions when omitted)",
+    )
+    register_parser.add_argument("--description", help="Dataset description")
+    register_parser.add_argument("--attrs", nargs="+", help="Dataset attributes")
+    register_parser.add_argument(
+        "--update-version",
+        default="patch",
+        choices=["major", "minor", "patch"],
+        help="Version bump when --version is not set (default: patch)",
+    )
+    register_parser.add_argument(
+        "--delimiter", help="Field delimiter for CSV/TSV files"
+    )
+    lance_pin = register_parser.add_mutually_exclusive_group()
+    lance_pin.add_argument(
+        "--lance-version",
+        type=int,
+        dest="lance_version",
+        help="Pin a specific Lance table version number",
+    )
+    lance_pin.add_argument(
+        "--lance-tag",
+        dest="lance_version",
+        help="Pin a specific Lance table tag",
+    )
+    register_parser.add_argument(
+        "--recursive",
+        default=True,
+        action=BooleanOptionalAction,
+        help="Search directories recursively (default: true)",
+    )
+    register_parser.add_argument(
+        "--anon",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Use anonymous access to storage",
+    )
+
     rm_dataset_parser = datasets_subparser.add_parser(
         "rm",
         parents=[parent_parser],
         description="Remove dataset.",
+        help="Remove a dataset or dataset version",
         aliases=["remove"],
         formatter_class=CustomHelpFormatter,
     )
@@ -461,7 +533,8 @@ def get_parser() -> ArgumentParser:  # noqa: PLR0915
     show_parser = subp.add_parser(
         "show",
         parents=[parent_parser],
-        description="Create a new dataset with a query script.",
+        description="Show rows, schema or the saved script of a dataset.",
+        help="Inspect saved dataset rows, schema or script",
         formatter_class=CustomHelpFormatter,
     )
     show_parser.add_argument("name", type=str, help="Dataset name")
@@ -516,12 +589,10 @@ def get_parser() -> ArgumentParser:  # noqa: PLR0915
         "bucket",
         parents=[parent_parser],
         description="Commands for cloud storage buckets.",
+        help="Manage cloud storage buckets",
         formatter_class=CustomHelpFormatter,
     )
-    bucket_subparsers = parse_bucket.add_subparsers(
-        dest="bucket_cmd",
-        help="Use `datachain bucket CMD --help` for command-specific help",
-    )
+    bucket_subparsers = parse_bucket.add_commands(dest="bucket_cmd")
 
     parse_bucket_status = bucket_subparsers.add_parser(
         "status",
@@ -529,6 +600,7 @@ def get_parser() -> ArgumentParser:  # noqa: PLR0915
         description=(
             "Check existence and access level of a bucket without listing objects."
         ),
+        help="Check that a bucket exists and how it can be accessed",
         formatter_class=CustomHelpFormatter,
     )
     parse_bucket_status.add_argument(

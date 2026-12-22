@@ -7,11 +7,12 @@ import sqlalchemy as sa
 from filelock import FileLock, Timeout
 from sqlalchemy.engine import make_url
 
+from datachain import utils
 from datachain.fs.utils import is_subpath, path_to_fsspec_uri
 from datachain.testing import drop_all_tables
 from datachain.utils import (
+    _cpu_quotas,
     batched,
-    batched_it,
     checkpoints_enabled,
     datachain_paths_join,
     determine_processes,
@@ -19,12 +20,13 @@ from datachain.utils import (
     interprocess_file_lock,
     nested_dict_path_set,
     retry_with_backoff,
+    row_batcher,
     row_to_nested_dict,
     sizeof_fmt,
     sql_escape_like,
     suffix_to_number,
+    usable_cpu_count,
     uses_glob,
-    with_last_flag,
 )
 
 DATACHAIN_TEST_PATHS = ["/file1", "file2", "/dir/file3", "dir/file4"]
@@ -285,28 +287,14 @@ def test_batched_row_limit():
     assert batches[3] == (12, 13, 14)
 
 
-@pytest.mark.parametrize(
-    "num_rows,batch_size",
-    (
-        (300_000, 500),
-        (100_000, 500),
-        (100_000, 100_000),
-        (1, 1),
-    ),
-)
-def test_batched_it(num_rows, batch_size):
-    rows = iter(list(range(num_rows)))
-    batches = batched_it(iter(rows), batch_size)
-    num_batches = 0
-    uniq_data = set()
-    for batch in batches:
-        num_batches += 1
-        batch_l = list(batch)
-        assert len(batch_l) == batch_size
-        uniq_data.update(batch_l)
-
-    assert num_batches == num_rows / batch_size
-    assert len(uniq_data) == num_rows
+def test_row_batcher():
+    rows = [(0, "a"), (1, "b"), (2, "é"), (3, "x" * 200), (4, "c")]
+    assert [len(b) for b in row_batcher(2, None)(rows)] == [2, 2, 1]
+    assert [len(b) for b in row_batcher(3, 26)(rows)] == [2, 1, 1, 1]
+    with pytest.raises(ValueError, match="chunk_size"):
+        row_batcher(0, None)
+    with pytest.raises(ValueError, match="max_batch_bytes"):
+        row_batcher(2, -1)
 
 
 def test_interprocess_file_lock_writes_pid_and_releases(tmp_path):
@@ -416,35 +404,6 @@ def test_interprocess_file_lock_no_dir_in_path(tmp_path, monkeypatch):
         assert (tmp_path / bare).exists()
 
 
-def gen3():
-    yield from range(3)
-
-
-@pytest.mark.parametrize(
-    "input_data, expected",
-    [
-        (
-            [10, 20, 30],
-            [(10, False), (20, False), (30, True)],
-        ),
-        (
-            [42],
-            [(42, True)],
-        ),
-        (
-            [],
-            [],
-        ),
-        (
-            gen3(),  # generator input
-            [(0, False), (1, False), (2, True)],
-        ),
-    ],
-)
-def test_with_last_flag(input_data, expected):
-    assert list(with_last_flag(input_data)) == expected
-
-
 def test_checkpoints_enabled_default():
     assert checkpoints_enabled() is True
 
@@ -521,6 +480,19 @@ def test_is_subpath_win_mixed_separators():
 def test_is_subpath_win_mixed_rejects_outside():
     assert not is_subpath("C:\\Users\\out", "C:/Users/out2/file.txt")
     assert not is_subpath("C:/Users/out", "C:\\Users\\escape.txt")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows-only verbatim/drive-root check")
+def test_is_subpath_win_verbatim_and_drive_root():
+    assert is_subpath("C:\\Users\\out", "\\\\?\\C:\\Users\\out\\file.txt")
+    assert is_subpath("\\\\?\\C:\\Users\\out", "C:\\Users\\out\\file.txt")
+    assert is_subpath("C:\\", "C:\\file.txt")
+
+
+def test_is_subpath_posix_root():
+    if os.name != "nt":
+        assert is_subpath("/", "/var/data/file.txt")
+        assert not is_subpath("/", "/")
 
 
 def test_is_subpath_rejects_dotdot_traversal(tmp_path):
@@ -676,3 +648,85 @@ def test_drop_all_tables_drops_fk_linked_tables(tmp_path):
 
     assert sa.inspect(engine).get_table_names() == []
     engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "membership,files,expected",
+    [
+        ("0::/user.slice\n", {"cpu.max": "max 100000"}, []),
+        ("0::/user.slice\n", {"cpu.max": "150000 100000"}, [(150000, 100000)]),
+        (
+            "0::/user.slice\n",
+            {"cpu.max": "max 100000", "user.slice/cpu.max": "200000 100000"},
+            [(200000, 100000)],
+        ),
+        *[
+            (
+                "5:memory:/docker\n4:cpu,cpuacct:/docker\n",
+                {
+                    f"{mount}/docker/cpu.cfs_quota_us": "100000\n",
+                    f"{mount}/docker/cpu.cfs_period_us": "100000\n",
+                },
+                [(100000, 100000)],
+            )
+            for mount in ("cpu,cpuacct", "cpu")
+        ],
+        ("invalid\n0::/\n", {"cpu.max": "800000 100000"}, [(800000, 100000)]),
+        ("0::/\n", {"cpu.max": "garbage\n"}, []),
+        (None, {}, []),
+        (b"0::/\xff\n", {}, []),
+    ],
+)
+def test_cpu_quotas_of_the_cgroup_and_its_parents(
+    membership, files, expected, tmp_path
+):
+    for name, text in files.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    if membership is not None:
+        (tmp_path / "cgroup").write_bytes(
+            membership if isinstance(membership, bytes) else membership.encode()
+        )
+    assert _cpu_quotas(str(tmp_path), str(tmp_path / "cgroup")) == expected
+
+
+@pytest.mark.parametrize(
+    "api,affinity,host,quotas,expected",
+    [
+        ("process_cpu_count", 24, 32, [], 24),
+        ("process_cpu_count", None, 24, [], 24),
+        ("process_cpu_count", "unavailable", 24, [], 24),
+        ("sched_getaffinity", 3, 32, [(800000, 100000)], 3),
+        ("sched_getaffinity", None, 24, [], 24),
+        ("sched_getaffinity", None, None, [], 1),
+        *[
+            ("process_cpu_count", 24, 32, quotas, expected)
+            for quotas, expected in [
+                ([(800000, 100000)], 8),
+                ([(150000, 100000)], 2),
+                ([(50000, 100000)], 1),
+                ([(800000, 100000), (400000, 100000)], 4),
+                ([(4800000, 100000)], 24),
+                ([(100000, 0)], 24),
+            ]
+        ],
+    ],
+)
+def test_usable_cpu_count_is_the_affinity_capped_by_quotas(
+    monkeypatch, api, affinity, host, quotas, expected
+):
+    def read_affinity(*args):
+        if affinity == "unavailable":
+            raise OSError("affinity unavailable")
+        if api == "sched_getaffinity":
+            if affinity is None:
+                raise OSError("affinity unavailable")
+            return set(range(affinity))
+        return affinity
+
+    monkeypatch.delattr(os, "process_cpu_count", raising=False)
+    monkeypatch.setattr(os, api, read_affinity, raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: host)
+    monkeypatch.setattr(utils, "_cpu_quotas", lambda: quotas)
+    assert usable_cpu_count() == expected

@@ -1,12 +1,14 @@
 import logging
+import math
 import os
 import sqlite3
-from array import array
+import threading
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
-from functools import cached_property, wraps
-from time import sleep
-from typing import TYPE_CHECKING, Any, ClassVar, Union
+from datetime import date, datetime, time
+from functools import cached_property, partial, wraps
+from time import monotonic, sleep
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import sqlalchemy
@@ -16,35 +18,61 @@ from sqlalchemy import (
     MetaData,
     Table,
     UniqueConstraint,
-    exists,
     select,
+    text,
     update,
 )
 from sqlalchemy.dialects import sqlite
 from sqlalchemy.schema import CreateIndex, CreateTable, DropTable
 from sqlalchemy.sql import func
-from sqlalchemy.sql.elements import BinaryExpression, BooleanClauseList
 from sqlalchemy.sql.expression import cast
 from sqlalchemy.sql.selectable import Select
+from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
 import datachain.sql.sqlite
+from datachain import json
 from datachain.data_storage import AbstractDBMetastore, AbstractWarehouse
-from datachain.data_storage.buffer import InsertBuffer
+from datachain.data_storage.codec import (
+    TypeCodec,
+    base_decode,
+    cast_arrow_column,
+    compose,
+    decode_datetime,
+    decode_float,
+    value_codec,
+)
 from datachain.data_storage.db_engine import DatabaseEngine
 from datachain.data_storage.schema import DefaultSchema
+from datachain.data_storage.warehouse import UnnestColumnSpec
+from datachain.data_storage.writer import ID_BITS, LEDGER_COLUMNS
 from datachain.dataset import DatasetRecord, StorageURI
 from datachain.error import (
     DataChainError,
     OutdatedDatabaseSchemaError,
     TableMissingError,
 )
+from datachain.lib.utils import unique_name
 from datachain.namespace import Namespace
 from datachain.progress import tqdm
 from datachain.project import Project
 from datachain.sql.sqlite import create_user_defined_sql_functions, sqlite_dialect
-from datachain.sql.sqlite.base import load_usearch_extension
-from datachain.sql.types import SQLType
-from datachain.utils import DataChainDir, batched_it
+from datachain.sql.sqlite.base import (
+    _normalize_datetime_for_read,
+    adapt_datetime,
+    load_usearch_extension,
+)
+from datachain.sql.sqlite.types import adapt_array
+from datachain.sql.types import (
+    JSON,
+    Array,
+    Binary,
+    Boolean,
+    DateTime,
+    Float,
+    Int,
+    String,
+)
+from datachain.utils import DataChainDir
 
 if TYPE_CHECKING:
     from sqlalchemy import CTE, Subquery
@@ -52,15 +80,23 @@ if TYPE_CHECKING:
     from sqlalchemy.engine.base import Engine
     from sqlalchemy.schema import SchemaItem
     from sqlalchemy.sql._typing import _FromClauseArgument, _OnClauseArgument
-    from sqlalchemy.sql.elements import ColumnElement
-    from sqlalchemy.types import TypeEngine
+    from sqlalchemy.sql.elements import ClauseElement, ColumnElement
 
 
 logger = logging.getLogger("datachain")
 
+_SQLITE_ADAPTER_LOCK = threading.Lock()
+_PANDAS_SQLITE_ADAPTER_KEYS = (
+    (date, sqlite3.PrepareProtocol),
+    (datetime, sqlite3.PrepareProtocol),
+    (time, sqlite3.PrepareProtocol),
+)
+
 RETRY_START_SEC = 0.01
 RETRY_MAX_TIMES = 10
 RETRY_FACTOR = 2
+RECLAIM_BATCH_PAGES = 1024
+RECLAIM_BUDGET_SEC = 0.5
 
 DETECT_TYPES = sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES
 
@@ -80,6 +116,14 @@ OUTDATED_SCHEMA_ERROR_MESSAGE = (
 
 def _get_in_memory_uri():
     return "file::memory:?cache=shared"
+
+
+def _insert_sql(quote: Callable[[str], str], table: str, columns: Sequence[str]):
+    if not columns:
+        return f"INSERT INTO {quote(table)} DEFAULT VALUES"
+    names = ", ".join(map(quote, columns))
+    marks = ", ".join("?" * len(columns))
+    return f"INSERT INTO {quote(table)} ({names}) VALUES ({marks})"  # noqa: S608
 
 
 def get_retry_sleep_sec(retry_count: int) -> int:
@@ -175,19 +219,23 @@ class SQLiteDatabaseEngine(DatabaseEngine):
 
             db.isolation_level = None  # Use autocommit mode
             db.execute("PRAGMA foreign_keys = ON")
+            db.execute("PRAGMA page_size = 16384")  # takes effect on a new database
             db.execute("PRAGMA cache_size = -102400")  # 100 MiB
             # Switching to WAL requires an exclusive lock, so retry briefly
             # in case another process is initializing the same DB file.
-            for _ in range(5):
+            for attempt in range(6):
                 try:
+                    if (
+                        db_file != ":memory:"
+                        and db.execute("PRAGMA page_count").fetchone()[0] == 0
+                    ):
+                        db.execute("PRAGMA auto_vacuum = INCREMENTAL")
                     db.execute("PRAGMA journal_mode = WAL")
                     break
                 except sqlite3.OperationalError as e:
-                    if not _is_sqlite_lock_error(e):
+                    if attempt == 5 or not _is_sqlite_lock_error(e):
                         raise
                     sleep(1)
-            else:
-                db.execute("PRAGMA journal_mode = WAL")  # final attempt, let it raise
             db.execute("PRAGMA synchronous = NORMAL")
             db.execute("PRAGMA case_sensitive_like = ON")
 
@@ -242,9 +290,71 @@ class SQLiteDatabaseEngine(DatabaseEngine):
         self.is_closed = False
 
     def get_table(self, name: str) -> Table:
+        if not self.is_closed and (table := self.metadata.tables.get(name)) is not None:
+            return table
+        return self.reflect_table(name)
+
+    @retry_sqlite_locks
+    def reflect_table(self, name: str) -> Table:
         if self.is_closed:
             self._reconnect()
-        return super().get_table(name)
+        cached = self.metadata.tables.get(name)
+        try:
+            columns = sqlalchemy.inspect(self.engine).get_columns(name)
+        except sqlalchemy.exc.NoSuchTableError as exc:
+            if cached is not None:
+                self.metadata.remove(cached)
+            raise TableMissingError(f"Table '{name}' not found") from exc
+        if cached is not None and (
+            [c.name for c in cached.columns] != [col["name"] for col in columns]
+            or [c.name for c in cached.primary_key.columns]
+            != [col["name"] for col in columns if col.get("primary_key")]
+        ):
+            self.metadata.remove(cached)
+        return Table(
+            name,
+            self.metadata,
+            *(
+                Column(
+                    col["name"],
+                    col["type"],
+                    *(
+                        (
+                            sqlalchemy.Computed(
+                                computed["sqltext"],
+                                persisted=computed.get("persisted"),
+                            ),
+                        )
+                        if (computed := col.get("computed")) is not None
+                        else ()
+                    ),
+                    nullable=col["nullable"],
+                    server_default=(
+                        text(str(col["default"]))
+                        if col["default"] is not None
+                        else None
+                    ),
+                    primary_key=bool(col.get("primary_key")),
+                )
+                for col in columns
+            ),
+            extend_existing=True,
+        )
+
+    @classmethod
+    def compile_to_args(
+        cls, statement: "ClauseElement", **kwargs
+    ) -> tuple[str] | tuple[str, dict[str, Any]]:
+        args = super().compile_to_args(statement, **kwargs)
+        if len(args) == 2:
+            sql, params = args
+            if any(isinstance(v, datetime) for v in params.values()):
+                params = {
+                    k: adapt_datetime(v) if isinstance(v, datetime) else v
+                    for k, v in params.items()
+                }
+            return sql, params
+        return args
 
     @retry_sqlite_locks
     def execute(self, query) -> sqlite3.Cursor:
@@ -341,14 +451,31 @@ class SQLiteDatabaseEngine(DatabaseEngine):
 
         chunksize = self.max_variable_number // num_columns
 
-        return df.to_sql(
-            table_name,
-            self.db,
-            if_exists="append",
-            index=False,
-            method="multi",
-            chunksize=chunksize,
-        )
+        # pandas.io.sql.SQLiteTable._register_date_adapters() overwrites the
+        # global sqlite3 datetime adapter with val.isoformat(" "), which keeps
+        # timezone offsets and breaks comparisons against DataChain's naive UTC
+        # strings. Restore sqlite3's adapter table after to_sql completes.
+        with _SQLITE_ADAPTER_LOCK:
+            prev_adapters = {
+                k: sqlite3.adapters[k]
+                for k in _PANDAS_SQLITE_ADAPTER_KEYS
+                if k in sqlite3.adapters
+            }
+            try:
+                return df.to_sql(
+                    table_name,
+                    self.db,
+                    if_exists="append",
+                    index=False,
+                    method="multi",
+                    chunksize=chunksize,
+                )
+            finally:
+                for k in _PANDAS_SQLITE_ADAPTER_KEYS:
+                    if k in prev_adapters:
+                        sqlite3.adapters[k] = prev_adapters[k]
+                    else:
+                        sqlite3.adapters.pop(k, None)
 
     def cursor(self, factory=None):
         if factory is None:
@@ -363,31 +490,21 @@ class SQLiteDatabaseEngine(DatabaseEngine):
 
     @contextmanager
     def transaction(self):
-        db = self.db
-        with db:
-            db.execute("begin")
+        # IMMEDIATE waits for the write lock here: a read lock taken first
+        # cannot be upgraded once another connection has written.
+        if self.db.in_transaction:
+            raise sqlite3.OperationalError(
+                "cannot start a transaction within a transaction"
+            )
+        with self.db as db:
+            self.execute_str("BEGIN IMMEDIATE")
             yield db
 
     def has_table(self, name: str) -> bool:
-        """
-        Return True if a table exists with the given name
-
-        We cannot simply use `inspect(engine).has_table(name)` like the
-        parent class does because that will return False for a table
-        created during a pending transaction. Instead, we check the
-        sqlite_master table.
-        """
-        query = select(
-            exists(
-                select(1)
-                .select_from(sqlalchemy.table("sqlite_master"))
-                .where(
-                    (sqlalchemy.column("type") == "table")
-                    & (sqlalchemy.column("name") == name)
-                )
-            )
-        )
-        return bool(next(self.execute(query))[0])
+        """Whether table `name` exists, from sqlite_master: the inspector the
+        parent uses misses a table created in a pending transaction."""
+        sql = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = :name"
+        return self.execute(text(sql).bindparams(name=name)).fetchone() is not None
 
     @property
     def table_names(self) -> list[str]:
@@ -405,6 +522,9 @@ class SQLiteDatabaseEngine(DatabaseEngine):
         Create table. Does nothing if table already exists when if_not_exists=True.
         """
         self.execute(CreateTable(table, if_not_exists=if_not_exists))
+        if kind == "udf":
+            for index in table.indexes:
+                self.execute(CreateIndex(index, if_not_exists=if_not_exists))
 
     def drop_table(self, table: "Table", if_exists: bool = False) -> None:
         self.execute(DropTable(table, if_exists=if_exists))
@@ -435,6 +555,7 @@ class SQLiteMetastore(AbstractDBMetastore):
     """
 
     META_TABLE = "meta"
+    allows_local_storage: bool = True
 
     db: SQLiteDatabaseEngine
 
@@ -443,6 +564,8 @@ class SQLiteMetastore(AbstractDBMetastore):
         db: SQLiteDatabaseEngine | None = None,
         db_file: str | None = None,
         in_memory: bool = False,
+        *,
+        _initialize: bool = True,
     ):
         self.schema: DefaultSchema = DefaultSchema()
 
@@ -453,6 +576,10 @@ class SQLiteMetastore(AbstractDBMetastore):
         db_file = get_db_file_in_memory(db_file, in_memory)
 
         self.db = db or SQLiteDatabaseEngine.from_db_file(db_file)
+
+        if not _initialize:
+            self.default_table_names = [table.name for table in self._metastore_tables]
+            return
 
         with self._init_guard():
             self._init_meta_table()
@@ -466,7 +593,9 @@ class SQLiteMetastore(AbstractDBMetastore):
         self.close()
 
     def clone(self, use_new_connection: bool = False) -> "SQLiteMetastore":
-        return SQLiteMetastore(db=self.db.clone())
+        # This database was initialized by the original; a new connection does
+        # not need to rerun migrations, backfills, and namespace creation.
+        return SQLiteMetastore(db=self.db.clone(), _initialize=False)
 
     def clone_params(self) -> tuple[Callable[..., Any], list[Any], dict[str, Any]]:
         """
@@ -706,16 +835,86 @@ class SQLiteMetastore(AbstractDBMetastore):
         return Project.default()
 
 
+def decode_sqlite_datetime(value: Any) -> Any:
+    value = decode_datetime(value)
+    return None if value is None else _normalize_datetime_for_read(value)
+
+
+def _decode_nullable_float(value: Any) -> Any:
+    # sqlite3 binds a floating-point NaN as SQL NULL.
+    return (
+        None if isinstance(value, float) and math.isnan(value) else decode_float(value)
+    )
+
+
+def _decode_array(item: Callable[[Any], Any], value: Any) -> Any:
+    return item(json.loads(value) if isinstance(value, str) else value)
+
+
+def decode_sqlite(sql_type: Any) -> Callable[[Any], Any] | None:
+    """How SQLite reads `sql_type`: datetimes as UTC, arrays from JSON text."""
+    if isinstance(sql_type, DateTime):
+        return decode_sqlite_datetime
+    decode = base_decode(sql_type, decode_sqlite)
+    if isinstance(sql_type, Array):
+        assert decode is not None  # base_decode always reads an array
+        return partial(_decode_array, decode)
+    return decode
+
+
+_MIN_DATETIME_US = -62_135_596_800_000_000  # 0001-01-01 00:00:00
+_MAX_DATETIME_US = 253_402_300_799_999_999  # 9999-12-31 23:59:59.999999
+
+
+def _encode_datetime_column(column: Any) -> Any:
+    """An Arrow timestamp column as the text `adapt_datetime` stores; None for
+    any other column."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    if pa.types.is_null(column.type):
+        return column.cast(pa.string())
+    if not pa.types.is_timestamp(column.type):
+        return None
+    # Arrow holds aware timestamps as UTC instants: without the timezone they give
+    # the naive UTC text adapt_datetime stores.
+    usts = column.cast(pa.timestamp("us"))
+    i64 = usts.view("int64")
+    bounds = pc.min_max(i64).as_py()
+    if (bounds["min"] is not None and bounds["min"] < _MIN_DATETIME_US) or (
+        bounds["max"] is not None and bounds["max"] > _MAX_DATETIME_US
+    ):
+        if not column.type.tz:
+            return None
+        i64 = pc.max_element_wise(
+            pc.min_element_wise(i64, _MAX_DATETIME_US, skip_nulls=False),
+            _MIN_DATETIME_US,
+            skip_nulls=False,
+        )
+        usts = i64.view(pa.timestamp("us"))
+    text = usts.cast(pa.string())
+    return pc.replace_substring_regex(text, pattern=r"\.000000$", replacement="")
+
+
+def _encode_scalar_column(python_type: type, column: Any) -> Any:
+    """Only accept Arrow types whose Python values this scalar codec accepts."""
+    import pyarrow as pa
+
+    target = {str: pa.string(), bytes: pa.binary(), float: pa.float64()}.get(
+        python_type, pa.int64()
+    )
+    return cast_arrow_column(python_type, target, column)
+
+
 class SQLiteWarehouse(AbstractWarehouse):
     """
     SQLite Warehouse uses SQLite3 for storing indexed data locally.
     This is currently used for the local cli.
     """
 
-    db: SQLiteDatabaseEngine
+    FULL_JOIN_VERSION = 1  # keeps duplicate rows
 
-    # Cache for our defined column types to dialect specific TypeEngine relations
-    _col_python_type: ClassVar[dict[type, "TypeEngine"]] = {}
+    db: SQLiteDatabaseEngine
 
     def __init__(
         self,
@@ -729,7 +928,6 @@ class SQLiteWarehouse(AbstractWarehouse):
         db_file = get_db_file_in_memory(db_file, in_memory)
 
         self.db = db or SQLiteDatabaseEngine.from_db_file(db_file)
-        self.buffers: dict[str, InsertBuffer] = {}
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
         """Close connection upon exit from context manager."""
@@ -787,73 +985,69 @@ class SQLiteWarehouse(AbstractWarehouse):
         query = dr.select(dr.c("source", column="file")).distinct()
         return [StorageURI(row[0]) for row in self.db.execute(query)]
 
-    def _insert_from_buffer(
+    def insert_block(
         self,
         table: Table,
         columns: Sequence[str],
-        entries: list[tuple],
-        final: bool = False,
-        cursor: Any = None,
+        rows: Sequence[tuple],
+        parts: Table | None = None,
+        ledger: Sequence[tuple] = (),
     ) -> None:
-        """Callback for InsertBuffer to insert a batch of entries."""
-        if not entries:
-            return
         quote = self.db.dialect.identifier_preparer.quote
-        sql = (
-            f"INSERT INTO {quote(table.name)} ({', '.join(map(quote, columns))}) "  # noqa: S608
-            f"VALUES ({', '.join('?' * len(columns))})"
-            if columns
-            else f"INSERT INTO {quote(table.name)} DEFAULT VALUES"
-        )
         with self.db.transaction():
-            # transactions speeds up inserts significantly as there is no separate
-            # transaction created for each insert row
-            self.db.executemany(sql, entries)
+            if rows:  # an empty block is a ledger-only flush
+                self.db.executemany(_insert_sql(quote, table.name, columns), rows)
+            if ledger:
+                assert parts is not None
+                sql = _insert_sql(quote, parts.name, LEDGER_COLUMNS)
+                self.db.executemany(sql, ledger)
 
-    def get_buffer(
-        self,
-        table: Table,
-        columns: Sequence[str],
-        buffer_size: int,
-        flush_interval: float,
-    ) -> InsertBuffer:
-        """Get or create an InsertBuffer for the given table."""
-        if table.name not in self.buffers:
-            self.buffers[table.name] = InsertBuffer(
-                table,
-                columns,
-                self._insert_from_buffer,
-                buffer_size,
-                flush_interval=flush_interval,
-            )
-        return self.buffers[table.name]
+    def claim_writer_no(self, parts: Table) -> int:
+        # one transaction: SQLite's write lock makes the read of max() atomic
+        q = quote(parts.name)
+        sql = (
+            f"INSERT INTO {q} (part_key, writer_no, lo, hi) "  # noqa: S608
+            f"SELECT NULL, w, (w << {ID_BITS}) + 1, w << {ID_BITS} FROM "
+            f"(SELECT coalesce(max(writer_no), -1) + 1 AS w FROM {q})"
+        )
+        with self.db.transaction() as db:
+            self.db.execute_str(sql)
+            (writer_no,) = db.execute(
+                f"SELECT max(writer_no) FROM {q}"  # noqa: S608
+            ).fetchone()
+        return writer_no
 
     def instr(self, source, target) -> "ColumnElement":
         return cast(func.instr(source, target), sqlalchemy.Boolean)
 
     def get_table(self, name: str) -> sqlalchemy.Table:
-        try:
-            return Table(
-                name,
-                self.db.metadata,
-                autoload_with=self.db.engine,
-                extend_existing=True,
+        return self.db.reflect_table(name)
+
+    def type_codec(self, sql_type: Any) -> TypeCodec:
+        """Datetimes are stored as UTC text, arrays as JSON text."""
+        codec = value_codec(sql_type, self.column_default(sql_type), decode_sqlite)
+        if isinstance(sql_type, DateTime):
+            return codec._replace(
+                kept=frozenset(),
+                encode=partial(compose, adapt_datetime, codec.encode),
+                encode_column=_encode_datetime_column,
             )
-        except sqlalchemy.exc.NoSuchTableError:
-            raise TableMissingError(f"Table '{name}' not found") from None
-
-    def python_type(self, col_type: Union["TypeEngine", "SQLType"]) -> Any:
-        if not isinstance(col_type, SQLType):
-            return col_type.python_type
-
-        # converting our defined column types to dialect specific TypeEngine
-        col_type_cls = type(col_type)
-        if col_type_cls not in self._col_python_type:
-            self._col_python_type[col_type_cls] = col_type.type_engine(sqlite_dialect)
-        python_type = self._col_python_type[col_type_cls].python_type
-        if python_type is object:
-            return col_type.python_type
-        return python_type
+        if isinstance(sql_type, Array):
+            return codec._replace(encode=partial(compose, adapt_array, codec.encode))
+        if codec.kept and (kept := next(iter(codec.kept))) in (
+            str,
+            bytes,
+            bool,
+            int,
+            float,
+        ):
+            return codec._replace(
+                encode_column=partial(_encode_scalar_column, kept),
+                decode=_decode_nullable_float
+                if kept is float and sql_type.dc_nullable
+                else codec.decode,
+            )
+        return codec
 
     def export_dataset_table(
         self,
@@ -874,53 +1068,14 @@ class SQLiteWarehouse(AbstractWarehouse):
         progress_cb: Callable[[int], None] | None = None,
         preserve_sys_ids: bool = False,
     ) -> None:
-        col_id = (
-            query.selected_columns.sys__id
-            if "sys__id" in query.selected_columns
-            else None
-        )
-
-        # If there is no sys__id column, we cannot copy the table in batches,
-        # and we need to copy all rows at once. Same if there is a group by clause.
-        if col_id is None or len(query._group_by_clause) > 0:
-            select_q = query.with_only_columns(
+        if not preserve_sys_ids:
+            query = query.with_only_columns(
                 *[c for c in query.selected_columns if c.name != "sys__id"]
             )
-            q = table.insert().from_select(list(select_q.selected_columns), select_q)
-            self.db.execute(q)
-            return
-
-        select_ids = query.with_only_columns(col_id)
-        # Read all ids up front (8 bytes each) so no read cursor stays open and
-        # holds a WAL snapshot while the batches are inserted.
-        ids = array("q", (row[0] for row in self.db.execute(select_ids)))
-
-        if preserve_sys_ids:
-            select_q = query.offset(None).limit(None)
-        else:
-            select_q = (
-                query.with_only_columns(
-                    *[c for c in query.selected_columns if c.name != "sys__id"]
-                )
-                .offset(None)
-                .limit(None)
-            )
-
-        for batch in batched_it(ids, self.INSERT_BATCH_SIZE):
-            batch_ids = list(batch)
-            low, high = min(batch_ids), max(batch_ids)
-            # binding thousands of ids dominates the copy: a batch that is a whole
-            # range of ids is copied as that range
-            if high - low + 1 == len(batch_ids) == len(set(batch_ids)):
-                select_q._where_criteria = (col_id.between(low, high),)
-            else:
-                select_q._where_criteria = (col_id.in_(batch_ids),)
-            q = table.insert().from_select(list(select_q.selected_columns), select_q)
-
-            self.db.execute(q)
-
-            if progress_cb:
-                progress_cb(len(batch_ids))
+        q = table.insert().from_select(list(query.selected_columns), query)
+        self.db.execute(q)
+        if progress_cb:
+            progress_cb(self.db.execute_str("SELECT changes()").fetchone()[0])
 
     def join(
         self,
@@ -934,47 +1089,162 @@ class SQLiteWarehouse(AbstractWarehouse):
         """
         Join two tables together.
         """
+        joined = sqlalchemy.join(left, right, onclause, isouter=full or not inner)
+        left_rows = sqlalchemy.select(*columns).select_from(joined)
         if not full:
-            join_query = sqlalchemy.join(
-                left,
-                right,
-                onclause,
-                isouter=not inner,
-            )
-            return sqlalchemy.select(*columns).select_from(join_query)
+            return left_rows
 
-        left_right_join = sqlalchemy.select(*columns).select_from(
-            sqlalchemy.join(left, right, onclause, isouter=True)
+        # SQLite can build an automatic lookup index for each LEFT JOIN.
+        marker = unique_name("__dc_present", {c.name.lower() for c in joined.left.c})
+        on_ids = {id(e) for e in iterate(joined.onclause)}
+        keys = [c for c in joined.left.c if id(c) in on_ids]
+        marked_left = (
+            sqlalchemy.select(*keys, sqlalchemy.literal(1).label(marker))
+            .select_from(joined.left)
+            .subquery()
         )
-        right_left_join = sqlalchemy.select(*columns).select_from(
-            sqlalchemy.join(right, left, onclause, isouter=True)
-        )
+        # Right-only rows match no left row, so other left columns are NULL.
+        replacements = {
+            c: marked_left.c[c.name]
+            if id(c) in on_ids
+            else sqlalchemy.type_coerce(sqlalchemy.null(), c.type)
+            for c in joined.left.c
+        }
 
-        def add_left_rows_filter(exp: BinaryExpression):
-            """
-            Adds filter to right_left_join to remove unmatched left table rows by
-            getting column names that need to be NULL from BinaryExpressions in onclause
-            """
-            return right_left_join.where(
-                getattr(left.c, exp.left.name) == None  # type: ignore[union-attr] # noqa: E711
+        def rebind(expr):
+            return replacement_traverse(expr, {}, replacements.get)
+
+        right_only = (
+            sqlalchemy.select(*(rebind(c) for c in columns))
+            .select_from(
+                sqlalchemy.join(
+                    joined.right, marked_left, rebind(joined.onclause), isouter=True
+                )
             )
-
-        if isinstance(onclause, BinaryExpression):
-            right_left_join = add_left_rows_filter(onclause)
-
-        if isinstance(onclause, BooleanClauseList):
-            for c in onclause.get_children():
-                if isinstance(c, BinaryExpression):
-                    right_left_join = add_left_rows_filter(c)
-
-        union_cte = sqlalchemy.union(left_right_join, right_left_join).cte()
-        return sqlalchemy.select(*union_cte.c).select_from(union_cte)
+            .where(marked_left.c[marker].is_(None))
+        )
+        rows = left_rows.union_all(right_only).cte()
+        return sqlalchemy.select(*rows.c).select_from(rows)
 
     def _system_row_number_expr(self):
         return func.row_number().over()
 
     def _system_random_expr(self):
         return self._system_row_number_expr() * 1103515245 + 12345
+
+    @staticmethod
+    def _decode_json_array_elem(je: Any, spec_sql_type: Any) -> Any:
+        is_json_text = sqlalchemy.and_(
+            je.c.type == "text", func.json_valid(je.c.value) == 1
+        )
+        if isinstance(spec_sql_type, (Int, Float, Boolean, DateTime)):
+            return sqlalchemy.case(
+                (is_json_text, func.json_extract(je.c.value, "$")),
+                else_=je.c.value,
+            )
+        if isinstance(spec_sql_type, String):
+            inner_cases: list[tuple[Any, Any]] = [
+                (
+                    func.json_type(je.c.value) == "text",
+                    func.json_extract(je.c.value, "$"),
+                ),
+            ]
+            if getattr(spec_sql_type, "dc_nullable", False):
+                inner_cases.append(
+                    (func.json_type(je.c.value) == "null", sqlalchemy.null())
+                )
+            return sqlalchemy.case(
+                (is_json_text, sqlalchemy.case(*inner_cases, else_=je.c.value)),
+                else_=je.c.value,
+            )
+        if isinstance(spec_sql_type, (Array, JSON)):
+            return sqlalchemy.case(
+                (
+                    sqlalchemy.and_(je.c.type == "text", je.c.value == "null"),
+                    sqlalchemy.null(),
+                ),
+                else_=je.c.value,
+            )
+        return je.c.value
+
+    def unnest_query(
+        self,
+        query: "Select",
+        source_col: str,
+        output_columns: Sequence[UnnestColumnSpec],
+        *,
+        drop_source: bool = True,
+        index_col: tuple[str, Any] | None = None,
+        keep_empty: bool = False,
+    ) -> "Select":
+        src = query.subquery()
+        src_col = src.c[source_col]
+        is_json_array_elem = isinstance(getattr(src_col.type, "item_type", None), JSON)
+        je = (
+            func.json_each(src_col)
+            .table_valued("key", "value", "type")
+            .alias("__dc_unnest")
+        )
+        joined = src.join(je, sqlalchemy.true(), isouter=keep_empty)
+
+        drop_names = {c.name for c in output_columns}
+        if drop_source:
+            drop_names.add(source_col)
+        if index_col is not None:
+            drop_names.add(index_col[0])
+
+        select_cols: list[Any] = [
+            c
+            for c in src.c
+            if c.name not in drop_names and not c.name.startswith("sys__")
+        ]
+
+        for spec in output_columns:
+            spec_sql_type = String() if spec.sql_type is str else spec.sql_type
+            if isinstance(spec_sql_type, type):
+                spec_sql_type = spec_sql_type()
+
+            json_path = "$." + ".".join(spec.field_path) if spec.field_path else None
+            if spec.type_tag is not None:
+                check_expr = (
+                    je.c.value
+                    if json_path is None
+                    else func.json_extract(je.c.value, json_path)
+                )
+                raw_expr: Any = sqlalchemy.case(
+                    (check_expr.is_not(None), sqlalchemy.literal(spec.type_tag)),
+                    else_=sqlalchemy.null(),
+                )
+            elif json_path is not None:
+                raw_expr = func.json_extract(je.c.value, json_path)
+            elif is_json_array_elem:
+                raw_expr = self._decode_json_array_elem(je, spec_sql_type)
+            else:
+                raw_expr = je.c.value
+
+            # Normalize JSON ISO-8601 datetime strings (e.g. "...T...Z" or "+02:00")
+            # to SQLite's native storage format ("YYYY-MM-DD HH:MM:SS[.ffffff]")
+            # so SQL comparisons, ORDER BY, and group_runs() match native columns.
+            if spec.type_tag is None:
+                if isinstance(spec_sql_type, DateTime):
+                    raw_expr = func.dt_cast(raw_expr)
+                elif isinstance(spec_sql_type, Binary):
+                    # json_extract returns UTF-8 TEXT for Pydantic-dumped bytes;
+                    # cast to LargeBinary (SQLite BLOB) so SQL ops match native columns.
+                    raw_expr = sqlalchemy.cast(raw_expr, sqlalchemy.LargeBinary)
+
+            select_cols.append(
+                sqlalchemy.type_coerce(raw_expr, spec_sql_type).label(spec.name)
+            )
+
+        if index_col is not None:
+            idx_name, idx_sql_type = index_col
+            select_cols.append(
+                sqlalchemy.type_coerce(je.c.key, idx_sql_type).label(idx_name)
+            )
+
+        inner = sqlalchemy.select(*select_cols).select_from(joined).subquery()
+        return sqlalchemy.select(*inner.c).select_from(inner)
 
     def create_pre_udf_table(self, query: "Select", name: str) -> "Table":
         """
@@ -993,3 +1263,23 @@ class SQLiteWarehouse(AbstractWarehouse):
                 create_fn=lambda n: self.create_udf_table(columns, name=n),
                 progress_cb=pbar.update,
             )
+
+    def reclaim_space(self) -> None:
+        if self.db.is_closed or self.db.db_file == ":memory:":
+            return
+        conn = self.db.db
+        if conn.in_transaction:
+            return  # executescript() would commit it
+        try:
+            if conn.execute("PRAGMA auto_vacuum").fetchone()[0] != 2:
+                return
+            free = conn.execute("PRAGMA freelist_count").fetchone()[0]
+            deadline = monotonic() + RECLAIM_BUDGET_SEC
+            # One write transaction per batch lets other writers in between.
+            for _ in range(0, free, RECLAIM_BATCH_PAGES):
+                # execute() frees only one page per call on Python 3.11
+                conn.executescript(f"PRAGMA incremental_vacuum({RECLAIM_BATCH_PAGES})")
+                if monotonic() >= deadline:
+                    break  # later writes reuse the remaining free pages
+        except sqlite3.OperationalError as e:
+            logger.debug("Skipping space reclaim: %s", e)

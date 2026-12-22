@@ -1,5 +1,3 @@
-from types import SimpleNamespace
-
 import numpy as np
 import pytest
 
@@ -107,6 +105,16 @@ def test_read_zarr_custom_column(tmp_dir, test_session):
     assert store.path == "s.zarr"
 
 
+def test_read_zarr_into_file_column_names_file_signal_c0_file(tmp_dir, test_session):
+    _make_store(tmp_dir / "s.zarr", "s")
+    uri = (tmp_dir / "s.zarr").as_uri()
+
+    chain = dc.read_zarr(uri, column="file", session=test_session)
+    ((store, file),) = chain.to_list("file", "c0_file")
+    assert store.path == "s.zarr"
+    assert file == dc.read_zarr(uri, session=test_session).to_values("file")[0]
+
+
 def test_zarr_array_only_store(tmp_dir, test_session):
     zarr.open_array(str(tmp_dir / "arr.zarr"), mode="w", shape=(2, 3), dtype="uint8")
 
@@ -176,8 +184,10 @@ def test_zarr_store_open_passes_remote_storage_options(
 
     monkeypatch.setattr("datachain.lib.zarr.zarr.open", fake_open)
 
+    catalog = test_session.catalog.copy()
+    catalog.source_client_configs = {"s3://bucket": {"key": "secret"}}
     file = File(source="s3://bucket", path="s.zarr")
-    file._catalog = SimpleNamespace(client_config={"key": "secret"})
+    file._set_stream(catalog)
     info = ZarrStore(file=file).get_info()
 
     assert captured["storage_options"] == {"key": "secret"}
@@ -204,3 +214,40 @@ def test_file_to_store_root_split(source, path, expected_source, expected_path):
 
     assert store.source == expected_source
     assert store.path == expected_path
+
+
+def test_read_zarr_listing_stores_only_store_root_markers(
+    tmp_dir, test_session, monkeypatch
+):
+    import datachain.lib.listing as listing_lib
+
+    _make_store(tmp_dir / "scan001.zarr", "s1", n=4)
+    _make_store(tmp_dir / "nested" / "scan002.zarr", "s2", n=4)
+
+    written: list[str] = []
+    writer = listing_lib._listing_writer
+
+    def record(uri, name, *args, **kwargs):
+        written.append(name)
+        return writer(uri, name, *args, **kwargs)
+
+    monkeypatch.setattr(listing_lib, "_listing_writer", record)
+
+    chain = dc.read_zarr(tmp_dir.as_uri(), session=test_session)
+    paths = sorted(s.path for (s,) in chain.to_iter("zarr"))
+    assert paths == ["nested/scan002.zarr", "scan001.zarr"]
+
+    assert len(written) == 1
+    assert listing_lib.is_filtered_listing(written[0])
+    listing_ds = test_session.catalog.get_dataset(written[0], versions=None)
+    assert listing_ds.versions[-1].num_objects == 2
+    rows = test_session.catalog.ls_dataset_rows(listing_ds, listing_ds.latest_version)
+    assert sorted(row["file__path"] for row in rows) == [
+        "nested/scan002.zarr/zarr.json",
+        "scan001.zarr/zarr.json",
+    ]
+    assert [
+        ls.name
+        for ls in test_session.catalog.listings()
+        if ls.uri.startswith(tmp_dir.as_uri())
+    ] == []

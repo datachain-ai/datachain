@@ -33,7 +33,7 @@ from sqlalchemy.sql import func as f
 from sqlalchemy.sql.selectable import Join
 
 from datachain import json
-from datachain.catalog.dependency import DatasetDependencyNode
+from datachain.catalog import dependency
 from datachain.checkpoint import Checkpoint, CheckpointStatus
 from datachain.checkpoint_event import (
     CheckpointEvent,
@@ -64,6 +64,7 @@ from datachain.error import (
     TableMissingError,
 )
 from datachain.job import Job
+from datachain.lib.external_storage import validate_storage
 from datachain.namespace import Namespace
 from datachain.project import Project
 
@@ -78,10 +79,12 @@ if TYPE_CHECKING:
     from sqlalchemy import CTE, Delete, Insert, Select, Subquery, Update
     from sqlalchemy.schema import SchemaItem
     from sqlalchemy.sql.elements import ColumnElement
+    from sqlalchemy.types import TypeEngine
 
     from datachain.data_storage import schema
     from datachain.data_storage.db_engine import DatabaseEngine
 
+DatasetDependencyNode = dependency.DatasetDependencyNode
 logger = logging.getLogger("datachain")
 DEPTH_LIMIT_DEFAULT = 100
 JOB_ANCESTRY_MAX_DEPTH = 100
@@ -105,6 +108,12 @@ class AbstractMetastore(ABC, Serializable):
     job_class: type[Job] = Job
     checkpoint_class: type[Checkpoint] = Checkpoint
     checkpoint_event_class: type[CheckpointEvent] = CheckpointEvent
+    allows_local_storage: bool = False
+
+    def _validate_storage(self, storage: Any, *, complete: bool = False) -> None:
+        validate_storage(
+            storage, complete=complete, allow_local=self.allows_local_storage
+        )
 
     def __enter__(self) -> Self:
         """Returns self upon entering context manager."""
@@ -295,6 +304,7 @@ class AbstractMetastore(ABC, Serializable):
         job_id: str | None = None,
         uuid: str | None = None,
         content_hash: str | None = None,
+        storage: dict[str, Any] | None = None,
     ) -> tuple[DatasetRecord, bool]:
         """Creates new dataset version.
 
@@ -319,11 +329,12 @@ class AbstractMetastore(ABC, Serializable):
         version: str,
         *,
         expected_status: int | None = None,
+        expected_job_id: str | None = None,
         **kwargs,
     ) -> DatasetVersion | None:
-        """Updates dataset version fields. When ``expected_status`` is given
-        the UPDATE only applies if the row's current status equals that value;
-        returns None if no row matched."""
+        """Updates dataset version fields. When ``expected_status`` or
+        ``expected_job_id`` is given the UPDATE only applies if the row's
+        current status and job_id equal them; returns None if no row matched."""
 
     def record_dataset_version_access(
         self,
@@ -365,8 +376,10 @@ class AbstractMetastore(ABC, Serializable):
           version row.
         - Other finalized tombstones (status REMOVED) are not returned -
           they have no pending cleanup work.
-        - Listing versions superseded by a newer completed version, older than
-          LISTING_GC_MIN_AGE_SECONDS, and unused by any dataset
+        - Listing versions superseded by a newer completed version (or any
+          filtered listing version), older than LISTING_GC_MIN_AGE_SECONDS,
+          and unused by any dataset. A process holding a chain resolved over
+          7 days ago can lose its filtered listing.
 
         Returns:
             List of (DatasetRecord, version_string) tuples. Each DatasetRecord
@@ -460,11 +473,12 @@ class AbstractMetastore(ABC, Serializable):
         error_stack="",
         script_output="",
         expected_status: int | None = None,
+        expected_job_id: str | None = None,
     ) -> DatasetRecord:
         """Updates dataset status and appropriate fields related to status.
-        When ``expected_status`` is given the version-level UPDATE is
-        guarded by ``status = :expected``; if no version row matches, raises
-        :class:`DataChainError` before touching the dataset-level row."""
+        When ``expected_status`` or ``expected_job_id`` is given the
+        version-level UPDATE is guarded accordingly; if no version row matches,
+        raises :class:`DataChainError` before touching the dataset-level row."""
 
     @abstractmethod
     def mark_job_dataset_versions_as_failed(self, job_id: str) -> None:
@@ -514,6 +528,23 @@ class AbstractMetastore(ABC, Serializable):
         """Gets direct dataset dependencies. Each returned ``DatasetDependency``
         carries a ``removed`` flag so callers can filter or badge tombstoned
         deps without a separate query."""
+
+    def get_direct_dataset_dependents(
+        self, dataset: DatasetRecord, version: str
+    ) -> list[DatasetDependency | None]:
+        """Get versions that directly depend on this dataset version.
+
+        Optional for metastores that do not support local dataset inspection.
+        """
+        raise NotImplementedError("This metastore does not support dataset dependents")
+
+    def get_dataset_related_versions(
+        self,
+        dependencies: Sequence[DatasetDependency],
+        dependents: Sequence[DatasetDependency],
+    ) -> list[tuple[DatasetRecord, str]]:
+        """Load direct inputs and outputs together, when supported by the metastore."""
+        raise NotImplementedError
 
     @abstractmethod
     def get_dataset_dependency_nodes(
@@ -756,6 +787,8 @@ class AbstractDBMetastore(AbstractMetastore):
     CHECKPOINTS_TABLE = "checkpoints"
     CHECKPOINT_EVENTS_TABLE = "checkpoint_events"
 
+    UUID_TYPE: "type[TypeEngine] | TypeEngine" = Text
+
     db: "DatabaseEngine"
 
     def close(self) -> None:
@@ -883,10 +916,11 @@ class AbstractDBMetastore(AbstractMetastore):
             Column("sources", Text, nullable=False, default=""),
             Column("query_script", Text, nullable=False, default=""),
             Column("schema", JSON, nullable=True),
-            Column("job_id", Text, nullable=True),
+            Column("job_id", cls.UUID_TYPE, nullable=True),
             Column("content_hash", Text, nullable=True),
             Column("removed_at", DateTime(timezone=True), nullable=True),
             Column("pending_metadata_drop", Boolean, nullable=False, default=False),
+            Column("storage", JSON(none_as_null=True), nullable=True),
             UniqueConstraint("dataset_id", "version"),
         ]
 
@@ -1331,6 +1365,7 @@ class AbstractDBMetastore(AbstractMetastore):
         job_id: str | None = None,
         uuid: str | None = None,
         content_hash: str | None = None,
+        storage: dict[str, Any] | None = None,
     ) -> tuple[DatasetRecord, bool]:
         """Creates new dataset version.
 
@@ -1339,6 +1374,10 @@ class AbstractDBMetastore(AbstractMetastore):
             is True if this call actually created the version, False if the
             version already existed (only possible when ignore_if_exists=True).
         """
+        if storage is not None:
+            if status != DatasetStatus.CREATED:
+                raise ValueError("Invalid dataset version storage descriptor")
+            self._validate_storage(storage)
         if status in [DatasetStatus.COMPLETE, DatasetStatus.FAILED]:
             finished_at = finished_at or datetime.now(UTC)
         else:
@@ -1366,6 +1405,7 @@ class AbstractDBMetastore(AbstractMetastore):
             job_id=job_id or os.getenv("DATACHAIN_JOB_ID"),
             content_hash=content_hash,
             pending_metadata_drop=False,
+            storage=storage,
         )
         if ignore_if_exists:
             query = query.on_conflict_do_nothing(  # type: ignore[attr-defined]
@@ -1447,12 +1487,48 @@ class AbstractDBMetastore(AbstractMetastore):
         result_ds.update(**dataset_values)
         return result_ds
 
+    def _guard_external_version_update(
+        self,
+        version_obj: DatasetVersion,
+        expected_status: int | None,
+        kwargs: dict[str, Any],
+    ) -> int | None:
+        target_status = kwargs.get("status")
+        if "storage" in kwargs:
+            if (
+                not version_obj.is_external
+                or target_status != DatasetStatus.COMPLETE
+                or expected_status not in (None, DatasetStatus.CREATED)
+                or (
+                    expected_status is None
+                    and version_obj.status != DatasetStatus.CREATED
+                )
+            ):
+                raise ValueError(
+                    "Cannot update storage outside CREATED -> COMPLETE transition"
+                )
+            self._validate_storage(kwargs["storage"], complete=True)
+            return DatasetStatus.CREATED
+        if not version_obj.is_external:
+            return expected_status
+        if target_status == DatasetStatus.CREATED:
+            if version_obj.status != DatasetStatus.CREATED or expected_status not in (
+                None,
+                DatasetStatus.CREATED,
+            ):
+                raise ValueError("Cannot reopen external dataset version to CREATED")
+            return DatasetStatus.CREATED
+        if target_status == DatasetStatus.COMPLETE:
+            raise ValueError("Cannot complete external dataset version without storage")
+        return expected_status
+
     def update_dataset_version(
         self,
         dataset: DatasetRecord,
         version: str,
         *,
         expected_status: int | None = None,
+        expected_job_id: str | None = None,
         **kwargs,
     ) -> DatasetVersion | None:
         """Updates dataset version fields."""
@@ -1468,17 +1544,20 @@ class AbstractDBMetastore(AbstractMetastore):
             else None,
             list(kwargs.keys()),
         )
+        version_obj = dataset.get_version(version)
+        expected_status = self._guard_external_version_update(
+            version_obj, expected_status, kwargs
+        )
+
         values: dict[str, Any] = {}
         version_values: dict[str, Any] = {}
         for field, value in kwargs.items():
-            if (
-                field in ("id", "created_at")
-                or field not in self._dataset_version_fields
-            ):
+            if field == "id" or field not in self._dataset_version_fields:
                 continue  # these fields are read-only or not applicable
 
             if value is None and field in (
                 "status",
+                "created_at",
                 "sources",
                 "query_script",
                 "error_message",
@@ -1492,27 +1571,23 @@ class AbstractDBMetastore(AbstractMetastore):
                 values[field] = json.dumps(value) if value else None
                 version_values[field] = parse_schema(value) if value else None
             elif field == "feature_schema":
-                if value is None:
-                    values[field] = None
-                else:
-                    values[field] = json.dumps(value)
+                values[field] = json.dumps(value) if value is not None else None
                 version_values[field] = value
             elif field == "preview":
-                if value is None:
-                    values[field] = None
-                elif not isinstance(value, list):
+                if value is not None and not isinstance(value, list):
                     raise ValueError(
                         f"Field '{field}' must be a list, got {type(value).__name__}"
                     )
-                else:
-                    values[field] = json.dumps(value, serialize_bytes=True)
+                values[field] = (
+                    json.dumps(value, serialize_bytes=True)
+                    if value is not None
+                    else None
+                )
                 version_values["_preview_data"] = value
                 version_values["_preview_loaded"] = True
             else:
                 values[field] = value
                 version_values[field] = value
-
-        version_obj = dataset.get_version(version)
 
         if not values:
             return version_obj
@@ -1530,12 +1605,35 @@ class AbstractDBMetastore(AbstractMetastore):
 
         dv = self._datasets_versions
         update_stmt = self._datasets_versions_update().where(
-            dv.c.dataset_id == dataset.id, dv.c.version == version
+            dv.c.dataset_id == dataset.id,
+            dv.c.version == version,
+            dv.c.uuid == version_obj.uuid,
         )
         if expected_status is not None:
             update_stmt = update_stmt.where(dv.c.status == expected_status)
+            if (
+                expected_status == DatasetStatus.REMOVING
+                and values.get("status") == DatasetStatus.REMOVING
+                and "content_hash" in values
+            ):
+                update_stmt = update_stmt.where(
+                    dv.c.content_hash.is_(None)
+                    if version_obj.content_hash is None
+                    else dv.c.content_hash == version_obj.content_hash
+                )
+        if expected_job_id is not None:
+            update_stmt = update_stmt.where(dv.c.job_id == expected_job_id)
         result = self.db.execute(update_stmt.values(values))  # type: ignore [attr-defined]
-        if expected_status is not None and result.rowcount == 0:  # type: ignore [attr-defined]
+        if result.rowcount == 0:  # type: ignore [attr-defined]
+            if (
+                expected_status == DatasetStatus.CREATED
+                and "storage" in kwargs
+                and version_obj.is_external
+                and version_obj.status == DatasetStatus.COMPLETE
+                and (expected_job_id is None or version_obj.job_id == expected_job_id)
+                and version_obj.storage == kwargs["storage"]
+            ):
+                return version_obj
             return None
 
         version_obj.update(**version_values)
@@ -1613,12 +1711,6 @@ class AbstractDBMetastore(AbstractMetastore):
         versions: Sequence[str] | None = None,
         include_removed: bool = False,
     ) -> "Select":
-        if not (
-            self.db.has_table(self._datasets.name)
-            and self.db.has_table(self._datasets_versions.name)
-        ):
-            raise TableMissingError
-
         n = self._namespaces
         p = self._projects
         d = self._datasets
@@ -1709,6 +1801,8 @@ class AbstractDBMetastore(AbstractMetastore):
     def _base_list_datasets_query(
         self, include_incomplete: bool = True, include_removed: bool = False
     ) -> "Select":
+        if not self.db.has_table(self._datasets_versions.name):
+            raise TableMissingError  # session cleanup, after tests drop tables
         return self._get_dataset_query(
             self._namespaces_fields,
             self._projects_fields,
@@ -1855,13 +1949,11 @@ class AbstractDBMetastore(AbstractMetastore):
                 f"Dataset {dataset.name} version {version} not found."
             )
 
+        v = dataset.get_version(version)
         d = self._datasets
         dv = self._datasets_versions
 
         with self.db.transaction():
-            self.remove_dataset_dependencies(dataset, version)
-            self.remove_dataset_dependants(dataset, version)
-
             # Lock the parent dataset row so concurrent saves of a new
             # version can't sneak in between the count and the delete-
             # if-empty below. No-op on SQLite (writes are already
@@ -1871,10 +1963,25 @@ class AbstractDBMetastore(AbstractMetastore):
                 .where(d.c.id == dataset.id)
                 .with_for_update()
             )
+            if not list(
+                self.db.execute(
+                    self._datasets_versions_select(dv.c.id).where(
+                        (dv.c.dataset_id == dataset.id)
+                        & (dv.c.version == version)
+                        & (dv.c.uuid == v.uuid)
+                    )
+                )
+            ):
+                return dataset
+
+            self.remove_dataset_dependencies(dataset, version)
+            self.remove_dataset_dependants(dataset, version)
 
             self.db.execute(
                 self._datasets_versions_delete().where(
-                    (dv.c.dataset_id == dataset.id) & (dv.c.version == version)
+                    (dv.c.dataset_id == dataset.id)
+                    & (dv.c.version == version)
+                    & (dv.c.uuid == v.uuid)
                 )
             )
 
@@ -2003,7 +2110,7 @@ class AbstractDBMetastore(AbstractMetastore):
     def _listing_versions_to_clean(
         self, min_age_seconds: int
     ) -> list[tuple[DatasetRecord, str]]:
-        from datachain.lib.listing import LISTING_PREFIX
+        from datachain.lib.listing import FILTER_MARK, LISTING_PREFIX
 
         select_cols, base_from = self._dataset_version_query_base()
         d = self._datasets
@@ -2046,6 +2153,9 @@ class AbstractDBMetastore(AbstractMetastore):
             )
             .exists()
         )
+        is_filtered = d.c.name.contains(
+            f"/{FILTER_MARK}", autoescape=True
+        ) & ~d.c.name.endswith("/")
 
         query = (
             self._datasets_select(*select_cols)
@@ -2056,7 +2166,7 @@ class AbstractDBMetastore(AbstractMetastore):
                 dv.c.status == DatasetStatus.COMPLETE,
                 dv.c.finished_at.isnot(None),
                 dv.c.finished_at < cutoff,
-                has_newer_complete_version,
+                or_(has_newer_complete_version, is_filtered),
                 ~is_referenced,
             )
         )
@@ -2087,6 +2197,7 @@ class AbstractDBMetastore(AbstractMetastore):
         error_stack="",
         script_output="",
         expected_status: int | None = None,
+        expected_job_id: str | None = None,
     ) -> DatasetRecord:
         """
         Updates dataset status and appropriate fields related to status
@@ -2106,15 +2217,18 @@ class AbstractDBMetastore(AbstractMetastore):
         with self.db.transaction():
             if version:
                 # Two-step write: first the version row (with the optional
-                # status guard), then the parent dataset row below. If the
-                # guard fails, abort before the second step.
+                # status/owner guard), then the parent dataset row below. If
+                # the guard fails, abort before the second step.
                 updated = self.update_dataset_version(
                     dataset,
                     version,
                     expected_status=expected_status,
+                    expected_job_id=expected_job_id,
                     **update_data,
                 )
-                if expected_status is not None and updated is None:
+                if (
+                    expected_status is not None or expected_job_id is not None
+                ) and updated is None:
                     raise ConcurrentDatasetModificationError(
                         f"Could not update status of {dataset.name}@{version}: "
                         f"current status is not {expected_status}"
@@ -2260,6 +2374,62 @@ class AbstractDBMetastore(AbstractMetastore):
 
         return [self.dependency_class.parse(*r) for r in self.db.execute(query)]
 
+    def get_direct_dataset_dependents(
+        self, dataset: DatasetRecord, version: str
+    ) -> list[DatasetDependency | None]:
+        n = self._dependency_namespaces_source
+        p = self._projects
+        d = self._dependency_datasets_source
+        dd = self._datasets_dependencies
+        dv = self._datasets_versions
+        reverse_ids: dict[SchemaItem, SchemaItem] = {
+            dd.c.dataset_id: dd.c.source_dataset_id,
+            dd.c.dataset_version_id: dd.c.source_dataset_version_id,
+        }
+        select_cols = [
+            reverse_ids.get(column, column)
+            for column in self._dataset_dependencies_select_columns()
+        ]
+        query = (
+            self._datasets_dependencies_select(*select_cols)
+            .select_from(
+                dd.join(d, dd.c.source_dataset_id == d.c.id)
+                .join(dv, dd.c.source_dataset_version_id == dv.c.id)
+                .join(p, d.c.project_id == p.c.id)
+                .join(n, p.c.namespace_id == n.c.id)
+            )
+            .where(
+                dd.c.dataset_id == dataset.id,
+                dd.c.dataset_version_id == dataset.get_version(version).id,
+                dv.c.status == DatasetStatus.COMPLETE,
+                ~d.c.name.startswith(SESSION_DATASET_PREFIX, autoescape=True),
+            )
+        )
+        return [self.dependency_class.parse(*r) for r in self.db.execute(query)]
+
+    def get_dataset_related_versions(
+        self,
+        dependencies: Sequence[DatasetDependency],
+        dependents: Sequence[DatasetDependency],
+    ) -> list[tuple[DatasetRecord, str]]:
+        dd = self._datasets_dependencies
+        related_ids = (
+            select(dd.c.dataset_version_id)
+            .where(dd.c.id.in_([dep.id for dep in dependencies]))
+            .union(
+                select(dd.c.source_dataset_version_id).where(
+                    dd.c.id.in_([dep.id for dep in dependents])
+                )
+            )
+        )
+        columns, base_from = self._dataset_version_query_base()
+        query = (
+            self._datasets_select(*columns)
+            .select_from(base_from)
+            .where(self._datasets_versions.c.id.in_(related_ids))
+        )
+        return self._fetch_version_pairs(query)
+
     def get_dataset_dependency_nodes(
         self, dataset_id: int, version_id: int, depth_limit: int = DEPTH_LIMIT_DEFAULT
     ) -> list[DatasetDependencyNode | None]:
@@ -2369,12 +2539,12 @@ class AbstractDBMetastore(AbstractMetastore):
     # Jobs
     #
 
-    @staticmethod
-    def _jobs_columns() -> "list[SchemaItem]":
+    @classmethod
+    def _jobs_columns(cls) -> "list[SchemaItem]":
         return [
             Column(
                 "id",
-                Text,
+                cls.UUID_TYPE,
                 default=uuid4,
                 primary_key=True,
                 nullable=False,
@@ -2400,8 +2570,8 @@ class AbstractDBMetastore(AbstractMetastore):
             Column("error_stack", Text, nullable=False, default=""),
             Column("params", JSON, nullable=False),
             Column("metrics", JSON, nullable=False),
-            Column("parent_job_id", Text, nullable=True),
-            Column("rerun_from_job_id", Text, nullable=True),
+            Column("parent_job_id", cls.UUID_TYPE, nullable=True),
+            Column("rerun_from_job_id", cls.UUID_TYPE, nullable=True),
             Column("run_group_id", Text, nullable=True),
             Column("is_remote_execution", Boolean, nullable=False, default=False),
             Index("idx_jobs_parent_job_id", "parent_job_id"),
@@ -2612,17 +2782,17 @@ class AbstractDBMetastore(AbstractMetastore):
     # Checkpoints
     #
 
-    @staticmethod
-    def _checkpoints_columns() -> "list[SchemaItem]":
+    @classmethod
+    def _checkpoints_columns(cls) -> "list[SchemaItem]":
         return [
             Column(
                 "id",
-                Text,
+                cls.UUID_TYPE,
                 default=uuid4,
                 primary_key=True,
                 nullable=False,
             ),
-            Column("job_id", Text, nullable=True),
+            Column("job_id", cls.UUID_TYPE, nullable=True),
             Column("hash", Text, nullable=False),
             Column("partial", Boolean, default=False),
             Column("created_at", DateTime(timezone=True), nullable=False),
@@ -2649,17 +2819,17 @@ class AbstractDBMetastore(AbstractMetastore):
     # Checkpoint Events
     #
 
-    @staticmethod
-    def _checkpoint_events_columns() -> "list[SchemaItem]":
+    @classmethod
+    def _checkpoint_events_columns(cls) -> "list[SchemaItem]":
         return [
             Column(
                 "id",
-                Text,
+                cls.UUID_TYPE,
                 default=uuid4,
                 primary_key=True,
                 nullable=False,
             ),
-            Column("job_id", Text, nullable=False),
+            Column("job_id", cls.UUID_TYPE, nullable=False),
             Column("run_group_id", Text, nullable=True),
             Column("timestamp", DateTime(timezone=True), nullable=False),
             Column("event_type", Text, nullable=False),
@@ -2724,16 +2894,12 @@ class AbstractDBMetastore(AbstractMetastore):
                 ForeignKey(f"{cls.DATASET_VERSION_TABLE}.id", ondelete="CASCADE"),
                 nullable=False,
             ),
-            Column("job_id", Text, nullable=False),
+            Column("job_id", cls.UUID_TYPE, nullable=False),
             Column("is_creator", Boolean, nullable=False, default=False),
             Column("created_at", DateTime(timezone=True)),
             UniqueConstraint("dataset_version_id", "job_id"),
             Index("dc_idx_dvj_query", "job_id", "is_creator", "created_at"),
         ]
-
-    @cached_property
-    def _dataset_version_jobs_fields(self) -> list[str]:
-        return [c.name for c in self._dataset_version_jobs_columns() if c.name]  # type: ignore[attr-defined]
 
     @cached_property
     def _dataset_version_jobs(self) -> "Table":
@@ -2769,36 +2935,27 @@ class AbstractDBMetastore(AbstractMetastore):
         _hash: str,
         partial: bool = False,
     ) -> Checkpoint:
+        now = datetime.now(UTC)
+        query = self._checkpoints_insert().values(
+            id=str(uuid4()),
+            job_id=job_id,
+            hash=_hash,
+            partial=partial,
+            created_at=now,
+            status=CheckpointStatus.ACTIVE,
+        )
+        query = query.on_conflict_do_update(  # type: ignore[attr-defined]
+            index_elements=["job_id", "hash"],
+            set_={
+                "status": CheckpointStatus.ACTIVE,
+                "created_at": now,
+            },
+        )
         with self.db.transaction():
-            query = self._checkpoints_insert().values(
-                id=str(uuid4()),
-                job_id=job_id,
-                hash=_hash,
-                partial=partial,
-                created_at=datetime.now(UTC),
-                status=CheckpointStatus.ACTIVE,
-            )
-
-            # Use upsert to handle re-activation of deleted checkpoints
-            # (e.g. same hash in same job after previous run)
-            query = query.on_conflict_do_update(  # type: ignore[attr-defined]
-                index_elements=["job_id", "hash"],
-                set_={
-                    "status": CheckpointStatus.ACTIVE,
-                    "created_at": datetime.now(UTC),
-                },
-            )
-
             self.db.execute(query)
-
             checkpoint = self.find_checkpoint(job_id, _hash)
-            if checkpoint is None:
-                raise RuntimeError(
-                    f"Checkpoint should exist after get_or_create for job_id={job_id}, "
-                    f"hash={_hash}, partial={partial}"
-                )
-
-            return checkpoint
+        assert checkpoint is not None
+        return checkpoint
 
     def list_checkpoints(
         self,

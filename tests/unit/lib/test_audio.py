@@ -1,10 +1,13 @@
 import io
+import os
 from unittest.mock import patch
 
 import numpy as np
 import pytest
 import soundfile as sf
 
+import datachain as dc
+from datachain.fs.utils import path_to_fsspec_uri
 from datachain.lib.audio import (
     audio_info,
     audio_to_bytes,
@@ -329,3 +332,43 @@ def test_audio_info_stereo(stereo_audio_file):
     assert result.sample_rate == 16000
     assert result.channels == 2
     assert result.samples == 16000
+
+
+def test_audio_file_changed_error_propagates_unwrapped(tmp_path, catalog):
+    audio_path = tmp_path / "live_audio.wav"
+    audio_path.write_bytes(generate_test_wav(duration=1.0, sample_rate=16000))
+    st = audio_path.stat()
+
+    file = AudioFile(
+        path=audio_path.name,
+        source=path_to_fsspec_uri(str(tmp_path)),
+        size=st.st_size,
+        etag=st.st_mtime.hex(),
+    )
+    file._set_stream(catalog, caching_enabled=False)
+
+    assert file.get_info().sample_rate == 16000
+
+    audio_path.write_bytes(generate_test_wav(duration=2.0, sample_rate=16000))
+    os.utime(audio_path, (st.st_atime, st.st_mtime + 2))
+
+    with pytest.raises(dc.FileChangedError) as excinfo:
+        file.get_info()
+    assert excinfo.value.__cause__ is None
+
+    with pytest.raises(dc.FileChangedError):
+        list(file.get_fragments(0.5))
+
+    fragment = file.get_fragment(0.0, 0.5)
+    with pytest.raises(dc.FileChangedError):
+        fragment.get_np()
+    with pytest.raises(dc.FileChangedError):
+        fragment.read_bytes()
+
+    out_dir = tmp_path / "out"
+    with pytest.raises(dc.FileChangedError):
+        file.save(str(out_dir), format="wav")
+    with pytest.raises(dc.FileChangedError):
+        file.save(str(out_dir), format="wav", start=0.2)
+    with pytest.raises(dc.FileChangedError):
+        fragment.save(str(out_dir), format="wav")

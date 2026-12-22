@@ -1,9 +1,8 @@
 name: Studio Tests
 
 on:
-  push:
-    branches: [main]
   pull_request:
+  merge_group:
   workflow_dispatch:
 
 env:
@@ -11,18 +10,21 @@ env:
   BRANCH: ${{ github.head_ref || github.ref_name }}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
   studio:
     if: '!github.event.pull_request.head.repo.fork'
+    permissions:
+      contents: read
+      pull-requests: read
     timeout-minutes: 60
     runs-on: ubuntu-latest
     strategy:
       matrix:
         pyv: ['3.13']
-        group: [1, 2, 3, 4, 5, 6]
+        group: [1, 2, 3, 4, 5, 6, 7, 8]
     services:
       postgres:
         image: postgres:16.3
@@ -56,12 +58,20 @@ jobs:
       - name: Studio branch name
         env:
           BRANCH: ${{ env.BRANCH }}
-          STUDIO_READ_ACCESS_TOKEN: ${{ secrets.ITERATIVE_STUDIO_READ_ACCESS_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          STUDIO_READ_ACCESS_TOKEN: ${{ secrets.STUDIO_READ_ACCESS_TOKEN }}
         run: |
           echo "DataChain branch: $BRANCH"
-          if git ls-remote --heads https://x-access-token:"$STUDIO_READ_ACCESS_TOKEN"@github.com/datachain-ai/studio.git "$BRANCH" | grep -F "$BRANCH" 2>&1>/dev/null
+          # A merge queue branch is named gh-readonly-queue/main/pr-<number>-<sha>;
+          # Studio is matched by the pull request's own branch name
+          PR_BRANCH="$BRANCH"
+          if [ "$GITHUB_EVENT_NAME" = merge_group ]; then
+              PR=$(sed -E 's#.*/pr-([0-9]+)-.*#\1#' <<< "$BRANCH")
+              PR_BRANCH=$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json headRefName --jq .headRefName)
+          fi
+          if git ls-remote --heads https://x-access-token:"$STUDIO_READ_ACCESS_TOKEN"@github.com/datachain-ai/studio.git "$PR_BRANCH" | grep -F "$PR_BRANCH" 2>&1>/dev/null
           then
-              STUDIO_BRANCH="$BRANCH"
+              STUDIO_BRANCH="$PR_BRANCH"
           else
               STUDIO_BRANCH=main
           fi
@@ -69,26 +79,29 @@ jobs:
           echo "Studio branch: $STUDIO_BRANCH"
 
       - name: Check out Studio
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 1
           repository: datachain-ai/studio
           ref: ${{ env.STUDIO_BRANCH }}
-          token: ${{ secrets.ITERATIVE_STUDIO_READ_ACCESS_TOKEN }}
+          token: ${{ secrets.STUDIO_READ_ACCESS_TOKEN }}
+          # Fork pull requests run in the merge queue, where their tests must not
+          # read the Studio token from the checkout's git config
+          persist-credentials: false
 
       - name: Check out DataChain
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           path: './datachain'
           fetch-depth: 1
 
       - name: Set up Python ${{ matrix.pyv }}
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7.1.0
         with:
           python-version: ${{ matrix.pyv }}
 
       - name: Setup uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.1
         with:
           enable-cache: true
           cache-suffix: studio
@@ -107,7 +120,7 @@ jobs:
 
       - name: Install FFmpeg
         timeout-minutes: 10
-        uses: ./datachain/.github/actions/install-ffmpeg
+        uses: $/.github/actions/install-ffmpeg
 
       - name: Install dependencies
         run: uv pip install --system ./datachain_saas[tests] ./datachain[tests]
@@ -158,8 +171,18 @@ jobs:
           PYTHONPATH="$(pwd)/..:${PYTHONPATH}"
           pytest
           --config-file=pyproject.toml -rs
-          --splits=6 --group=${{ matrix.group }} --durations-path=../.github/.test_durations
+          --splits=8 --group=${{ matrix.group }} --durations-path=../.github/.test_durations
           --splitting-algorithm=least_duration
           --benchmark-skip
           tests ../datachain/tests
         working-directory: datachain_saas
+
+  studio-check:
+    if: always()
+    needs: [studio]
+    runs-on: ubuntu-slim
+    steps:
+      - uses: re-actors/alls-green@v1.3.0
+        with:
+          allowed-skips: studio
+          jobs: ${{ toJSON(needs) }}

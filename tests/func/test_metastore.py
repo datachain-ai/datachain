@@ -927,6 +927,30 @@ def test_update_dataset_dependency_source_default_new_source(metastore):
     assert deps_after[0].version == "1.0.0"
 
 
+def test_get_direct_dataset_dependents(metastore):
+    def dataset(name, *versions):
+        ds = metastore.create_dataset(name=name)
+        for version, status in versions:
+            metastore.create_dataset_version(ds, version, status=status)
+        return metastore.get_dataset(name, versions=None)
+
+    src = dataset(
+        "src", ("1.0.0", DatasetStatus.COMPLETE), ("2.0.0", DatasetStatus.COMPLETE)
+    )
+    done = dataset("done", ("1.0.0", DatasetStatus.COMPLETE))
+    failed = dataset("failed", ("1.0.0", DatasetStatus.FAILED))
+    metastore.add_dataset_dependency(done, "1.0.0", src, "1.0.0")
+    metastore.add_dataset_dependency(failed, "1.0.0", src, "1.0.0")
+
+    [dependent] = metastore.get_direct_dataset_dependents(src, "1.0.0")
+    assert (dependent.name, dependent.version, dependent.removed) == (
+        "done",
+        "1.0.0",
+        False,
+    )
+    assert metastore.get_direct_dataset_dependents(src, "2.0.0") == []
+
+
 def test_list_jobs_by_ids(metastore):
     job_id1 = metastore.create_job(
         name="job1",
@@ -1336,3 +1360,51 @@ def test_listing_prefix_is_matched_literally(metastore):
     to_clean = metastore.get_dataset_versions_to_clean()
 
     assert not any(ds.name == "lstXX" for ds, _ in to_clean)
+
+
+def test_get_dataset_versions_to_clean_filtered_listings(metastore):
+    from datachain.lib.listing import filtered_listing_name
+    from datachain.lib.listing_filter import RowFilter
+
+    old = datetime.now(UTC) - timedelta(days=10)
+    recent = datetime.now(UTC) - timedelta(days=3)
+    keep = RowFilter((("path", "glob", "*.json"),))
+
+    unreferenced_old = _create_listing(
+        metastore,
+        filtered_listing_name("s3://bkt/a/", keep),
+        [("1.0.0", old)],
+    )
+    unreferenced_current = _create_listing(
+        metastore,
+        filtered_listing_name("current__s3://bkt/cur/", keep),
+        [("1.0.0", old)],
+    )
+    referenced_old = _create_listing(
+        metastore,
+        filtered_listing_name("s3://bkt/b/", keep),
+        [("1.0.0", old)],
+    )
+    consumer = metastore.create_dataset("filtered_consumer")
+    consumer, _ = metastore.create_dataset_version(
+        consumer, "1.0.0", DatasetStatus.COMPLETE, finished_at=old
+    )
+    consumer = metastore.get_dataset("filtered_consumer", versions=None)
+    metastore.add_dataset_dependency(consumer, "1.0.0", referenced_old, "1.0.0")
+
+    _create_listing(
+        metastore,
+        filtered_listing_name("s3://bkt/c/", keep),
+        [("1.0.0", recent)],
+    )
+    _create_listing(metastore, "s3://bkt/full/", [("1.0.0", old)])
+    # Legacy full listing containing literal "/_x_filter_" must stay kept.
+    _create_listing(metastore, "s3://bkt/_x_filter_photos/subdir/", [("1.0.0", old)])
+
+    to_clean = metastore.get_dataset_versions_to_clean()
+
+    cleaned = {(ds.name, v) for ds, v in to_clean if ds.name.startswith("lst__")}
+    assert cleaned == {
+        (unreferenced_old.name, "1.0.0"),
+        (unreferenced_current.name, "1.0.0"),
+    }

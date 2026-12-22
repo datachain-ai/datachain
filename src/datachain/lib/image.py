@@ -24,8 +24,8 @@ def image_info(file: File | ImageFile) -> Image:
         Image: Image file information.
     """
     try:
-        with file.as_image_file().open(
-            mode="rb", block_size=PARTIAL_READ_BLOCK_SIZE
+        with file.as_image_file()._open_read(
+            block_size=PARTIAL_READ_BLOCK_SIZE, cache=False
         ) as stream:
             with PILImage.open(stream) as img:
                 return Image(
@@ -33,6 +33,8 @@ def image_info(file: File | ImageFile) -> Image:
                     height=img.height,
                     format=img.format or "",
                 )
+    except FileError:
+        raise
     except Exception as exc:
         raise FileError("unable to open image file", file.source, file.path) from exc
 

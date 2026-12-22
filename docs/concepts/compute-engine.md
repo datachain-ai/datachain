@@ -15,7 +15,7 @@ import datachain as dc
 
 (
     dc.read_storage("s3://bucket/images/", type="image")
-    .settings(parallel=8, workers=50)  # 8 threads on 50 machines
+    .settings(parallel=8, workers=50)  # ask for 50 workers, up to 8 processes each
     .map(emb=compute_embedding)
     .save("image_embeddings")
 )
@@ -25,7 +25,7 @@ Every primitive (parallel dispatch, prefetch, batching) is designed for Python f
 
 ## Parallel, Async, Distributed
 
-Per-row costs at AI scale leave no alternative. Sequential execution is economically impossible at dataset scale: a per-row LLM call at one cent over 500,000 documents is several thousand dollars and hours of wall-clock time, and that math compounds with every modality. Parallelism, prefetch, and batching exist because the economics demand it, not as optimisations on top of a sequential model. Threads handle CPU-bound steps; async I/O overlaps storage round-trips with compute; distributed dispatch fans the same chain across a Kubernetes cluster in Studio without changing the Python.
+Per-row costs at AI scale leave no alternative. Sequential execution is economically impossible at dataset scale: a per-row LLM call at one cent over 500,000 documents is several thousand dollars and hours of wall-clock time, and that math compounds with every modality. Parallelism, prefetch, and batching exist because the economics demand it, not as optimizations on top of a sequential model. Processes handle CPU-bound steps; async I/O overlaps storage round-trips with compute; distributed dispatch fans the same chain across a Kubernetes cluster in Studio without changing the Python.
 
 ## Checkpoints
 
@@ -40,14 +40,18 @@ Types enable transpilation: `filter(dc.C("det.confidence") > 0.9)` compiles to a
 ```python
 import datachain as dc
 
+# Saved from a chain that recorded `cost=dc.llm.usage()` alongside `dc.llm.*`
 chain = dc.read_dataset("llm_responses")
 
-# This traverses nested Pydantic models and runs entirely in SQL
-cost = (
-    chain.sum("response.usage.prompt_tokens") * 0.000002
-    + chain.sum("response.usage.completion_tokens") * 0.000006
+# This traverses the nested Usage Pydantic model and runs entirely in SQL
+((rows, total_in, known_usd),) = chain.group_by(
+    rows=dc.func.count(),
+    total_in=dc.func.sum("cost.input_tokens"),
+    known_usd=dc.func.sum("cost.cost_usd"),
+).to_list("rows", "total_in", "known_usd")
+print(
+    f"Known spend: ${known_usd or 0.0:.2f} ({total_in or 0:,} input tokens) across {rows} rows"
 )
-print(f"Spent ${cost:.2f} on {chain.count()} calls")
 ```
 
 ## The Transpiler
@@ -65,6 +69,6 @@ The Compute Engine produces typed records; the [Dataset DB](dataset-db.md) persi
 | Aspect | Local | Studio |
 |---|---|---|
 | Dataset DB backend | SQLite | ClickHouse |
-| Python execution | Threads | Kubernetes clusters |
+| Python execution | Processes | Kubernetes clusters |
 | Scale | Single machine | 10-300 machines (BYOC) |
 | Transpiler | Automatic | Automatic (handles dialect differences) |

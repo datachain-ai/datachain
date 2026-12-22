@@ -1,14 +1,19 @@
+import copy
+import hashlib
 import os
 import re
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import cloudpickle
+from pydantic import BaseModel
 
+from datachain.hash_utils import hash_callable
 from datachain.lib import meta_formats
 from datachain.lib.data_model import DataType
 from datachain.lib.file import File, FileType
 from datachain.lib.udf import Generator
+from datachain.query.pushdown import Narrowed, ReadRequest
 
 if TYPE_CHECKING:
     from typing_extensions import ParamSpec
@@ -23,7 +28,55 @@ class _ReadJson(Generator):
         super().__init__()
         # The function's signature gives the step its params and output.
         self.process = parse  # type: ignore[method-assign]
+        self.parse = parse  # a narrowed read wraps it
         self.prefetch_max_size = prefetch_max_size
+        self._schema_hash: str | None = None
+
+    def hash(self, include_body: bool = True) -> str:
+        # A narrowed read wraps self.parse and narrows self.output, so keep the
+        # full validation schema and wrapped parse (spec, format, jmespath, nrows).
+        assert self.output is not None
+        parse = hash_callable(self.parse, include_body=include_body)
+        schema = self._schema_hash or self.output.hash()
+        return hashlib.sha256(
+            (super().hash(include_body) + parse + schema).encode()
+        ).hexdigest()
+
+    def narrow(self, request: ReadRequest) -> "Narrowed[_ReadJson] | None":
+        """Return a copy storing only the model fields that ``request.columns``
+        use, or None when nothing would be dropped. Rows are still validated by
+        the whole model, so a narrowed read keeps the same rows; JSON rows aren't
+        filtered.
+        """
+        if request.columns is None or self.output is None or self.delta_key:
+            return None
+        [(column, model)] = self.output.values.items()
+        if not (isinstance(model, type) and issubclass(model, BaseModel)):
+            return None
+        # SQLite resolves column names case-insensitively.
+        used = {n.lower() for n in request.columns}
+
+        def is_used(field: str) -> bool:
+            name = f"{column}__{field}".lower()
+            return any(u == name or u.startswith(f"{name}__") for u in used)
+
+        fields = model.model_fields
+        kept = [f for f in fields if is_used(f)] or list(fields)[:1]
+        if len(kept) == len(fields):
+            return None
+        projected = copy.copy(self)
+        projected._schema_hash = self._schema_hash or self.output.hash()
+        # a partial model keeps the full one registered under its own name
+        projected.output = self.output.to_partial(*(f"{column}.{f}" for f in kept))
+        narrow = projected.output.values[column]
+        parse = self.parse
+
+        def process(file):
+            for row in parse(file):
+                yield narrow.model_construct(**{f: getattr(row, f) for f in kept})
+
+        projected.process = process  # type: ignore[method-assign]
+        return Narrowed(projected)
 
 
 def read_json(
@@ -88,7 +141,7 @@ def read_json(
         model_name=model_name,
         jmespath=jmespath,
         nrows=nrows,
-        session=kwargs.get("session"),
+        session=chain.session,
     )
     cloudpickle.register_pickle_by_value(meta_formats)
 

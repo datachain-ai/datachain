@@ -31,7 +31,6 @@ class SavedListing:
         client: "Client",
         dataset_name: str | None = None,
         dataset_version: str | None = None,
-        column: str = "file",
         uri: str | None = None,
     ):
         self.metastore = metastore
@@ -39,7 +38,6 @@ class SavedListing:
         self.client = client
         self.dataset_name = dataset_name  # dataset representing bucket listing
         self.dataset_version = dataset_version  # dataset representing bucket listing
-        self.column = column
         self._uri = uri
         self._closed = False
 
@@ -50,7 +48,6 @@ class SavedListing:
             self.client,
             self.dataset_name,
             self.dataset_version,
-            self.column,
             self._uri,
         )
 
@@ -95,9 +92,7 @@ class SavedListing:
     def dataset_rows(self):
         dataset = self.dataset
         return self.warehouse.dataset_rows(
-            dataset,
-            self.dataset_version or dataset.latest_version,
-            column=self.column,
+            dataset, self.dataset_version or dataset.latest_version
         )
 
     def expand_path(self, path, use_glob=True) -> list[Node]:

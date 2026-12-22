@@ -12,6 +12,7 @@ import pytest
 import datachain as dc
 from datachain.client.fileslice import FileWrapper
 from datachain.client.fsspec import Client
+from datachain.error import DataChainError
 from datachain.func import path as pathfunc
 from datachain.lib.file import AudioFile, AudioFragment, File
 from datachain.lib.udf import Mapper, UdfRunError
@@ -216,6 +217,21 @@ def test_udf_parallel_multi_signal_map(test_session_tmpfile):
 
     rows = sorted(chain.to_iter("name", "n", "upper"))
     assert rows == [(n, len(n), n.upper()) for n in sorted(names)]
+
+
+@pytest.mark.xdist_group(name="tmpfile")
+def test_udf_parallel_min_task_size_keeps_rows_in_one_process(test_session_tmpfile):
+    def pid(n: int) -> int:
+        time.sleep(0.01)
+        return os.getpid()
+
+    chain = (
+        dc.read_values(n=list(range(200)), session=test_session_tmpfile)
+        .settings(parallel=2, min_task_size=200)
+        .map(pid=pid)
+    )
+
+    assert len(set(chain.to_values("pid"))) == 1
 
 
 @pytest.mark.parametrize(
@@ -441,6 +457,9 @@ def test_map_file(cloud_test_catalog, use_cache, prefetch, monkeypatch):
     ctc = cloud_test_catalog
     ctc.catalog.cache.clear()
 
+    is_local = ctc.src_uri.startswith("file://")
+    expect_prefetched = prefetch > 0 and (use_cache or not is_local)
+
     def is_prefetched(file: File) -> bool:
         return file._catalog.cache.contains(file) and bool(file.get_local_path())
 
@@ -452,6 +471,8 @@ def test_map_file(cloud_test_catalog, use_cache, prefetch, monkeypatch):
         head, tail = os.path.split(catalog.cache.cache_dir)
         assert head == catalog.cache.tmp_dir
         assert tail.startswith("prefetch-")
+        if is_local:
+            assert os.listdir(catalog.cache.cache_dir) == []
 
     def with_checks(func, seen=[]):  # noqa: B006
         @functools.wraps(func)
@@ -461,7 +482,7 @@ def test_map_file(cloud_test_catalog, use_cache, prefetch, monkeypatch):
                 assert f._catalog.cache.contains(f) == use_cache
             seen.append(file)
 
-            assert is_prefetched(file) == (prefetch > 0)
+            assert is_prefetched(file) == expect_prefetched
             verify_cache_used(file)
             return func(file, *args, **kwargs)
 
@@ -509,11 +530,14 @@ def _make_files(tmp_dir):
 
 
 def test_map_reads_from_persistent_cache_when_cache_disabled(
-    tmp_dir, test_session, mocker
+    tmp_dir, test_session, mocker, monkeypatch
 ):
     """Issue #1725 (Bug A): when cache=False but the persistent cache already
     holds the files (e.g. a previous run with cache=True), the prefetcher
     must NOT re-download — it should hit the persistent cache."""
+    from datachain.client.local import FileClient
+
+    monkeypatch.setattr(FileClient, "NEEDS_PREFETCH", True)
     uri = _make_files(tmp_dir)
 
     # Step 1: warm the persistent cache by running with cache=True.
@@ -583,6 +607,9 @@ def test_gen_file(cloud_test_catalog, use_cache, prefetch, monkeypatch):
     ctc = cloud_test_catalog
     ctc.catalog.cache.clear()
 
+    is_local = ctc.src_uri.startswith("file://")
+    expect_prefetched = prefetch > 0 and (use_cache or not is_local)
+
     def is_prefetched(file: File) -> bool:
         return file._catalog.cache.contains(file) and bool(file.get_local_path())
 
@@ -594,6 +621,8 @@ def test_gen_file(cloud_test_catalog, use_cache, prefetch, monkeypatch):
         head, tail = os.path.split(catalog.cache.cache_dir)
         assert head == catalog.cache.tmp_dir
         assert tail.startswith("prefetch-")
+        if is_local:
+            assert os.listdir(catalog.cache.cache_dir) == []
 
     def with_checks(func, seen=[]):  # noqa: B006
         @functools.wraps(func)
@@ -603,7 +632,7 @@ def test_gen_file(cloud_test_catalog, use_cache, prefetch, monkeypatch):
                 assert f._catalog.cache.contains(f) == use_cache
             seen.append(file)
 
-            assert is_prefetched(file) == (prefetch > 0)
+            assert is_prefetched(file) == expect_prefetched
             verify_cache_used(file)
             return func(file, *args, **kwargs)
 
@@ -729,8 +758,8 @@ def test_udf_parallel_worker_failure_exits_peers(
             f.write(str(time.time()))
 
         # Wait until all expected workers have written their markers
-        deadline = time.time() + 3.0
-        while time.time() < deadline:
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
             try:
                 count = len(
                     [n for n in os.listdir(barrier_dir_str) if n.endswith(".started")]
@@ -742,6 +771,8 @@ def test_udf_parallel_worker_failure_exits_peers(
             time.sleep(0.01)
 
         if proc_name == "Worker-UDF-1":
+            with open(os.path.join(barrier_dir_str, "failed"), "w") as f:
+                f.write(str(time.monotonic()))
             if failure_mode == "exception":
                 raise RuntimeError("Worker 1 failure!")
             if failure_mode == "keyboard_interrupt":
@@ -750,7 +781,7 @@ def test_udf_parallel_worker_failure_exits_peers(
                 sys.exit(1)
             if failure_mode == "os_exit":
                 os._exit(1)
-        time.sleep(5)
+        time.sleep(30)
         return val * 2
 
     chain = (
@@ -759,13 +790,11 @@ def test_udf_parallel_worker_failure_exits_peers(
         .map(slow_process, output={"result": int})
     )
 
-    start = time.time()
     with pytest.raises(RuntimeError, match="UDF Execution Failed!") as exc_info:
         list(chain.to_iter("result"))
-    elapsed = time.time() - start
+    elapsed = time.monotonic() - float((barrier_dir / "failed").read_text())
 
-    # Verify timing: should exit immediately when worker fails
-    assert elapsed < 10, f"took {elapsed:.1f}s, should exit immediately"
+    assert elapsed < 10, f"worker shutdown took {elapsed:.1f}s, should exit immediately"
 
     # Verify multiple workers were started via barrier markers
     try:
@@ -1325,3 +1354,88 @@ def test_agg_list_file_persist_and_read(tmp_dir, test_session):
     assert [f.model_dump() for f in actual_sorted] == [
         f.model_dump() for f in expected_sorted
     ]
+
+
+def test_parallel_udf_imports_sibling_modules_from_another_directory(
+    tmp_path, catalog_tmpfile, monkeypatch
+):
+    from tests.utils import (
+        e2e_subprocess_env,
+        run_test_subprocess,
+        wait_for_test_subprocess,
+    )
+
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    (extra / "factor.py").write_text("FACTOR = 3\n")
+    (scripts / "child_module.py").write_text("VALUE = 1\n")
+    (scripts / "child.py").write_text(
+        "from child_module import VALUE\nassert VALUE == 1\n"
+    )
+    (scripts / "helper.py").write_text(
+        "import subprocess, sys\nfrom pathlib import Path\nfrom factor import FACTOR\n"
+        "def multiply(value: int) -> int:\n"
+        "    child = str(Path(__file__).with_name('child.py'))\n"
+        "    subprocess.run([sys.executable, child], check=True)\n"
+        "    return value * FACTOR\n"
+    )
+    (tmp_path / "helper.py").write_text("raise AssertionError('wrong helper')\n")
+    script = scripts / "pipeline.py"
+    script.write_text(
+        "import datachain as dc\nfrom helper import multiply\n"
+        "result = dc.read_values(value=[1, 2, 3]).settings(parallel=2)\n"
+        "result = result.map(result=multiply)\n"
+        "assert sorted(result.to_values('result')) == [3, 6, 9]\n"
+    )
+    env = e2e_subprocess_env(catalog_tmpfile)
+    env.pop("PYTHONSAFEPATH", None)
+    env["PYTHONPATH"] = os.pathsep.join(
+        filter(None, [str(extra), env.get("PYTHONPATH")])
+    )
+    monkeypatch.chdir(tmp_path)
+    rc, _, stderr = wait_for_test_subprocess(
+        run_test_subprocess([sys.executable, str(script)], env)
+    )
+    assert rc == 0, stderr
+
+
+def test_map_with_user_column_named_partition_id_preserves_column(test_session):
+    chain = dc.read_values(
+        idx=[0, 1, 2, 3, 4],
+        key=["a", "a", "b", "b", "b"],
+        partition_id=[10, None, 5, None, 1],
+        session=test_session,
+    )
+    assert (
+        chain.map(label=lambda key, partition_id: f"{key}:{partition_id}")
+        .order_by("idx")
+        .to_values("label")
+    ) == ["a:10", "a:None", "b:5", "b:None", "b:1"]
+
+
+def test_agg_with_user_column_named_partition_id_groups_by_partition_by(test_session):
+    chain = dc.read_values(
+        key=["a", "a", "b", "b", "b"],
+        partition_id=[10, None, 5, None, 1],
+        session=test_session,
+    )
+    assert (
+        chain.agg(cnt=lambda key: [len(key)], partition_by="key", output=int)
+        .order_by("cnt")
+        .to_values("cnt")
+    ) == [2, 3]
+
+
+def test_udf_with_user_column_named_sys_partition_id_raises(test_session):
+    chain = dc.read_values(
+        num=[1, 2, 3, 4],
+        k=["a", "a", "b", "b"],
+        sys__partition_id=[9, 8, 9, 8],
+        session=test_session,
+    )
+    with pytest.raises(DataChainError, match="sys__partition_id"):
+        chain.map(r=lambda num: num * 2, output=int).to_list("r")
+    with pytest.raises(DataChainError, match="sys__partition_id"):
+        chain.agg(r=lambda num: [sum(num)], partition_by="k", output=int).to_list("r")

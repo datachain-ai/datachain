@@ -1,4 +1,7 @@
 import asyncio
+import itertools
+import logging
+import math
 import unicodedata
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -10,31 +13,40 @@ if TYPE_CHECKING:
     from .fsspec import RangeListedClient, ResultQueue
     from .listing_worker import Pool
 
+logger = logging.getLogger("datachain")
+
 # A range has one request in flight, so these cap both open ranges and requests.
 LIST_WORKERS = 16  # while this process fetches every page
 PROCESS_LIST_WORKERS = 64  # once child processes fetch pages: they parse in parallel
-# Child processes start once a listing has this many rows; below it one process
-# keeps up with the network, and children would only cost CPU and memory.
-POOL_ROWS = 100_000
+# Child processes start once a listing has this many rows; below it they would
+# only cost CPU and memory. Past it the parent, which also inserts the rows,
+# cannot parse pages fast enough.
+POOL_ROWS = 10_000
 SPLIT_PAGES = 4  # a young range splits at most this many pages ahead
 YOUNG_PAGES = 4  # a range is young until it and its parents read this many pages
+
+
+class NoKeysError(FileNotFoundError):
+    """A listing read every page of its prefix and found no key."""
 
 
 class Page(NamedTuple):
     """One listing request's reply."""
 
-    rows: list[Any]  # FileRow rows of the keys kept
+    rows: Any  # FileRow rows of the keys kept, or what a listing child made of them
     first: str | None  # the first object's key; None when the page has none
     last: str | None  # the last key of any kind, delete markers included
     token: Any  # resumes after this page; None on the last page
     past_lo: str | None = None  # the first key listed past the start key
     past_hi: str | None = None  # the first key listed past ``hi``
     in_order: bool = True  # the keys came in the server's order
+    folders: tuple[str, ...] = ()  # with a delimiter, the folders past it
 
 
 class Keep:
-    """Which listed keys become rows: valid keys up to ``hi``. Notes the first key
-    past ``lo``, the first past ``hi``, and whether the keys came in order."""
+    """Which listed keys become rows: valid keys past ``lo`` up to ``hi``. Notes
+    the first key past ``lo``, the first past ``hi``, and whether the keys came in
+    order."""
 
     def __init__(self, client: "RangeListedClient", lo: str, hi: str | None) -> None:
         self.order, self.valid = client.key_order, client._is_valid_key
@@ -50,8 +62,9 @@ class Keep:
         if self.previous is not None and order_key < self.previous:
             self.in_order = False
         self.previous = order_key
-        if self.past_lo is None and order_key > self.lo_key:
-            self.past_lo = key
+        if order_key <= self.lo_key:  # GCS and Azure list lo itself
+            return False
+        self.past_lo = self.past_lo or key
         if self.hi_key is None or order_key <= self.hi_key:
             return self.valid(key)
         self.past_hi = self.past_hi or key
@@ -174,12 +187,20 @@ class RangeListing:
         result_queue: "ResultQueue",
         pool: "Pool | None",
         delimiter: str = "",
+        *,
+        unversioned: bool | None = None,
+        **scan: Any,
     ) -> None:
         self.client = client
         self.prefix = prefix
         self.delimiter = delimiter  # with it, keys past a delimiter are skipped
+        # this scan's own: the ``glob`` the server lists by, which a client with
+        # a ``match_glob`` takes, and the rows to ``keep``, for listing children
+        self.scan = scan
+        self.matching = {k: v for k, v in scan.items() if k == "glob"}
         self.result_queue = result_queue
         self.pool = pool
+        self.unversioned = unversioned
         self.order = client.key_order
         self.ranges: asyncio.Queue[KeyRange] = asyncio.Queue()
         self.ranges.put_nowait(KeyRange("", None, self.order, 0))
@@ -193,10 +214,31 @@ class RangeListing:
         self.has_split = False
         # the first key past a range start: as read from below it, and from above
         self.seams: dict[str, list[str | None]] = {}
-        self.own_requests = asyncio.Semaphore(LIST_WORKERS)  # this process's
-        self.pbar = tqdm(desc=f"Listing {client.uri}", unit=" objects", leave=False)
+        sibling = next(iter(client._active_ranges), None)
+        self.own_requests: asyncio.Semaphore = (
+            sibling.own_requests if sibling else asyncio.Semaphore(LIST_WORKERS)
+        )
+        self.pbar: tqdm = (
+            sibling.pbar
+            if sibling
+            else tqdm(desc=f"Listing {client.uri}", unit=" objects", leave=False)
+        )
+
+    @property
+    def _free_ranges(self) -> int:
+        return max(
+            0, self.max_ranges - sum(s.open_ranges for s in self.client._active_ranges)
+        )
 
     async def run(self) -> None:
+        from .fsspec import _SCAN_UNVERSIONED
+
+        token = (
+            _SCAN_UNVERSIONED.set(self.unversioned)
+            if self.unversioned is not None
+            else None
+        )
+        self.client._active_ranges.add(self)
         workers = [asyncio.create_task(self._worker()) for _ in range(self.max_ranges)]
         all_read = asyncio.create_task(self.ranges.join())
         try:
@@ -206,12 +248,22 @@ class RangeListing:
             if failed := next((w for w in workers if w.done()), None):
                 await failed
             if not self.listed_any and self.prefix:
-                raise FileNotFoundError(f"Unable to resolve remote path: {self.prefix}")
+                raise NoKeysError(f"Unable to resolve remote path: {self.prefix}")
         finally:
+            if token is not None:
+                _SCAN_UNVERSIONED.reset(token)
             for task in (all_read, *workers):
                 task.cancel()
-            if self.pool:  # before the await: gc may close this coroutine
-                self.pool.close()
+            self.client._active_ranges.remove(self)
+            if not self.client._active_ranges:
+                self.pbar.close()
+            last_pool = (
+                self.pool
+                if not any(s.pool is self.pool for s in self.client._active_ranges)
+                else None
+            )
+            if last_pool:
+                last_pool.close()
             # again until they end: a library that loses a cancel must not hang this
             pending = {all_read, *workers}
             while pending := (await asyncio.wait(pending, timeout=1))[1]:
@@ -220,9 +272,8 @@ class RangeListing:
             for task in (all_read, *workers):
                 if not task.cancelled():
                     task.exception()  # retrieved: the first failure is raised above
-            if self.pool:
-                await self.pool.wait_closed()
-            self.pbar.close()
+            if last_pool:
+                await last_pool.wait_closed()
 
     async def _worker(self) -> None:
         while True:
@@ -235,7 +286,12 @@ class RangeListing:
 
     async def _fetch(self, key_range: KeyRange, token: Any) -> Page:
         lo, hi = key_range.lo, key_range.hi
-        page = await self.pool.list_page(lo, token, hi) if self.pool else None
+        page = None
+        if self.pool:
+            async with self.pool.requests:
+                page = await self.pool.list_page(
+                    self.prefix, lo, token, hi, **self.scan
+                )
         if page is None:
             async with self.own_requests:
                 # only a level listing passes it: a client that lists no levels
@@ -244,7 +300,7 @@ class RangeListing:
                     {"delimiter": self.delimiter} if self.delimiter else {}
                 )
                 page = await self.client._list_page(
-                    self.prefix, lo, token, hi, **kwargs
+                    self.prefix, lo, token, hi, **kwargs, **self.matching
                 )
         if token is not None and page.token == token:
             raise RuntimeError(
@@ -257,18 +313,58 @@ class RangeListing:
             await self._seam(lo, 1, page.past_lo or "")
         return page
 
+    async def _cut(self, first_range: KeyRange, page: Page) -> None:
+        """After the first page, starts ranges at the folders past it that one
+        request with a delimiter names: a large listing starts spread over its
+        keys instead of splitting its way out of one."""
+        if self.delimiter or not self.client.NAMES_FOLDERS or page.last is None:
+            return
+        try:
+            async with self.own_requests:
+                level = await self.client._list_page(
+                    self.prefix, page.last, None, delimiter="/", **self.matching
+                )
+        except Exception:
+            logger.debug("Listing %s: no folder cut", self.client.uri, exc_info=True)
+            return
+        if level.token is not None:
+            return  # more folders than one page names; where their keys lie is unknown
+        read_to = self.order(page.last)
+        if (level.first is not None and self.order(level.first) <= read_to) or any(
+            self.order(f) <= read_to and not page.last.startswith(f)
+            for f in level.folders
+        ):
+            self.splits = False  # the server ignored the start key
+            return
+        folders = sorted(
+            (f for f in level.folders if self.order(f) > read_to), key=self.order
+        )
+        if not (free := self._free_ranges):
+            return
+        folders = folders[:: math.ceil(len(folders) / free) or 1]
+        for lo, hi in itertools.pairwise([*folders, None]):
+            self.open_ranges += 1
+            self.ranges.put_nowait(KeyRange(lo or "", hi, self.order, 0))
+        if folders:
+            self.has_split = True
+            first_range.hi = folders[0]  # its next page is not asked for yet
+
     async def _read(self, key_range: KeyRange) -> None:
         """Reads the range a page at a time; the next page is on its way while
-        this one waits for room in the result queue."""
+        this one waits for room in the result queue. Empty pages still go in
+        the queue so the reader's reservation heartbeat advances per page."""
         page = await self._fetch(key_range, None)
         next_page: asyncio.Task | None = None
         try:
             while True:
                 rows, token = self._advance(key_range, page)
+                first_page = not key_range.lo and key_range.age == 1
+                if first_page and token is not None and self._may_split():
+                    await self._cut(key_range, page)
                 if token is not None:
                     next_page = asyncio.create_task(self._fetch(key_range, token))
+                await self.result_queue.put(rows)
                 if rows:
-                    await self.result_queue.put(rows)
                     self.pbar.update(len(rows))
                     self.rows += len(rows)
                 if next_page is None:
@@ -291,9 +387,6 @@ class RangeListing:
         elif not page.in_order or (first is not None and first < key_range.read_to):
             self._out_of_order()
         rows = page.rows
-        keys = [self.order(r.path) for r in rows]
-        if keys and keys[0] <= key_range.lo_key:  # GCS and Azure list lo itself
-            rows = [r for r, k in zip(rows, keys, strict=True) if k > key_range.lo_key]
         if (last := page.last) is None:
             return rows, page.token
         key_range.read_to = self.order(last)
@@ -305,19 +398,18 @@ class RangeListing:
             if page.token is not None and past_first_page and self._may_split():
                 if self.pool and self.rows >= POOL_ROWS:
                     self.pool.start()
-                page_start = page.rows[0].path if page.rows else None
-                self._split(key_range, last, page_start)
+                self._split(key_range, last, page.first)
         return rows, page.token
 
     def _may_split(self) -> bool:
-        return self.splits and self.client._lists_in_key_order()
+        return self.max_ranges > 1 and self.splits and self.client._lists_in_key_order()
 
     def _split(self, key_range: KeyRange, read_to: str, page_start: str | None) -> None:
         """Hands the range's upper parts over to idle workers."""
         for mid in split_points(
             key_range, read_to, page_start, self.alphabet, self.prefix
         ):
-            if self.open_ranges >= self.max_ranges:
+            if not self._free_ranges:
                 return
             self.open_ranges += 1
             self.has_split = True
@@ -340,10 +432,11 @@ class RangeListing:
         if above and self.order(above) <= self.order(below):
             return  # nothing the range below saw is missing above
         async with self.own_requests:
-            above = await self.client._probe(self.prefix, start) or ""
+            probe, matching = self.client._probe, self.matching
+            above = await probe(self.prefix, start, **matching) or ""
             skipped = not above or self.order(above) > self.order(below)
             # a key deleted meanwhile was not skipped
-            skipped = skipped and await self.client._probe(below, "") == below
+            skipped = skipped and await probe(below, "", **matching) == below
         seen[1] = above
         if skipped:
             raise RuntimeError(

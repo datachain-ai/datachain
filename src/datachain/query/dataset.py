@@ -9,30 +9,33 @@ import sys
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from copy import copy
-from datetime import UTC, datetime
 from functools import wraps
 from types import GeneratorType
-from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol, TypeVar, cast
 from uuid import uuid4
 
 import attrs
 import sqlalchemy
 import sqlalchemy as sa
 from attrs import frozen
-from fsspec.callbacks import DEFAULT_CALLBACK, Callback, TqdmCallback
+from fsspec import Callback
+from fsspec.callbacks import DEFAULT_CALLBACK, TqdmCallback
 from sqlalchemy import Column
 from sqlalchemy.sql import func as f
-from sqlalchemy.sql.elements import ColumnClause, ColumnElement, Label
+from sqlalchemy.sql.elements import ColumnClause, ColumnElement, Label, TextClause
 from sqlalchemy.sql.expression import label
+from sqlalchemy.sql.functions import count as sa_count
 from sqlalchemy.sql.selectable import (
     GenerativeSelect,
     Select,
     SelectBase,
     TableClause,
 )
-from sqlalchemy.sql.visitors import replacement_traverse
+from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
-from datachain.catalog.catalog import clone_catalog_with_cache
+# Resolve parent packages before their children to keep import-lock ordering consistent.
+from datachain import json
+from datachain.catalog import catalog as _catalog
 from datachain.checkpoint import Checkpoint, CheckpointStatus
 from datachain.checkpoint_event import (
     CheckpointEventType,
@@ -41,35 +44,59 @@ from datachain.checkpoint_event import (
 from datachain.data_storage.schema import (
     PARTITION_COLUMN_ID,
     coerce_table_types,
+    committed_part_keys,
     partition_col_names,
     partition_columns,
+    parts_table_name,
 )
-from datachain.dataset import DatasetDependency
+from datachain.dataset import DatasetDependency, DatasetStatus
 from datachain.error import (
+    DataChainError,
+    DatasetInvalidVersionError,
     DatasetNotFoundError,
+    DatasetVersionNotFoundError,
     QueryScriptAbortError,
     QueryScriptCancelError,
     TableMissingError,
 )
-from datachain.func.base import Function
+from datachain.func import base
 from datachain.hash_utils import hash_column_elements
 from datachain.job import Job
-from datachain.lib.data_model import NULLABLE_SCALARS
-from datachain.lib.listing import ensure_listing, is_listing_dataset
-from datachain.lib.signal_schema import SignalSchema, generate_merge_root_mapping
-from datachain.lib.udf import JsonSerializationError, UdfError, _get_cache
-from datachain.lib.utils import type_to_str
+from datachain.lib.data_model import (
+    NULLABLE_SCALARS,
+    TYPE_TAG_FIELD,
+    arm_selector,
+    is_sequence_annotation,
+    unwrap_optional,
+)
+from datachain.lib.file import File
+from datachain.lib.listing import (
+    VERSIONS_COMPLETE,
+    is_listing_dataset,
+)
+from datachain.lib.listing_filter import resolve_query_listings
+from datachain.lib.model_store import ModelStore
+from datachain.lib.signal_schema import (
+    KeyPresence,
+    SignalSchema,
+    SignalSchemaError,
+    merge_root_mapping,
+)
+from datachain.lib.udf import _get_cache, _Progress
+from datachain.lib.utils import DataChainParamsError, unique_name
 from datachain.progress import (
     CombinedDownloadCallback,
     TqdmCombinedDownloadCallback,
     tqdm,
 )
 from datachain.project import Project
+from datachain.query.merge_validate import MergeValidation
+from datachain.query.pushdown import _SYS, _names_sys, narrow_step
 from datachain.query.schema import DEFAULT_DELIMITER, C, ColumnExpr
 from datachain.query.session import Session
 from datachain.query.udf import UdfInfo
 from datachain.sql.functions.random import rand
-from datachain.sql.types import SQLType
+from datachain.sql.types import JSON, Array, SQLType, String
 from datachain.utils import (
     determine_processes,
     determine_workers,
@@ -81,24 +108,33 @@ from datachain.utils import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
     from typing import Concatenate, Self
 
-    from sqlalchemy.sql.elements import KeyedColumnElement
     from sqlalchemy.sql.schema import Table
     from typing_extensions import ParamSpec
 
     from datachain.catalog import Catalog
     from datachain.data_storage import AbstractWarehouse
-    from datachain.dataset import DatasetRecord
-    from datachain.lib.udf import UDFAdapter, UDFResult
+    from datachain.data_storage.warehouse import UnnestColumnSpec
+    from datachain.dataset import DatasetRecord, DatasetVersion
+    from datachain.lib.listing_filter import RowFilter
+    from datachain.lib.udf import UDFAdapter, UDFPart, UDFResult
+    from datachain.query.pair_by import SQLPairBy
 
     P = ParamSpec("P")
 
 
+Function = base.Function
 PartitionByType = str | Function | ColumnExpr | Sequence[str | Function | ColumnExpr]
 JoinPredicateType = str | ColumnExpr
 DatasetDependencyType = tuple["DatasetRecord", str]
+
+
+def _apply_child_query(dq: "DatasetQuery", temp_tables: list[str]) -> sa.Select:
+    return dq.apply_steps(
+        temp_tables=temp_tables, _use_env_chunk=False, resolved=True
+    ).select()
+
 
 logger = logging.getLogger("datachain")
 
@@ -254,6 +290,11 @@ class Step(ABC):
     """A query processing step (filtering, mutation, etc.)"""
 
     resets_query_state_after_apply: ClassVar[bool] = True
+    bounds_columns: ClassVar[bool] = False
+
+    def used_columns(self) -> set[str] | None:
+        """Names of the input columns this step reads, or None if unknown."""
+        return None
 
     @abstractmethod
     def apply(
@@ -294,12 +335,20 @@ class Step(ABC):
         """Immediate sub-queries contained in this step."""
         return []
 
-    def replace_source(
+    @property
+    def reads_sub_query_sys(self) -> bool:
+        """Whether the step reads sys.id or sys.rand of its sub-queries' rows."""
+        return False
+
+    def replace_sources(
         self,
-        source: "DatasetQuery",
-        replacement: "DatasetQuery",
+        replacements: dict[int, "DatasetQuery"],
     ) -> "Step":
         return self
+
+    def with_chunk(self, index: int, total: int) -> "Step | None":
+        """Return a chunked copy of this step if it partitions rows after itself."""
+        return None
 
 
 @frozen
@@ -309,6 +358,8 @@ class DeltaSpec:
     compare: str | Sequence[str] | None = None
     delta_retry: bool | str | None = None
     delta_unsafe: bool = False
+    compare_md5: bool = False
+    params_hash: str | None = None
 
     @staticmethod
     def _normalize_hash_value(
@@ -326,7 +377,61 @@ class DeltaSpec:
             self.delta_retry,
             self.delta_unsafe,
         )
-        return hashlib.sha256(repr(normalized).encode("utf-8")).hexdigest()
+        signature: tuple[Any, ...] = (
+            (normalized, "md5") if self.compare_md5 else normalized
+        )
+        if self.params_hash is not None:
+            signature = (signature, self.params_hash)
+        return hashlib.sha256(repr(signature).encode("utf-8")).hexdigest()
+
+
+def _added_file_column_expr(
+    field: str, presence: KeyPresence, columns: Any = None
+) -> ColumnElement:
+    sql_type = File._datachain_column_types[field]()
+    value: Any = sa.literal(File._ADDED_COLUMNS[field])
+    if presence is not None:
+        value = sa.case((_key_present(columns, presence), value), else_=sa.null())
+        sql_type = SQLType.as_nullable(sql_type)
+    return sa.type_coerce(value, sql_type)
+
+
+def _check_added_file_column_collisions(signals: SignalSchema) -> None:
+    added = signals.added_file_columns()
+    if not added:
+        return
+    leaf_paths_by_db: dict[str, list[list[str]]] = {}
+    for path, _, has_subtree, _ in signals.get_flat_tree(include_sentinels=True):
+        if not has_subtree:
+            leaf_paths_by_db.setdefault(
+                DEFAULT_DELIMITER.join(path).casefold(), []
+            ).append(path)
+    for info in added:
+        db_name = DEFAULT_DELIMITER.join(info.path)
+        for other in leaf_paths_by_db.get(db_name.casefold(), ()):
+            if other != info.path:
+                raise SignalSchemaError(
+                    f"Physical column name collision on '{db_name}': added File field "
+                    f"'{'.'.join(info.path)}' collides with existing signal "
+                    f"'{'.'.join(other)}'"
+                )
+
+
+def _added_file_columns(table: "Table", signals: SignalSchema) -> list:
+    """Defaults for new File fields, preserving optional/union presence."""
+    _check_added_file_column_collisions(signals)
+    cols = []
+    for info in signals.added_file_columns():
+        name = DEFAULT_DELIMITER.join(info.path)
+        if name in table.c:
+            continue
+        parent = DEFAULT_DELIMITER.join(info.path[:-1]) + DEFAULT_DELIMITER
+        if not any(column.name.startswith(parent) for column in table.c):
+            continue
+        cols.append(
+            _added_file_column_expr(info.field, info.presence, table.c).label(name)
+        )
+    return cols
 
 
 @frozen
@@ -337,136 +442,175 @@ class QueryStep:
     dataset: "DatasetRecord"
     dataset_version: str
 
+    @property
+    def version_obj(self) -> "DatasetVersion":
+        return self.dataset.get_version(self.dataset_version)
+
+    @property
+    def is_external(self) -> bool:
+        return self.version_obj.is_external
+
     def _record_access(self) -> None:
         self.catalog.metastore.record_dataset_version_access(
             self.dataset,
             self.dataset_version,
         )
 
-    def apply(self) -> "StepResult":
-        def q(*columns):
-            return sqlalchemy.select(*columns)
+    def _added_file_columns(self, table: "Table") -> list:
+        """Defaults of the ``File`` columns the stored table lacks, for the
+        signals of this version's schema: NULL under a NULL ``Optional[File]``."""
+        schema = self.dataset.get_version(self.dataset_version).feature_schema
+        if not schema and is_listing_dataset(self.dataset.name):
+            schema = SignalSchema({"file": File}).serialize()
+        return _added_file_columns(
+            table, SignalSchema.deserialize(schema) if schema else SignalSchema({})
+        )
 
+    def _step_result(
+        self, table: "Table", alias_name: str | None = None
+    ) -> "StepResult":
+        if not (added := self._added_file_columns(table)):
+            source: sa.FromClause = table.alias(alias_name) if alias_name else table
+
+            def q(*columns):
+                return sqlalchemy.select(*columns)
+        else:
+            source = (
+                sa.select(*table.c, *added)
+                .select_from(table)
+                .subquery(alias_name or table.name)
+            )
+            base_query = sqlalchemy.select(*source.c).select_from(source)
+
+            def q(*columns):
+                return base_query.with_only_columns(*columns)
+
+        return step_result(
+            q,
+            source.columns,
+            dependencies=[(self.dataset, self.dataset_version)],
+        )
+
+    def apply(self) -> "StepResult":
         self._record_access()
         dr = self.catalog.warehouse.dataset_rows(self.dataset, self.dataset_version)
         # Use a short alias with dataset ID suffix for uniqueness and SQL brevity
         ds_id = dr.table.name.rsplit("_", 1)[-1]
-        aliased_table = dr.table.alias(f"__ds_t_{ds_id}")
+        return self._step_result(dr.table, f"__ds_t_{ds_id}")
 
-        return step_result(
-            q,
-            aliased_table.columns,
-            dependencies=[(self.dataset, self.dataset_version)],
-        )
+    def _resolve_complete_external(self) -> "DatasetVersion":
+        version = self.version_obj
+        proj = self.dataset.project
+        try:
+            ds = self.catalog.metastore.get_dataset(
+                self.dataset.name,
+                namespace_name=proj.namespace.name,
+                project_name=proj.name,
+                versions=[self.dataset_version],
+                include_incomplete=False,
+            )
+            current = ds.get_version(self.dataset_version)
+            if current.uuid != version.uuid or current.status != DatasetStatus.COMPLETE:
+                raise DatasetVersionNotFoundError
+        except (DatasetNotFoundError, DatasetVersionNotFoundError) as exc:
+            tbl = self.catalog.warehouse.dataset_table_name(
+                self.dataset, self.dataset_version
+            )
+            raise TableMissingError(f"Table {tbl} not found") from exc
+        return current
+
+    def external_count(self, session: Session) -> int | None:
+        """Return the verified row count of an external version without
+        materializing its rows, or None when row count is unknown."""
+        from datachain.lib.arrow import verify_external_storage
+
+        self._record_access()
+        current = self._resolve_complete_external()
+        verify_external_storage(current, session)
+        return current.num_objects
+
+    def apply_external(
+        self,
+        temp_tables: list[str],
+        session: Session,
+        settings: dict[str, Any],
+    ) -> "tuple[StepResult, RowGenerator]":
+        from datachain.lib.external import apply_external_query_step
+
+        return apply_external_query_step(self, temp_tables, session, settings)
 
     def hash(self) -> str:
-        version = self.dataset.get_version(self.dataset_version)
-        anchor = (
-            version.content_hash if version.content_hash is not None else version.uuid
-        )
+        v = self.version_obj
+        if v.storage is not None:
+            sql_schema = {
+                k: t.to_dict() if isinstance(t, SQLType) else str(t)
+                for k, t in (v.schema or {}).items()
+            }
+            items = [
+                v.uuid,
+                v.content_hash,
+                v.storage,
+                v.feature_schema or {},
+                sql_schema,
+            ]
+            anchor = json.dumps(items, sort_keys=True)
+        elif v.content_hash is not None and not is_listing_dataset(self.dataset.name):
+            anchor = v.content_hash
+        else:
+            anchor = v.uuid
         return hashlib.sha256(anchor.encode()).hexdigest()
 
 
-def generator_then_call(generator, func: Callable):
-    """
-    Yield items from generator then execute a function and yield
-    its result.
-    """
-    yield from generator
-    yield func() or []
+def _key_present(columns: Any, presence: KeyPresence) -> ColumnElement:
+    """Whether a key node holds a value, by ``SignalSchema.key_presence``."""
+    if presence is None:
+        return sa.true()
+    tag, arm = presence
+    col = C(tag) if columns is None else columns[tag]
+    is_set = sa.and_(col.is_not(None), col != "")
+    return is_set if arm is None else sa.and_(is_set, col == arm)
 
 
 @frozen
-class DatasetDiffOperation(Step):
-    """
-    Abstract class for operations that are calculation some kind of diff between
-    datasets queries like subtract etc.
-    """
+class Subtract(Step):
+    """Rows of the query whose keys ``on`` are not in ``dq``."""
 
     dq: "DatasetQuery"
     catalog: "Catalog"
+    on: Sequence[str | tuple[str, str]]
+    # Key nodes compared by whether they hold a value on each side.
+    presence: Sequence[tuple[KeyPresence, KeyPresence]] = ()
 
     def clone(self) -> "Self":
-        return self.__class__(self.dq, self.catalog)
+        return attrs.evolve(self)
 
-    def collect_delta_sources(
-        self,
-    ) -> list["DatasetQuery"]:
+    def collect_delta_sources(self) -> list["DatasetQuery"]:
         return self.dq.delta_sources()
 
     @property
     def sub_queries(self) -> list["DatasetQuery"]:
         return [self.dq]
 
-    def replace_source(
-        self,
-        source: "DatasetQuery",
-        replacement: "DatasetQuery",
-    ) -> "Step":
-        return attrs.evolve(
-            self,
-            dq=self.dq.replace_source(source, replacement),
-        )
-
-    @abstractmethod
-    def query(
-        self,
-        source_query: Select,
-        target_query: Select,
-    ) -> sa.Selectable:
-        """
-        Should return select query that calculates desired diff between dataset queries
-        """
+    def replace_sources(self, replacements: dict[int, "DatasetQuery"]) -> "Step":
+        return attrs.evolve(self, dq=self.dq.replace_sources(replacements))
 
     def apply(
-        self,
-        query_generator,
-        temp_tables: list[str],
-        state: "QueryState",
-        **kwargs,
+        self, query_generator, temp_tables: list[str], state: "QueryState", **kwargs
     ) -> "StepResult":
         source_query = query_generator.select()
-
-        right_before = len(self.dq.temp_table_names)
-        target_full = self.dq.apply_steps().select()
-        temp_tables.extend(self.dq.temp_table_names[right_before:])
+        target_full = _apply_child_query(self.dq, temp_tables)
         # Exclude sys columns from target - only key columns are used for matching
         target_query = target_full.with_only_columns(
             *(c for c in target_full.selected_columns if not c.name.startswith("sys__"))
         )
 
-        # creating temp table that will hold subtract results
-        temp_table_name = self.catalog.warehouse.temp_table_name()
-        temp_tables.append(temp_table_name)
-
-        columns = [
-            c if isinstance(c, Column) else Column(c.name, c.type)
-            for c in source_query.selected_columns
-        ]
-        temp_table = self.catalog.warehouse.create_dataset_rows_table(
-            temp_table_name,
-            columns=columns,
-            if_not_exists=False,
-        )
-
-        diff_q = self.query(source_query, target_query)
-
-        insert_q = temp_table.insert().from_select(
-            source_query.selected_columns,  # type: ignore[arg-type]
-            diff_q,
-        )
-
-        self.catalog.warehouse.db.execute(insert_q)
+        diff_q = cast("SelectBase", self.query(source_query, target_query)).subquery()
 
         def q(*columns):
-            return sqlalchemy.select(*columns)
+            return sqlalchemy.select(*columns).select_from(diff_q)
 
-        return step_result(q, temp_table.c)
-
-
-@frozen
-class Subtract(DatasetDiffOperation):
-    on: Sequence[str | tuple[str, str]]
+        columns = [diff_q.c[c.name] for c in source_query.selected_columns]
+        return step_result(q, columns, dependencies=self.dq.dependencies)
 
     def _normalize_on(self) -> list[tuple[str, str]]:
         return [(col, col) if isinstance(col, str) else col for col in self.on]
@@ -477,221 +621,91 @@ class Subtract(DatasetDiffOperation):
             f"{a}:{b}".encode()
             for a, b in sorted(normalized, key=lambda t: (t[0], t[1]))
         )
+        on_bytes += "".join(sorted(f"{a}:{b}" for a, b in self.presence)).encode()
 
         return hashlib.sha256(bytes.fromhex(self.dq.hash()) + on_bytes).hexdigest()
 
     def query(self, source_query: Select, target_query: Select) -> sa.Selectable:
-        return self.catalog.warehouse.subtract_query(
-            source_query,
-            target_query,
-            self._normalize_on(),
-        )
+        on = self._normalize_on()
+        if not self.presence:
+            return self.catalog.warehouse.subtract_query(source_query, target_query, on)
+        # Compare presence as extra key columns, dropped again from the result.
+        used = {
+            c.name.casefold()
+            for query in (source_query, target_query)
+            for c in query.selected_columns
+        }
+        names = []
+        for i in range(len(self.presence)):
+            name = f"__dc_present_{i}"
+            while name.casefold() in used:
+                name = "_" + name
+            names.append(name)
+            used.add(name.casefold())
 
-
-class ColType(NamedTuple):
-    name: str
-    sql_type: SQLType
-    python_type: type
-    type_name: str
-    default: Any
-    kept_as_is: bool  # a value of python_type goes in unconverted
-
-
-def adjust_outputs(
-    warehouse: "AbstractWarehouse",
-    row: dict[str, Any],
-    col_types: list[ColType],
-    signal_schema: SignalSchema,
-    udf_kind: str | None = None,
-) -> dict[str, Any]:
-    """
-    This function does a couple of things to prepare a row for inserting into the db:
-    1. Fill default values for columns that have None and add missing columns
-    2. Validate values with its corresponding DB column types and convert types
-       if needed and possible
-    """
-    # Optimization: Use precomputed column type values as these do not change for each
-    # row in the same UDF.
-    for (
-        col_name,
-        col_type,
-        col_python_type,
-        col_type_name,
-        default_value,
-        kept_as_is,
-    ) in col_types:
-        # Fill missing values with defaults
-        if col_name not in row:
-            row[col_name] = default_value
-            continue
-
-        row_val = row[col_name]
-
-        # Fill explicit None values with defaults
-        if row_val is None:
-            row[col_name] = default_value
-            continue
-
-        if kept_as_is and type(row_val) is col_python_type:
-            continue
-
-        # Validate and convert type if needed and possible
-        try:
-            row[col_name] = warehouse.convert_type(
-                row_val, col_type, col_python_type, col_type_name, col_name
+        def with_presence(query: Select, side: int) -> Select:
+            columns = query.selected_columns
+            return query.add_columns(
+                *(
+                    sa.case((_key_present(columns, pair[side]), 1), else_=0).label(name)
+                    for name, pair in zip(names, self.presence, strict=True)
+                ),
             )
-        except Exception as e:
-            expected_type = type_to_str(signal_schema.get_column_type(col_name))
 
-            if isinstance(e, JsonSerializationError):
-                msg = (
-                    f"UDF returned an invalid value for output column {col_name!r}. "
-                    f"Expected JSON-serializable {expected_type}. "
-                    f"{e.message}"
-                )
-            else:
-                actual_type_name = type(row_val).__name__
-                msg = (
-                    f"UDF returned an invalid value for output column {col_name!r}. "
-                    f"Expected {expected_type}, got {row_val!r} "
-                    f"(type: {actual_type_name})."
-                )
-
-            if udf_kind is not None:
-                udf_values = sum(1 for k in row if not str(k).startswith("sys__"))
-                expected = len(col_types)
-                if udf_values != expected:
-                    value_word = "value" if udf_values == 1 else "values"
-                    are_word = "is" if expected == 1 else "are"
-                    msg += (
-                        f" Note: UDF call returned {udf_values} {value_word} "
-                        f"while {expected} {are_word} expected "
-                        f"per output definition"
-                    )
-                    if udf_kind in ("agg", "gen"):
-                        msg += (
-                            f", {udf_kind}() UDFs usually use yield "
-                            "and have return type Iterator."
-                        )
-                    else:
-                        msg += "."
-            raise UdfError(msg) from e
-    return row
-
-
-def get_col_types(
-    warehouse: "AbstractWarehouse", output: "Mapping[str, Any]"
-) -> list[ColType]:
-    """Column types, computed once per run rather than once per row."""
-    from datachain.data_storage.warehouse import AbstractWarehouse
-
-    dialect = warehouse.db.dialect
-    # a warehouse's own convert_type sees every value
-    exact = type(warehouse).convert_type is AbstractWarehouse.convert_type
-    col_types = []
-    for name, col_type in output.items():
-        sql_type = col_type() if isinstance(col_type, type) else col_type
-        python_type = warehouse.python_type(sql_type)
-        type_name = type(sql_type).__name__
-        default = (
-            None
-            if getattr(sql_type, "dc_nullable", False)
-            else col_type.default_value(dialect)
+        return self.catalog.warehouse.subtract_query(
+            with_presence(source_query, 0),
+            with_presence(target_query, 1),
+            [*on, *zip(names, names, strict=True)],
         )
-        kept_as_is = exact and python_type not in (list, dict) and type_name != "JSON"
-        col_types.append(
-            ColType(name, sql_type, python_type, type_name, default, kept_as_is)
-        )
-    return col_types
 
 
-def _tuple_adjuster(col_types: list[ColType]) -> Callable[[tuple], tuple | None]:
-    """For a gen row of the output columns, then ``sys__input_id``,
-    ``sys__partial`` and ``sys__empty``: the row with column defaults in place of
-    None, or None when ``adjust_outputs`` must convert it."""
-    kept_types = [
-        frozenset({type(None), c.python_type} if c.kept_as_is else {type(None)})
-        for c in col_types
-    ]
-    defaults = [
-        (i, c.default) for i, c in enumerate(col_types) if c.default is not None
-    ]
-
-    def adjust(row: tuple) -> tuple | None:
-        # map stops at the output columns: the sys values are the generator's own
-        if not all(map(frozenset.__contains__, kept_types, map(type, row))):
-            return None
-        if not defaults:
-            return row
-        values = list(row)
-        for i, default in defaults:
-            if values[i] is None:
-                values[i] = default
-        return tuple(values)
-
-    return adjust
+# Layout of UDF output tables and their ledgers, part of every UDF checkpoint
+# hash: a change makes checkpoints of the old layout recompute once.
+UDF_OUTPUT_FORMAT = b"writer-ledger-1"
 
 
 def process_udf_outputs(
     warehouse: "AbstractWarehouse",
     udf_table: "Table",
-    udf_results: Iterator[Iterable["UDFResult"]],
+    udf_results: "Iterator[Iterable[UDFResult] | UDFPart]",
     udf: "UDFAdapter",
     cb: Callback = DEFAULT_CALLBACK,
     batch_size: int | None = None,
+    writer_no: int | None = None,
+    parts: "Table | None" = None,
 ) -> None:
-    # Optimization: Compute row types once, rather than for every row.
-    udf_col_types = get_col_types(warehouse, udf.output)
-    udf_signal_schema = udf.inner.output
+    """Write UDF results into udf_table through one Writer.
 
-    # Determine UDF kind based on batching behavior
-    if udf.inner.is_input_batched and udf.inner.is_output_batched:
-        udf_kind = "agg"
-    elif udf.inner.is_output_batched:
-        udf_kind = "gen"
-    else:
-        udf_kind = "map"
+    A map result is a batch of rows keyed by their input ``sys__id``. A gen or
+    agg result is ``(part_key, rows)``: the writer assigns the ids under
+    ``writer_no`` and records the finished part in the ``parts`` ledger. With a
+    ledger and no writer_no given, the writer_no is claimed from the ledger.
+    """
+    if writer_no is None:
+        writer_no = 0 if parts is None else warehouse.claim_writer_no(parts)
+    # The UDF yields its outputs already in stored form; a map row then its sys__id.
+    is_map = udf.inner.udf_kind == "map"
+    columns = [*udf.output, "sys__id"] if is_map else list(udf.output)
 
-    if udf_kind == "map":
-        columns = ["sys__id", *udf.output]
-    else:
-        columns = [*udf.output, "sys__input_id", "sys__partial", "sys__empty"]
+    def _rows(udf_output, progress):
+        for row in udf_output:
+            progress.add(1 if type(row) is tuple else row.num_rows)
+            yield row
 
-    adjust_tuple = _tuple_adjuster(udf_col_types)
-
-    def _insert_rows():
-        for udf_output in udf_results:
-            if not udf_output:
-                continue
-
-            with safe_closing(udf_output):
-                for row in udf_output:
-                    cb.relative_update()
-                    if type(row) is tuple:
-                        if (
-                            udf_kind != "map"
-                            and (fast := adjust_tuple(row)) is not None
-                        ):
-                            yield fast
-                            continue
-                        row = dict(zip(columns, row, strict=True))
-                    row = adjust_outputs(
-                        warehouse,
-                        row,
-                        udf_col_types,
-                        udf_signal_schema,
-                        udf_kind=udf_kind,
-                    )
-                    yield tuple(map(row.__getitem__, columns))
-
-    rows = _insert_rows()
-    try:
-        warehouse.insert_tuples(udf_table, columns, rows, batch_size=batch_size)
-    finally:
-        rows.close()  # an error mid-insert closes the UDF's outputs now, not at GC
-        # Always flush the buffer even if an exception occurs
-        # This ensures partial results are visible for checkpoint continuation
-        warehouse.insert_rows_done(udf_table)
+    with (
+        _Progress(cb) as progress,
+        warehouse.writer(udf_table, columns, writer_no, parts, batch_size) as writer,
+    ):
+        for result in udf_results:
+            part_key, udf_output = (None, result) if is_map else result
+            # an error mid-part closes the UDF's outputs now, not at GC
+            with (
+                safe_closing(udf_output),
+                contextlib.closing(_rows(udf_output, progress)) as rows,
+            ):
+                writer.extend(rows)
+            if not is_map:
+                writer.commit(part_key)
 
 
 def get_download_callback(suffix: str = "", **kwargs) -> CombinedDownloadCallback:
@@ -735,6 +749,8 @@ class UDFStep(Step, ABC):
     workers: bool | int = False
     min_task_size: int | None = None
     batch_size: int | None = None
+    input_schema: SignalSchema | None = attrs.field(default=None, kw_only=True)
+    mask_col: str | None = attrs.field(default=None, kw_only=True)
 
     @property
     def is_single_partition_aggregator(self) -> bool:
@@ -747,41 +763,34 @@ class UDFStep(Step, ABC):
             bytes.fromhex(self.udf.hash()),
             bytes.fromhex(hash_column_elements(partition_by)),
             str(self.is_generator).encode(),
+            UDF_OUTPUT_FORMAT,
         ]
+        if self.mask_col is not None:
+            parts.append(b"\x00mask:")
+            parts.append(self.mask_col.encode())
 
         return hashlib.sha256(b"".join(parts)).hexdigest()
+
+    def used_columns(self) -> set[str] | None:
+        cols: list[Any] = [
+            *self.udf.inner.read_columns(),
+            *ensure_sequence(self.partition_by or ()),
+        ]
+        if self.mask_col is not None:
+            cols.append(self.mask_col)
+        return _expr_columns(cols)
 
     @abstractmethod
     def create_output_table(self, name: str) -> "Table":
         """Method that creates a table where temp udf results will be saved"""
 
-    def _checkpoint_tracking_columns(self) -> list["sqlalchemy.Column"]:
-        """
-        Columns needed for checkpoint tracking in UDF output tables.
-
-        Returns list of columns:
-        - sys__input_id: Tracks which input produced each output. Allows atomic
-          writes and reconstruction of processed inputs from output table during
-          checkpoint recovery. Nullable because mappers use sys__id (1:1 mapping)
-          while generators populate this field explicitly (1:N mapping).
-        - sys__partial: Tracks incomplete inputs during checkpoint recovery.
-          For generators, all rows except the last one for each input are marked
-          as partial=True. If an input has no row with partial=False, it means the
-          input was not fully processed and needs to be re-run. Nullable because
-          mappers (1:1) don't use this field.
-        """
-        sys_id_type = next(
-            c.type
-            for c in self.warehouse.dataset_row_cls.sys_columns()
-            if c.name == "sys__id"
-        )
-        return [
-            sa.Column("sys__input_id", type(sys_id_type), nullable=True),
-            sa.Column("sys__partial", sa.Boolean, nullable=True),
-            sa.Column("sys__empty", sa.Boolean, nullable=True),
-        ]
-
-    def get_input_query(self, input_table_name: str, original_query: Select) -> Select:
+    def get_input_query(
+        self,
+        input_table_name: str,
+        original_query: Select,
+        *,
+        apply_mask: bool = False,
+    ) -> Select:
         """Get a select query for UDF input."""
         # Table was created from original_query by create_pre_udf_table,
         # so they should have the same columns. However, get_table() reflects
@@ -822,7 +831,31 @@ class UDFStep(Step, ABC):
                     f"Unexpected column '{table_col.name}' in input table"
                 )
 
-        return sqlalchemy.select(*select_columns).select_from(table)
+        if self.input_schema is not None and any(
+            name not in table.c for name in orig_col_types
+        ):
+            added = [
+                col
+                for col in _added_file_columns(table, self.input_schema)
+                if col.name in orig_col_types
+            ]
+            if added:
+                inner = sa.select(*select_columns, *added).select_from(table)
+                if apply_mask and self.mask_col is not None:
+                    inner = inner.where(table.c[self.mask_col] == True)  # noqa: E712
+                projected = inner.subquery()
+                return sqlalchemy.select(*projected.c)
+        res = sqlalchemy.select(*select_columns).select_from(table)
+        if apply_mask and self.mask_col is not None:
+            res = res.where(table.c[self.mask_col] == True)  # noqa: E712
+        return res
+
+    def _count_input_rows(self, input_table: "Table", query: Select) -> int:
+        if self.mask_col is not None:
+            return self.warehouse.query_count(
+                self.get_input_query(input_table.name, query, apply_mask=True)
+            )
+        return self.warehouse.table_rows_count(input_table)
 
     @abstractmethod
     def create_result_query(
@@ -833,6 +866,17 @@ class UDFStep(Step, ABC):
         to select
         """
 
+    def _workers_and_processes(
+        self, catalog: "Catalog", rows_total: int
+    ) -> tuple[bool | int, bool | int]:
+        workers = determine_workers(self.workers, rows_total=rows_total)
+        processes = determine_processes(self.parallel, rows_total=rows_total)
+        if catalog.in_memory:
+            # Defaults from the environment don't apply in memory.
+            workers = workers if self.workers else False
+            processes = processes if self.parallel is not None else False
+        return workers, processes
+
     def populate_udf_output_table(  # noqa: PLR0915
         self,
         udf_table: "Table",
@@ -841,8 +885,14 @@ class UDFStep(Step, ABC):
         rows_reused: int = 0,
         output_rows_reused: int = 0,
         rows_total: int | None = None,
+        parts: "Table | None" = None,
     ) -> None:
         catalog = self.session.catalog
+        # read only the columns the UDF reads: a wide input costs nothing extra
+        read = {"sys__id", PARTITION_COLUMN_ID, *self.udf.inner.read_columns()}
+        query = query.with_only_columns(
+            *(c for c in query.selected_columns if c.name in read)
+        )
         rows_to_process = catalog.warehouse.query_count(query)
         if rows_to_process == 0:
             logger.debug(
@@ -860,8 +910,9 @@ class UDFStep(Step, ABC):
             get_udf_distributor_class,
         )
 
-        workers = determine_workers(self.workers, rows_total=rows_to_process)
-        processes = determine_processes(self.parallel, rows_total=rows_to_process)
+        is_external = self.udf.inner.is_external
+        workers, processes = self._workers_and_processes(catalog, rows_to_process)
+        workers = False if is_external else workers
         logger.debug(
             "UDF(%s): Processing %d rows (workers=%s, processes=%s, batch_size=%s)",
             self._udf_name,
@@ -874,11 +925,11 @@ class UDFStep(Step, ABC):
         use_partitioning = self.partition_by is not None
         batching = self.udf.get_batching(use_partitioning)
         udf_fields = [str(c.name) for c in query.selected_columns]
-        udf_distributor_class = get_udf_distributor_class()
+        udf_distributor_class = None if is_external else get_udf_distributor_class()
 
         prefetch = self.udf.prefetch
         with _get_cache(catalog.cache, prefetch, use_cache=self.cache) as _cache:
-            catalog = clone_catalog_with_cache(catalog, _cache)
+            catalog = _catalog.clone_catalog_with_cache(catalog, _cache)
 
             try:
                 if udf_distributor_class and not catalog.in_memory:
@@ -901,6 +952,8 @@ class UDFStep(Step, ABC):
                         continued=continued,
                         rows_reused=rows_reused,
                         output_rows_reused=output_rows_reused,
+                        # only with a ledger: a distributor without it still runs
+                        **({"parts": parts} if parts is not None else {}),
                     )
                     udf_distributor()
                     return
@@ -938,6 +991,9 @@ class UDFStep(Step, ABC):
                         cache=self.cache,
                         rows_total=rows_to_process,
                         batch_size=self.batch_size,
+                        parts=parts,
+                        read_granule_size=catalog.warehouse.READ_GRANULE_SIZE,
+                        min_task_size=self.min_task_size or 1,
                     )
 
                     # Run the UDFDispatcher in another process to avoid needing
@@ -945,7 +1001,17 @@ class UDFStep(Step, ABC):
                     exec_cmd = get_datachain_executable()
                     cmd = [*exec_cmd, "internal-run-udf"]
                     envs = dict(os.environ)
-                    envs["PYTHONPATH"] = os.getcwd()
+                    if "PYTHONSAFEPATH" not in envs:
+                        envs["PYTHONSAFEPATH"] = "1"
+                        envs["_DATACHAIN_UDF_SAFE_PATH"] = "1"
+                    paths = [
+                        sys.path[0] or os.getcwd(),
+                        *os.environ.get("PYTHONPATH", "").split(os.pathsep),
+                        os.getcwd(),
+                    ]
+                    envs["PYTHONPATH"] = os.pathsep.join(
+                        dict.fromkeys(path or os.getcwd() for path in paths)
+                    )
                     process_data = filtered_cloudpickle_dumps(udf_info)
 
                     with subprocess.Popen(  # noqa: S603
@@ -995,6 +1061,7 @@ class UDFStep(Step, ABC):
                                 self.udf,
                                 cb=generated_cb,
                                 batch_size=self.batch_size,
+                                parts=parts,
                             )
                     finally:
                         download_cb.close()
@@ -1060,19 +1127,6 @@ class UDFStep(Step, ABC):
         )
 
         return tbl
-
-    def clone(self, partition_by: PartitionByType | None = None) -> "Self":
-        if partition_by is not None:
-            return self.__class__(
-                self.udf,
-                self.session,
-                partition_by=partition_by,
-                parallel=self.parallel,
-                workers=self.workers,
-                min_task_size=self.min_task_size,
-                batch_size=self.batch_size,
-            )
-        return self.__class__(self.udf, self.session)
 
     @property
     def _udf_name(self) -> str:
@@ -1179,7 +1233,11 @@ class UDFStep(Step, ABC):
         return self.session.catalog.warehouse
 
     def get_or_create_input_table(
-        self, query: Select, _hash: str, job: "Job | None"
+        self,
+        query: Select,
+        _hash: str,
+        job: "Job | None",
+        temp_tables: list[str] | None = None,
     ) -> "Table":
         """
         Get or create input table for the given hash.
@@ -1196,6 +1254,8 @@ class UDFStep(Step, ABC):
         if self.warehouse.db.has_table(input_table_name):
             return self.warehouse.get_table(input_table_name)
 
+        if temp_tables is not None and input_table_name not in temp_tables:
+            temp_tables.append(input_table_name)
         # Create input table from original query
         return self.warehouse.create_pre_udf_table(query, input_table_name)
 
@@ -1222,6 +1282,7 @@ class UDFStep(Step, ABC):
             create_fn=lambda name: self.warehouse.create_udf_table(
                 partition_columns(), name=name
             ),
+            preserve_sys_ids=True,
         )
 
     def _prepare_partition_query(
@@ -1240,6 +1301,8 @@ class UDFStep(Step, ABC):
         to creating a fresh one.
         """
         input_table = self.get_or_create_input_table(query, hash_input, job)
+        if not job:
+            temp_tables.append(input_table.name)
         query = self.get_input_query(input_table.name, query)
 
         if _continue:
@@ -1269,10 +1332,21 @@ class UDFStep(Step, ABC):
             partition_tbl = self.create_partitions_table(query)
             temp_tables.append(partition_tbl.name)
 
-        result_query = query.outerjoin(
-            partition_tbl,
-            partition_tbl.c.sys__id == query.selected_columns.sys__id,
-        ).add_columns(*partition_columns())
+        # On SQLite, the partition table's index on (sys__partition_id, rowid)
+        # lets each input page seek to its first row instead of sorting. The
+        # alias is required on ClickHouse when continuing from a reflected
+        # partition table (test_aggregator_continue_from_partial_same_job).
+        part = partition_tbl.alias()
+        result_query = query.join(
+            part,
+            part.c.sys__id == query.selected_columns.sys__id,
+        ).with_only_columns(
+            *(
+                part.c.sys__id.label("sys__id") if c.name == "sys__id" else c
+                for c in query.selected_columns
+            ),
+            part.c[PARTITION_COLUMN_ID],
+        )
         return result_query, _continue
 
     def apply(
@@ -1287,6 +1361,10 @@ class UDFStep(Step, ABC):
         **kwargs,
     ) -> "StepResult":
         query = query_generator.select()
+        if PARTITION_COLUMN_ID in query.selected_columns:
+            raise DataChainError(
+                f"Column '{PARTITION_COLUMN_ID}' is reserved for internal partitioning"
+            )
 
         # Calculate partial hash using UDF identity (name + params + output schema)
         # and partition_by columns. This allows continuing from partial when only
@@ -1298,7 +1376,10 @@ class UDFStep(Step, ABC):
                 hash_input
                 + self.udf.hash(include_body=False)
                 + hash_column_elements(partition_by)
+                + (PARTITION_COLUMN_ID if partition_by else "")
+                + (f"\x00mask:{self.mask_col}" if self.mask_col else "")
             ).encode()
+            + UDF_OUTPUT_FORMAT
         ).hexdigest()
 
         if not checkpoints_enabled:
@@ -1315,10 +1396,8 @@ class UDFStep(Step, ABC):
                 query,
                 None,
                 checkpoints_enabled=False,
+                temp_tables=temp_tables,
             )
-            # No checkpoints — tables won't be reused, register for cleanup
-            temp_tables.append(output_table.name)
-            temp_tables.append(input_table.name)
         else:
             job = self.session.get_or_create_job()
 
@@ -1392,24 +1471,14 @@ class UDFStep(Step, ABC):
             self._run_group_id_short(job),
             checkpoint.job_id,
         )
-        # Reflection returns generic backend types (e.g. ClickHouse String gives
-        # bytes instead of str, DateTime defaults break CREATE TABLE downstream).
-        # Restore SQLTypes from our known schema so downstream query generation
-        # decodes values correctly.
-        reflected = self.warehouse.get_table(
+        output_table = self._output_table(
             Checkpoint.output_table_name(checkpoint.job_id, checkpoint.hash)
         )
-        known_types = {
-            **dict(self.udf.output.items()),
-            **{c.name: c.type for c in self.warehouse.dataset_row_cls.sys_columns()},
-            **{c.name: c.type for c in self._checkpoint_tracking_columns()},
-        }
-        output_table = coerce_table_types(reflected, known_types)
 
         input_table = self.get_or_create_input_table(query, hash_input, job)
 
         # Log checkpoint event with row counts
-        rows_input = self.warehouse.table_rows_count(input_table)
+        rows_input = self._count_input_rows(input_table, query)
         output_rows_reused = self.warehouse.table_rows_count(output_table)
         self._log_event(
             job,
@@ -1440,6 +1509,38 @@ class UDFStep(Step, ABC):
 
         return output_table, input_table
 
+    def _output_table(self, name: str) -> "Table":
+        """An existing output table with our SQLTypes over the reflected ones."""
+        # Reflection returns generic backend types (e.g. ClickHouse String gives
+        # bytes instead of str, DateTime defaults break CREATE TABLE downstream).
+        # Restore SQLTypes from our known schema so downstream query generation
+        # decodes values correctly.
+        known_types = {
+            **dict(self.udf.output.items()),
+            **{c.name: c.type for c in self.warehouse.dataset_row_cls.sys_columns()},
+        }
+        return coerce_table_types(self.warehouse.get_table(name), known_types)
+
+    def _resumable_in_parts(self) -> bool:
+        """Whether the output gets a ledger: gen or agg with partition_by.
+        A map output row is keyed by its input row, so the table is its own
+        record; an agg without partition_by is one part and reruns whole."""
+        return self.is_generator and not self.is_single_partition_aggregator
+
+    def _promote_partial(
+        self, partial_table: "Table", parts: "Table | None", final_name: str
+    ) -> "Table":
+        if parts is not None:
+            self.warehouse.trim_to_ledger(partial_table, parts)
+        # Same hash may already have a final table from earlier in this job
+        self.warehouse.db.drop_table(
+            sa.Table(final_name, sa.MetaData()), if_exists=True
+        )
+        output_table = self.warehouse.rename_table(partial_table, final_name)
+        if parts is not None:
+            self.warehouse.db.drop_table(parts, if_exists=True)
+        return output_table
+
     def _run_from_scratch(
         self,
         partial_hash: str,
@@ -1448,6 +1549,7 @@ class UDFStep(Step, ABC):
         query,
         job: "Job | None",
         checkpoints_enabled: bool = True,
+        temp_tables: list[str] | None = None,
     ) -> tuple["Table", "Table"]:
         """Execute UDF from scratch. Returns (output_table, input_table)."""
         run_id = job.id if job else str(uuid4())  # unique ID for table naming
@@ -1472,59 +1574,54 @@ class UDFStep(Step, ABC):
                 partial_hash[:8],
             )
 
-        input_table = self.get_or_create_input_table(query, hash_input, job)
+        input_table = self.get_or_create_input_table(
+            query,
+            hash_input,
+            job,
+            temp_tables=temp_tables if not checkpoints_enabled else None,
+        )
 
         partial_table_name = Checkpoint.partial_output_table_name(run_id, partial_hash)
-        # Drop stale partial table from earlier chain with same hash in this job
-        self.warehouse.db.drop_table(
-            sa.Table(partial_table_name, sa.MetaData()), if_exists=True
-        )
+        output_table_name = Checkpoint.output_table_name(run_id, hash_output)
+        if not checkpoints_enabled and temp_tables is not None:
+            temp_tables.extend((partial_table_name, output_table_name))
+        parts_name = parts_table_name(partial_table_name)
+        # Drop stale partial tables from earlier chain with same hash in this job
+        for name in (partial_table_name, parts_name):
+            self.warehouse.db.drop_table(sa.Table(name, sa.MetaData()), if_exists=True)
         partial_output_table = self.create_output_table(partial_table_name)
+        parts = None
+        if partial_checkpoint and self._resumable_in_parts():
+            parts = self.warehouse.create_parts_table(parts_name)
 
         if self.partition_by is not None:
             input_query = query
         else:
-            input_query = self.get_input_query(input_table.name, query)
+            input_query = self.get_input_query(input_table.name, query, apply_mask=True)
 
-        self.populate_udf_output_table(partial_output_table, input_query)
+        self.populate_udf_output_table(partial_output_table, input_query, parts=parts)
 
-        final_table_name = Checkpoint.output_table_name(run_id, hash_output)
-        try:
-            # Same hash may already have a final table from earlier in this job
-            existing = self.warehouse.get_table(final_table_name)
-            self.warehouse.db.drop_table(existing)
-        except TableMissingError:
-            pass
-        output_table = self.warehouse.rename_table(
-            partial_output_table, final_table_name
+        output_table = self._promote_partial(
+            partial_output_table,
+            parts,
+            output_table_name,
         )
 
         if checkpoints_enabled and job:
-            # Promote partial checkpoint to final and log event
-            if partial_checkpoint:
-                self.metastore.update_checkpoints(
-                    [partial_checkpoint.id], status=CheckpointStatus.DELETED
-                )
-            self.metastore.get_or_create_checkpoint(job.id, hash_output)
-            logger.debug(
-                "UDF(%s) [job=%s run_group=%s]: Promoted partial to final, hash=%s",
-                self._udf_name,
-                self._job_id_short(job),
-                self._run_group_id_short(job),
-                hash_output[:8],
+            rows_input = (
+                self.warehouse.query_count(input_query)
+                if self.mask_col is not None
+                else self.warehouse.table_rows_count(input_table)
             )
-
-            rows_input = self.warehouse.table_rows_count(input_table)
-            rows_generated = self.warehouse.table_rows_count(output_table)
-            self._log_event(
+            self._finish_checkpoint(
                 job,
+                partial_checkpoint,
+                output_table,
                 CheckpointEventType.UDF_FROM_SCRATCH,
-                checkpoint_hash=hash_output,
                 hash_input=hash_input,
                 hash_output=hash_output,
                 rows_input=rows_input,
                 rows_processed=rows_input,
-                rows_output=rows_generated,
                 rows_input_reused=0,
                 rows_output_reused=0,
             )
@@ -1540,6 +1637,10 @@ class UDFStep(Step, ABC):
 
         Same job: appends directly to existing partial table, no copy.
         Different job: copies partial table to current job first.
+
+        gen and partitioned agg resume from the ledger: rows outside its
+        committed ranges are deleted, inputs whose part is committed are
+        skipped, and the rest are written under a fresh writer_no.
 
         Returns (output_table, input_table).
         """
@@ -1566,20 +1667,55 @@ class UDFStep(Step, ABC):
         input_table = self.get_or_create_input_table(query, hash_input, job)
 
         # Locate the source partial table using the checkpoint's job_id
+        source_name = Checkpoint.partial_output_table_name(
+            checkpoint.job_id, checkpoint.hash
+        )
+        partial_name = (
+            f"{source_name}_{uuid4().hex[:8]}"
+            if is_same_job
+            else Checkpoint.partial_output_table_name(job.id, checkpoint.hash)
+        )
+        parts = None
         try:
-            reflected = self.warehouse.get_table(
-                Checkpoint.partial_output_table_name(checkpoint.job_id, checkpoint.hash)
+            source_table = self._output_table(source_name)
+            # a gen/agg partial table without its ledger is never trusted:
+            # TableMissingError makes it run again from scratch
+            source_parts = (
+                self.warehouse.get_table(parts_table_name(source_name))
+                if self.is_generator
+                else None
             )
-            # Restore SQLTypes so downstream reads decode values correctly
-            known_types = {
-                **dict(self.udf.output.items()),
-                **{
-                    c.name: c.type for c in self.warehouse.dataset_row_cls.sys_columns()
-                },
-                **{c.name: c.type for c in self._checkpoint_tracking_columns()},
-            }
-            source_partial_table = coerce_table_types(reflected, known_types)
-        except TableMissingError:
+            # Copy to a fresh table even in the same job so any leftover worker
+            # from the failed attempt writes only into the old table.
+            # The source may still be running: copy its ledger first. Rows of
+            # every part in that copy are already durable, so the data copy taken
+            # after it holds them; anything newer is trimmed as uncommitted.
+            if source_parts is not None:
+                parts = self.warehouse.create_table_from_query(
+                    parts_table_name(partial_name),
+                    sa.select(source_parts),
+                    create_fn=self.warehouse.create_parts_table,
+                    preserve_sys_ids=True,
+                )
+            partial_table = self.warehouse.create_table_from_query(
+                partial_name,
+                sa.select(source_table),
+                create_fn=self.create_output_table,
+                preserve_sys_ids=True,
+            )
+        except Exception:
+            if parts is not None:
+                self.warehouse.db.drop_table(parts, if_exists=True)
+            if self.warehouse.db.has_table(source_name) and (
+                not self.is_generator
+                or self.warehouse.db.has_table(parts_table_name(source_name))
+            ):
+                raise
+            if ch := self._find_udf_checkpoint(job, hash_output):
+                try:
+                    return self._skip_udf(ch, hash_input, query, job)
+                except TableMissingError:
+                    pass
             logger.warning(
                 "UDF(%s) [job=%s run_group=%s]: Partial table not found for "
                 "checkpoint %s, falling back to run from scratch",
@@ -1592,85 +1728,106 @@ class UDFStep(Step, ABC):
                 checkpoint.hash, hash_output, hash_input, query, job
             )
 
-        incomplete_input_ids = self.find_incomplete_inputs(source_partial_table)
-        if incomplete_input_ids:
-            logger.debug(
-                "UDF(%s) [job=%s run_group=%s]: Found %d incomplete inputs "
-                "to re-process",
-                self._udf_name,
-                self._job_id_short(job),
-                self._run_group_id_short(job),
-                len(incomplete_input_ids),
-            )
-
-        if is_same_job:
-            # Same job: use existing partial table directly
-            partial_table = source_partial_table
-            if incomplete_input_ids:
-                # Delete incomplete rows in-place — they will be re-processed
-                self.warehouse.db.execute(
-                    partial_table.delete().where(
-                        partial_table.c.sys__input_id.in_(incomplete_input_ids)
-                    )
+        if parts is not None:
+            # Drop any ledger commit whose rows were removed by source duplicate
+            # arbitration between the ledger copy and the data copy.
+            ids = sa.select(partial_table.c.sys__id)
+            self.warehouse.db.execute(
+                parts.delete().where(
+                    parts.c.part_key.is_not(None),
+                    parts.c.lo <= parts.c.hi,
+                    ~(parts.c.lo.in_(ids) & parts.c.hi.in_(ids)),
                 )
+            )
+            self.warehouse.trim_to_ledger(partial_table, parts)
+            processed = committed_part_keys(parts)
         else:
-            # Different job: copy to current job (don't mutate another job's table)
-            partial_table_name = Checkpoint.partial_output_table_name(
-                job.id, checkpoint.hash
-            )
-            if incomplete_input_ids:
-                filtered_query = sa.select(source_partial_table).where(
-                    source_partial_table.c.sys__input_id.not_in(incomplete_input_ids)
-                )
-                partial_table = self.warehouse.create_table_from_query(
-                    partial_table_name,
-                    filtered_query,
-                    create_fn=self.create_output_table,
-                    preserve_sys_ids=True,
-                )
-            else:
-                partial_table = self.warehouse.create_table_from_query(
-                    partial_table_name,
-                    sa.select(source_partial_table),
-                    create_fn=self.create_output_table,
-                    preserve_sys_ids=True,
-                )
+            processed = sa.select(partial_table.c.sys__id)
 
-        input_query = self.get_input_query(input_table.name, query)
+        input_query = self.get_input_query(input_table.name, query, apply_mask=True)
 
         # For aggregators with partition_by, use `query` which already has
         # partition columns joined (from _prepare_partition_query).
         # `input_query` is rebuilt from the input table and lacks partition_id.
         unprocessed_input = query if self.partition_by is not None else input_query
 
-        unprocessed_query = self.calculate_unprocessed_rows(
-            unprocessed_input,
-            partial_table,
-            incomplete_input_ids,
+        try:
+            # The anti-join must stay fixed while resumed outputs are appended.
+            with self._snapshot_processed_input_ids(processed) as processed_ids:
+                unprocessed_query = self.calculate_unprocessed_rows(
+                    unprocessed_input, processed_ids
+                )
+
+                # Count rows before populating with new rows
+                output_rows_reused = self.warehouse.table_rows_count(partial_table)
+                rows_input = (
+                    self.warehouse.query_count(unprocessed_input)
+                    if self.mask_col is not None
+                    else self.warehouse.table_rows_count(input_table)
+                )
+                rows_to_process = self.warehouse.query_count(unprocessed_query)
+                rows_reused = rows_input - rows_to_process  # input rows reused
+
+                self.populate_udf_output_table(
+                    partial_table,
+                    unprocessed_query,
+                    continued=True,
+                    rows_reused=rows_reused,
+                    output_rows_reused=output_rows_reused,
+                    rows_total=rows_input,
+                    parts=parts,
+                )
+        except BaseException:
+            if is_same_job:
+                self.warehouse.db.drop_table(source_table, if_exists=True)
+                self.warehouse.rename_table(partial_table, source_name)
+                if parts is not None and source_parts is not None:
+                    self.warehouse.db.drop_table(source_parts, if_exists=True)
+                    self.warehouse.rename_table(parts, parts_table_name(source_name))
+            raise
+
+        if is_same_job:
+            self.warehouse.db.drop_table(source_table, if_exists=True)
+            if source_parts is not None:
+                self.warehouse.db.drop_table(source_parts, if_exists=True)
+
+        output_table = self._promote_partial(
+            partial_table, parts, Checkpoint.output_table_name(job.id, hash_output)
         )
 
-        # Count rows before populating with new rows
-        output_rows_reused = self.warehouse.table_rows_count(partial_table)
-        rows_input = self.warehouse.table_rows_count(input_table)
-        rows_to_process = self.warehouse.query_count(unprocessed_query)
-        rows_reused = rows_input - rows_to_process  # input rows reused
-
-        self.populate_udf_output_table(
-            partial_table,
-            unprocessed_query,
-            continued=True,
-            rows_reused=rows_reused,
-            output_rows_reused=output_rows_reused,
-            rows_total=rows_input,
+        self._finish_checkpoint(
+            job,
+            partial_checkpoint,
+            output_table,
+            CheckpointEventType.UDF_CONTINUED,
+            hash_partial=checkpoint.hash,
+            hash_input=hash_input,
+            hash_output=hash_output,
+            rerun_from_job_id=checkpoint.job_id,
+            rows_input=rows_input,
+            rows_processed=rows_to_process,
+            rows_input_reused=rows_reused,
+            rows_output_reused=output_rows_reused,
         )
 
-        output_table = self.warehouse.rename_table(
-            partial_table, Checkpoint.output_table_name(job.id, hash_output)
-        )
+        return output_table, input_table
 
-        self.metastore.update_checkpoints(
-            [partial_checkpoint.id], status=CheckpointStatus.DELETED
-        )
+    def _finish_checkpoint(
+        self,
+        job: Job,
+        partial_checkpoint: Checkpoint | None,
+        output_table: "Table",
+        event_type: CheckpointEventType,
+        *,
+        hash_output: str,
+        rows_output_reused: int,
+        **event,
+    ) -> None:
+        """Promote the step's partial checkpoint to final and log its event."""
+        if partial_checkpoint:
+            self.metastore.update_checkpoints(
+                [partial_checkpoint.id], status=CheckpointStatus.DELETED
+            )
         self.metastore.get_or_create_checkpoint(job.id, hash_output)
         logger.debug(
             "UDF(%s) [job=%s run_group=%s]: Promoted partial to final, hash=%s",
@@ -1679,93 +1836,40 @@ class UDFStep(Step, ABC):
             self._run_group_id_short(job),
             hash_output[:8],
         )
-
-        # Log checkpoint event with row counts
-        total_output = self.warehouse.table_rows_count(output_table)
-        rows_generated = total_output - output_rows_reused
+        rows_output = self.warehouse.table_rows_count(output_table)
         self._log_event(
             job,
-            CheckpointEventType.UDF_CONTINUED,
+            event_type,
             checkpoint_hash=hash_output,
-            hash_partial=checkpoint.hash,
-            hash_input=hash_input,
             hash_output=hash_output,
-            rerun_from_job_id=checkpoint.job_id,
-            rows_input=rows_input,
-            rows_processed=rows_to_process,
-            rows_output=rows_generated,
-            rows_input_reused=rows_reused,
-            rows_output_reused=output_rows_reused,
+            rows_output=rows_output - rows_output_reused,
+            rows_output_reused=rows_output_reused,
+            **event,
         )
 
-        return output_table, input_table
-
-    @abstractmethod
-    def processed_input_ids_query(self, partial_table: "Table"):
-        """
-        Create a subquery that returns processed input sys__ids from partial table.
-
-        Args:
-            partial_table: The UDF partial table
-
-        Returns:
-            A subquery with a single column labeled 'sys__processed_id' containing
-            processed input IDs
-        """
-
-    @abstractmethod
-    def find_incomplete_inputs(self, partial_table: "Table") -> list[int]:
-        """
-        Find input IDs that were only partially processed before a crash.
-        For generators (1:N), an input is incomplete if it has output rows but none
-        with sys__partial=False. For mappers (1:1), this never happens.
-
-        Returns:
-            List of incomplete input IDs that need to be re-processed
-        """
+    @contextlib.contextmanager
+    def _snapshot_processed_input_ids(self, processed: Select):
+        snapshot = self.warehouse.create_pre_udf_table(
+            processed.with_only_columns(
+                processed.selected_columns[0].label("sys__processed_id")
+            ),
+            self.warehouse.temp_table_name(),
+        )
+        try:
+            yield snapshot
+        finally:
+            self.warehouse.db.drop_table(snapshot, if_exists=True)
 
     def calculate_unprocessed_rows(
-        self,
-        input_query: Select,
-        partial_table: "Table",
-        incomplete_input_ids: list[int] | None = None,
+        self, input_query: Select, processed_ids: "Table"
     ) -> Select:
-        """
-        Calculate which input rows haven't been processed yet.
-
-        Args:
-            input_query: Select query for the UDF input table (with proper types)
-            partial_table: The UDF partial table
-            incomplete_input_ids: List of input IDs that were partially processed
-                and need to be re-run (for generators only)
-
-        Returns:
-            A filtered query containing only unprocessed rows
-        """
-        incomplete_input_ids = incomplete_input_ids or []
-        processed_input_ids_subquery = self.processed_input_ids_query(partial_table)
-
-        # For Aggregator with partition_by: filter by partition_id
-        unprocessed_filter: sa.ColumnElement[bool]
-        if self.partition_by is not None:
-            from datachain.data_storage.schema import PARTITION_COLUMN_ID
-
-            partition_id_col = input_query.selected_columns[PARTITION_COLUMN_ID]
-            unprocessed_filter = partition_id_col.notin_(
-                sa.select(processed_input_ids_subquery.c.sys__processed_id)
+        """The input rows, or for partition_by the partitions, not processed yet."""
+        key = "sys__id" if self.partition_by is None else PARTITION_COLUMN_ID
+        return input_query.where(
+            input_query.selected_columns[key].notin_(
+                sa.select(processed_ids.c.sys__processed_id)
             )
-        else:
-            sys_id_col = input_query.selected_columns.sys__id
-            unprocessed_filter = sys_id_col.notin_(
-                sa.select(processed_input_ids_subquery.c.sys__processed_id)
-            )
-
-        if incomplete_input_ids and self.partition_by is None:
-            unprocessed_filter = sa.or_(
-                unprocessed_filter, sys_id_col.in_(incomplete_input_ids)
-            )
-
-        return input_query.where(unprocessed_filter)
+        )
 
 
 @frozen
@@ -1780,36 +1884,17 @@ class UDFSignal(UDFStep):
     workers: bool | int = False
     min_task_size: int | None = None
     batch_size: int | None = None
+    mask_col: str | None = attrs.field(default=None, kw_only=True)
 
     @property
     def _step_type(self) -> CheckpointStepType:
         return CheckpointStepType.UDF_MAP
-
-    def processed_input_ids_query(self, partial_table: "Table"):
-        """
-        For mappers (1:1 mapping): returns sys__id from partial table.
-
-        Since mappers have a 1:1 relationship between input and output,
-        the sys__id in the partial table directly corresponds to input sys__ids.
-        """
-        # labeling it with sys__processed_id to have common name since for udf signal
-        # we use sys__id and in generator we use sys__input_id
-        return sa.select(partial_table.c.sys__id.label("sys__processed_id")).subquery()
-
-    def find_incomplete_inputs(self, partial_table: "Table") -> list[int]:
-        """
-        For mappers (1:1 mapping): always returns empty list.
-        Mappers cannot have incomplete inputs because each input produces exactly
-        one output atomically. Either the output exists or it doesn't.
-        """
-        return []
 
     def create_output_table(self, name: str) -> "Table":
         columns: list[sqlalchemy.Column[Any]] = [
             sqlalchemy.Column(col_name, col_type)
             for (col_name, col_type) in self.udf.output.items()
         ]
-        columns.extend(self._checkpoint_tracking_columns())
         return self.warehouse.create_udf_table(columns, name=name)
 
     def create_result_query(
@@ -1826,7 +1911,34 @@ class UDFSignal(UDFStep):
         original_names = {c.name for c in original_cols}
         new_names = {c.name for c in cols}
 
-        overlap = original_names & new_names
+        allowed_overlap: set[str] = set()
+        allowed_new: set[str] = set()
+        if (
+            self.mask_col is not None
+            and self.input_schema is not None
+            and self.udf.inner.output is not None
+        ):
+            targets = set(self.input_schema.values) & set(self.udf.inner.output.values)
+            if targets:
+                allowed_orig = set(
+                    cast(
+                        "list[str]",
+                        SignalSchema(
+                            {k: self.input_schema.values[k] for k in targets}
+                        ).db_signals(),
+                    )
+                )
+                allowed_new = set(
+                    cast(
+                        "list[str]",
+                        SignalSchema(
+                            {k: self.udf.inner.output.values[k] for k in targets}
+                        ).db_signals(),
+                    )
+                )
+                allowed_overlap = allowed_orig & allowed_new
+
+        overlap = (original_names & new_names) - allowed_overlap
         if overlap:
             raise ValueError(
                 "Column already exists or added in the previous steps: "
@@ -1837,12 +1949,22 @@ class UDFSignal(UDFStep):
             return name.split(DEFAULT_DELIMITER, 1)[0]
 
         existing_roots = {_root(name) for name in original_names}
-        new_roots = {_root(name) for name in new_names}
+        new_roots = {_root(name) for name in new_names - allowed_new}
         root_conflicts = existing_roots & new_roots
         if root_conflicts:
             raise ValueError(
                 "Signals already exist in the previous steps: "
                 + ", ".join(sorted(root_conflicts))
+            )
+
+        if self.mask_col is not None:
+            return self._create_masked_result_query(
+                subq,
+                udf_table,
+                original_cols,
+                original_names,
+                signal_cols,
+                signal_name_cols,
             )
 
         def q(*columns):
@@ -1875,11 +1997,153 @@ class UDFSignal(UDFStep):
 
         return q, [*original_cols, *cols]
 
+    @staticmethod
+    def _collection_mask_info(
+        col: Any, leaf_types: dict[str, Any], dialect: Any
+    ) -> tuple[bool, Any] | None:
+        if not isinstance(col.type, (Array, JSON)) or getattr(
+            col.type, "dc_nullable", False
+        ):
+            return None
+        py_type = leaf_types.get(col.name)
+        py_inner, py_opt = (
+            unwrap_optional(py_type) if py_type is not None else (None, False)
+        )
+        if isinstance(col.type, JSON) and (
+            py_inner is list or is_sequence_annotation(py_inner)
+        ):
+            default_expr = sa.text("'[]'")
+        else:
+            default_expr = col.type.db_default_value(dialect)
+        return py_opt, default_expr
+
+    def _widened_model_tags(
+        self, signal_name_cols: dict[str, Any], original_names: set[str]
+    ) -> dict[str, str]:
+        if self.input_schema is None or self.udf.inner.output is None:
+            return {}
+        tags: dict[str, str] = {}
+        for root, typ in self.input_schema.values.items():
+            if ModelStore.is_pydantic(typ) and root in self.udf.inner.output.values:
+                tag_col = f"{root}{DEFAULT_DELIMITER}{TYPE_TAG_FIELD}"
+                if tag_col in signal_name_cols and tag_col not in original_names:
+                    tags[tag_col] = arm_selector(typ)
+        return tags
+
+    @staticmethod
+    def _normalize_masked_collection(col: Any, default_expr: Any) -> Any:
+        # ClickHouse stores None in non-nullable JSON (String) columns as '',
+        # whereas SQLite stores SQL NULL; coerce both to the empty collection.
+        if isinstance(col.type, JSON):
+            return sqlalchemy.case(
+                (sqlalchemy.or_(col.is_(None), col == sa.text("''")), default_expr),
+                else_=col,
+            )
+        return sa.func.coalesce(col, default_expr)
+
+    def _create_masked_result_query(
+        self,
+        subq,
+        udf_table,
+        original_cols,
+        original_names: set[str],
+        signal_cols,
+        signal_name_cols: dict[str, Any],
+    ) -> tuple[QueryGeneratorFunc, list["sqlalchemy.Column"]]:
+        assert self.mask_col is not None
+        mask_cond = subq.c[self.mask_col] == True  # noqa: E712
+        dialect = self.warehouse.db.dialect
+        col_exprs: dict[str, Any] = {}
+        result_cols: list[Any] = []
+
+        output = self.udf.inner.output
+        leaf_types = {
+            DEFAULT_DELIMITER.join(path): typ
+            for path, typ, has_subtree, _ in (
+                output.get_flat_tree() if output is not None else ()
+            )
+            if not has_subtree
+        }
+
+        for c in original_cols:
+            if c.name == self.mask_col:
+                continue
+            if c.name in signal_name_cols:
+                out_col = signal_name_cols[c.name]
+                res_type = (
+                    SQLType.as_nullable(c.type)
+                    if isinstance(c.type, SQLType)
+                    and not getattr(c.type, "dc_nullable", False)
+                    and getattr(out_col.type, "dc_nullable", False)
+                    else c.type
+                )
+                coll = self._collection_mask_info(out_col, leaf_types, dialect)
+                matched = (
+                    self._normalize_masked_collection(out_col, coll[1])
+                    if coll is not None and not coll[0]
+                    else out_col
+                )
+                expr = sqlalchemy.type_coerce(
+                    sqlalchemy.case((mask_cond, matched), else_=c),
+                    res_type,
+                ).label(c.name)
+                col_exprs[c.name] = expr
+                result_cols.append(expr)
+            else:
+                result_cols.append(c)
+
+        widened_tags = self._widened_model_tags(signal_name_cols, original_names)
+        for c in signal_cols:
+            if c.name in original_names:
+                continue
+            if (coll := self._collection_mask_info(c, leaf_types, dialect)) is not None:
+                py_opt, default_expr = coll
+                matched = (
+                    c if py_opt else self._normalize_masked_collection(c, default_expr)
+                )
+                expr = sqlalchemy.type_coerce(
+                    sqlalchemy.case((mask_cond, matched), else_=default_expr),
+                    c.type,
+                ).label(c.name)
+            elif c.name in widened_tags:
+                present_tag = sqlalchemy.type_coerce(
+                    sa.literal(widened_tags[c.name]),
+                    SQLType.as_nullable(String()),
+                )
+                expr = sqlalchemy.type_coerce(
+                    sqlalchemy.case((mask_cond, c), else_=present_tag),
+                    c.type,
+                ).label(c.name)
+            else:
+                expr = _as_nullable_scalar(c)
+            col_exprs[c.name] = expr
+            result_cols.append(expr)
+
+        def q_masked(*columns):
+            selected = [
+                col_exprs.get(c.name, c)
+                for c in columns
+                if c.name not in partition_col_names
+            ]
+            needs_join = any(c.name in signal_name_cols for c in columns)
+            res = sqlalchemy.select(*selected).select_from(
+                subq.outerjoin(udf_table, udf_table.c.sys__id == subq.c.sys__id)
+                if needs_join
+                else subq
+            )
+            if needs_join:
+                subquery = res.subquery()
+                res = sqlalchemy.select(*subquery.c).select_from(subquery)
+            return res
+
+        return q_masked, result_cols
+
 
 @frozen
 class RowGenerator(UDFStep):
     """Extend dataset with new rows."""
 
+    bounds_columns: ClassVar[bool] = True
     udf: "UDFAdapter"
     session: "Session"
     partition_by: PartitionByType | None = None
@@ -1896,48 +2160,10 @@ class RowGenerator(UDFStep):
     def _step_type(self) -> CheckpointStepType:
         return CheckpointStepType.UDF_GEN
 
-    def processed_input_ids_query(self, partial_table: "Table"):
-        """
-        For generators (1:N mapping): returns distinct sys__input_id from partial table.
-
-        Since generators can produce multiple outputs per input (1:N relationship),
-        we use sys__input_id which tracks which input created each output row.
-        """
-        # labeling it with sys__processed_id to have common name since for udf signal
-        # we use sys__id and in generator we use sys__input_id
-        return (
-            sa.select(partial_table.c.sys__input_id.label("sys__processed_id"))
-            .distinct()
-            .subquery()
-        )
-
-    def find_incomplete_inputs(self, partial_table: "Table") -> list[int]:
-        """
-        For generators (1:N mapping): find inputs missing sys__partial=False row.
-
-        An input is incomplete if it has output rows but none with sys__partial=False,
-        indicating the process crashed before finishing all outputs for that input.
-        These inputs need to be re-processed and their partial results filtered out.
-        """
-        # Find inputs that don't have any row with sys__partial=False
-        incomplete_query = (
-            sa.select(partial_table.c.sys__input_id)
-            .distinct()
-            .where(
-                partial_table.c.sys__input_id.not_in(
-                    sa.select(partial_table.c.sys__input_id).where(
-                        partial_table.c.sys__partial == False  # noqa: E712
-                    )
-                )
-            )
-        )
-        return [row[0] for row in self.warehouse.db.execute(incomplete_query)]
-
     def create_output_table(self, name: str) -> "Table":
         columns: list[Column] = [
             Column(name, typ) for name, typ in self.udf.output.items()
         ]
-        columns.extend(self._checkpoint_tracking_columns())
         return self.warehouse.create_dataset_rows_table(
             name,
             columns=tuple(columns),
@@ -1947,21 +2173,9 @@ class RowGenerator(UDFStep):
     def create_result_query(
         self, udf_table, query: Select
     ) -> tuple[QueryGeneratorFunc, list["sqlalchemy.Column"]]:
-        # Filter out empty-input marker rows (inputs that yielded nothing)
-        udf_table_query = (
-            udf_table.select()
-            .where(
-                sa.or_(
-                    udf_table.c.sys__empty.is_(None),
-                    udf_table.c.sys__empty == sa.false(),
-                )
-            )
-            .subquery()
-        )
-        # Exclude checkpoint tracking columns from the result
-        excluded = {c.name for c in self._checkpoint_tracking_columns()}
+        udf_table_query = udf_table.select().subquery()
         udf_table_cols: list[sqlalchemy.Label[Any]] = [
-            label(c.name, c) for c in udf_table_query.columns if c.name not in excluded
+            label(c.name, c) for c in udf_table_query.columns
         ]
 
         def q(*columns):
@@ -1970,7 +2184,7 @@ class RowGenerator(UDFStep):
             cols = [c for c in udf_table_cols if c.name in names]
             return sqlalchemy.select(*cols).select_from(udf_table_query)
 
-        return q, [c for c in udf_table_query.columns if c.name not in excluded]
+        return q, list(udf_table_query.columns)
 
 
 @frozen
@@ -2049,10 +2263,18 @@ class RegenerateSystemColumns(Step):
 
 @frozen
 class SQLSelect(SQLClause):
+    bounds_columns: ClassVar[bool] = True
     args: tuple[Function | ColumnElement, ...]
+    implicit_sys: bool = False
 
     def hash_inputs(self) -> str:
         return hash_column_elements(self.args)
+
+    def used_columns(self) -> set[str] | None:
+        if not self.args:
+            return None
+        cols = _expr_columns(self.args)
+        return cols - _SYS if cols is not None and self.implicit_sys else cols
 
     def apply_sql_clause(self, query) -> Select:
         subquery = query.subquery()
@@ -2073,6 +2295,12 @@ class SQLSelectExcept(SQLClause):
     def hash_inputs(self) -> str:
         return hash_column_elements(self.args)
 
+    def used_columns(self) -> set[str] | None:
+        excluded = _expr_columns(self.args)
+        if excluded is None or any(c.lower().startswith("sys__") for c in excluded):
+            return None
+        return set()
+
     def apply_sql_clause(self, query: Select) -> Select:
         subquery = query.subquery()
         args = [c for c in subquery.c if c.name not in set(self.parse_cols(self.args))]
@@ -2086,6 +2314,9 @@ class SQLMutate(SQLClause):
 
     def hash_inputs(self) -> str:
         return hash_column_elements(self.args)
+
+    def used_columns(self) -> set[str] | None:
+        return _expr_columns(self.args)
 
     def apply_sql_clause(self, query: Select) -> Select:
         original_subquery = query.subquery()
@@ -2101,8 +2332,26 @@ class SQLMutate(SQLClause):
             and (c.name in new_schema_columns or c.name.startswith("sys__"))
         ]
 
+        def bind(element, **_kwargs):
+            if isinstance(element, SelectBase):
+                return element
+            if (
+                isinstance(element, C)
+                and element.table is None
+                and (col := original_subquery.c.get(element.name)) is not None
+            ):
+                return (
+                    sqlalchemy.type_coerce(col, element.type)
+                    if not isinstance(element.type, sa.types.NullType)
+                    and element.type is not col.type
+                    else col
+                )
+            return None
+
+        mutated_cols = [replacement_traverse(arg, {}, bind) for arg in self.args]
+
         # Create intermediate subquery to properly handle window functions
-        intermediate_query = sqlalchemy.select(*base_cols, *self.args).select_from(
+        intermediate_query = sqlalchemy.select(*base_cols, *mutated_cols).select_from(
             original_subquery
         )
         intermediate_subquery = intermediate_query.subquery()
@@ -2118,6 +2367,9 @@ class SQLFilter(SQLClause):
 
     def hash_inputs(self) -> str:
         return hash_column_elements(self.expressions)
+
+    def used_columns(self) -> set[str] | None:
+        return _expr_columns(self.expressions)
 
     def __and__(self, other):
         expressions = self.parse_cols(self.expressions)
@@ -2141,12 +2393,21 @@ class SQLFilter(SQLClause):
 @frozen
 class SQLOrderBy(SQLClause):
     args: tuple[Function | ColumnElement, ...]
+    replace: bool = False
 
     def hash_inputs(self) -> str:
-        return hash_column_elements(self.args)
+        base = hash_column_elements(self.args)
+        if self.replace:
+            return hashlib.sha256(f"{base}:replace".encode()).hexdigest()
+        return base
+
+    def used_columns(self) -> set[str] | None:
+        return _expr_columns(self.args)
 
     def apply_sql_clause(self, query: Select) -> Select:
         args = self.parse_cols(self.args)
+        if self.replace:
+            query = query.order_by(None)
         return query.order_by(*_bind_shared_names(args, query))
 
     def requires_boundary(self, state: "QueryState") -> bool:
@@ -2165,6 +2426,9 @@ class SQLLimit(SQLClause):
 
     def hash_inputs(self) -> str:
         return hashlib.sha256(str(self.n).encode()).hexdigest()
+
+    def used_columns(self) -> set[str]:
+        return set()
 
     def apply_sql_clause(self, query: Select) -> Select:
         return query.limit(self.n)
@@ -2185,6 +2449,9 @@ class SQLOffset(SQLClause):
     def hash_inputs(self) -> str:
         return hashlib.sha256(str(self.offset).encode()).hexdigest()
 
+    def used_columns(self) -> set[str]:
+        return set()
+
     def apply_sql_clause(self, query: GenerativeSelect) -> GenerativeSelect:
         return query.offset(self.offset)
 
@@ -2199,8 +2466,13 @@ class SQLOffset(SQLClause):
 
 @frozen
 class SQLCount(SQLClause):
+    bounds_columns: ClassVar[bool] = True
+
     def hash_inputs(self) -> str:
         return ""
+
+    def used_columns(self) -> set[str]:
+        return set()
 
     def apply_sql_clause(self, query):
         return sqlalchemy.select(f.count(1)).select_from(query.subquery())
@@ -2213,6 +2485,9 @@ class SQLDistinct(SQLClause):
 
     def hash_inputs(self) -> str:
         return hash_column_elements(self.args)
+
+    def used_columns(self) -> set[str] | None:
+        return _expr_columns(self.args) if self.args else None
 
     def apply_sql_clause(self, query):
         args = _bind_shared_names(self.args, query)
@@ -2235,6 +2510,7 @@ class SQLDistinct(SQLClause):
 class SQLUnion(Step):
     query1: "DatasetQuery"
     query2: "DatasetQuery"
+    from_storage: bool = False
 
     def hash_inputs(self) -> str:
         return hashlib.sha256(
@@ -2250,15 +2526,14 @@ class SQLUnion(Step):
     def sub_queries(self) -> list["DatasetQuery"]:
         return [self.query1, self.query2]
 
-    def replace_source(
+    def replace_sources(
         self,
-        source: "DatasetQuery",
-        replacement: "DatasetQuery",
+        replacements: dict[int, "DatasetQuery"],
     ) -> "Step":
         return attrs.evolve(
             self,
-            query1=self.query1.replace_source(source, replacement),
-            query2=self.query2.replace_source(source, replacement),
+            query1=self.query1.replace_sources(replacements),
+            query2=self.query2.replace_sources(replacements),
         )
 
     def apply(
@@ -2268,12 +2543,8 @@ class SQLUnion(Step):
         state: "QueryState",
         **kwargs,
     ) -> StepResult:
-        left_before = len(self.query1.temp_table_names)
-        q1 = self.query1.apply_steps().select().subquery()
-        temp_tables.extend(self.query1.temp_table_names[left_before:])
-        right_before = len(self.query2.temp_table_names)
-        q2 = self.query2.apply_steps().select().subquery()
-        temp_tables.extend(self.query2.temp_table_names[right_before:])
+        q1 = _apply_child_query(self.query1, temp_tables).subquery()
+        q2 = _apply_child_query(self.query2, temp_tables).subquery()
 
         columns1 = _drop_system_columns(q1.columns)
         columns2 = _drop_system_columns(q2.columns)
@@ -2294,6 +2565,27 @@ class SQLUnion(Step):
             columns1,
             dependencies=self.query1.dependencies | self.query2.dependencies,
         )
+
+
+def _has_nondeterministic_query(query: Select) -> bool:
+    for elem in iterate(query):
+        if isinstance(elem, Select) and (
+            elem._limit_clause is not None or elem._offset_clause is not None
+        ):
+            return True
+        if isinstance(elem, sa.sql.functions.FunctionElement):
+            name = (getattr(elem, "name", None) or "").lower()
+            if name.startswith("rand") or name in {
+                "any_value",
+                "current_timestamp",
+                "generateuuidv4",
+                "now",
+                "uuid",
+            }:
+                return True
+        if isinstance(elem, TextClause):
+            return True
+    return False
 
 
 def _as_nullable_scalar(column: Any) -> Any:
@@ -2323,17 +2615,11 @@ class SQLJoin(Step):
     inner: bool
     full: bool
     rname: str
-
-    @staticmethod
-    def _split_db_name(name: str) -> tuple[str, str]:
-        if DEFAULT_DELIMITER in name:
-            head, tail = name.split(DEFAULT_DELIMITER, 1)
-            return head, tail
-        return name, ""
-
-    @classmethod
-    def _root_name(cls, name: str) -> str:
-        return cls._split_db_name(name)[0]
+    left_tags: tuple[tuple[str, str], ...] = ()
+    right_tags: tuple[tuple[str, str], ...] = ()
+    # None selects the SQL naming convention for joins without a schema plan.
+    right_renames: tuple[tuple[str, str], ...] | None = None
+    validation: MergeValidation | None = None
 
     def hash_inputs(self) -> str:
         predicates = (
@@ -2347,7 +2633,15 @@ class SQLJoin(Step):
             str(self.inner).encode(),
             str(self.full).encode(),
             self.rname.encode("utf-8"),
+            repr(self.left_tags).encode("utf-8"),
+            repr(self.right_tags).encode("utf-8"),
         ]
+        if self.right_renames is not None:
+            parts.append(repr(self.right_renames).encode())
+        if self.full and (version := self.catalog.warehouse.FULL_JOIN_VERSION):
+            parts.append(f"full_join_v{version}".encode())
+        if self.validation is not None:
+            parts.append(self.validation.mode.encode("utf-8"))
 
         return hashlib.sha256(b"".join(parts)).hexdigest()
 
@@ -2360,42 +2654,90 @@ class SQLJoin(Step):
     def sub_queries(self) -> list["DatasetQuery"]:
         return [self.query1, self.query2]
 
-    def replace_source(
+    def replace_sources(
         self,
-        source: "DatasetQuery",
-        replacement: "DatasetQuery",
+        replacements: dict[int, "DatasetQuery"],
     ) -> "Step":
         return attrs.evolve(
             self,
-            query1=self.query1.replace_source(source, replacement),
-            query2=self.query2.replace_source(source, replacement),
+            query1=self.query1.replace_sources(replacements),
+            query2=self.query2.replace_sources(replacements),
         )
 
-    def get_query(self, dq: "DatasetQuery", temp_tables: list[str]) -> sa.Subquery:
-        temp_tables_before = len(dq.temp_table_names)
-        query = dq.apply_steps().select()
-        temp_tables.extend(dq.temp_table_names[temp_tables_before:])
+    @property
+    def reads_sub_query_sys(self) -> bool:
+        predicates = ensure_sequence(self.predicates)
+        on = [p for p in predicates if isinstance(p, (str, ColumnElement))]
+        return _names_sys(_expr_columns(on))
 
-        if not any(isinstance(step, (SQLJoin, SQLUnion)) for step in dq.steps):
+    def get_query(
+        self,
+        dq: "DatasetQuery",
+        temp_tables: list[str],
+        tags: tuple[tuple[str, str], ...] = (),
+        materialize: bool = False,
+    ) -> sa.Subquery:
+        query = _apply_child_query(dq, temp_tables)
+        if tags:
+            tag_type = SQLType.as_nullable(String())
+            query = query.add_columns(
+                *(
+                    sqlalchemy.type_coerce(sa.literal(tag), tag_type).label(col)
+                    for col, tag in tags
+                )
+            )
+
+        if not (
+            (materialize and _has_nondeterministic_query(query))
+            or any(isinstance(step, (SQLJoin, SQLUnion)) for step in dq.steps)
+        ):
             return query.subquery(dq.table.name)
 
         warehouse = self.catalog.warehouse
-
+        subq_cols = list(query.subquery().columns)
+        sys_cols = (
+            {c.name for c in warehouse.dataset_row_cls.sys_columns()}
+            if materialize
+            else set()
+        )
         columns = [
             c if isinstance(c, Column) else Column(c.name, c.type)
-            for c in query.subquery().columns
+            for c in subq_cols
+            if c.name not in sys_cols
         ]
-        temp_table = warehouse.create_dataset_rows_table(
-            warehouse.temp_table_name(),
-            columns=columns,
+        orig_sys_id_col: str | None = None
+        sys_id_col = (
+            next((c for c in subq_cols if c.name == "sys__id"), None)
+            if materialize
+            else None
         )
-        temp_tables.append(temp_table.name)
+        if sys_id_col is not None:
+            orig_sys_id_col = unique_name(
+                "__dc_sys_id", {c.name.lower() for c in subq_cols}
+            )
+            columns.append(Column(orig_sys_id_col, sys_id_col.type))
+            query = query.add_columns(
+                query.selected_columns["sys__id"].label(orig_sys_id_col)
+            )
+        temp_name = warehouse.temp_table_name()
+        temp_tables.append(temp_name)
+        table = warehouse.create_dataset_rows_table(temp_name, columns=columns)
+        warehouse.insert_into(table, query)
+        if orig_sys_id_col is not None:
+            projected = [
+                table.c[orig_sys_id_col].label("sys__id") if c.name == "sys__id" else c
+                for c in table.c
+                if c.name != orig_sys_id_col
+            ]
+            return sa.select(*projected).select_from(table).subquery(dq.table.name)
+        return table.select().subquery(dq.table.name)
 
-        warehouse.insert_into(temp_table, query)
-
-        return temp_table.select().subquery(dq.table.name)
-
-    def bind_and_validate_expression(self, exp: ColumnElement, q1, q2) -> ColumnElement:
+    def bind_and_validate_expression(
+        self,
+        exp: ColumnElement,
+        q1: sa.Subquery | None,
+        q2: sa.Subquery | None,
+    ) -> ColumnElement:
         left_name = self.query1.table.name
         right_name = self.query2.table.name
 
@@ -2412,7 +2754,7 @@ class SQLJoin(Step):
 
             table_name = table.name
 
-            if table_name == left_name:
+            if q1 is not None and table_name == left_name:
                 bound_col = q1.c.get(element.name)
                 if bound_col is None:
                     raise ValueError(
@@ -2420,7 +2762,7 @@ class SQLJoin(Step):
                     )
                 return bound_col
 
-            if table_name == right_name:
+            if q2 is not None and table_name == right_name:
                 bound_col = q2.c.get(element.name)
                 if bound_col is None:
                     raise ValueError(
@@ -2437,26 +2779,30 @@ class SQLJoin(Step):
         return bound
 
     def _map_right_columns(
-        self,
-        right_columns: "list[KeyedColumnElement[Any]]",
-        root_mapping: dict[str, str],
-        nullable: bool,
-    ) -> "list[KeyedColumnElement[Any]]":
-        mapped: list[KeyedColumnElement[Any]] = []
-        for column in right_columns:
-            original_name = column.name
-            column_root, column_tail = self._split_db_name(original_name)
-            mapped_root = root_mapping[column_root]
-            new_name = (
-                mapped_root
-                if not column_tail
-                else DEFAULT_DELIMITER.join([mapped_root, column_tail])
+        self, left_columns: list[ColumnElement], right_columns: list[ColumnElement]
+    ) -> list[ColumnElement]:
+        if self.right_renames is None:
+            paths = [c.name.partition(DEFAULT_DELIMITER) for c in right_columns]
+            roots = merge_root_mapping(
+                (c.name.partition(DEFAULT_DELIMITER)[0] for c in left_columns),
+                (root for root, _, _ in paths),
+                self.rname,
             )
-            if nullable:
-                column = _as_nullable_scalar(column)
-            if column.name != new_name:
-                column = column.label(new_name)
-            mapped.append(column)
+            renames = {
+                root + sep + tail: roots[root] + sep + tail for root, sep, tail in paths
+            }
+        else:
+            renames = dict(self.right_renames)
+
+        mapped = []
+        for col in right_columns:
+            # A column outside the plan is not a right signal (e.g. one left
+            # in SQL by a projection), so the merged schema can't read it.
+            if (target := renames.get(col.name)) is None:
+                continue
+            if not self.inner:
+                col = _as_nullable_scalar(col)
+            mapped.append(col if target == col.name else col.label(target))
         return mapped
 
     def apply(
@@ -2466,30 +2812,15 @@ class SQLJoin(Step):
         state: "QueryState",
         **kwargs,
     ) -> StepResult:
-        q1 = self.get_query(self.query1, temp_tables)
-        q2 = self.get_query(self.query2, temp_tables)
+        if self.validation is not None:
+            q1, q2 = self.validation.prepare_sides(self, temp_tables)
+        else:
+            q1 = self.get_query(self.query1, temp_tables, self.left_tags)
+            q2 = self.get_query(self.query2, temp_tables, self.right_tags)
 
         q1_columns = _drop_system_columns(q1.c)
-        existing_column_names = {c.name for c in q1_columns}
-        right_columns: list[KeyedColumnElement[Any]] = []
-        right_column_names: list[str] = []
-        for column in q2.c:
-            if column.name.startswith("sys__"):
-                continue
-            right_columns.append(column)
-            right_column_names.append(column.name)
-
-        root_mapping = generate_merge_root_mapping(
-            existing_column_names,
-            right_column_names,
-            extract_root=self._root_name,
-            prefix=self.rname,
-        )
-
-        # right side nullable for a left join, both sides for a full join
-        q2_columns = self._map_right_columns(
-            right_columns, root_mapping, nullable=not self.inner
-        )
+        right_columns = _drop_system_columns(q2.c)
+        q2_columns = self._map_right_columns(q1_columns, right_columns)
         if self.full:
             q1_columns = [_as_nullable_scalar(c) for c in q1_columns]
 
@@ -2555,6 +2886,7 @@ class SQLJoin(Step):
 
 @frozen
 class SQLGroupBy(SQLClause):
+    bounds_columns: ClassVar[bool] = True
     cols: Sequence[str | Function | ColumnElement]
     group_by: Sequence[str | Function | ColumnElement]
 
@@ -2564,6 +2896,9 @@ class SQLGroupBy(SQLClause):
                 hash_column_elements(self.cols) + hash_column_elements(self.group_by)
             )
         ).hexdigest()
+
+    def used_columns(self) -> set[str] | None:
+        return _expr_columns((*self.cols, *self.group_by))
 
     def apply_sql_clause(self, query) -> Select:
         if not self.cols:
@@ -2599,7 +2934,7 @@ class SQLGroupBy(SQLClause):
         state.grouped = True
 
 
-class UnionSchemaMismatchError(ValueError):
+class UnionSchemaMismatchError(DataChainParamsError, ValueError):
     """Union input columns mismatch."""
 
     @classmethod
@@ -2660,6 +2995,38 @@ class ResultIter:
             self._row_iter.close()  # type: ignore[attr-defined]
 
 
+def _expr_columns(exprs: Iterable[Any]) -> set[str] | None:
+    names: set[str] = set()
+    for expr in exprs:
+        if isinstance(expr, str):
+            names.add(expr)
+            continue
+        if isinstance(expr, Function):
+            expr = expr.get_column()
+        count_star: set[int] = set()
+        for elem in iterate(expr):
+            if isinstance(elem, sa_count):
+                # count(*) names no column.
+                count_star.update(
+                    id(c)
+                    for c in elem.clauses
+                    if isinstance(c, ColumnClause) and c.is_literal and c.name == "*"
+                )
+            # Safety guard: raw SQL text or literal clauses may reference any column.
+            if isinstance(elem, TextClause):
+                return None
+            if isinstance(elem, ColumnClause):
+                if id(elem) in count_star:
+                    continue
+                if elem.is_literal:
+                    return None
+                names.add(elem.name)
+            elif isinstance(name := getattr(elem, "element", None), str):
+                # Window partition_by / order_by specs wrap the column name in .element.
+                names.add(name)
+    return names
+
+
 class DatasetQuery:
     def __init__(
         self,
@@ -2674,6 +3041,7 @@ class DatasetQuery:
         include_incomplete: bool = False,
         steps: Sequence[Step] = (),
         checkpoints_enabled: bool = True,
+        dataset: "DatasetRecord | None" = None,
     ) -> None:
         self.session = Session.get(session, catalog=catalog, in_memory=in_memory)
         if catalog is not None and catalog is not self.session.catalog:
@@ -2689,17 +3057,24 @@ class DatasetQuery:
         self.delta_spec: DeltaSpec | None = None
         self.name: str | None = None
         self.version: str | None = None
+        self._explicit_version: bool = bool(version)
         self.feature_schema: dict | None = None
         self.column_types: dict[str, Any] | None = None
         self.before_steps: list[Callable] = []
         self.listing_fn: Callable | None = None
+        self.require_complete_listing = False
         self.update = update
         self.checkpoints_enabled = checkpoints_enabled
+        self.ext_settings: dict[str, Any] = {}  # chain settings for external reads
 
         self.list_ds_name: str | None = None
+        self.listing_ds: dict[str, DatasetRecord] = {}  # by name, shared with clones
+        self.listing_keep: RowFilter | None = None  # of the filtered listing read
         self.dialect = self.catalog.warehouse.db.dialect
 
         if name is None:
+            if dataset is not None:
+                raise ValueError("Cannot pass 'dataset' without 'name'")
             return
 
         self._init_rooted_query(
@@ -2709,6 +3084,7 @@ class DatasetQuery:
             namespace_name=namespace_name,
             update=update,
             include_incomplete=include_incomplete,
+            dataset=dataset,
         )
 
     def _init_rooted_query(
@@ -2719,6 +3095,7 @@ class DatasetQuery:
         namespace_name: str | None = None,
         update: bool = False,
         include_incomplete: bool = False,
+        dataset: "DatasetRecord | None" = None,
     ) -> None:
         self.name = name
         if version:
@@ -2729,7 +3106,9 @@ class DatasetQuery:
         if project_name is None:
             project_name = self.catalog.metastore.default_project_name
 
-        if is_listing_dataset(name) and not version:
+        if dataset is not None:
+            self._set_starting_step(dataset)
+        elif is_listing_dataset(name) and not version:
             # not setting query step yet as listing dataset might not exist at
             # this point
             self.list_ds_name = name
@@ -2753,10 +3132,12 @@ class DatasetQuery:
         self.starting_step = QueryStep(self.catalog, ds, self.version)
 
         # at this point we know our starting dataset so setting up schemas
-        self.feature_schema = ds.get_version(self.version).feature_schema
-        self.column_types = copy(ds.schema)
-        if "sys__id" in self.column_types:
-            self.column_types.pop("sys__id")
+        version = ds.get_version(self.version)
+        self.feature_schema = version.feature_schema
+        self.column_types = copy(version.schema or ds.schema)
+        self.column_types.pop("sys__id", None)
+        if version.is_external:
+            self.column_types.pop("sys__rand", None)
         self.project = ds.project
 
     @property
@@ -2785,7 +3166,8 @@ class DatasetQuery:
 
         hasher.update(self._starting_step_hash.encode("utf-8"))
         if self.delta_spec is not None:
-            hasher.update(self.delta_spec.hash().encode("utf-8"))
+            pin = ":pinned" if self._explicit_version else ""
+            hasher.update(f"{self.delta_spec.hash()}{pin}".encode())
 
         for step in self.steps:
             hasher.update(step.hash().encode("utf-8"))
@@ -2826,53 +3208,140 @@ class DatasetQuery:
 
     def resolve_listing(self) -> None:
         """Runs listing pre-step if needed"""
-        if self.list_ds_name and not self.starting_step:
-            listing_ds = ensure_listing(
-                self.list_ds_name, self.catalog, self.listing_fn, update=self.update
+        resolve_query_listings(self, recursive=False)
+
+    def resolve_all_listings(self, narrow: bool = False) -> None:
+        """Resolve query leaves once per snapshot before compiling their SQL."""
+        resolve_query_listings(self, narrow=narrow)
+
+    def _check_complete_listing(self) -> None:
+        if self.require_complete_listing and self.starting_step is not None:
+            version = self.starting_step.dataset.get_version(
+                self.starting_step.dataset_version
             )
+            if not (version.content_hash or "").endswith(VERSIONS_COMPLETE):
+                raise ValueError(
+                    "Saved listing has no verified version history; use update=True "
+                    "with versions='all' to refresh it"
+                )
 
-            # at this point we know what is our starting listing dataset name
-            self._set_starting_step(listing_ds)  # type: ignore [arg-type]
+    def _read_listing(self, dataset: "DatasetRecord", keep: "RowFilter | None") -> None:
+        self.listing_ds[dataset.name] = dataset
+        self.listing_keep = keep
+        self.version = None  # a listing is read at its latest version
+        self._set_starting_step(dataset)
+        self._check_complete_listing()
 
-    def resolve_all_listings(self) -> None:
-        """Recursively resolve listings for this query and all sub-queries."""
-        self.resolve_listing()
-        for step in self.steps:
-            for sub_query in step.sub_queries:
-                sub_query.resolve_all_listings()
+    def _apply_chunk_steps(
+        self, query: "DatasetQuery", *, _use_env_chunk: bool
+    ) -> None:
+        index = (
+            os.getenv("DATACHAIN_QUERY_CHUNK_INDEX", self._chunk_index)
+            if _use_env_chunk
+            else self._chunk_index
+        )
+        total = (
+            os.getenv("DATACHAIN_QUERY_CHUNK_TOTAL", self._chunk_total)
+            if _use_env_chunk
+            else self._chunk_total
+        )
+        if index is None or total is None:
+            return
+        index, total = int(index), int(total)  # os.getenv returns str
+        if not (0 <= index < total):
+            raise ValueError("chunk index must be between 0 and total")
 
-    def apply_steps(self) -> QueryGenerator:
+        for i in range(len(query.steps) - 1, -1, -1):
+            chunked = query.steps[i].with_chunk(index, total)
+            if chunked is not None:
+                suffix = query.steps[i + 1 :]
+                rand_idx = self._first_random_order_idx(suffix)
+                last_lim = max(
+                    (
+                        j
+                        for j, s in enumerate(suffix[:rand_idx])
+                        if isinstance(s, (SQLLimit, SQLOffset))
+                    ),
+                    default=-1,
+                )
+                if last_lim >= 0:
+                    from .sample import SQLChunk
+
+                    split = i + 2 + last_lim
+                    tail = self._chunk_limit(query.steps[split:], index, total)
+                    query.steps = [
+                        *query.steps[:split],
+                        SQLChunk(index, total),
+                        *tail,
+                    ]
+                else:
+                    suffix = self._chunk_limit(suffix, index, total)
+                    query.steps = [*query.steps[:i], chunked, *suffix]
+                return
+
+        rand_idx = self._first_random_order_idx(query.steps)
+        prior_lim = max(
+            (
+                j
+                for j, s in enumerate(
+                    query.steps[: min(rand_idx, len(query.steps) - 1)]
+                )
+                if isinstance(s, (SQLLimit, SQLOffset))
+            ),
+            default=-1,
+        )
+        if prior_lim >= 0:
+            from .sample import SQLChunk
+
+            split = prior_lim + 1
+            if split < len(query.steps) and isinstance(query.steps[split], SQLOffset):
+                split += 1
+            suffix = self._chunk_limit(query.steps[split:], index, total)
+            query.steps = [*query.steps[:split], SQLChunk(index, total), *suffix]
+        else:
+            # Respect limit in chunks
+            query.steps = self._chunk_limit(query.steps, index, total)
+            # Prepend the chunk filter to the step chain without merging into
+            # a trailing SQLFilter (which may reference post-sample/map cols).
+            query.steps.insert(0, SQLFilter((C.sys__rand % total == index,)))
+
+    def apply_steps(
+        self,
+        temp_tables: list[str] | None = None,
+        *,
+        uses_sys: bool = False,
+        _use_env_chunk: bool = True,
+        resolved: bool = False,
+    ) -> QueryGenerator:
         """
         Apply the steps in the query and return the resulting
-        sqlalchemy.SelectBase.
+        sqlalchemy.SelectBase. ``resolved`` is for a sub-query: the query that
+        reads it resolves its listings, which the steps above it can narrow.
         """
-        self.resolve_all_listings()
+        if temp_tables is None:
+            temp_tables = self.temp_table_names
+        if not resolved:
+            self.resolve_all_listings(narrow=not uses_sys)
+        self.dependencies = set()  # of this run: the sources read can change
 
         hasher = hashlib.sha256()
         hasher.update(self._starting_step_hash.encode("utf-8"))
         if self.delta_spec is not None:
-            hasher.update(self.delta_spec.hash().encode("utf-8"))
+            pin = ":pinned" if self._explicit_version else ""
+            hasher.update(f"{self.delta_spec.hash()}{pin}".encode())
 
         query = self.clone()
+        self._apply_chunk_steps(query, _use_env_chunk=_use_env_chunk)
 
-        index = os.getenv("DATACHAIN_QUERY_CHUNK_INDEX", self._chunk_index)
-        total = os.getenv("DATACHAIN_QUERY_CHUNK_TOTAL", self._chunk_total)
-
-        if index is not None and total is not None:
-            index, total = int(index), int(total)  # os.getenv returns str
-
-            if not (0 <= index < total):
-                raise ValueError("chunk index must be between 0 and total")
-
-            # Respect limit in chunks
-            query.steps = self._chunk_limit(query.steps, index, total)
-
-            # Prepend the chunk filter to the step chain.
-            query = query.filter(C.sys__rand % total == index)
-            query.steps = query.steps[-1:] + query.steps[:-1]
-
+        external_reader: RowGenerator | None = None
         if query.starting_step is not None:
-            result = query.starting_step.apply()
+            if query.starting_step.is_external:
+                result, external_reader = query.starting_step.apply_external(
+                    temp_tables, self.session, self.ext_settings
+                )
+                query.steps.insert(0, external_reader)
+            else:
+                result = query.starting_step.apply()
             self.dependencies.update(result.dependencies)
         elif query.steps:
 
@@ -2887,19 +3356,28 @@ class DatasetQuery:
         # Stage flags reset at the start of every apply_steps run; they only
         # describe the in-flight query under construction here.
         state = QueryState(self.catalog.warehouse)
-        for step in query.steps:
+        for i, step in enumerate(query.steps):
+            is_external_reader = step is external_reader
+            step_checkpoints = self.checkpoints_enabled and not is_external_reader
             hash_input = _hash
-            hasher.update(step.hash().encode("utf-8"))
-            _hash = hasher.hexdigest()
+            step = narrow_step(step, query.steps[i + 1 :], table=self.table)
+            if is_external_reader:
+                assert isinstance(step, RowGenerator)
+                scan_hash: str = cast("Any", step.udf.inner).external_scan_hash()
+                hasher.update(scan_hash.encode("utf-8"))
+                _hash = hasher.hexdigest()
+            else:
+                hasher.update(step.hash().encode("utf-8"))
+                _hash = hasher.hexdigest()
             hash_output = _hash
 
             result = step.apply(
                 result.query_generator,
-                self.temp_table_names,
+                temp_tables,
                 state,
                 hash_input=hash_input,
                 hash_output=hash_output,
-                checkpoints_enabled=self.checkpoints_enabled,
+                checkpoints_enabled=step_checkpoints,
             )  # a chain of steps linked by results
             self.dependencies.update(result.dependencies)
             # Most non-SQLClause steps materialize a fresh relation, so any
@@ -2911,23 +3389,35 @@ class DatasetQuery:
         return result.query_generator
 
     @staticmethod
-    def _chunk_limit(steps: list["Step"], index: int, total: int) -> list["Step"]:
-        no_limit_steps = []
-        limit = None
-        for step in steps:
-            # Remember last limit
-            if isinstance(step, SQLLimit):
-                limit = step.n
-            # Only keep non-limit steps
-            else:
-                no_limit_steps.append(step)
-        # Chunk the limit
-        if limit:
-            limit_modulo = limit % total
-            limit = limit // total
-            if index < limit_modulo:
-                limit += 1
-            return [*no_limit_steps, SQLLimit(limit)]
+    def _first_random_order_idx(steps: Sequence["Step"]) -> int:
+        for idx, step in enumerate(steps):
+            if isinstance(step, SQLOrderBy) and any(
+                isinstance(arg, rand) for arg in step.args
+            ):
+                return idx
+        return len(steps)
+
+    @classmethod
+    def _chunk_limit(cls, steps: list["Step"], index: int, total: int) -> list["Step"]:
+        if not steps:
+            return steps
+        if isinstance(steps[-1], SQLLimit):
+            lim_idx = len(steps) - 1
+        else:
+            rand_idx = cls._first_random_order_idx(steps)
+            lim_idx = max(
+                (
+                    j
+                    for j in range(rand_idx + 1, len(steps))
+                    if isinstance(steps[j], SQLLimit)
+                ),
+                default=-1,
+            )
+        if lim_idx >= 0:
+            step = steps[lim_idx]
+            if isinstance(step, SQLLimit) and step.n > 0:
+                chunk_n = step.n // total + (1 if index < step.n % total else 0)
+                return [*steps[:lim_idx], SQLLimit(chunk_n), *steps[lim_idx + 1 :]]
         return steps
 
     def cleanup(self) -> None:
@@ -2946,6 +3436,7 @@ class DatasetQuery:
         self.temp_table_names = []
 
     def db_results(self, row_factory=None, **kwargs):
+        kwargs.setdefault("uses_sys", True)
         with self.as_iterable(**kwargs) as result:
             if row_factory:
                 cols = result.columns
@@ -2956,10 +3447,10 @@ class DatasetQuery:
         return self.db_results(lambda cols, row: dict(zip(cols, row, strict=False)))
 
     @contextlib.contextmanager
-    def as_iterable(self, **kwargs) -> Iterator[ResultIter]:
+    def as_iterable(self, *, uses_sys: bool = False, **kwargs) -> Iterator[ResultIter]:
         result: ResultIter | None = None
         try:
-            query = self.apply_steps().select()
+            query = self.apply_steps(uses_sys=uses_sys).select()
             selected_columns = [c.name for c in query.selected_columns]
             result = ResultIter(
                 self.catalog.warehouse.dataset_rows_select(query, **kwargs),
@@ -2981,9 +3472,71 @@ class DatasetQuery:
         NOTE: Sampled are not deterministic, and streamed/paginated queries or
         multiple workers will draw samples with replacement.
         """
-        sampled = self.order_by(rand())
+        query = self.clone(new_table=False)
+        replace = any(isinstance(s, SQLOrderBy) for s in query.steps)
+        query.steps.append(SQLOrderBy((rand(),), replace=replace))
 
-        return sampled.limit(n)
+        return query.limit(n)
+
+    @detach
+    def deterministic_sample(
+        self,
+        *,
+        seed: int,
+        is_frac: bool,
+        target: float | tuple[tuple[tuple[Any, ...], float], ...],
+        by_cols: tuple[str, ...] = (),
+        strata_cols: tuple[str, ...] = (),
+        prob_col: str | None = None,
+    ) -> "Self":
+        from .sample import SQLSample
+
+        query = self.clone()
+        materialize = bool(by_cols and set(strata_cols) - set(by_cols) and self.steps)
+        query.steps.append(
+            SQLSample(
+                seed=seed,
+                is_frac=is_frac,
+                target=target,
+                by_cols=by_cols,
+                strata_cols=strata_cols,
+                prob_col=prob_col,
+                materialize=materialize,
+            )
+        )
+        return query
+
+    @detach
+    def split(
+        self,
+        *,
+        seed: int,
+        cum_weights: tuple[float, ...],
+        by_cols: tuple[str, ...] = (),
+        strata_cols: tuple[str, ...] = (),
+        exact: bool = False,
+        split_index: int | None = None,
+        split_col: str | None = None,
+        labels: tuple[int, ...] | tuple[str, ...] | None = None,
+    ) -> "Self":
+        from .sample import SQLSplit
+
+        query = self.clone()
+        materialize = bool(by_cols and set(strata_cols) - set(by_cols) and self.steps)
+        query.steps.append(
+            SQLSplit(
+                seed=seed,
+                cum_weights=cum_weights,
+                by_cols=by_cols,
+                strata_cols=strata_cols,
+                exact=exact,
+                split_index=split_index,
+                split_col=split_col,
+                labels=labels,
+                materialize=materialize,
+            )
+        )
+        return query
 
     def clone(self, new_table=True) -> "Self":
         obj = copy(self)
@@ -3002,29 +3555,21 @@ class DatasetQuery:
         if self.delta_spec is not None:
             sources.append(self)
 
-        return sources
+        return list({id(source): source for source in sources}.values())
 
-    def replace_source(
-        self,
-        source: "DatasetQuery",
-        replacement: "DatasetQuery",
-    ) -> "Self":
-        if self is source:
-            rewritten = replacement.clone(new_table=False)
-            rewritten.table = self.table
-            rewritten_steps = rewritten.steps.copy()
-        else:
-            rewritten = self.clone(new_table=False)
-            rewritten_steps = []
-
-        rewritten_steps.extend(
-            step.replace_source(source, replacement) for step in self.steps
+    def replace_sources(self, replacements: dict[int, "DatasetQuery"]) -> "Self":
+        replacement = replacements.get(id(self))
+        rewritten = (replacement if replacement is not None else self).clone(
+            new_table=False
         )
-        rewritten.steps = rewritten_steps
+        rewritten.table = self.table
+        steps = rewritten.steps.copy() if replacement is not None else []
+        steps.extend(step.replace_sources(replacements) for step in self.steps)
+        rewritten.steps = steps
         return cast("Self", rewritten)
 
     @detach
-    def select(self, *args, **kwargs) -> "Self":
+    def select(self, *args, implicit_sys: bool = False, **kwargs) -> "Self":
         """
         Select the given columns or expressions using a subquery.
 
@@ -3041,7 +3586,7 @@ class DatasetQuery:
         """
         named_args = [v.label(k) for k, v in kwargs.items()]
         query = self.clone()
-        query.steps.append(SQLSelect((*args, *named_args)))
+        query.steps.append(SQLSelect((*args, *named_args), implicit_sys=implicit_sys))
         return query
 
     @detach
@@ -3155,6 +3700,21 @@ class DatasetQuery:
         return row[0]
 
     def count(self) -> int:
+        if (
+            self.starting_step is not None
+            and self.starting_step.is_external
+            and not self.steps
+            and self.delta_spec is None
+            and self._chunk_index is None
+            and self._chunk_total is None
+            and os.getenv("DATACHAIN_QUERY_CHUNK_INDEX") is None
+            and os.getenv("DATACHAIN_QUERY_CHUNK_TOTAL") is None
+            and (n := self.starting_step.external_count(self.session)) is not None
+        ):
+            self.dependencies.add(
+                (self.starting_step.dataset, self.starting_step.dataset_version)
+            )
+            return n
         query = self.clone()
         query.steps.append(SQLCount())
         return query.as_scalar()
@@ -3189,11 +3749,134 @@ class DatasetQuery:
         query.steps.append(SQLGroupBy(cols, group_by))
         return query
 
+    @detach
+    def unnest(
+        self,
+        source_col: str,
+        output_columns: "Sequence[UnnestColumnSpec]",
+        *,
+        drop_source: bool = True,
+        index_col: tuple[str, Any] | None = None,
+        keep_empty: bool = False,
+    ) -> "Self":
+        from .unnest import SQLUnnest
+
+        query = self.clone()
+        query.steps.append(
+            SQLUnnest(
+                source_col=source_col,
+                output_columns=tuple(output_columns),
+                drop_source=drop_source,
+                index_col=index_col,
+                keep_empty=keep_empty,
+            )
+        )
+        return query
+
+    @detach
+    def group_runs(
+        self,
+        *,
+        where: ColumnElement,
+        partition_cols: Sequence[str],
+        order_by: Sequence[ColumnElement],
+        time_col: str | None = None,
+        time_sql_type: Any = None,
+        duration_sql_type: Any = None,
+        is_datetime_time: bool = False,
+        max_gap: float | None = None,
+        index_col: str | None = None,
+        aggregates: Sequence[Label] = (),
+        agg_input_cols: Sequence[str] = (),
+    ) -> "Self":
+        from .group_runs import SQLGroupRuns
+
+        query = self.clone()
+        query.steps.append(
+            SQLGroupRuns(
+                where=where,
+                partition_cols=tuple(partition_cols),
+                order_by=tuple(order_by),
+                time_col=time_col,
+                time_sql_type=time_sql_type,
+                duration_sql_type=duration_sql_type,
+                is_datetime_time=is_datetime_time,
+                max_gap=max_gap,
+                index_col=index_col,
+                aggregates=tuple(aggregates),
+                agg_input_cols=tuple(agg_input_cols),
+            )
+        )
+        return query
+
+    def _synthesized_added_file_columns(self) -> set[str]:
+        """DB column names synthesized from ``File._ADDED_COLUMNS`` for a legacy
+        stored table that physically lacked them."""
+        cols: set[str] = set()
+        if (step := self.starting_step) is not None and not step.is_external:
+            version = step.dataset.get_version(step.dataset_version)
+            schema_dict = version.feature_schema
+            if not schema_dict and is_listing_dataset(step.dataset.name):
+                schema_dict = SignalSchema({"file": File}).serialize()
+            if schema_dict:
+                signals = SignalSchema.deserialize(schema_dict)
+                if added := signals.added_file_columns():
+                    dr = step.catalog.warehouse.dataset_rows(
+                        step.dataset, step.dataset_version
+                    )
+                    for info in added:
+                        name = DEFAULT_DELIMITER.join(info.path)
+                        parent = (
+                            DEFAULT_DELIMITER.join(info.path[:-1]) + DEFAULT_DELIMITER
+                        )
+                        if name not in dr.table.c and any(
+                            c.name.startswith(parent) for c in dr.table.c
+                        ):
+                            cols.add(name)
+        for s in self.steps:
+            for sub in s.sub_queries:
+                cols |= sub._synthesized_added_file_columns()
+        return cols
+
+    def _check_same_database(self, other: "DatasetQuery") -> None:
+        """An in-memory chain and a persistent one live in different databases."""
+        if self.catalog.in_memory != other.catalog.in_memory:
+            raise ValueError(
+                "Cannot combine an in-memory chain with a persistent one; "
+                "read both with the same in_memory"
+            )
+
+    def _session_reading(self, other: "DatasetQuery") -> Session:
+        """This query's session, reading files of `other`'s storage sources
+        with the client configs they were listed with, and its Lance tables with
+        their storage options."""
+        ours, theirs = self.catalog, other.catalog
+        if (
+            theirs.source_client_configs.keys() <= ours.source_client_configs.keys()
+            and theirs.lance_storage_options.keys() <= ours.lance_storage_options.keys()
+        ):
+            return self.session
+        catalog = self.catalog.copy()
+        catalog.source_client_configs = (
+            theirs.source_client_configs | ours.source_client_configs
+        )
+        catalog.lance_storage_options = (
+            theirs.lance_storage_options | ours.lance_storage_options
+        )
+        return self.session._with_catalog(catalog)
+
+    @detach
+    def pair_by(self, step: "SQLPairBy") -> "Self":
+        query = self.clone()
+        query.steps.append(step)
+        return query
+
     def union(self, dataset_query: "DatasetQuery") -> "DatasetQuery":
+        self._check_same_database(dataset_query)
         left = self.clone()
         right = dataset_query.clone()
         return DatasetQuery(
-            session=self.session,
+            session=self._session_reading(dataset_query),
             steps=[SQLUnion(left, right)],
             checkpoints_enabled=self.checkpoints_enabled,
         )
@@ -3205,7 +3888,12 @@ class DatasetQuery:
         inner=False,
         full=False,
         rname="right_",
+        left_tags: tuple[tuple[str, str], ...] = (),
+        right_tags: tuple[tuple[str, str], ...] = (),
+        right_renames: tuple[tuple[str, str], ...] | None = None,
+        validation: MergeValidation | None = None,
     ) -> "DatasetQuery":
+        self._check_same_database(dataset_query)
         left = self.clone(new_table=False)
         if self.table.name == dataset_query.table.name:
             # for use case where we join with itself, e.g dogs.join(dogs, "name")
@@ -3219,8 +3907,22 @@ class DatasetQuery:
             else tuple(predicates)
         )
         return DatasetQuery(
-            session=self.session,
-            steps=[SQLJoin(self.catalog, left, right, predicates, inner, full, rname)],
+            session=self._session_reading(dataset_query),
+            steps=[
+                SQLJoin(
+                    self.catalog,
+                    left,
+                    right,
+                    predicates,
+                    inner,
+                    full,
+                    rname,
+                    left_tags,
+                    right_tags,
+                    right_renames,
+                    validation=validation,
+                )
+            ],
             checkpoints_enabled=self.checkpoints_enabled,
         )
 
@@ -3255,40 +3957,54 @@ class DatasetQuery:
         prefetch: int | None = None,
         namespace: str | None = None,
         project: str | None = None,
+        input_schema: SignalSchema | None = None,
+        *,
+        mask_col: str | None = None,
     ) -> "Self":
         """
         Adds one or more signals based on the results from the provided UDF.
 
         Parallel can optionally be specified as >= 1 for parallel processing with a
         specific number of processes, or set to -1 for the default of
-        the number of CPUs (cores) on the current machine.
+        the CPUs available to the process, respecting affinity and container quotas.
 
         For distributed processing with the appropriate distributed module installed,
         workers can optionally be specified as >= 1 for a specific number of workers,
         or set to True for the default of all nodes in the cluster.
         As well, a custom minimum task size (min_task_size) can be provided to send
-        at least that minimum number of rows to each distributed worker, mostly useful
-        if there are a very large number of small tasks to process.
+        at least that minimum number of rows in each task to distributed workers
+        and to parallel processes, mostly useful if there are a very large number
+        of small tasks to process.
         """
+        if partition_by is not None and mask_col is not None:
+            raise ValueError("add_signals() cannot combine partition_by with mask_col")
         query = self.clone()
         query.steps.append(
             UDFSignal(
                 udf,
                 self.session,
                 partition_by=partition_by,
+                mask_col=mask_col,
                 parallel=parallel,
                 workers=workers,
                 min_task_size=min_task_size,
                 cache=cache,
                 batch_size=batch_size,
+                input_schema=input_schema,
             )
         )
         return query
 
     @detach
-    def subtract(self, dq: "DatasetQuery", on: Sequence[tuple[str, str]]) -> "Self":
+    def subtract(
+        self,
+        dq: "DatasetQuery",
+        on: Sequence[tuple[str, str]],
+        presence: Sequence[tuple[KeyPresence, KeyPresence]] = (),
+    ) -> "Self":
+        self._check_same_database(dq)
         query = self.clone()
-        query.steps.append(Subtract(dq, self.catalog, on=on))
+        query.steps.append(Subtract(dq, self.catalog, on=on, presence=presence))
         return query
 
     @detach
@@ -3308,11 +4024,13 @@ class DatasetQuery:
         prefetch: int | None = None,
         namespace: str | None = None,
         project: str | None = None,
+        input_schema: SignalSchema | None = None,
+        step_cls: type[RowGenerator] = RowGenerator,
     ) -> "Self":
         query = self.clone()
         steps = query.steps
         steps.append(
-            RowGenerator(
+            step_cls(
                 udf,
                 self.session,
                 partition_by=partition_by,
@@ -3322,9 +4040,25 @@ class DatasetQuery:
                 min_task_size=min_task_size,
                 cache=cache,
                 batch_size=batch_size,
+                input_schema=input_schema,
             )
         )
         return query
+
+    def _link_saved_version(
+        self,
+        dataset: "DatasetRecord",
+        version: str,
+        job_id: str | None,
+        dependencies: list[DatasetDependency] | None,
+    ) -> None:
+        if dependencies:
+            self._set_dependencies(dependencies)
+        if job_id:
+            self.catalog.metastore.link_dataset_version_to_job(
+                dataset.get_version(version).id, job_id, is_creator=True
+            )
+        self._add_dependencies(dataset, version)
 
     def _add_dependencies(self, dataset: "DatasetRecord", version: str):
         dependencies: set[DatasetDependencyType] = set()
@@ -3333,17 +4067,16 @@ class DatasetQuery:
                 # temp dataset are created for optimization and they will be removed
                 # afterwards. Therefore, we should not put them as dependencies, but
                 # their own direct dependencies
-                for dep in self.catalog.get_dataset_dependencies(
-                    dep_dataset.name,
-                    dep_dataset_version,
-                    namespace_name=dep_dataset.project.namespace.name,
-                    project_name=dep_dataset.project.name,
-                    indirect=False,
+                for dep in (
+                    self.catalog.metastore.get_direct_dataset_dependencies(
+                        dep_dataset, dep_dataset_version
+                    )
+                    or ()
                 ):
                     if dep:
                         dependencies.add(
                             (
-                                self.catalog.get_dataset(
+                                self.catalog.metastore.get_dataset(
                                     dep.name,
                                     namespace_name=dep.namespace,
                                     project_name=dep.project,
@@ -3386,45 +4119,30 @@ class DatasetQuery:
         query_script: str | None = None,
         **kwargs,
     ) -> "Self":
-        """Save the query as a dataset."""
-        if kwargs.get("listing"):
-            # Listing saves are internal — use existing job if present,
-            # but don't create one (e.g. Studio backend `datachain ls`).
-            job = self.session.get_job()
-        else:
-            job = self.session.get_or_create_job()
+        """Save the query as a dataset.
+
+        A taken explicit version fails before any work, without writing. The
+        steps and final table materialization run into a temporary table first,
+        then the version is created, the table is renamed into place, and the
+        version is completed.
+        """
+        if "storage" in kwargs:
+            raise ValueError("DatasetQuery.save() does not accept 'storage'")
+        job = self.session.get_or_create_job()
         job_id = job.id if job else None
         if query_script is None:
             query_script = job.query if job else ""
 
         project = project or self.catalog.metastore.default_project
-        try:
-            if name and version:
-                existing = self.catalog.get_dataset(
-                    name,
-                    namespace_name=project.namespace.name,
-                    project_name=project.name,
-                    versions=[version],
-                    include_incomplete=True,
-                )
-                if existing.has_version(version):
-                    if existing.get_version(version).is_removed:
-                        raise RuntimeError(
-                            f"Version {version} of dataset {name} was "
-                            "removed. Pick a different version."
-                        )
-                    raise RuntimeError(f"Dataset {name} already has version {version}")
-        except DatasetNotFoundError:
-            pass
         if not name and version:
             raise RuntimeError("Cannot set version for temporary datasets")
-
+        if name and version:
+            self._check_explicit_version(name, version, project)
         if not name:
             name = self.session.generate_temp_dataset_name()
 
         try:
             query = self.apply_steps()
-
             columns = [
                 c if isinstance(c, Column) else Column(c.name, c.type)
                 for c in query.columns
@@ -3435,18 +4153,14 @@ class DatasetQuery:
                     "Ensure at least one column (other than 'id') is selected."
                 )
 
-            # Phase 1: Create a temp staging table and populate it.
-            # If the process dies here, only an orphaned tmp_ table remains,
-            # cleaned up by 'datachain gc'.
-            temp_table_name: str = self.catalog.warehouse.temp_table_name()
-            self.catalog.warehouse.create_dataset_rows_table(
+            warehouse = self.catalog.warehouse
+            temp_table_name = warehouse.temp_table_name()
+            self.temp_table_names.append(temp_table_name)
+            temp_table = warehouse.create_dataset_rows_table(
                 temp_table_name, columns=columns
             )
-            self.temp_table_names.append(temp_table_name)
-            temp_table = self.catalog.warehouse.get_table(temp_table_name)
-            self.catalog.warehouse.insert_into(temp_table, query.select())
+            warehouse.insert_into(temp_table, query.select())
 
-            # Phase 2: Claim the version (metadata only).
             dataset = self.catalog.create_dataset(
                 name,
                 project,
@@ -3460,54 +4174,26 @@ class DatasetQuery:
                 query_script=query_script,
                 **kwargs,
             )
+            version = dataset.versions[0].version
+            try:
+                self._link_saved_version(dataset, version, job_id, dependencies)
 
-            assert len(dataset.versions) == 1
-            dataset_version = (
-                dataset.get_version(version) if version else dataset.versions[0]
-            )
-            version = dataset_version.version
-
-            # Phase 3: Rename staging table to the final dataset table name.
-            final_table_name = self.catalog.warehouse.dataset_table_name(
-                dataset, version
-            )
-            self.catalog.warehouse.rename_table(temp_table, final_table_name)
-            self.temp_table_names.remove(temp_table_name)
-
-            # Link this dataset version to the job that created it
-            if job_id:
-                self.catalog.metastore.link_dataset_version_to_job(
-                    dataset.get_version(version).id, job_id, is_creator=True
+                warehouse.rename_table(
+                    temp_table, warehouse.dataset_table_name(dataset, version)
                 )
+                self.temp_table_names.remove(temp_table_name)
 
-            if dependencies:
-                # overriding dependencies
-                self.dependencies = set()
-                for dep in dependencies:
-                    self.dependencies.add(
-                        (
-                            self.catalog.get_dataset(
-                                dep.name,
-                                namespace_name=dep.namespace,
-                                project_name=dep.project,
-                                versions=[dep.version],
-                                include_incomplete=False,
-                            ),
-                            dep.version,
-                        )
-                    )
-
-            self._add_dependencies(dataset, version)  # type: ignore [arg-type]
-
-            if kwargs.get("listing"):
-                reused = self._reuse_listing_if_unchanged(
-                    dataset, version, name, project
+                # Mark as COMPLETE only after all operations succeed.
+                self.catalog.complete_dataset_version(
+                    dataset, version, expected_job_id=job_id
                 )
-                if reused is not None:
-                    return reused
-
-            # Mark as COMPLETE only after all operations succeed.
-            self.catalog.complete_dataset_version(dataset, version)
+            except BaseException:
+                # Give back the reservation, as if it was never made. It is
+                # removed only while still CREATED and ours: an interrupt right
+                # after completion must not remove a published version.
+                with contextlib.suppress(Exception):
+                    self.catalog.release_reservation(dataset, version, job_id)
+                raise
         finally:
             self.cleanup()
         return self.__class__(
@@ -3518,47 +4204,46 @@ class DatasetQuery:
             session=self.session,
         )
 
-    def _reuse_listing_if_unchanged(
-        self,
-        dataset: "DatasetRecord",
-        version: str,
-        name: str,
-        project: Project,
-    ) -> "Self | None":
-        """If the new listing version's content matches the previous COMPLETE
-        version, discard the new (still CREATED) version and return a query
-        pointing at the previous one. Returns None if there's no match (caller
-        continues the normal save flow).
-        """
-        from datachain.lib.listing import calc_fingerprint
-
-        full_dataset = self.catalog.get_dataset(
-            name,
-            namespace_name=project.namespace.name,
-            project_name=project.name,
-            versions=None,
+    def _check_explicit_version(
+        self, name: str, version: str, project: Project
+    ) -> None:
+        """Fail before any work if an explicit version is taken or removed."""
+        try:
+            existing = self.catalog.get_dataset(
+                name,
+                namespace_name=project.namespace.name,
+                project_name=project.name,
+                versions=[version],
+                include_incomplete=True,
+            )
+        except DatasetNotFoundError:
+            return
+        if not existing.has_version(version):
+            return
+        if existing.get_version(version).is_removed:
+            raise DatasetInvalidVersionError(
+                f"Version {version} of dataset {name} was "
+                "removed. Pick a different version."
+            )
+        raise DatasetInvalidVersionError(
+            f"Dataset {name} already has version {version}"
         )
-        prev_version = full_dataset.latest_complete_version
-        if not prev_version:
-            return None
 
-        old_fp = calc_fingerprint(self.session, full_dataset, prev_version)
-        new_fp = calc_fingerprint(self.session, full_dataset, version)
-        if old_fp != new_fp:
-            return None
-
-        self.catalog.remove_dataset_version(full_dataset, version, keep_metadata=False)
-        # updating TTL of a bucket listing
-        self.catalog.metastore.update_dataset_version(
-            full_dataset, prev_version, finished_at=datetime.now(UTC)
-        )
-        return self.__class__(
-            name=name,
-            namespace_name=project.namespace.name,
-            project_name=project.name,
-            version=prev_version,
-            session=self.session,
-        )
+    def _set_dependencies(self, dependencies: list[DatasetDependency]) -> None:
+        """Override the dependencies collected from the steps."""
+        self.dependencies = {
+            (
+                self.catalog.get_dataset(
+                    dep.name,
+                    namespace_name=dep.namespace,
+                    project_name=dep.project,
+                    versions=[dep.version],
+                    include_incomplete=False,
+                ),
+                dep.version,
+            )
+            for dep in dependencies
+        }
 
     @property
     def is_ordered(self) -> bool:

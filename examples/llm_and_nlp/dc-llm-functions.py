@@ -16,7 +16,6 @@ from PIL import ImageDraw
 from pydantic import BaseModel
 
 import datachain as dc
-from datachain import llm
 
 CHAT = "anthropic/claude-haiku-4-5"
 EMBED = "openai/text-embedding-3-small"
@@ -51,19 +50,19 @@ def _pdf(text: str) -> bytes:
 def check_text() -> None:
     rows = dc.read_values(review=[POSITIVE, NEGATIVE]).settings(llm=CHAT)
 
-    summary = rows.map(out=llm.complete("review", "Summarize in one word.")).to_values(
-        "out"
-    )
+    summary = rows.map(
+        out=dc.llm.complete("review", "Summarize in one word.", on_error="null")
+    ).to_values("out")
     assert all(isinstance(s, str) and s for s in summary), summary
 
     label = rows.map(
-        out=llm.classify("review", into=["positive", "negative"])
+        out=dc.llm.classify("review", into=["positive", "negative"])
     ).to_values("out")
     assert label == ["positive", "negative"], label
 
-    score = rows.map(out=llm.score("review", "How positive is this, 0..1?")).to_values(
-        "out"
-    )
+    score = rows.map(
+        out=dc.llm.score("review", "How positive is this, 0..1?")
+    ).to_values("out")
     assert all(isinstance(s, float) and 0.0 <= s <= 1.0 for s in score), score
 
     print("text: complete/classify/score ok", label, score)
@@ -74,32 +73,36 @@ def check_structured() -> None:
         dc.read_values(review=[NEGATIVE])
         .settings(llm=CHAT)
         .map(
-            out=llm.complete("review", "Extract sentiment and summary.", schema=Review)
+            out=dc.llm.complete(
+                "review", "Extract sentiment and summary.", schema=Review
+            )
         )
         .to_values("out")
     )
     assert isinstance(extracted[0], Review), extracted
     assert extracted[0].sentiment and extracted[0].summary, extracted[0]
 
-    # list[Model] is a 1:N stream consumed by .gen()
+    # list[Model] is a 1:N stream consumed by .flat_map() (keeps parent columns)
     sentences = (
         dc.read_values(review=[f"{POSITIVE} {NEGATIVE}"])
         .settings(llm=CHAT)
-        .gen(
-            out=llm.complete("review", "One item per sentence.", schema=list[Sentence])
+        .flat_map(
+            out=dc.llm.complete(
+                "review", "One item per sentence.", schema=list[Sentence]
+            )
         )
         .to_values("out")
     )
     assert len(sentences) >= 2, sentences
     assert all(isinstance(s, Sentence) and s.text for s in sentences), sentences
 
-    print("structured: schema + gen list ok", len(sentences))
+    print("structured: schema + flat_map list ok", len(sentences))
 
 
 def check_embed() -> None:
     vectors = (
         dc.read_values(review=[POSITIVE, NEGATIVE])
-        .map(vec=llm.embed("review", llm=EMBED))
+        .map(vec=dc.llm.embed("review", llm=EMBED))
         .to_values("vec")
     )
     assert all(v and all(isinstance(x, float) for x in v) for v in vectors), vectors
@@ -112,7 +115,7 @@ def check_image() -> None:
         dc.read_values(img=[_png("red")])
         .settings(llm=CHAT)
         .map(
-            out=llm.complete(
+            out=dc.llm.complete(
                 "img", "Name the dominant color in one word.", type="image"
             )
         )
@@ -128,7 +131,9 @@ def check_document() -> None:
     text = (
         dc.read_values(doc=[_pdf("DataChain")])
         .settings(llm=CHAT)
-        .map(out=llm.complete("doc", "What does this document say?", type="document"))
+        .map(
+            out=dc.llm.complete("doc", "What does this document say?", type="document")
+        )
         .to_values("out")
     )
     assert isinstance(text[0], str) and text[0], text
@@ -139,7 +144,7 @@ def check_context() -> None:
     judged = (
         dc.read_values(review=[NEGATIVE], rubric=["Penalize unanswered questions."])
         .settings(llm=CHAT)
-        .map(out=llm.complete("review", "Judge the dialogue.", context="rubric"))
+        .map(out=dc.llm.complete("review", "Judge the dialogue.", context="rubric"))
         .to_values("out")
     )
     assert isinstance(judged[0], str) and judged[0], judged
@@ -151,8 +156,8 @@ def check_usage() -> None:
         dc.read_values(review=[POSITIVE, NEGATIVE])
         .settings(llm=CHAT)
         .map(
-            llm.complete("review", "Summarize in one word.", include_usage=True),
-            output={"out": str, "tok": llm.Usage},
+            out=dc.llm.complete("review", "Summarize in one word."),
+            tok=dc.llm.usage(),
         )
         .to_values("tok")
     )

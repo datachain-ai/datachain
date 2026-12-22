@@ -12,6 +12,7 @@ from uuid import uuid4
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
 
+import datachain.sql  # noqa: F401
 from datachain import json, semver
 from datachain.error import (
     DatasetStateNotLoadedError,
@@ -33,6 +34,7 @@ QUERY_DATASET_PREFIX = "ds_query_"
 LISTING_PREFIX = "lst__"
 SESSION_DATASET_PREFIX = "session_"
 
+DATASET_PREVIEW_ROWS = 20
 DEFAULT_DATASET_VERSION = "1.0.0"
 DATASET_NAME_RESERVED_CHARS = [".", "@"]
 DATASET_NAME_REPLACEMENT_CHAR = "_"
@@ -305,6 +307,7 @@ class DatasetVersion:
     content_hash: str | None = None
     removed_at: datetime | None = None
     pending_metadata_drop: bool = False
+    storage: dict[str, Any] | None = None
 
     @classmethod
     def parse(  # noqa: PLR0913
@@ -330,6 +333,7 @@ class DatasetVersion:
         content_hash: str | None = None,
         removed_at: datetime | None = None,
         pending_metadata_drop: bool = False,
+        storage: str | dict[str, Any] | None = None,
         *,
         preview_loaded: bool = True,
     ):
@@ -337,6 +341,11 @@ class DatasetVersion:
             schema_parsed = parse_schema(json.loads(schema) if schema else {})
         else:
             schema_parsed = schema
+        storage_parsed = (
+            (json.loads(storage) if storage else None)
+            if isinstance(storage, str)
+            else storage
+        )
 
         return cls(
             id=id,
@@ -356,10 +365,11 @@ class DatasetVersion:
             _preview_data=preview,
             sources=sources,
             query_script=query_script,
-            job_id=job_id,
+            job_id=str(job_id) if job_id else None,
             content_hash=content_hash,
             removed_at=removed_at,
             pending_metadata_drop=pending_metadata_drop,
+            storage=storage_parsed,
             _preview_loaded=preview_loaded,
         )
 
@@ -380,17 +390,14 @@ class DatasetVersion:
     def __hash__(self):
         return hash(f"{self.dataset_id}_{self.version}")
 
-    def is_final_status(self) -> bool:
-        return self.status in [
-            DatasetStatus.FAILED,
-            DatasetStatus.COMPLETE,
-            DatasetStatus.STALE,
-            DatasetStatus.REMOVED,
-        ]
-
     @property
     def is_removed(self) -> bool:
         return self.status in (DatasetStatus.REMOVING, DatasetStatus.REMOVED)
+
+    @property
+    def is_external(self) -> bool:
+        """True when rows live outside DataChain-managed warehouse tables."""
+        return self.storage is not None
 
     def update(self, **kwargs):
         for key, value in kwargs.items():
@@ -477,7 +484,7 @@ class DatasetListVersion:
             num_objects,
             size,
             query_script,
-            job_id,
+            str(job_id) if job_id else None,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -608,6 +615,7 @@ class DatasetRecord:
         version_content_hash: str | None = None,
         version_removed_at: datetime | None = None,
         version_pending_metadata_drop: bool = False,
+        version_storage: str | dict[str, Any] | None = None,
         *,
         versions_loaded: bool = True,
         preview_loaded: bool = True,
@@ -668,6 +676,7 @@ class DatasetRecord:
                 version_content_hash,
                 version_removed_at,
                 version_pending_metadata_drop,
+                version_storage,
                 preview_loaded=preview_loaded,
             )
             versions_list = [dataset_version]
@@ -1077,7 +1086,3 @@ class DatasetListRecord:
             if f.name in d and f.name not in {"project", "versions", "_versions"}
         }
         return cls(**kwargs, _versions=versions, project=project)
-
-
-class RowDict(dict):
-    pass

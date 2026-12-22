@@ -4,20 +4,22 @@ import os
 import re
 import sys
 import traceback
-from collections.abc import Callable
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from copy import copy
 from typing import TYPE_CHECKING, ClassVar
 from uuid import uuid4
-from weakref import WeakSet
+from weakref import WeakKeyDictionary, WeakSet
 
 from datachain.catalog import get_catalog
 from datachain.data_storage import JobQueryType, JobStatus
 from datachain.dataset import SESSION_DATASET_PREFIX
 from datachain.error import DataChainError, JobNotFoundError, TableMissingError
+from datachain.utils import internal
 
 if TYPE_CHECKING:
     from datachain.catalog import Catalog
+    from datachain.data_storage import AbstractMetastore
     from datachain.job import Job
 
 logger = logging.getLogger("datachain")
@@ -36,31 +38,46 @@ def is_script_run() -> bool:
 
 
 class Session:
-    """
-    Session is a context that keeps track of temporary DataChain datasets for a proper
-    cleanup. By default, a global session is created.
+    """The context that chains run in. It sets the catalog where they read and
+    save datasets, the client configuration they read storage with, and how long
+    the temporary datasets they create live.
 
-    Temporary or ephemeral datasets are the ones created without specified name.
-    They are useful for optimization purposes and should be automatically removed.
-
-    Temp dataset has specific name format:
-        "session_<name>_<session_uuid>_<dataset_uuid>"
-    The <name> suffix is optional. Both <uuid>s are auto-generated.
-
-    Temp dataset examples:
-        session_myname_624b41_48e8b4
-        session_4b962d_2a5dff
+    Temporary datasets are the ones made without a name, such as by `persist()`.
+    A session opened with `with` is used by every call inside the block that has
+    no `session=`, and removes its temporary datasets when the block ends. Calls
+    outside any `with` use a default session, which removes them when the
+    process exits.
 
     Parameters:
+        name (str): Letters and numbers only, used in the names of the
+            session's temporary datasets. Optional.
+        catalog (Catalog): Where the session's chains read and save datasets.
+            By default, the one the environment configures, created with
+            `client_config` and `in_memory`.
+        client_config (dict): Client configuration, such as credentials or an
+            endpoint, that the session's chains read storage with.
+        in_memory (bool): Keep datasets in memory instead of the configured
+            storage. A process's in-memory sessions share them, and they are
+            gone once the last of these sessions closes.
 
-    name (str): The name of the session. Only latters and numbers are supported.
-           It can be empty.
-    catalog (Catalog): Catalog object.
+    Example:
+        ```py
+        import datachain as dc
+
+        with dc.Session("anon", client_config={"anon": True}):
+            dc.read_storage("s3://public-bucket/images/").save("images")
+        ```
     """
 
     GLOBAL_SESSION_CTX: "Session | None" = None
+    # The session `in_memory=True` resolves to; never the global session.
+    IN_MEMORY_SESSION: "Session | None" = None
     SESSION_CONTEXTS: ClassVar[list["Session"]] = []
     _ALL_SESSIONS: ClassVar[WeakSet["Session"]] = WeakSet()
+    # The job of an in-memory catalog lives in that catalog's database.
+    _IN_MEMORY_JOBS: ClassVar["WeakKeyDictionary[AbstractMetastore, Job]"] = (
+        WeakKeyDictionary()
+    )
     ORIGINAL_EXCEPT_HOOK = None
 
     # Job management - class-level to ensure one job per process
@@ -68,7 +85,9 @@ class Session:
     _JOB_STATUS: ClassVar[JobStatus | None] = None
     _OWNS_JOB: ClassVar[bool | None] = None
     _JOB_HOOKS_REGISTERED: ClassVar[bool] = False
-    _JOB_FINALIZE_HOOK: ClassVar[Callable[[], None] | None] = None
+    # The session that created the process job and finalizes it.
+    _JOB_SESSION: ClassVar["Session | None"] = None
+    _EXCEPT_HOOK_INSTALLED: ClassVar[bool] = False
 
     GLOBAL_SESSION_NAME = "global"
     SESSION_UUID_LEN = 6
@@ -106,24 +125,35 @@ class Session:
         view = copy(self)
         view.catalog = catalog
         # Keep the cleanup owner alive; only owners are in _ALL_SESSIONS.
-        view._parent = self
+        view._parent = self._parent or self
         # The owner cleans up temporary datasets created through this view.
         view._cleanup_catalogs = self._cleanup_catalogs
         view.is_new_catalog = False
         return view
 
     def __enter__(self):
-        if self._parent is not None:
-            raise RuntimeError("Enter the parent Session, not its catalog view")
+        if (
+            self._parent is not None
+            or self is Session.GLOBAL_SESSION_CTX
+            or self is Session.IN_MEMORY_SESSION
+            or self in Session.SESSION_CONTEXTS
+        ):
+            # Exiting closes the session, so enter only one this code owns.
+            raise RuntimeError(
+                "Cannot enter a view, the global or shared in-memory session, or "
+                "a session already entered; open one with `with dc.Session(name)`"
+            )
         # Push the current context onto the stack
         Session.SESSION_CONTEXTS.append(self)
 
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        self._close()
-        if Session.SESSION_CONTEXTS:
-            Session.SESSION_CONTEXTS.pop()
+        try:
+            self._close()
+        finally:
+            if Session.SESSION_CONTEXTS:
+                Session.SESSION_CONTEXTS.pop()
 
     def _close(self) -> None:
         """Clean up this scope without changing the active session stack."""
@@ -135,14 +165,20 @@ class Session:
             self.catalog.warehouse.close_on_exit()
 
         Session._ALL_SESSIONS.discard(self)
+        if Session.IN_MEMORY_SESSION is self:
+            Session.IN_MEMORY_SESSION = None
 
+    @internal
     def get_job(self) -> "Job | None":
         """
         Return the current job if one exists, without creating a new one.
 
         Checks the cached ``_CURRENT_JOB`` and ``DATACHAIN_JOB_ID`` env var.
-        Returns None if no job is found.
+        Returns None if no job is found. An in-memory catalog has a job of its own.
         """
+        if self.catalog.in_memory:
+            return Session._IN_MEMORY_JOBS.get(self.catalog.metastore)
+
         if Session._CURRENT_JOB:
             return Session._CURRENT_JOB
 
@@ -154,6 +190,7 @@ class Session:
 
         return None
 
+    @internal
     def get_or_create_job(self) -> "Job":
         """
         Get or create a Job for this process.
@@ -174,7 +211,18 @@ class Session:
 
         Note:
             Job is shared across all Session instances to ensure one job per process.
+            An in-memory catalog has a job of its own, in that catalog.
         """
+        if self.catalog.in_memory:
+            metastore = self.catalog.metastore
+            job = Session._IN_MEMORY_JOBS.get(metastore)
+            if job is None:
+                job_id = metastore.create_job("in-memory", "", status=JobStatus.RUNNING)
+                job = metastore.get_job(job_id)
+                assert job is not None
+                Session._IN_MEMORY_JOBS[metastore] = job
+            return job
+
         if Session._CURRENT_JOB:
             return Session._CURRENT_JOB
 
@@ -228,16 +276,30 @@ class Session:
 
             # register cleanup hooks only once
             if not Session._JOB_HOOKS_REGISTERED:
-
-                def _finalize_success_hook() -> None:
-                    self._finalize_job_success()
-
-                Session._JOB_FINALIZE_HOOK = _finalize_success_hook
-                atexit.register(Session._JOB_FINALIZE_HOOK)
+                atexit.register(Session._finalize_job_at_exit)
+                Session._install_except_hook()
                 Session._JOB_HOOKS_REGISTERED = True
+            Session._JOB_SESSION = self
 
         assert Session._CURRENT_JOB is not None
         return Session._CURRENT_JOB
+
+    @contextmanager
+    def _job_catalog(self) -> Iterator["Catalog"]:
+        """This session's catalog on new connections: the session may be closed
+        already, or belong to another thread."""
+        with ExitStack() as connections:
+            catalog = self.catalog.copy()
+            catalog.metastore = self.catalog.metastore.clone(use_new_connection=True)
+            connections.callback(catalog.metastore.close_on_exit)
+            catalog.warehouse = self.catalog.warehouse.clone(use_new_connection=True)
+            connections.callback(catalog.warehouse.close_on_exit)
+            yield catalog
+
+    @classmethod
+    def _finalize_job_at_exit(cls) -> None:
+        if cls._JOB_SESSION is not None:
+            cls._JOB_SESSION._finalize_job_success()
 
     def _finalize_job_success(self):
         """Mark the current job as completed."""
@@ -246,9 +308,10 @@ class Session:
             and Session._OWNS_JOB
             and Session._JOB_STATUS == JobStatus.RUNNING
         ):
-            self.catalog.metastore.set_job_status(
-                Session._CURRENT_JOB.id, JobStatus.COMPLETE
-            )
+            with self._job_catalog() as catalog:
+                catalog.metastore.set_job_status(
+                    Session._CURRENT_JOB.id, JobStatus.COMPLETE
+                )
             Session._JOB_STATUS = JobStatus.COMPLETE
 
     def _finalize_job_as_canceled(self):
@@ -258,9 +321,10 @@ class Session:
             and Session._OWNS_JOB
             and Session._JOB_STATUS == JobStatus.RUNNING
         ):
-            self.catalog.metastore.set_job_status(
-                Session._CURRENT_JOB.id, JobStatus.CANCELED
-            )
+            with self._job_catalog() as catalog:
+                catalog.metastore.set_job_status(
+                    Session._CURRENT_JOB.id, JobStatus.CANCELED
+                )
             Session._JOB_STATUS = JobStatus.CANCELED
 
     def _finalize_job_as_failed(self, exc_type, exc_value, tb):
@@ -271,19 +335,20 @@ class Session:
             and Session._JOB_STATUS == JobStatus.RUNNING
         ):
             error_stack = "".join(traceback.format_exception(exc_type, exc_value, tb))
-            self.catalog.metastore.set_job_status(
-                Session._CURRENT_JOB.id,
-                JobStatus.FAILED,
-                error_message=str(exc_value),
-                error_stack=error_stack,
-            )
+            with self._job_catalog() as catalog:
+                catalog.metastore.set_job_status(
+                    Session._CURRENT_JOB.id,
+                    JobStatus.FAILED,
+                    error_message=str(exc_value),
+                    error_stack=error_stack,
+                )
 
-            # Mark any incomplete dataset versions created by this job as FAILED
-            self.catalog.metastore.mark_job_dataset_versions_as_failed(
-                Session._CURRENT_JOB.id
-            )
-            # Finally clean all incomplete dataset versions
-            self.catalog.cleanup_dataset_versions(job_id=Session._CURRENT_JOB.id)
+                # Mark any incomplete dataset versions created by this job as FAILED
+                catalog.metastore.mark_job_dataset_versions_as_failed(
+                    Session._CURRENT_JOB.id
+                )
+                # Finally clean all incomplete dataset versions
+                catalog.cleanup_dataset_versions(job_id=Session._CURRENT_JOB.id)
 
             Session._JOB_STATUS = JobStatus.FAILED
 
@@ -320,11 +385,12 @@ class Session:
                             use_new_connection=True
                         )
                         connections.callback(catalog.warehouse.close_on_exit)
-                    for dataset in list(
+                    datasets = list(
                         catalog.metastore.list_datasets_by_prefix(
                             prefix, include_incomplete=True
                         )
-                    ):
+                    )
+                    for dataset in datasets:
                         # Session datasets are always wiped — never soft-deleted.
                         catalog.remove_dataset(
                             dataset.name,
@@ -332,6 +398,8 @@ class Session:
                             force=True,
                             keep_metadata=False,
                         )
+                    if datasets:
+                        catalog.warehouse.reclaim_space()
             # suppress error when metastore has been reset during testing
             except TableMissingError:
                 pass
@@ -339,6 +407,7 @@ class Session:
         self._cleanup_catalogs[:] = [self.catalog]
 
     @classmethod
+    @internal
     def active(cls) -> "Session | None":
         """The session ``get()`` returns without arguments, without creating
         one: None when no session exists yet."""
@@ -347,52 +416,67 @@ class Session:
         return cls.GLOBAL_SESSION_CTX
 
     @classmethod
+    @internal
     def get(
         cls,
         session: "Session | None" = None,
         catalog: "Catalog | None" = None,
-        client_config: dict | None = None,
+        *,
         in_memory: bool = False,
     ) -> "Session":
-        """Creates a Session() object from a catalog.
+        """The session a call without `session=` uses. Internal: to open a session,
+        or to read with another `client_config`, use `dc.Session(name, ...)`.
 
         Parameters:
-            session (Session): Optional Session(). If not provided a new session will
-                    be created. It's needed mostly for simple API purposes.
-            catalog (Catalog): Optional catalog. By default, a new catalog is created.
+            session (Session): Returned as is when given.
+            catalog (Catalog): The catalog of the global session, if this call
+                    creates it. An in-memory catalog gets the shared in-memory
+                    session instead. By default, the catalog the environment
+                    configures.
+            in_memory (bool): The active session if it is in memory, else one
+                    in-memory session shared by the process. Raises ValueError
+                    with a persistent `session`.
         """
         if session:
+            if in_memory and not session.catalog.in_memory:
+                raise ValueError(
+                    "in_memory=True can't be used with the persistent session "
+                    f"{session.name!r}. Drop session=, or pass an in-memory "
+                    "session: dc.Session(name, in_memory=True)."
+                )
             return session
 
+        active = cls.active()
+        # The global session is never in memory.
+        if active is None and catalog is not None and catalog.in_memory:
+            in_memory = True
+        if in_memory and (active is None or not active.catalog.in_memory):
+            if cls.IN_MEMORY_SESSION is None:
+                cls.IN_MEMORY_SESSION = Session("inmemory", in_memory=True)
+            session = cls.IN_MEMORY_SESSION
+
         # Access the active (most recent) context from the stack
-        if cls.SESSION_CONTEXTS:
+        elif cls.SESSION_CONTEXTS:
             session = cls.SESSION_CONTEXTS[-1]
 
         elif cls.GLOBAL_SESSION_CTX is None:
-            cls.GLOBAL_SESSION_CTX = Session(
-                cls.GLOBAL_SESSION_NAME,
-                catalog,
-                client_config=client_config,
-                in_memory=in_memory,
-            )
+            cls.GLOBAL_SESSION_CTX = Session(cls.GLOBAL_SESSION_NAME, catalog)
             session = cls.GLOBAL_SESSION_CTX
 
             atexit.register(cls._global_cleanup)
-            cls.ORIGINAL_EXCEPT_HOOK = sys.excepthook
-            sys.excepthook = cls.except_hook
+            cls._install_except_hook()
         else:
             session = cls.GLOBAL_SESSION_CTX
 
-        if client_config and session.catalog.client_config != client_config:
-            session = Session(
-                "session" + uuid4().hex[:4],
-                catalog,
-                client_config=client_config,
-                in_memory=in_memory,
-            )
-            session.__enter__()
-
         return session
+
+    @classmethod
+    def _install_except_hook(cls) -> None:
+        # Only once: a hook set after ours may call ours back.
+        if not cls._EXCEPT_HOOK_INSTALLED:
+            cls.ORIGINAL_EXCEPT_HOOK = sys.excepthook
+            sys.excepthook = cls.except_hook
+            cls._EXCEPT_HOOK_INSTALLED = True
 
     @staticmethod
     def except_hook(exc_type, exc_value, exc_traceback):
@@ -401,16 +485,13 @@ class Session:
             original_hook(exc_type, exc_value, exc_traceback)
             return
 
-        if Session.GLOBAL_SESSION_CTX:
-            # Handle KeyboardInterrupt specially - mark as canceled and exit with
-            # signal code
-            if exc_type is KeyboardInterrupt:
-                Session.GLOBAL_SESSION_CTX._finalize_job_as_canceled()
-            else:
-                Session.GLOBAL_SESSION_CTX._finalize_job_as_failed(
-                    exc_type, exc_value, exc_traceback
-                )
-            Session.GLOBAL_SESSION_CTX.__exit__(exc_type, exc_value, exc_traceback)
+        # Handle KeyboardInterrupt specially - mark as canceled and exit with
+        # signal code
+        job_session = Session._JOB_SESSION
+        if job_session and exc_type is KeyboardInterrupt:
+            job_session._finalize_job_as_canceled()
+        elif job_session:
+            job_session._finalize_job_as_failed(exc_type, exc_value, exc_traceback)
 
         Session._global_cleanup()
 
@@ -425,25 +506,25 @@ class Session:
     @classmethod
     def cleanup_for_tests(cls):
         cls._close_all_contexts()
+        if cls.IN_MEMORY_SESSION is not None:
+            cls.IN_MEMORY_SESSION._close()
+        cls._IN_MEMORY_JOBS.clear()
         if cls.GLOBAL_SESSION_CTX is not None:
             cls.GLOBAL_SESSION_CTX.__exit__(None, None, None)
             cls.GLOBAL_SESSION_CTX = None
             atexit.unregister(cls._global_cleanup)
 
         # Reset job-related class variables
-        if cls._JOB_FINALIZE_HOOK:
-            try:
-                atexit.unregister(cls._JOB_FINALIZE_HOOK)
-            except ValueError:
-                pass  # Hook was not registered
+        atexit.unregister(cls._finalize_job_at_exit)
         cls._CURRENT_JOB = None
         cls._JOB_STATUS = None
         cls._OWNS_JOB = None
         cls._JOB_HOOKS_REGISTERED = False
-        cls._JOB_FINALIZE_HOOK = None
+        cls._JOB_SESSION = None
 
         if cls.ORIGINAL_EXCEPT_HOOK:
             sys.excepthook = cls.ORIGINAL_EXCEPT_HOOK
+        cls._EXCEPT_HOOK_INSTALLED = False
 
     @staticmethod
     def _global_cleanup():

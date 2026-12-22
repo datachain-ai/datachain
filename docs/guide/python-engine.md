@@ -4,13 +4,13 @@ title: Python Operations
 
 # Python Operations
 
-Python operations run your Python functions on each record in a chain. Use them when you need file content, ML models, or LLM calls. For everything else, use [data operations](operations.md).
+These operations run functions on records in a chain. Use them when you need file content, ML models, or LLM calls. For everything else, use [data operations](operations.md).
 
-## Three Types
+## Operation types
 
 ### Mapper: map()
 
-Runs a Python function once per record. Returns data added to the same record.
+Runs a function once per record. Returns data added to the same record.
 
 ```python
 import datachain as dc
@@ -22,18 +22,41 @@ class Analysis(BaseModel):
     topics: list[str]
 
 def analyze(file: dc.File, client) -> Analysis:
-    resp = client.messages.create(model="claude-sonnet-4-20250514", ...)
+    resp = client.messages.create(model="claude-sonnet-4-6", ...)
     return Analysis.model_validate_json(resp.content[0].text)
 ```
 
-### Generator: gen()
+### Batch mapper: batch_map()
 
-Expands one record into multiple records. One video produces thousands of frames, one PDF yields many chunks.
+Runs a function on a batch of records per call, such as a model that encodes many images at once, and adds one result to each record. See [Batched Inference](batch-inference.md).
+
+### Conditional mapper: fill_map()
+
+Python counterpart to [`fillna()`](operations.md#fill-missing-values-fillna). Runs functions only on rows where the target column is missing (`None`, or `NaN` for `float`) or where `where=<expr>` is `True`, keeping existing values untouched to avoid redundant compute or LLM calls. For multiple existing columns without `where`, chain `.fill_map(...)` calls.
 
 ```python
+chain = dc.read_values(
+    query=["hi", "hello", "hey"],
+    label=["cached", None, "old"],
+    score=[0.9, None, 0.2],
+)
+
+chain = chain.fill_map(label=lambda query: f"new:{query}")
+# label: ["cached", "new:hello", "old"]
+
+chain = chain.fill_map(where=dc.C("score") < 0.5, label=lambda query: f"retry:{query}")
+# label: ["cached", "new:hello", "retry:hey"]
+```
+
+### Flat mapper: flat_map()
+
+Expands each record into multiple records while keeping all existing columns — one PDF yields many chunks, one image yields many detections. Functions passed to `flat_map()` can either yield items (`-> Iterator[T]`) or return a list (`-> list[T]`); in contrast, `map()` is strictly 1:1 (returning `list[T]` keeps a single list column, and generators/iterators are rejected). Use `keep_empty=True` to keep parent rows that yield zero items, and `index=` to add a 0-based per-parent item index.
+
+```python
+from collections.abc import Iterator
+
 import datachain as dc
 from pydantic import BaseModel
-from typing import Iterator
 
 
 class Chunk(BaseModel):
@@ -46,7 +69,23 @@ def split_pdf(file: dc.File) -> Iterator[Chunk]:
         yield Chunk(text=page.text, embeddings=embed(page.text))
 
 
-chain = dc.read_storage("s3://docs/*.pdf").gen(chunk=split_pdf).save("chunks")
+chain = (
+    dc.read_storage("s3://docs/*.pdf")
+    .flat_map(chunk=split_pdf, index="page_idx")
+    .save("chunks")
+)
+```
+
+### Generator: gen() (Advanced)
+
+Like `flat_map()`, expands one record into multiple records, but **replaces** the schema with only the newly produced columns (dropping parent columns). Use `gen()` when you deliberately want a fresh schema — for example, self-contained sub-file models that already carry the parent file (`VideoFrame`, `VideoFragment`, `AudioFragment`), or exploding a manifest/archive file into clean records before `merge()`.
+
+```python
+chain = (
+    dc.read_storage("s3://bucket/videos/", type="video")
+    .gen(frame=lambda file: file.get_frames(step=30), output=dc.VideoFrame)
+    .save("video_frames")
+)
 ```
 
 ### Aggregator: agg()
@@ -101,7 +140,7 @@ chain.map(ext=lambda path: path.rsplit(".", 1)[-1], params=["file.path"])
 
 ## Setup for Expensive Resources
 
-When a Python function needs an expensive resource (model, tokenizer, API client), `.setup()` initializes it once per worker:
+When a Python function needs an expensive resource (model, tokenizer, API client), `.setup()` initializes it once per process (in Studio, once per task in each process):
 
 ```python
 from transformers import Pipeline, pipeline
@@ -126,38 +165,41 @@ chain = (
 )
 ```
 
-The keyword argument name in `.setup()` must match the parameter name in the function. The lambda runs once per worker at startup.
+The keyword argument name in `.setup()` must match the parameter name in the function. The lambda runs once per process at startup, and in Studio again for every task.
 
-Works the same for LLM API clients:
+Works the same for custom HTTP or SDK clients:
 
 ```python
-import google.generativeai as genai
+import httpx
 import datachain as dc
 
 
-def classify(file: dc.File, model: genai.GenerativeModel) -> str:
-    text = file.read_text()
-    response = model.generate_content(f"Classify this document: {text}")
-    return response.text
+def fetch_enrichment(file: dc.File, client: httpx.Client) -> str:
+    resp = client.post("https://api.example.com/classify", content=file.read_bytes())
+    resp.raise_for_status()
+    return resp.json()["category"]
 
 
 chain = (
     dc.read_storage("s3://docs/")
-    .setup(model=lambda: genai.GenerativeModel("gemini-2.0-flash"))
+    .setup(client=lambda: httpx.Client(timeout=30.0))
     .settings(parallel=4)
-    .map(category=classify)
+    .map(category=fetch_enrichment)
 )
 ```
 
+!!! tip "Built-in LLM operations"
+    For LLM inference, classification, scoring, structured extraction, and judging, you don't need `.setup()` client boilerplate — use [`dc.llm.*` and `dc.evals.*`](llm-and-evals.md) directly with `.settings(llm="provider/model")`.
+
 ## Class-Based Lifecycle
 
-When `.setup()` is not enough (you need `teardown()`, shared mutable state across records, or multi-resource initialization), use the `Mapper`, `Generator`, and `Aggregator` base classes:
+When `.setup()` is not enough (you need `teardown()`, shared mutable state across records, or multi-resource initialization), use the `dc.Mapper`, `dc.BatchMapper`, `dc.Generator` (for `gen()` and `flat_map()`), and `dc.Aggregator` base classes:
 
 ```python
-from datachain.lib.udf import Mapper  # internal module name
+import datachain as dc
 
 
-class ImageEncoder(Mapper):
+class ImageEncoder(dc.Mapper):
     def setup(self):
         self.model = load_model("ViT-B-32")
 
@@ -172,14 +214,14 @@ Use class-based operations sparingly; `.setup()` covers most cases.
 
 ## Execution and Scale
 
-By default, execution is single-threaded. Add `.settings(parallel=True)` for expensive Python functions:
+By default, Python operations run in one process. Add `.settings(parallel=True)` for expensive Python functions:
 
 ```python
 import datachain as dc
 
 chain = (
     dc.read_storage("s3://mybucket/dir1")
-    .settings(parallel=8, workers=60)  # 8 threads on 60 machines
+    .settings(parallel=8, workers=60)  # ask for 60 workers, up to 8 processes each
     .map(emb=image_to_embedding)
     .save("img_emb")
 )
@@ -221,9 +263,7 @@ class Result(BaseModel):
 chain.map(result=classify)
 ```
 
-A function that returns a tuple is the exception. In the keyword form its parts
-are split into suffixed signals (`res_0`, `res_1`, ...) with no error, so name
-them explicitly with `output`:
+A function that returns a tuple is the exception. In the keyword form its parts are split into suffixed signals (`res_0`, `res_1`, ...) with no error, so name them explicitly with `output`:
 
 ```python
 def split(text) -> tuple[str, float]: ...
@@ -237,7 +277,7 @@ chain.map(split, output={"label": str, "score": float})  # label, score
 
 ### Image Captioning
 
-Read images from storage, load a HuggingFace model once per worker, caption each image, save as a versioned dataset:
+Read images from storage, load a HuggingFace model once per process, caption each image, save as a versioned dataset:
 
 ```python
 from transformers import pipeline
@@ -258,93 +298,40 @@ chain = (
 )
 ```
 
-### LLM Classification
+### Combining Python UDFs with Built-in LLM Operations
 
-Classify dialog transcripts using an LLM API with parallel workers:
-
-```python
-import os
-from mistralai import Mistral
-import datachain as dc
-
-PROMPT = "Was this dialog successful? Answer in a single word: Success or Failure."
-
-
-def eval_dialogue(file: dc.File) -> bool:
-    client = Mistral(api_key=os.environ["MISTRAL_API_KEY"])
-    response = client.chat.complete(
-        model="open-mixtral-8x22b",
-        messages=[
-            {"role": "system", "content": PROMPT},
-            {"role": "user", "content": file.read()},
-        ],
-    )
-    result = response.choices[0].message.content
-    return result.lower().startswith("success")
-
-
-chain = (
-    dc.read_storage("gs://datachain-demo/chatbot-KiT/", column="file", anon=True)
-    .settings(parallel=4)
-    .map(is_success=eval_dialogue)
-    .save("mistral_evaluations")
-)
-```
-
-### Serializing Full LLM Responses
-
-Save the entire LLM response object as a typed column. Nested fields become queryable at warehouse speed:
+Built-in [`dc.llm.*`](llm-and-evals.md#llm-operations-dcllm), [`dc.checks.*`](llm-and-evals.md#deterministic-checks-dcchecks), and [`dc.evals.judge()`](llm-and-evals.md#llm-as-a-judge-dcevalsjudge) operations compose with ordinary Python UDFs in the same `.map()` pass, with automatic typing, caching, and token/cost tracking:
 
 ```python
-from mistralai.models import ChatCompletionResponse
-import datachain as dc
-
-
-def eval_dialog(file: dc.File) -> ChatCompletionResponse:
-    client = Mistral(api_key=os.environ["MISTRAL_API_KEY"])
-    return client.chat.complete(
-        model="open-mixtral-8x22b",
-        messages=[
-            {"role": "system", "content": PROMPT},
-            {"role": "user", "content": file.read()},
-        ],
-    )
-
-
-chain = (
-    dc.read_storage("gs://datachain-demo/chatbot-KiT/", column="file", anon=True)
-    .settings(parallel=4, cache=True)
-    .map(response=eval_dialog)
-    .map(status=lambda response: response.choices[0].message.content.lower()[:7])
-    .save("llm_responses")
-)
-
-# Query nested fields without deserialization
-dc.read_dataset("llm_responses").select("file.path", "status", "response.usage").show(5)
-```
-
-### Structured Output Validation
-
-Use Pydantic to validate LLM outputs before they enter the dataset:
-
-```python
-import datachain as dc
 from pydantic import BaseModel
+import datachain as dc
+
 
 class Analysis(BaseModel):
     sentiment: str
     confidence: float
     topics: list[str]
 
-def analyze(file: dc.File, client) -> Analysis:
-    resp = client.messages.create(model="claude-sonnet-4-20250514", ...)
-    return Analysis.model_validate_json(resp.content[0].text)
+
+def word_count(file: dc.TextFile) -> int:
+    return len(file.read().split())
+
 
 chain = (
-    dc.read_storage("s3://docs/")
-    .setup(client=lambda: create_anthropic_client())
-    .settings(parallel=4)
-    .map(analysis=analyze)
+    dc.read_storage("s3://docs/", type="text")
+    .settings(llm="anthropic/claude-haiku-4-5", parallel=4)
+    .map(
+        word_count=word_count,
+        analysis=dc.llm.complete(
+            "file",
+            "Extract sentiment, confidence (0..1), and key topics.",
+            schema=Analysis,
+            on_error="null",
+        ),
+        usage=dc.llm.usage(),
+    )
     .save("document_analyses")
 )
 ```
+
+See [LLM, Checks, and Evals](llm-and-evals.md) for classification, multimodal inputs, zero-token checks, cost tracking, and arm comparisons.

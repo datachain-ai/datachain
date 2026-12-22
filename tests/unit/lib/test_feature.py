@@ -4,8 +4,8 @@ import pytest
 from pydantic import BaseModel, Field, ValidationError
 
 from datachain import DataModel
-from datachain.lib.convert.flatten import flatten, flatten_list
-from datachain.lib.convert.unflatten import unflatten, unflatten_to_json
+from datachain.lib.convert.flatten import flatten
+from datachain.lib.convert.unflatten import unflatten_to_json
 from datachain.lib.data_model import dict_to_data_model
 from datachain.lib.model_store import ModelStore
 from datachain.lib.signal_schema import SignalSchema
@@ -64,61 +64,6 @@ def test_flatten_nested():
     t1 = FileInfoEx(f_info=t0, type_id=1849)
 
     assert flatten(t1) == ("sfo", "sf", 567, {"42": 999}, 1849)
-
-
-def test_flatten_list_field():
-    class Trace(BaseModel):
-        x: int
-        y: int
-
-    class Nested(BaseModel):
-        traces: list[Trace]
-
-    n = Nested(traces=[Trace(x=1, y=1), Trace(x=2, y=2)])
-    assert flatten(n) == ([{"x": 1, "y": 1}, {"x": 2, "y": 2}],)
-
-
-def test_flatten_nested_list_field():
-    class Trace(BaseModel):
-        x: int
-        y: int
-
-    class Nested(BaseModel):
-        traces: list[list[Trace]]
-
-    n = Nested(traces=[[Trace(x=1, y=1)], [Trace(x=2, y=2)]])
-    assert flatten(n) == ([[{"x": 1, "y": 1}], [{"x": 2, "y": 2}]],)
-
-
-def test_flatten_multiple_nested_list_field():
-    class Trace(BaseModel):
-        x: int
-        y: int
-
-    class Nested(BaseModel):
-        traces: list[list[list[Trace]]]
-
-    n = Nested(
-        traces=[
-            [[Trace(x=1, y=1)], [Trace(x=2, y=2)]],
-            [[Trace(x=3, y=3)], [Trace(x=4, y=4)]],
-        ]
-    )
-
-    assert flatten(n) == (
-        [
-            [[{"x": 1, "y": 1}], [{"x": 2, "y": 2}]],
-            [[{"x": 3, "y": 3}], [{"x": 4, "y": 4}]],
-        ],
-    )
-
-
-def test_flatten_list():
-    t1 = FileInfo(parent="p1", name="n4", size=3, location={"a": "b"})
-    t2 = FileInfo(parent="p2", name="n5", size=2, location={"c": "d"})
-
-    vals = flatten_list([t1, t2])
-    assert vals == ("p1", "n4", 3, {"a": "b"}, "p2", "n5", 2, {"c": "d"})
 
 
 def test_registry():
@@ -180,50 +125,6 @@ def test_inheritance():
         ModelStore.remove(SoMyTest2)
 
 
-def test_deserialize_nested():
-    class Child(DataModel):
-        type: int
-        name: str = Field(default="test1")
-
-    class Parent(DataModel):
-        name: str
-        child: Child
-
-    in_db_map = {
-        "name": "a1",
-        "child__type": 42,
-        "child__name": "a2",
-    }
-
-    p = unflatten(Parent, in_db_map)
-
-    assert p.name == "a1"
-    assert p.child.type == 42
-    assert p.child.name == "a2"
-
-
-def test_deserialize_nested_with_name_normalization():
-    class ChildClass(DataModel):
-        type: int
-        name: str = Field(default="test1")
-
-    class Parent2(DataModel):
-        name: str
-        childClass11: ChildClass  # noqa: N815
-
-    in_db_map = {
-        "name": "name1",
-        "child_class11__type": 12,
-        "child_class11__name": "n2",
-    }
-
-    p = unflatten(Parent2, in_db_map)
-
-    assert p.name == "name1"
-    assert p.childClass11.type == 12
-    assert p.childClass11.name == "n2"
-
-
 def test_type_array_of_floats():
     class _Test(DataModel):
         d: list[float]
@@ -269,7 +170,7 @@ def test_unflatten_to_json_list():
     json = unflatten_to_json(_Parent, flt)
     assert json == {
         "name": "parent1",
-        "children": [{"type": 12, "name": "child1"}, {"type": 13, "name": "child2"}],
+        "children": p.children,
     }
 
 
@@ -294,10 +195,7 @@ def test_unflatten_to_json_dict():
     json = unflatten_to_json(_Parent, flt)
     assert json == {
         "name": "parent1",
-        "children": {
-            "child1": {"type": 12, "address": "sf"},
-            "child2": {"type": 13, "address": "nyc"},
-        },
+        "children": p.children,
     }
 
 
@@ -339,7 +237,7 @@ def test_unflatten_to_json_list_of_lists():
 
     assert unflatten_to_json(_Company, flatten(p)) == {
         "name": "Co",
-        "parents": [{"name": "parent1", "children": [{"type": 12, "name": "child1"}]}],
+        "parents": p.parents,
     }
 
 

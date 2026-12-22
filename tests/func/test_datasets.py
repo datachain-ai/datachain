@@ -4,6 +4,7 @@ from unittest.mock import ANY
 
 import pytest
 import sqlalchemy as sa
+from pydantic import create_model
 
 import datachain as dc
 from datachain.data_storage.schema import DataTable
@@ -12,11 +13,51 @@ from datachain.error import (
     DatasetInvalidVersionError,
     DatasetNotFoundError,
 )
+from datachain.lib.data_model import DataModel
+from datachain.lib.dataset_info import DatasetInfo
 from datachain.lib.file import File
 from datachain.lib.listing import parse_listing_uri
+from datachain.lib.listing_info import ListingInfo
+from datachain.lib.model_store import ModelStore
 from datachain.query.dataset import DatasetQuery
 from datachain.sql.types import Float32, Int, Int64
 from tests.utils import assert_row_names, dataset_dependency_asdict, table_row_count
+
+
+@pytest.mark.parametrize("model", [DatasetInfo, ListingInfo])
+@pytest.mark.parametrize("legacy_version", [1, 2])
+def test_saved_dataset_info_older_versions_are_readable(
+    test_session, model, legacy_version
+):
+    excluded = {"dataset_uuid"} | ({"job_id"} if legacy_version == 1 else set())
+    legacy = create_model(
+        model.__name__,
+        __base__=DataModel,
+        **{
+            name: (field.annotation, field)
+            for name, field in model.model_fields.items()
+            if name not in excluded
+        },
+    )
+    ModelStore.remove(legacy)
+    legacy._version = legacy_version
+    ModelStore.register(legacy)
+    value = legacy(
+        name="inventory",
+        namespace="local",
+        project="local",
+        **({"job_id": "recorded-job"} if legacy_version == 2 else {}),
+    )
+    dc.read_values(dataset=[value], session=test_session).save("legacy_info")
+    ModelStore.remove(legacy)
+    ModelStore.register(model)
+
+    row = dc.read_dataset("legacy_info", session=test_session).to_values("dataset")[0]
+
+    assert row.name == "inventory"
+    assert set(type(row).model_fields) == set(legacy.model_fields)
+    if legacy_version == 2:
+        assert row.job_id == "recorded-job"
 
 
 @pytest.fixture
@@ -191,7 +232,7 @@ def test_create_dataset_already_exist_wrong_version(test_session, saved_dataset)
             ],
         )
     assert str(exc_info.value) == (
-        f"Version 1.0.0 already exists in dataset {saved_dataset.name}"
+        f"Dataset {saved_dataset.name} already has version 1.0.0"
     )
 
 
@@ -349,6 +390,77 @@ def test_create_dataset_from_sources_failed(
 
     with pytest.raises(DatasetNotFoundError):
         catalog.get_dataset(dataset_name)
+
+
+def test_create_dataset_from_sources_batches_storage_uris(
+    listed_bucket, cloud_test_catalog, dogs_dataset, project, mocker
+):
+    dataset_name = uuid.uuid4().hex
+    src_uri = cloud_test_catalog.src_uri
+    catalog = cloud_test_catalog.catalog
+    spy = mocker.spy(dc, "read_storage")
+
+    sources = [
+        f"{src_uri}/cats/",
+        f"ds://{dogs_dataset.full_name}",
+        f"{src_uri}/description",
+    ]
+    chain = catalog.create_dataset_from_sources(
+        dataset_name, sources, project, recursive=True
+    )
+
+    assert spy.call_count == 1
+    assert spy.call_args.args[0] == [f"{src_uri}/cats/", f"{src_uri}/description"]
+
+    dataset = catalog.get_dataset(
+        chain.name,
+        namespace_name=project.namespace.name,
+        project_name=project.name,
+        versions=None,
+    )
+    assert dataset.get_version(dataset.latest_version).sources == "\n".join(sources)
+    paths = set(chain.to_values("file.path"))
+    assert "cats/cat1" in paths
+    assert "dogs/dog1" in paths
+    assert "description" in paths
+
+
+def test_create_dataset_from_sources_isolates_heterogeneous_roots(
+    test_session, project, mocker
+):
+    calls: list[tuple[str, object]] = []
+
+    def _stub(kind):
+        def _fn(arg, **kwargs):
+            calls.append((kind, arg))
+            val = f"{kind}:{','.join(arg) if isinstance(arg, list) else arg}"
+            return dc.read_values(
+                v=[val], session=kwargs.get("session") or test_session
+            )
+
+        return _fn
+
+    mocker.patch("datachain.read_storage", side_effect=_stub("storage"))
+    mocker.patch("datachain.read_dataset", side_effect=_stub("dataset"))
+
+    sources = [
+        "ds://first_ds",
+        "s3://public-bucket/a/",
+        "s3://private-bucket/b/",
+        "/local/dir1/",
+        "s3://public-bucket/c/",
+        "file:///local/dir2/",
+    ]
+    chain = test_session.catalog.create_dataset_from_sources(
+        uuid.uuid4().hex, sources, project, recursive=True
+    )
+    assert calls == [
+        ("dataset", "first_ds"),
+        ("storage", ["s3://public-bucket/a/", "s3://public-bucket/c/"]),
+        ("storage", ["s3://private-bucket/b/"]),
+        ("storage", ["/local/dir1/", "file:///local/dir2/"]),
+    ]
+    assert len(chain.to_values("v")) == 4
 
 
 def test_create_dataset_whole_bucket(listed_bucket, cloud_test_catalog, project):
@@ -995,3 +1107,28 @@ def test_dataset_storage_dependencies(cloud_test_catalog, cloud_type, indirect):
             "removed": False,
         }
     ]
+
+
+@pytest.mark.parametrize("column", [None, "dataset"])
+def test_datasets_job_id_matches_description(test_session, column):
+    dc.read_values(value=[1, 2], session=test_session).save("with_job")
+    description = dc.describe("with_job", session=test_session)
+    assert description.job is not None
+    chain = dc.datasets(column=column, session=test_session)
+    job_column = f"{column}.job_id" if column else "job_id"
+    assert chain.to_list(job_column) == [(description.job.id,)]
+
+
+def test_saved_dataset_catalog_keeps_dataset_and_version_uuids(test_session):
+    source = dc.read_values(value=[1], session=test_session).save("inventory")
+    record = test_session.catalog.get_dataset("inventory", versions=None)
+    dc.datasets(column="dataset", session=test_session).filter(
+        dc.C("dataset.name") == "inventory"
+    ).save("catalog_snapshot")
+
+    (info,) = dc.read_dataset("catalog_snapshot", session=test_session).to_values(
+        "dataset"
+    )
+
+    assert info.dataset_uuid == record.uuid
+    assert info.uuid == record.get_version(source.version).uuid

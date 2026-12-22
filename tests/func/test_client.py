@@ -7,9 +7,9 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from fsspec.asyn import sync
+from fsspec.asyn import sync, sync_wrapper
 from fsspec.callbacks import DEFAULT_CALLBACK
-from hypothesis import HealthCheck, given, settings
+from hypothesis import given, settings
 from hypothesis import strategies as st
 from tqdm import tqdm
 
@@ -19,6 +19,7 @@ from datachain.client.fsspec import RangeListedClient
 from datachain.client.ranges import RangeListing
 from datachain.lib.file import File, FileError, FileRow
 from tests.data import ENTRIES
+from tests.utils import listing_pages
 
 _non_null_text = st.text(
     alphabet=st.characters(blacklist_categories=["Cc", "Cs"]), min_size=1
@@ -253,12 +254,7 @@ def test_gcs_listing_ends_at_hi(client, tree, mocker):
 
     mocker.patch.object(client.fs, "_call", counted)
 
-    async def listed():
-        page = await client._list_page("", lo, None, hi)
-        while page.token is not None:
-            page = await client._list_page("", lo, page.token, hi)
-
-    sync(get_loop(), listed)
+    sync(get_loop(), listing_pages, client, "", lo, hi)
     assert read == keys[10:21]  # startOffset includes the start key
 
 
@@ -356,7 +352,7 @@ def test_scandir_lists_keys_past_the_basic_multilingual_plane(
 @pytest.mark.parametrize(
     "tree", [{"dm": {"a": "x", "b": "x"}, "z": "x"}], indirect=True
 )
-def test_prefix_of_only_delete_markers_is_not_found(client, tree):
+def test_prefix_of_only_delete_markers_lists_rows_for_deleted_objects(client, tree):
     client.fs.rm([f"{client.uri}/dm/a", f"{client.uri}/dm/b"])
     listed = client.fs.call_s3("list_object_versions", Bucket=client.name, Prefix="dm/")
     for version in listed["Versions"]:
@@ -367,8 +363,25 @@ def test_prefix_of_only_delete_markers_is_not_found(client, tree):
             VersionId=version["VersionId"],
         )
 
-    with pytest.raises(FileNotFoundError):
-        scandir(client, "dm")
+    assert sorted((e.path, e.is_deleted) for e in scandir(client, "dm")) == [
+        ("dm/a", True),
+        ("dm/b", True),
+    ]
+
+
+@pytest.mark.parametrize("cloud_type", ["s3"], indirect=True)
+@pytest.mark.parametrize("version_aware", [False], indirect=True)
+def test_each_listing_checks_whether_the_bucket_holds_versions(client):
+    assert {e.version for e in scandir(client, "")} == {""}
+
+    client.fs.call_s3(
+        "put_bucket_versioning",
+        Bucket=client.name,
+        VersioningConfiguration={"Status": "Enabled"},
+    )
+    client.fs.pipe(f"{client.uri}/new", b"x")
+
+    assert {e.path: e.version for e in scandir(client, "")}["new"]
 
 
 @pytest.mark.parametrize("cloud_type", ["s3", "gs", "azure"], indirect=True)
@@ -494,9 +507,8 @@ def test_parse_url_file(tmp_path, rel_suffix, expected_uri_suffix, expected_rel)
     assert rel_part == expected_rel
 
 
-@pytest.mark.parametrize("cloud_type", ["s3", "gs", "azure"], indirect=True)
-def test_parse_url_cloud(cloud_test_catalog):
-    base_uri = cloud_test_catalog.src_uri
+@pytest.mark.parametrize("base_uri", ["s3://bucket", "gs://bucket", "az://bucket"])
+def test_parse_url_cloud(base_uri):
     cases = [
         # (rel_suffix, expected_rel)
         ("animals", "animals"),
@@ -511,19 +523,18 @@ def test_parse_url_cloud(cloud_test_catalog):
         assert rel_part == expected_rel, f"rel mismatch for {rel_suffix!r}"
 
 
-@settings(suppress_health_check=[HealthCheck.function_scoped_fixture], deadline=None)
+@pytest.mark.parametrize("scheme", ["file", "s3", "gs", "az"])
+@settings(deadline=None)
 @given(rel_path=_non_null_text)
-def test_get_client(cloud_test_catalog, rel_path, cloud_type):
-    catalog = cloud_test_catalog.catalog
-    bucket_uri = cloud_test_catalog.src_uri
-    url = f"{bucket_uri}/{rel_path}"
-    client = Client.get_client(url, catalog.cache)
+def test_get_client(scheme, rel_path):
+    base_uri = Path.cwd().as_uri() if scheme == "file" else f"{scheme}://bucket"
+    url = f"{base_uri}/{rel_path}"
+    client = Client.get_client(url, None)
     assert client
     assert client.uri
 
 
-@pytest.mark.parametrize("cloud_type", ["file"], indirect=True)
-def test_parse_file_absolute_path_without_protocol(cloud_test_catalog):
+def test_parse_file_absolute_path_without_protocol():
     working_dir = Path().absolute()
     uri, rel_part = Client.parse_url(str(working_dir / Path("animals")))
     assert uri == working_dir.as_uri()
@@ -531,7 +542,6 @@ def test_parse_file_absolute_path_without_protocol(cloud_test_catalog):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX root-path behavior")
-@pytest.mark.parametrize("cloud_type", ["file"], indirect=True)
 @pytest.mark.parametrize(
     "url,expected_uri,expected_rel",
     [
@@ -551,32 +561,27 @@ def test_parse_file_absolute_path_without_protocol(cloud_test_catalog):
         "uri-trailing-slash",
     ],
 )
-def test_parse_file_absolute_posix_root_paths(
-    cloud_test_catalog, url, expected_uri, expected_rel
-):
+def test_parse_file_absolute_posix_root_paths(url, expected_uri, expected_rel):
     uri, rel_part = Client.parse_url(url)
 
     assert uri == expected_uri
     assert rel_part == expected_rel
 
 
-@pytest.mark.parametrize("cloud_type", ["file"], indirect=True)
-def test_parse_file_relative_path_multiple_dirs_back(cloud_test_catalog):
+def test_parse_file_relative_path_multiple_dirs_back():
     uri, rel_part = Client.parse_url("../../animals".replace("/", os.sep))
     assert uri == Path().absolute().parents[1].as_uri()
     assert rel_part == "animals"
 
 
-@pytest.mark.parametrize("cloud_type", ["file"], indirect=True)
 @pytest.mark.parametrize("url", ["./animals".replace("/", os.sep), "animals"])
-def test_parse_file_relative_path_working_dir(cloud_test_catalog, url):
+def test_parse_file_relative_path_working_dir(url):
     uri, rel_part = Client.parse_url(url)
     assert uri == Path().absolute().as_uri()
     assert rel_part == "animals"
 
 
-@pytest.mark.parametrize("cloud_type", ["file"], indirect=True)
-def test_parse_file_relative_path_home_dir(cloud_test_catalog):
+def test_parse_file_relative_path_home_dir():
     if sys.platform == "win32":
         # home dir shortcut is not available on windows
         pytest.skip()
@@ -585,11 +590,10 @@ def test_parse_file_relative_path_home_dir(cloud_test_catalog):
     assert rel_part == "animals"
 
 
-@pytest.mark.parametrize("cloud_type", ["s3", "azure", "gs"], indirect=True)
-def test_parse_cloud_path_ends_with_slash(cloud_test_catalog):
-    uri = f"{cloud_test_catalog.src_uri}/animals/"
-    uri, rel_part = Client.parse_url(uri)
-    assert uri == cloud_test_catalog.src_uri
+@pytest.mark.parametrize("base_uri", ["s3://bucket", "gs://bucket", "az://bucket"])
+def test_parse_cloud_path_ends_with_slash(base_uri):
+    uri, rel_part = Client.parse_url(f"{base_uri}/animals/")
+    assert uri == base_uri
     assert rel_part == "animals/"
 
 
@@ -931,7 +935,7 @@ def test_put_in_cache_unpinned_stale_etag_raises(
     client.upload(b"v1", rel_path)
 
     file = File(source=ctc.src_uri, path=rel_path, etag="stale-etag", size=2)
-    with pytest.raises(FileNotFoundError, match="changed on the source"):
+    with pytest.raises(FileNotFoundError, match="changed in storage"):
         client.put_in_cache(file)
 
     assert not ctc.catalog.cache.contains(file)
@@ -963,7 +967,7 @@ def test_put_in_cache_s3_null_version_checks_etag(
         etag=uploaded_v1.etag,
         size=2,
     )
-    with pytest.raises(FileNotFoundError, match="changed on the source"):
+    with pytest.raises(FileNotFoundError, match="changed in storage"):
         client.put_in_cache(file)
 
     assert not ctc.catalog.cache.contains(file)
@@ -1099,3 +1103,59 @@ def test_get_file_versioned_special_char_in_key(
     )
     assert dst1.read_bytes() == b"v1"
     assert dst2.read_bytes() == b"version-2"
+
+
+@pytest.mark.parametrize("cloud_type", ["s3", "gs", "azure"], indirect=True)
+@pytest.mark.parametrize("tree", [{"changed": "woof"}], indirect=True)
+def test_open_object_rejects_changed_unversioned_object(client):
+    file = client.get_file_info("changed")
+    file.version = ""
+    client.fs.pipe_file(file.get_fs_path(), b"WOOF")
+    with pytest.raises(FileNotFoundError, match="changed in storage"):
+        with client.open_object(file, use_cache=False, block_size=2) as stream:
+            stream.read()
+
+
+@pytest.mark.parametrize("cloud_type", ["s3", "gs"], indirect=True)
+@pytest.mark.parametrize(
+    "unknown", [{"etag": "", "version": ""}, {"size": 0, "version": ""}, {"size": -1}]
+)
+def test_open_object_reads_without_listing_metadata(client, unknown):
+    file = client.get_file_info("dogs/dog1")
+    for name, value in unknown.items():
+        setattr(file, name, value)
+    with client.open_object(file, use_cache=False) as stream:
+        assert stream.read() == b"woof"
+
+
+@pytest.mark.parametrize("cloud_type", ["s3", "gs"], indirect=True)
+@pytest.mark.parametrize("version_aware", [True], indirect=True)
+@pytest.mark.parametrize("size", [0, 7])
+def test_open_object_rejects_inconsistent_pinned_size(cloud_type, client, mocker, size):
+    file = client.get_file_info("dogs/dog1")
+    file.size = size
+    opened = mocker.spy(client.fs, "open")
+    with pytest.raises(FileNotFoundError, match=f"size was {size}, now 4"):
+        client.open_object(file, use_cache=False).read()
+    if cloud_type == "s3" and size:  # a stream of S3 opens nothing of s3fs
+        assert opened.call_count == 0
+    else:
+        assert opened.spy_return.closed
+
+
+@pytest.mark.parametrize(
+    "cloud_type,metadata_calls",
+    [("s3", 0), ("gs", 1), ("azure", 2)],
+    indirect=["cloud_type"],
+)
+@pytest.mark.parametrize("version_aware", [False, True], indirect=True)
+def test_open_object_reuses_backend_metadata_for_validation(
+    client, mocker, metadata_calls
+):
+    file = client.get_file_info("dogs/dog1")
+    info = mocker.spy(client.fs, "_info")
+    # info() runs through the spied _info() on every gcsfs version
+    mocker.patch.object(client.fs, "info", sync_wrapper(client.fs._info, client.fs))
+    with client.open_object(file, use_cache=False, block_size=2) as stream:
+        assert stream.read() == b"woof"
+    assert info.call_count == metadata_calls

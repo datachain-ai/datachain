@@ -1,10 +1,14 @@
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from enum import StrEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated, Literal, cast, get_args, get_origin
 
-from datachain.func import case, ifelse, isnone, or_
-from datachain.lib.signal_schema import SignalSchema
-from datachain.query.schema import Column
+import sqlalchemy as sa
+
+from datachain.func import ifelse
+from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
+from datachain.lib.utils import DataChainColumnError, unique_name
+from datachain.query.schema import DEFAULT_DELIMITER, Column
+from datachain.sql.types import String
 
 if TYPE_CHECKING:
     from datachain.lib.dc import DataChain
@@ -24,6 +28,144 @@ class CompareStatus(StrEnum):
     SAME = "S"
 
 
+def _differs(left: Column, right: Column) -> sa.ColumnElement[bool]:
+    return sa.func.coalesce(left != right, left.is_(None) != right.is_(None))
+
+
+def _md5_differs(left: Column, right: Column) -> sa.ColumnElement[bool]:
+    both = sa.func.coalesce(sa.and_(left != "", right != ""), sa.false())
+    return sa.and_(both, _differs(left, right))
+
+
+def _check_status_col(name: str | None, schema: SignalSchema) -> None:
+    if name and (
+        "." in name
+        or DEFAULT_DELIMITER in name
+        or name == "sys"
+        or schema.values.get(name, str) is not str
+    ):
+        raise DataChainColumnError(
+            name, "status_col must be a top-level str signal other than sys"
+        )
+
+
+def _normalize_leaf_type(typ: object) -> object:
+    from datachain.lib.data_model import unwrap_optional
+
+    while get_origin(typ) is Annotated:
+        typ = get_args(typ)[0]
+    inner, _ = unwrap_optional(typ)
+    while get_origin(inner) is Annotated:
+        inner = get_args(inner)[0]
+    if get_origin(inner) is Literal:
+        arg_types = {type(v) for v in get_args(inner)}
+        if len(arg_types) == 1:
+            return next(iter(arg_types))
+    return inner
+
+
+def _same_leaf_type(left: object, right: object) -> bool:
+    from datachain.lib.dc.schema_widening import _same_type
+
+    return _same_type(_normalize_leaf_type(left), _normalize_leaf_type(right))
+
+
+def _default_compare(
+    left: SignalSchema, right: SignalSchema, on: list[str], right_on: list[str]
+) -> list[str] | None:
+    """Non-key columns to compare; None when the schemas differ, which makes
+    every matched row modified."""
+
+    def nodes(schema: SignalSchema, keys: list[str]) -> dict[str, tuple[bool, object]]:
+        paths = [schema.to_db_col(k) for k in keys]
+        tree = schema.get_flat_tree(include_sys=False)
+        items = [(DEFAULT_DELIMITER.join(p), sub, typ) for p, typ, sub, _ in tree]
+        # Skip keys with their fields and parent models; the parents' other
+        # fields stay.
+        return {
+            n: (sub, typ)
+            for n, sub, typ in items
+            if not any(
+                k == n
+                or k.startswith(n + DEFAULT_DELIMITER)
+                or n.startswith(k + DEFAULT_DELIMITER)
+                for k in paths
+            )
+        }
+
+    left_nodes = nodes(left, on)
+    right_nodes = nodes(right, right_on)
+    if left_nodes.keys() != right_nodes.keys():
+        return None
+    for n, (l_sub, l_typ) in left_nodes.items():
+        r_sub, r_typ = right_nodes[n]
+        if l_sub != r_sub or (not l_sub and not _same_leaf_type(l_typ, r_typ)):
+            return None
+    return [n for n, (sub, _) in left_nodes.items() if not sub]
+
+
+def _paths(schema: SignalSchema, name: str) -> dict[str, tuple[str, bool, object]]:
+    """Each node under ``name`` by its DB path relative to ``name``: its DB name,
+    whether it is a model node, and its type."""
+    prefix = schema.to_db_col(name)
+    nodes = (
+        (DEFAULT_DELIMITER.join(path), sub, typ)
+        for path, typ, sub, _ in schema.resolve(name).get_flat_tree(include_sys=False)
+    )
+    return {db.removeprefix(prefix): (db, sub, typ) for db, sub, typ in nodes}
+
+
+def _pair_leaves(
+    left: SignalSchema,
+    right: SignalSchema,
+    names: list[str],
+    right_names: list[str],
+    *,
+    check_types: bool = False,
+) -> tuple[list[str] | None, list[str] | None]:
+    """DB columns of each compared pair, matched by their path under it; None when
+    the shapes (or leaf types, if ``check_types`` is set) differ."""
+    lpaths = [_paths(left, name) for name in names]
+    rpaths = [_paths(right, name) for name in right_names]
+    lcols: list[str] = []
+    rcols: list[str] = []
+    for lp, rp in zip(lpaths, rpaths, strict=True):
+        if lp.keys() != rp.keys():
+            return None, None
+        for path, (col, sub, l_typ) in lp.items():
+            r_col, r_sub, r_typ = rp[path]
+            if sub != r_sub:
+                return None, None
+            if not sub:
+                if check_types and not _same_leaf_type(l_typ, r_typ):
+                    return None, None
+                lcols.append(col)
+                rcols.append(r_col)
+    return lcols, rcols
+
+
+def _pair_keys(
+    left: SignalSchema, right: SignalSchema, on: list[str], right_on: list[str] | None
+) -> tuple[list[str], list[str]]:
+    lcols, rcols = _pair_leaves(left, right, on, right_on or on)
+    if lcols is None or rcols is None:  # differently shaped keys pair positionally
+        lcols = cast("list[str]", left.resolve(*on).db_signals())
+        rcols = cast("list[str]", right.resolve(*(right_on or on)).db_signals())
+    return lcols, rcols
+
+
+def _status(
+    branches: list, modified_cond: sa.ColumnElement, same: bool, modified: bool
+) -> sa.ColumnElement:
+    # The diff filter leaves matched rows of one status unless both are kept.
+    matched: sa.ColumnElement = sa.literal(
+        CompareStatus.SAME if same else CompareStatus.MODIFIED
+    )
+    if same and modified:
+        matched = sa.case((modified_cond, CompareStatus.MODIFIED), else_=matched)
+    return sa.case(*branches, else_=matched) if branches else matched
+
+
 def _compare(  # noqa: C901
     left: "DataChain",
     right: "DataChain",
@@ -36,11 +178,12 @@ def _compare(  # noqa: C901
     modified: bool = True,
     same: bool = True,
     status_col: str | None = None,
+    md5: tuple[str, str] | None = None,
 ) -> "DataChain":
     """Comparing two chains by identifying rows that are added, deleted, modified
-    or same"""
-    rname = "right_"
-    schema = left.signals_schema  # final chain must have schema from left chain
+    or same. ``md5`` names a File's left and right MD5 signals: where both are
+    set, they decide instead of the last ``compare`` pair (the etag)."""
+    schema = left.signals_schema.clone_without_sys_signals()
 
     def _to_list(obj: str | Sequence[str] | None) -> list[str] | None:
         if obj is None:
@@ -64,112 +207,116 @@ def _compare(  # noqa: C901
         raise ValueError("'compare' must be defined if 'right_compare' is defined")
     if compare and right_compare and len(compare) != len(right_compare):
         raise ValueError("'compare' and 'right_compare' must have the same length")
+    _check_status_col(status_col, left.signals_schema)
 
-    # all left and right columns
-    cols = left.signals_schema.clone_without_sys_signals().db_signals()
-    right_cols = right.signals_schema.clone_without_sys_signals().db_signals()
-    cols_select = list(left.signals_schema.clone_without_sys_signals().values.keys())
+    right_schema = right.signals_schema.clone_without_sys_signals()
 
     left.signals_schema.reject_union_keys("diff", *on)
     right.signals_schema.reject_union_keys("diff", *(right_on or on))
 
-    # getting correct on and right_on column names
-    on_ = on
-    on = left.signals_schema.resolve(*on).db_signals()  # type: ignore[assignment]
-    right_on = right.signals_schema.resolve(*(right_on or on_)).db_signals()  # type: ignore[assignment]
-
-    # getting correct compare and right_compare column names if they are defined
+    default_compare = not compare
     if compare:
-        compare_ = compare
-        compare = left.signals_schema.resolve(*compare).db_signals()  # type: ignore[assignment]
-        right_compare = right.signals_schema.resolve(
-            *(right_compare or compare_)
-        ).db_signals()  # type: ignore[assignment]
-    elif not compare and len(cols) != len(right_cols):
-        # here we will mark all rows that are not added or deleted as modified since
-        # there was no explicit list of compare columns provided (meaning we need
-        # to check all columns to determine if row is modified or same), but
-        # the number of columns on left and right is not the same (one of the chains
-        # have additional column)
-        compare = None
-        right_compare = None
+        compare, right_compare = _pair_leaves(
+            schema, right_schema, compare, right_compare or compare, check_types=True
+        )
     else:
-        # we are checking all columns as explicit compare is not defined
-        compare = right_compare = [c for c in cols if c in right_cols and c not in on]  # type: ignore[misc]
-
-    # get diff column names
-    diff_col = status_col or STATUS_COL_NAME
-    ldiff_col = LEFT_DIFF_COL_NAME
-    rdiff_col = RIGHT_DIFF_COL_NAME
-
-    # adding helper diff columns, which will be removed after
-    left = left.mutate(**{ldiff_col: 1})
-    right = right.mutate(**{rdiff_col: 1})
-
-    if compare is None:
-        modified_cond = True
-    elif len(compare) == 0:
-        modified_cond = False
-    else:
-
-        def _differs(lc, rc):
-            right_col = C(f"{rname}{rc}") if lc == rc else C(rc)
-            # null-aware: ``a != b`` is NULL (not true) when either side is NULL
-            return or_(C(lc) != right_col, isnone(C(lc)) != isnone(right_col))
-
-        modified_cond = or_(  # type: ignore[assignment]
-            *[
-                _differs(c, rc)
-                for c, rc in zip(compare, right_compare, strict=False)  # type: ignore[arg-type]
-            ]
+        compare = right_compare = _default_compare(
+            schema,
+            right_schema,
+            on,  # type: ignore[arg-type]
+            right_on or on,  # type: ignore[arg-type]
         )
 
-    dc_diff = (
-        left.merge(right, on=on, right_on=right_on, rname=rname, full=True)
-        .mutate(
-            **{
-                diff_col: case(
-                    (isnone(ldiff_col), CompareStatus.DELETED),
-                    (isnone(rdiff_col), CompareStatus.ADDED),
-                    (modified_cond, CompareStatus.MODIFIED),
-                    else_=CompareStatus.SAME,
-                )
-            }
-        )
-        # when the row is deleted, we need to take column values from the right chain
-        .mutate(
-            **{
-                f"{l_on}": ifelse(
-                    C(diff_col) == CompareStatus.DELETED,
-                    C(f"{rname + l_on if on == right_on else r_on}"),
-                    C(l_on),
-                )
-                for l_on, r_on in zip(on, right_on, strict=False)  # type: ignore[arg-type]
-            }
-        )
-        .select_except(ldiff_col, rdiff_col)
+    on, right_on = _pair_keys(schema, right_schema, on, right_on)  # type: ignore[arg-type]
+
+    names = {name.partition(".")[0] for name in (*schema.values, *right_schema.values)}
+    inner = not added and not deleted
+    branches = []
+    # A merge can drop sys__id, and a present row can have all NULL keys.
+    if deleted:
+        left_presence = unique_name(LEFT_DIFF_COL_NAME, names)
+        left = left.mutate(**{left_presence: 1})
+        branches.append((C(left_presence).is_(None), CompareStatus.DELETED))
+    if not inner:
+        right_presence = unique_name(RIGHT_DIFF_COL_NAME, names)
+        right = right.mutate(**{right_presence: 1})
+        branches.append((C(right_presence).is_(None), CompareStatus.ADDED))
+    dc_diff, renames = left._merge_with_renames(right, on, right_on, inner, deleted)
+
+    def right_column(name: str) -> Column:
+        return C(renames[name])
+
+    synthesized_md5 = (
+        left._query._synthesized_added_file_columns()
+        | right._query._synthesized_added_file_columns()
+        if default_compare
+        else set()
+    )
+    default_md5_cols = (
+        {
+            DEFAULT_DELIMITER.join(info.path)
+            for info in schema.added_file_columns()
+            if info.field == "md5"
+        }
+        & {
+            DEFAULT_DELIMITER.join(info.path)
+            for info in right_schema.added_file_columns()
+            if info.field == "md5"
+        }
+        & synthesized_md5
+        if default_compare
+        else set()
     )
 
-    if not added:
-        dc_diff = dc_diff.filter(C(diff_col) != CompareStatus.ADDED)
-    if not modified:
-        dc_diff = dc_diff.filter(C(diff_col) != CompareStatus.MODIFIED)
-    if not same:
-        dc_diff = dc_diff.filter(C(diff_col) != CompareStatus.SAME)
-    if not deleted:
-        dc_diff = dc_diff.filter(C(diff_col) != CompareStatus.DELETED)
+    modified_cond = (
+        sa.or_(
+            *_by_md5(
+                [
+                    _md5_differs(C(lc), right_column(rc))
+                    if lc == rc and lc in default_md5_cols
+                    else _differs(C(lc), right_column(rc))
+                    for lc, rc in zip(compare, right_compare or (), strict=False)
+                ],
+                schema,
+                right_schema,
+                right_column,
+                md5,
+            )
+        )
+        if compare
+        else sa.literal(compare is None)
+    )
 
+    query = dc_diff._query.select()
+    missing = [condition for condition, _ in branches]
+    if same != modified:
+        keep_matched = modified_cond if modified else ~modified_cond
+        query = query.filter(sa.or_(keep_matched, *missing))
+    elif not same:
+        query = query.filter(sa.or_(*missing))
+    if deleted and not added:
+        query = query.filter(C(right_presence).is_not(None))
+
+    projection: dict[str, sa.ColumnElement] = {}
+    if deleted:
+        # Restore deleted keys with their model field types.
+        projection = {
+            lc: ifelse(C(left_presence).is_(None), right_column(rc), C(lc))
+            .get_column(dc_diff.signals_schema)
+            .label(lc)
+            for lc, rc in zip(on, right_on, strict=False)  # type: ignore[arg-type]
+        }
     if status_col:
-        cols_select.append(diff_col)
+        status = _status(branches, modified_cond, same, modified)
+        projection[status_col] = sa.type_coerce(status, String()).label(status_col)
+        schema = SignalSchema({status_col: str}) | schema
 
-    dc_diff = dc_diff.select(*cols_select)
-
-    # final schema is schema from the left chain with status column added if needed
-    dc_diff.signals_schema = (
-        schema if not status_col else SignalSchema({status_col: str}) | schema
+    query = query.select(
+        *(projection.get(c, c) for c in cast("list[str]", schema.db_signals()))
     )
-
-    return dc_diff
+    if projection:
+        query = query.select()  # later clauses see the projection, not its sources
+    return dc_diff._evolve(query=query, signal_schema=schema)
 
 
 def compare_and_split(
@@ -228,10 +375,11 @@ def compare_and_split(
         )
         ```
     """
-    status_col = STATUS_COL_NAME
-
-    res = _compare(
-        left,
+    status_col = unique_name(
+        STATUS_COL_NAME,
+        left.signals_schema.values.keys() | right.signals_schema.values.keys(),
+    )
+    res = left.diff(
         right,
         on,
         right_on=right_on,
@@ -259,3 +407,36 @@ def compare_and_split(
         chains[CompareStatus.SAME.value] = filter_by_status(CompareStatus.SAME)
 
     return chains
+
+
+def _is_file_md5_col(schema: SignalSchema, db_col: str) -> bool:
+    return any(
+        info.field == "md5" and DEFAULT_DELIMITER.join(info.path) == db_col
+        for info in schema.added_file_columns()
+    )
+
+
+def _by_md5(
+    differs: list[sa.ColumnElement[bool]],
+    left: SignalSchema,
+    right: SignalSchema,
+    right_column: Callable[[str], Column],
+    md5: tuple[str, str] | None,
+) -> list[sa.ColumnElement[bool]]:
+    """``differs`` with its last item, the etag, replaced by comparing the MD5
+    signals ``md5`` where both rows have one."""
+    if not md5:
+        return differs
+    try:
+        lm = cast("list[str]", left.resolve(md5[0]).db_signals())[0]
+        rm = cast("list[str]", right.resolve(md5[1]).db_signals())[0]
+    except SignalResolvingError:
+        return differs
+    if not (_is_file_md5_col(left, lm) and _is_file_md5_col(right, rm)):
+        return differs
+    left_md5, right_md5 = C(lm), right_column(rm)
+    both = sa.func.coalesce(sa.and_(left_md5 != "", right_md5 != ""), sa.false())
+    return [
+        *differs[:-1],
+        sa.case((both, _differs(left_md5, right_md5)), else_=differs[-1]),
+    ]

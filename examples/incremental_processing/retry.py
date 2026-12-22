@@ -11,10 +11,9 @@ This script demonstrates DataChain's retry functionality by:
 from datetime import UTC, datetime
 
 import datachain as dc
-from datachain import C, DataModel
 
 
-class ProcessingResult(DataModel):
+class ProcessingResult(dc.DataModel):
     """Data model for processing results."""
 
     processed_content: str
@@ -58,9 +57,9 @@ def retry_processing_example():
         "fifth item",
     ]
 
-    initial_chain = dc.read_values(
-        item_id=sample_ids, content=sample_contents, in_memory=True
-    ).save(name="sample_data")
+    initial_chain = dc.read_values(item_id=sample_ids, content=sample_contents).save(
+        name="sample_data"
+    )
     print(f"Created dataset with {initial_chain.count()} records\n")
 
     # Step 2: First processing pass - some records will fail
@@ -83,15 +82,16 @@ def retry_processing_example():
     print(f"First pass completed. Total records: {first_pass.count()}")
 
     # Show results of first pass
-    error_count = first_pass.filter(C("result.error") != "").count()
-    success_count = first_pass.filter(C("result.error") == "").count()
+    error_count = first_pass.filter(dc.C("result.error") != "").count()
+    success_count = first_pass.filter(dc.C("result.error") == "").count()
     print(f"Successful: {success_count}, Failed: {error_count}")
 
     print("\nFirst pass results:")
     first_pass.show()
 
-    # Step 3: Retry processing - only failed records will be reprocessed
-    # Note how we use exactly the same DataChain code as above
+    # Step 3: Retry processing - only failed records will be reprocessed.
+    # Note: for one-off or non-delta backfills of missing/failed rows on an
+    # existing dataset, you can also use `.fill_map(where=..., col=fn)` directly.
     print("\nStep 3: Retry processing (failed records will be reprocessed)...")
     retry_chain = (
         dc.read_dataset(
@@ -109,8 +109,8 @@ def retry_processing_example():
     print(f"Retry pass completed. Total records: {retry_chain.count()}")
 
     # Show final results
-    final_error_count = retry_chain.filter(C("result.error") != "").count()
-    final_success_count = retry_chain.filter(C("result.error") == "").count()
+    final_error_count = retry_chain.filter(dc.C("result.error") != "").count()
+    final_success_count = retry_chain.filter(dc.C("result.error") == "").count()
     print(f"Final - Successful: {final_success_count}, Failed: {final_error_count}")
 
     print("\nFinal results after retry:")
@@ -127,4 +127,5 @@ def retry_processing_example():
 
 
 if __name__ == "__main__":
-    retry_processing_example()
+    with dc.Session("retry", in_memory=True):
+        retry_processing_example()

@@ -1,16 +1,22 @@
+import secrets
 from collections.abc import Sequence
-from functools import wraps
-from typing import TYPE_CHECKING, TypeVar, cast
+from functools import partial, wraps
+from typing import TYPE_CHECKING, NoReturn, TypeVar, cast
 
-import sqlalchemy
-from sqlalchemy.sql.elements import BindParameter
+from pydantic import Field
+from sqlalchemy import BindParameter
 from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
-from datachain.func.base import Function
+from datachain.error import DataChainSkipException
+
+# Resolve the parent package before func.base to keep import-lock ordering consistent.
+from datachain.func import base
 from datachain.lib.data_model import DataModel, DataType
 from datachain.lib.utils import DataChainParamsError
-from datachain.query.schema import DEFAULT_DELIMITER, ColumnExpr
+from datachain.query.schema import ColumnExpr
 from datachain.utils import getenv_bool
+
+from .merge import DatasetMergeError, MergeColType  # noqa: F401 - re-export
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -22,6 +28,7 @@ if TYPE_CHECKING:
 
     P = ParamSpec("P")
 
+Function = base.Function
 D = TypeVar("D", bound="DataChain")
 
 
@@ -33,6 +40,15 @@ def is_studio() -> bool:
 def is_local() -> bool:
     """Check if the runtime environment is local (not Studio)."""
     return not is_studio()
+
+
+def skip_execution(reason: str) -> NoReturn:
+    """End a Studio job early as complete and skip the pipeline jobs that depend on it.
+
+    Args:
+        reason: Why the job has nothing to do, shown on the job and its run.
+    """
+    raise DataChainSkipException(reason)
 
 
 def resolve_columns(
@@ -120,65 +136,6 @@ class DatasetFromValuesError(DataChainParamsError):
         super().__init__(f"Dataset{name} from values error: {msg}")
 
 
-MergeColType = str | Function | ColumnExpr
-
-
-def _validate_merge_on(
-    on: MergeColType | Sequence[MergeColType],
-    ds: "DataChain",
-) -> Sequence[MergeColType]:
-    if isinstance(on, (str, ColumnExpr)):
-        return [on]
-    if isinstance(on, Function):
-        return [on.get_column(ds.signals_schema, table=ds._query.table)]
-    if isinstance(on, Sequence):
-        return [
-            c.get_column(ds.signals_schema, table=ds._query.table)
-            if isinstance(c, Function)
-            else c
-            for c in on
-        ]
-
-
-def _get_merge_error_str(col: MergeColType) -> str:
-    if isinstance(col, str):
-        return col
-    if isinstance(col, Function):
-        return f"{col.name}()"
-    if isinstance(col, sqlalchemy.Column):
-        return col.name.replace(DEFAULT_DELIMITER, ".")
-    if isinstance(col, ColumnExpr) and hasattr(col, "name"):
-        return f"{col.name} expression"
-    return str(col)
-
-
-class DatasetMergeError(DataChainParamsError):
-    """Raised when merging two chains fails."""
-
-    def __init__(
-        self,
-        on: MergeColType | Sequence[MergeColType],
-        right_on: MergeColType | Sequence[MergeColType] | None,
-        msg: str,
-    ):
-        """Build the error from the merge keys and the failure reason."""
-
-        def _get_str(
-            on: MergeColType | Sequence[MergeColType],
-        ) -> str:
-            if isinstance(on, (str, Function, ColumnExpr)) or not isinstance(
-                on, Sequence
-            ):
-                return _get_merge_error_str(on)
-            return ", ".join([_get_merge_error_str(col) for col in on])
-
-        on_str = _get_str(on)
-        right_on_str = (
-            ", right_on='" + _get_str(right_on) + "'" if right_on is not None else ""
-        )
-        super().__init__(f"Merge error on='{on_str}'{right_on_str}: {msg}")
-
-
 OutputType = DataType | Sequence[str] | dict[str, DataType] | None
 
 
@@ -187,3 +144,11 @@ class Sys(DataModel):
 
     id: int
     rand: int
+
+
+class SysRand(DataModel):
+    """`sys` as a read of files written by DataChain outputs it: their stored
+    `rand`, random for a file without one. `id` is assigned on write.
+    """
+
+    rand: int = Field(default_factory=partial(secrets.randbits, 63))

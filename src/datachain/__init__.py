@@ -1,61 +1,172 @@
-from importlib.metadata import version
+# ruff: noqa: TC004
 
-from datachain import func, llm  # re-export submodule namespaces
-from datachain.client import BucketStatus, bucket_status
-from datachain.lib.data_model import DataModel, DataType, is_chain_type
-from datachain.lib.dc import (
-    C,
-    Column,
-    ColumnExpr,
-    DataChain,
-    DataChainSchema,
-    Listing,
-    Sys,
-    datasets,
-    delete_dataset,
-    is_local,
-    is_studio,
-    list_storage,
-    listings,
-    move_dataset,
-    read_csv,
-    read_database,
-    read_dataset,
-    read_hf,
-    read_json,
-    read_pandas,
-    read_parquet,
-    read_records,
-    read_storage,
-    read_values,
-    read_zarr,
-)
-from datachain.lib.file import (
-    ArrowRow,
-    Audio,
-    AudioFile,
-    AudioFragment,
-    File,
-    FileError,
-    FileRow,
-    Image,
-    ImageFile,
-    TarVFile,
-    TextFile,
-    Video,
-    VideoFile,
-    VideoFragment,
-    VideoFrame,
-)
-from datachain.lib.model_store import ModelStore
-from datachain.lib.namespaces import delete_namespace
-from datachain.lib.projects import create as create_project
-from datachain.lib.udf import Aggregator, Generator, Mapper
-from datachain.lib.utils import AbstractUDF, DataChainError
-from datachain.query import metrics, param
-from datachain.query.session import Session
+from typing import TYPE_CHECKING
 
-__version__ = version("datachain")
+from datachain.lazy import lazy_exports
+
+if TYPE_CHECKING:
+    from datachain import checks, evals, func, llm
+    from datachain.client import BucketStatus, bucket_status
+    from datachain.error import (
+        DataChainError,
+        DataChainSkipException,
+        SchemaDriftError,
+    )
+    from datachain.lib.data_model import DataModel, DataType, is_chain_type
+    from datachain.lib.dataset_description import DatasetDescription
+    from datachain.lib.dc import (
+        C,
+        Column,
+        ColumnExpr,
+        DataChain,
+        DataChainSchema,
+        DatasetMergeError,
+        Listing,
+        Sys,
+        delete_dataset,
+        describe,
+        is_local,
+        is_studio,
+        list_storage,
+        move_dataset,
+        read_csv,
+        read_database,
+        read_dataset,
+        read_hf,
+        read_json,
+        read_lance,
+        read_lerobot,
+        read_mcap,
+        read_pandas,
+        read_parquet,
+        read_records,
+        read_storage,
+        read_values,
+        read_webdataset,
+        read_zarr,
+        register_dataset,
+        skip_execution,
+    )
+
+    # Also submodule names in `datachain.lib.dc`; mypy binds the module otherwise.
+    from datachain.lib.dc.datasets import datasets
+    from datachain.lib.dc.listings import listings
+    from datachain.lib.file import (
+        ArrowRow,
+        Audio,
+        AudioFile,
+        AudioFragment,
+        File,
+        FileChangedError,
+        FileError,
+        FileRow,
+        Image,
+        ImageFile,
+        TarVFile,
+        TextFile,
+        Video,
+        VideoFile,
+        VideoFragment,
+        VideoFrame,
+        ZipVFile,
+    )
+    from datachain.lib.lerobot import LeRobotFrames, LeRobotSource
+    from datachain.lib.mcap import McapFile, McapSlice
+    from datachain.lib.model_store import ModelStore
+    from datachain.lib.namespaces import delete_namespace
+    from datachain.lib.projects import create as create_project
+    from datachain.lib.tree_file import TreeFile
+    from datachain.lib.udf import Aggregator, BatchMapper, Generator, Mapper
+    from datachain.lib.utils import AbstractUDF
+    from datachain.query import metrics, param
+    from datachain.query.dataset import UnionSchemaMismatchError
+    from datachain.query.session import Session
+
+    __version__: str
+
+_LAZY = {
+    "__version__": "datachain._version:__version__",
+    "AbstractUDF": "datachain.lib.utils:AbstractUDF",
+    "Aggregator": "datachain.lib.udf:Aggregator",
+    "ArrowRow": "datachain.lib.file:ArrowRow",
+    "Audio": "datachain.lib.file:Audio",
+    "AudioFile": "datachain.lib.file:AudioFile",
+    "AudioFragment": "datachain.lib.file:AudioFragment",
+    "BatchMapper": "datachain.lib.udf:BatchMapper",
+    "BucketStatus": "datachain.client:BucketStatus",
+    "C": "datachain.lib.dc:C",
+    "Column": "datachain.lib.dc:Column",
+    "ColumnExpr": "datachain.lib.dc:ColumnExpr",
+    "DataChain": "datachain.lib.dc:DataChain",
+    "DataChainError": "datachain.error:DataChainError",
+    "DataChainSchema": "datachain.lib.dc:DataChainSchema",
+    "DataChainSkipException": "datachain.error:DataChainSkipException",
+    "DataModel": "datachain.lib.data_model:DataModel",
+    "DataType": "datachain.lib.data_model:DataType",
+    "DatasetDescription": "datachain.lib.dataset_description:DatasetDescription",
+    "DatasetMergeError": "datachain.lib.dc:DatasetMergeError",
+    "File": "datachain.lib.file:File",
+    "FileChangedError": "datachain.lib.file:FileChangedError",
+    "FileError": "datachain.lib.file:FileError",
+    "FileRow": "datachain.lib.file:FileRow",
+    "Generator": "datachain.lib.udf:Generator",
+    "Image": "datachain.lib.file:Image",
+    "ImageFile": "datachain.lib.file:ImageFile",
+    "LeRobotFrames": "datachain.lib.lerobot:LeRobotFrames",
+    "LeRobotSource": "datachain.lib.lerobot:LeRobotSource",
+    "Listing": "datachain.lib.dc:Listing",
+    "Mapper": "datachain.lib.udf:Mapper",
+    "McapFile": "datachain.lib.mcap:McapFile",
+    "McapSlice": "datachain.lib.mcap:McapSlice",
+    "ModelStore": "datachain.lib.model_store:ModelStore",
+    "SchemaDriftError": "datachain.error:SchemaDriftError",
+    "Session": "datachain.query.session:Session",
+    "Sys": "datachain.lib.dc:Sys",
+    "TarVFile": "datachain.lib.file:TarVFile",
+    "TextFile": "datachain.lib.file:TextFile",
+    "TreeFile": "datachain.lib.tree_file:TreeFile",
+    "UnionSchemaMismatchError": "datachain.query.dataset:UnionSchemaMismatchError",
+    "Video": "datachain.lib.file:Video",
+    "VideoFile": "datachain.lib.file:VideoFile",
+    "VideoFragment": "datachain.lib.file:VideoFragment",
+    "VideoFrame": "datachain.lib.file:VideoFrame",
+    "ZipVFile": "datachain.lib.file:ZipVFile",
+    "bucket_status": "datachain.client:bucket_status",
+    "checks": "datachain.checks",
+    "create_project": "datachain.lib.projects:create",
+    "datasets": "datachain.lib.dc:datasets",
+    "delete_dataset": "datachain.lib.dc:delete_dataset",
+    "delete_namespace": "datachain.lib.namespaces:delete_namespace",
+    "describe": "datachain.lib.dc:describe",
+    "evals": "datachain.evals",
+    "func": "datachain.func",
+    "is_chain_type": "datachain.lib.data_model:is_chain_type",
+    "is_local": "datachain.lib.dc:is_local",
+    "is_studio": "datachain.lib.dc:is_studio",
+    "list_storage": "datachain.lib.dc:list_storage",
+    "listings": "datachain.lib.dc:listings",
+    "llm": "datachain.llm",
+    "metrics": "datachain.query.metrics",
+    "move_dataset": "datachain.lib.dc:move_dataset",
+    "param": "datachain.query:param",
+    "read_csv": "datachain.lib.dc:read_csv",
+    "read_database": "datachain.lib.dc:read_database",
+    "read_dataset": "datachain.lib.dc:read_dataset",
+    "read_hf": "datachain.lib.dc:read_hf",
+    "read_json": "datachain.lib.dc:read_json",
+    "read_lance": "datachain.lib.dc:read_lance",
+    "read_lerobot": "datachain.lib.dc:read_lerobot",
+    "read_mcap": "datachain.lib.dc:read_mcap",
+    "read_pandas": "datachain.lib.dc:read_pandas",
+    "read_parquet": "datachain.lib.dc:read_parquet",
+    "read_records": "datachain.lib.dc:read_records",
+    "read_storage": "datachain.lib.dc:read_storage",
+    "read_values": "datachain.lib.dc:read_values",
+    "read_webdataset": "datachain.lib.dc:read_webdataset",
+    "read_zarr": "datachain.lib.dc:read_zarr",
+    "register_dataset": "datachain.lib.dc:register_dataset",
+    "skip_execution": "datachain.lib.dc:skip_execution",
+}
 
 __all__ = [
     "AbstractUDF",
@@ -64,6 +175,7 @@ __all__ = [
     "Audio",
     "AudioFile",
     "AudioFragment",
+    "BatchMapper",
     "BucketStatus",
     "C",
     "Column",
@@ -71,30 +183,45 @@ __all__ = [
     "DataChain",
     "DataChainError",
     "DataChainSchema",
+    "DataChainSkipException",
     "DataModel",
     "DataType",
+    "DatasetDescription",
+    "DatasetMergeError",
     "File",
+    "FileChangedError",
     "FileError",
     "FileRow",
     "Generator",
     "Image",
     "ImageFile",
+    "LeRobotFrames",
+    "LeRobotSource",
     "Listing",
     "Mapper",
+    "McapFile",
+    "McapSlice",
     "ModelStore",
+    "SchemaDriftError",
     "Session",
     "Sys",
     "TarVFile",
     "TextFile",
+    "TreeFile",
+    "UnionSchemaMismatchError",
     "Video",
     "VideoFile",
     "VideoFragment",
     "VideoFrame",
+    "ZipVFile",
     "bucket_status",
+    "checks",
     "create_project",
     "datasets",
     "delete_dataset",
     "delete_namespace",
+    "describe",
+    "evals",
     "func",
     "is_chain_type",
     "is_local",
@@ -110,10 +237,19 @@ __all__ = [
     "read_dataset",
     "read_hf",
     "read_json",
+    "read_lance",
+    "read_lerobot",
+    "read_mcap",
     "read_pandas",
     "read_parquet",
     "read_records",
     "read_storage",
     "read_values",
+    "read_webdataset",
     "read_zarr",
+    "register_dataset",
+    "skip_execution",
 ]
+
+
+lazy_exports(globals(), _LAZY)

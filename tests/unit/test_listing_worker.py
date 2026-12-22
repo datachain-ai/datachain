@@ -17,25 +17,28 @@ import pytest
 from fsspec.asyn import get_loop, sync
 
 import datachain
-from datachain.client import listing_worker
+from datachain.client import listing_worker, ranges
 from datachain.client.fsspec import Client, RangeListedClient
 from datachain.client.listing_worker import (
     Pool,
+    Rows,
+    _child_client,
     _command,
-    _cpu_quotas,
     _receive,
     _serve,
     dump,
     load,
-    usable_cpus,
 )
 from datachain.client.ranges import Keep, Page, RangeListing
 from datachain.lib.file import FileRow
+from datachain.lib.listing import PageEncoder, rows_digest
 
 ROOT = os.path.dirname(os.path.dirname(datachain.__file__))
 
 
 class FakeClient:
+    encode_page = None
+
     def __init__(self, out, fail=False):
         self.out, self.fail, self.probed_before_ready = out, fail, None
         self.probed = None
@@ -79,20 +82,24 @@ def test_frames_round_trip():
 def test_a_child_replies_none_to_a_page_it_fails():
     out = io.BytesIO()
 
-    assert serve(FakeClient(out), out, (7, "", None, None)) == [None, (7, None)]
+    assert serve(FakeClient(out), out, (7, "dir/", "", None, None)) == [None, (7, None)]
 
 
 class UnpicklableClient(FakeClient):
     async def _list_page(self, prefix, start_after, token, hi=None, page_size=None):
-        if page_size is None:  # a page whose rows don't pickle
-            return Page([(lambda: None,)], "a", "a", None)  # type: ignore[list-item]
+        if page_size is None:  # a page whose rows don't pickle, unless start_after="ok"
+            row = FileRow("s3://b", "a") if start_after == "ok" else (lambda: None,)
+            return Page([row], "a", "a", None)  # type: ignore[list-item]
 
 
 def test_a_child_replies_none_to_a_page_that_does_not_pickle():
     out = io.BytesIO()
     client = UnpicklableClient(out)
 
-    assert serve(client, out, (7, "", None, None)) == [None, (7, None)]
+    ready, bad, ok = serve(
+        client, out, (7, "dir/", "", None, None), (8, "dir/", "ok", None, None)
+    )
+    assert (ready, bad, list(ok[1][0])) == (None, (7, None), [FileRow("s3://b", "a")])
 
 
 def test_a_child_ends_on_a_request_it_cannot_read():
@@ -141,10 +148,13 @@ class KeysClient(RangeListedClient):
     PREFIX = "fake://"
     protocol = "fake"
     LIST_PAGE_SIZE = 4
+    ignores_start = False
+    truncated_folders = False
 
     def __init__(self, keys: list[tuple[str, str]], delay=None) -> None:
         super().__init__("bucket", {}, None)  # type: ignore[arg-type]
         self.keys, self.delay, self.requests = keys, delay, 0
+        self.calls: list[tuple[str, object, str]] = []
 
     def info_to_file(self, v, path):
         raise NotImplementedError
@@ -153,11 +163,35 @@ class KeysClient(RangeListedClient):
         self, prefix, start_after, token, hi=None, page_size=None, delimiter=""
     ) -> Page:
         self.requests += 1
+        self.calls.append((start_after, token, delimiter))
         if self.delay:
             await asyncio.sleep(self.delay())
+        after = "" if self.ignores_start else start_after
+        if delimiter:
+            files = [
+                (k, v)
+                for k, v in self.keys
+                if k.startswith(prefix)
+                and delimiter not in k[len(prefix) :]
+                and k > after
+            ]
+            folders = sorted(
+                {
+                    k[: k.find(delimiter, len(prefix)) + len(delimiter)]
+                    for k, _ in self.keys
+                    if k.startswith(prefix)
+                    and delimiter in k[len(prefix) :]
+                    and k > after
+                }
+            )
+            rows = [FileRow("fake://bucket", k, 1, v) for k, v in files]
+            first = files[0][0] if files else None
+            last = max([*(k for k, _ in files), *folders], default=None)
+            folder_token = "more" if self.truncated_folders else None
+            return Page(rows, first, last, folder_token, folders=tuple(folders))
         if token is None:
             token = next(
-                (i for i, (k, _) in enumerate(self.keys) if k > start_after),
+                (i for i, (k, _) in enumerate(self.keys) if k > after),
                 len(self.keys),
             )
         chunk = self.keys[token : token + (page_size or self.LIST_PAGE_SIZE)]
@@ -195,6 +229,7 @@ def test_ranges_that_split_while_pages_are_in_flight_are_exact(seed, mocker):
     mocker.patch("datachain.client.ranges.LIST_WORKERS", 8)
     mocker.patch("datachain.client.ranges.YOUNG_PAGES", 1)
     client = slow_client(seed)
+    client.NAMES_FOLDERS = bool(seed % 2)
 
     pages = _listed(client, processes=False)
 
@@ -250,6 +285,11 @@ def test_short_listing_takes_a_request_per_page_and_no_children(mocker):
     assert client.requests == 2
     assert not start.call_count
 
+    marker_only_first_page = KeysClient(
+        [("a/", "1"), ("b/", "1"), ("c/", "1"), ("d/", "1"), ("e.txt", "1")]
+    )
+    assert [len(p) for p in _listed(marker_only_first_page, processes=False)] == [0, 1]
+
 
 @pytest.fixture(autouse=True)
 def fake_groups(monkeypatch):
@@ -299,7 +339,7 @@ def test_a_child_with_a_broken_pipe_takes_no_more_pages():
         proc = Proc(closing=True)
         pool.children = {proc: {}}
 
-        assert await pool.list_page("", None, None) is None
+        assert await pool.list_page("", "", None, None) is None
         assert not pool.children[proc]
 
     asyncio.run(check())
@@ -318,7 +358,7 @@ def test_a_child_that_dies_fails_its_pending_pages(mocker):
         pool.start()
         while not pool.children:  # noqa: ASYNC110
             await asyncio.sleep(0)
-        pending = asyncio.create_task(pool.list_page("", None, None))
+        pending = asyncio.create_task(pool.list_page("", "", None, None))
         await asyncio.sleep(0)
         proc.stdout.feed_eof()
 
@@ -337,7 +377,7 @@ def test_a_stuck_child_is_killed_and_the_parent_lists_its_page(mocker, caplog):
         proc = Proc()  # never answers
         pool.children = {proc: {}}
 
-        assert await pool.list_page("", None, None) is None
+        assert await pool.list_page("", "", None, None) is None
         assert proc.returncode == -9
 
     with caplog.at_level("WARNING", logger="datachain"):
@@ -352,10 +392,10 @@ def test_a_stuck_child_takes_no_more_pages_and_fails_its_others_at_once(mocker, 
         pool = Pool(versions_client(1), "", 1)
         proc = Proc()  # never answers
         pool.children = {proc: {}}
-        first = asyncio.create_task(pool.list_page("", None, None))
+        first = asyncio.create_task(pool.list_page("", "", None, None))
         await asyncio.sleep(0.5)  # within the first page's grace
         mocker.patch.object(listing_worker, "REPLY_TIMEOUT", 60)
-        second = asyncio.create_task(pool.list_page("", None, None))
+        second = asyncio.create_task(pool.list_page("", "", None, None))
 
         assert await first is None
         # back with the first page's drop, long before a timeout of its own
@@ -363,7 +403,7 @@ def test_a_stuck_child_takes_no_more_pages_and_fails_its_others_at_once(mocker, 
         assert second.done()
         assert second.result() is None
         assert not pool.children
-        assert await pool.list_page("", None, None) is None
+        assert await pool.list_page("", "", None, None) is None
 
     with caplog.at_level("WARNING", logger="datachain"):
         asyncio.run(check())
@@ -378,15 +418,65 @@ def test_a_paused_parent_reads_a_reply_that_came_meanwhile(mocker):
         replies: dict = {}
         proc = Proc()
         pool.children = {proc: replies}
-        pending = asyncio.create_task(pool.list_page("", None, None))
+        pending = asyncio.create_task(pool.list_page("", "", None, None))
         await asyncio.sleep(0.3)  # past the timeout: the parent was paused
-        next(iter(replies.values())).set_result(([], None, None, None))
+        next(iter(replies.values())).set_result((Rows([]), None, None, None))
 
-        assert await pending == Page([], None, None, None)
+        page = await pending
+        assert (list(page.rows), *page[1:]) == ([], *Page([], None, None, None)[1:])
         assert proc.returncode is None
         assert proc in pool.children
 
     asyncio.run(check())
+
+
+@pytest.mark.parametrize("encoded", [False, True], ids=["rows", "stored-page"])
+def test_child_pages_decode_lazily_in_the_consumer(test_session, mocker, encoded):
+    warehouse = test_session.catalog.warehouse
+    columns = warehouse.dataset_row_cls.listing_columns()
+    encode = PageEncoder(warehouse.row_codec(columns), True)
+    encode_page = encode if encoded else None
+    rows = [
+        FileRow("fake://bucket", "a", 1, "v1"),
+        FileRow("fake://bucket", "b", 2, "v2"),
+    ]
+    client = KeysClient([(r.path, r.version) for r in rows])
+    client.encode_page = encode_page
+    frame = dump((0, ((encode_page or Rows)(rows), "a", "b", None)))
+    loads = mocker.spy(pickle, "loads")
+
+    async def receive_page():
+        proc = Proc()
+        proc.stdout.feed_data(dump(None))
+        mocker.patch.object(listing_worker, "_spawn", mock.AsyncMock(return_value=proc))
+        pool = Pool(client, "", 1)
+        proc.stdin.write = lambda _: pool.children and proc.stdout.feed_data(frame)
+        pool.start()
+        while not pool.children:  # noqa: ASYNC110
+            await asyncio.sleep(0)
+        page = await pool.list_page("", "", None, None)
+        pool.close()
+        await pool.wait_closed()
+        return page
+
+    page = asyncio.run(receive_page())
+    assert len(page.rows) == 2
+    assert loads.call_count == 2  # the ready frame and the page frame, not the rows
+
+    if not encoded:
+        assert (page.rows[0], list(page.rows)) == (rows[0], rows)
+        assert loads.call_count == 3
+        assert list(page.rows) == rows
+        assert loads.call_count == 3
+    else:
+        expected = [encode.codec.encode(r) for r in rows]
+        assert (page.rows.rows, page.rows.digest) == (
+            expected,
+            rows_digest(rows, True),
+        )
+        assert loads.call_count == 3
+        assert page.rows.rows == expected
+        assert loads.call_count == 3
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
@@ -407,7 +497,7 @@ def test_a_page_request_keeps_a_cancel_that_comes_with_its_reply():
         pool = Pool(versions_client(1), "", 1)
         replies: dict = {}
         pool.children = {Proc(): replies}
-        pending = asyncio.create_task(pool.list_page("", None, None))
+        pending = asyncio.create_task(pool.list_page("", "", None, None))
         while not replies:  # noqa: ASYNC110
             await asyncio.sleep(0)
         # the pool closes: the child's pending pages come back None as the
@@ -600,6 +690,11 @@ def test_child_reports_why_it_cannot_list():
     assert "PermissionError: no list access" in error
 
 
+def spec(cls, name="bucket"):
+    """What a parent sends a child first: a client to rebuild, and the listing."""
+    return (cls, name, {}, None, 4, "", None, None)
+
+
 def child(stdin: bytes, **kwargs) -> subprocess.CompletedProcess:
     return subprocess.run(  # noqa: S603
         _command(),
@@ -634,46 +729,6 @@ def test_child_ignores_ctrl_c_while_it_imports():
     assert (proc.returncode, err) == (0, b"")
 
 
-@pytest.mark.parametrize(
-    "files, expected",
-    [
-        ({"cpu.max": "max 100000"}, []),
-        ({"cpu.max": "150000 100000"}, [(150000, 100000)]),
-        (
-            {"cpu.max": "max 100000", "user.slice/cpu.max": "200000 100000"},
-            [(200000, 100000)],
-        ),
-    ],
-)
-def test_cpu_quotas_of_cgroup_v2_and_its_parents(files, expected, tmp_path):
-    for name, text in files.items():
-        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
-        (tmp_path / name).write_text(text)
-    (tmp_path / "cgroup").write_text("0::/user.slice\n")
-
-    assert _cpu_quotas(str(tmp_path), str(tmp_path / "cgroup")) == expected
-
-
-def test_cpu_quota_of_cgroup_v1(tmp_path):
-    folder = tmp_path / "cpu,cpuacct" / "docker"
-    folder.mkdir(parents=True)
-    (folder / "cpu.cfs_quota_us").write_text("100000\n")
-    (folder / "cpu.cfs_period_us").write_text("100000\n")
-    (tmp_path / "cgroup").write_text("5:memory:/docker\n4:cpu,cpuacct:/docker\n")
-
-    assert _cpu_quotas(str(tmp_path), str(tmp_path / "cgroup")) == [(100000, 100000)]
-
-
-@pytest.mark.parametrize(
-    "quotas, expected", [([], 16), ([(150000, 100000)], 1), ([(50000, 100000)], 1)]
-)
-def test_usable_cpus_follow_the_cgroup_quotas(quotas, expected, monkeypatch):
-    monkeypatch.setattr(os, "process_cpu_count", lambda: 16, raising=False)
-    monkeypatch.setattr(listing_worker, "_cpu_quotas", lambda: quotas)
-
-    assert usable_cpus() == expected
-
-
 def test_s3_connections_cover_the_listing_requests_in_flight():
     from datachain.client.ranges import PROCESS_LIST_WORKERS
     from datachain.client.s3 import ClientS3
@@ -690,7 +745,7 @@ def test_s3_connections_cover_the_listing_requests_in_flight():
 def test_child_reports_its_warm_up_error_to_the_parent(tmp_path):
     from datachain.client.local import FileClient
 
-    out = child(dump((FileClient, str(tmp_path), {}, None, 4, "")))
+    out = child(dump(spec(FileClient, str(tmp_path))))
 
     assert out.returncode == 0
     assert "Traceback" in load(io.BytesIO(out.stdout))
@@ -756,10 +811,67 @@ def test_a_probe_that_gets_its_token_back_fails():
         sync(get_loop(), client._probe, "", "a")
 
 
+class ForbiddenDelimiterClient(KeysClient):
+    NAMES_FOLDERS = True
+
+    async def _list_page(
+        self, prefix, start_after, token, hi=None, page_size=None, delimiter=""
+    ):
+        if delimiter:
+            self.calls.append((start_after, token, delimiter))
+            raise PermissionError("delimiter=/ is forbidden by bucket policy")
+        return await super()._list_page(
+            prefix, start_after, token, hi=hi, page_size=page_size
+        )
+
+
+def test_folder_cut_falls_back_to_flat_listing_when_delimiter_is_rejected(caplog):
+    keys = [(f"dir{i:02d}/file.txt", "v1") for i in range(10)]
+    client = ForbiddenDelimiterClient(keys)
+    with caplog.at_level("DEBUG", logger="datachain"):
+        pages = _listed(client, processes=False)
+
+    assert sorted((r.path, r.version) for p in pages for r in p) == keys
+    assert ("dir03/file.txt", None, "/") in client.calls
+    assert not ({lo for lo, _, _ in client.calls} & {f"dir{i:02d}/" for i in range(10)})
+    assert "no folder cut" in caplog.text
+
+
+def test_folder_cut_starts_ranges_at_folders_without_starting_children(mocker):
+    start = mocker.spy(Pool, "start")
+    keys = [(f"dir{i:02d}/file.txt", "v1") for i in range(20)]
+    client = KeysClient(keys)
+    client.NAMES_FOLDERS = True
+
+    assert sorted((r.path, r.version) for p in _listed(client) for r in p) == keys
+    assert ("dir03/file.txt", None, "/") in client.calls
+    starts = {lo for lo, token, delim in client.calls if not delim and token is None}
+    assert starts == {"", *(f"dir{i:02d}/" for i in range(4, 20))}
+    assert not start.call_count
+
+
+@pytest.mark.parametrize("mode", ["root-file", "folders-only", "truncated-folders"])
+def test_folder_cut_skips_ignored_start_after_and_truncated_folder_pages(mode):
+    folders = [(f"dir{i:02d}/file.txt", "v1") for i in range(10)]
+    keys = [("a.txt", "v1"), *folders] if mode == "root-file" else folders
+    client = KeysClient(keys)
+    client.NAMES_FOLDERS = True
+    client.ignores_start = mode != "truncated-folders"
+    client.truncated_folders = mode == "truncated-folders"
+
+    pages = _listed(client, processes=False)
+
+    assert sorted((r.path, r.version) for p in pages for r in p) == keys
+    assert any(delim == "/" for _, _, delim in client.calls)
+    assert not ({lo for lo, _, _ in client.calls} & {f"dir{i:02d}/" for i in range(10)})
+    if client.ignores_start:  # no range starts at a key
+        assert all(not lo for lo, tok, d in client.calls if not d and tok is None)
+
+
 def test_a_frozen_app_lists_in_one_process():
     code = (
         "import sys; sys.frozen = True; "
-        "from datachain.client import listing_worker; "
+        "from datachain.client import listing_worker, ranges; "
         "print(listing_worker.LIST_PROCESSES)"
     )
     out = subprocess.run(  # noqa: S603
@@ -778,14 +890,14 @@ def test_a_ctypes_module_in_the_cwd_does_not_run_in_a_child(tmp_path, clients):
     cwd = tmp_path / "cwd"
     cwd.mkdir()
     (cwd / "ctypes.py").write_text("raise SystemExit(3)")
-    out = child(dump((clients.IdleClient, "bucket", {}, None, 4, "")), cwd=cwd)
+    out = child(dump(spec(clients.IdleClient)), cwd=cwd)
 
     assert out.returncode == 0
     assert load(io.BytesIO(out.stdout)) is None  # ready
 
 
 def test_child_reports_why_it_cannot_build_its_client():
-    out = child(dump((int, "bucket", {}, None, 4, "")))  # int() takes no 3 args
+    out = child(dump(spec(int)))  # int() takes no 3 args
 
     assert out.returncode == 0
     assert "TypeError" in load(io.BytesIO(out.stdout))
@@ -793,7 +905,6 @@ def test_child_reports_why_it_cannot_build_its_client():
 
 
 def test_child_ends_when_the_parent_goes_while_a_thread_is_stuck(clients):
-    spec = (clients.ThreadIdleClient, "bucket", {}, None, 4, "")
     proc = subprocess.Popen(  # noqa: S603
         _command(),
         stdin=subprocess.PIPE,
@@ -802,7 +913,7 @@ def test_child_ends_when_the_parent_goes_while_a_thread_is_stuck(clients):
     )
     assert proc.stdin
     assert proc.stdout
-    proc.stdin.write(dump(spec))
+    proc.stdin.write(dump(spec(clients.ThreadIdleClient)))
     proc.stdin.flush()
     time.sleep(1)  # the warm-up's thread sleeps
     proc.stdin.close()  # the parent is gone
@@ -848,3 +959,53 @@ def test_children_die_when_the_parent_exits_with_the_listing_open(clients):
 
     assert len(pids) == 2
     assert not _alive_after(pids, 20)
+
+
+def test_a_child_rebuilds_the_parents_client_in_its_listing_mode(clients):
+    parent = clients.IdleClient("bucket", {}, None)
+    parent._unversioned = True
+    rebuilt, prefix = _child_client(load(io.BytesIO(Pool(parent, "dir/", 1).spec)))
+
+    assert type(rebuilt) is type(parent)
+    assert (rebuilt.name, rebuilt._unversioned, prefix) == ("bucket", True, "dir/")
+
+
+def test_child_page_decodes_on_the_listing_consumer(monkeypatch):
+    from datachain.client.s3 import ClientS3
+
+    page = pickle.loads(pickle.dumps(Rows([FileRow("s3://bucket", "a/file.txt")])))  # noqa: S301
+    consumer = threading.get_ident()
+    load = Rows._load
+
+    def load_on_consumer(self):
+        assert threading.get_ident() == consumer
+        return load(self)
+
+    async def scan(self, prefix, method):
+        yield page
+
+    monkeypatch.setattr(Rows, "_load", load_on_consumer)
+    monkeypatch.setattr(ClientS3, "scandir", scan)
+    rows = datachain.list_storage("s3://bucket/a/*.txt", anon=True).to_list()
+    assert [r.path for r in rows] == ["a/file.txt"]
+
+
+def test_new_prefixes_share_the_child_request_limit(monkeypatch):
+    monkeypatch.setattr(ranges, "PROCESS_LIST_WORKERS", 2)
+    monkeypatch.setattr(listing_worker, "LIST_PROCESSES", 1)
+    active = peak = 0
+
+    async def page(self, prefix, lo, token, hi):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.01)
+        active -= 1
+        key = prefix + "file"
+        return Page([FileRow("s3://bucket", key)], key, key, None)
+
+    monkeypatch.setattr(listing_worker.Pool, "list_page", page)
+    uris = [f"s3://bucket/{i}/" for i in range(8)]
+    rows = datachain.list_storage(uris, anon=True, versions=False).to_list()
+    assert len(rows) == len(uris)
+    assert peak == 2

@@ -5,10 +5,9 @@ import anthropic
 from pydantic import BaseModel
 
 import datachain as dc
-from datachain import C, File
 
 DATA = "gs://datachain-demo/chatbot-KiT"
-MODEL = "claude-sonnet-4-5"
+MODEL = "claude-sonnet-5-5"
 DEFAULT_OUTPUT_TOKENS = 1024
 
 PROMPT = """Consider the dialogue between the 'user' and the 'bot'. The 'user' is a
@@ -35,7 +34,7 @@ class Rating(BaseModel):
     explanation: str = ""
 
 
-def rate(client: anthropic.Anthropic, file: File) -> Rating:
+def rate(client: anthropic.Anthropic, file: dc.TextFile) -> Rating:
     content = file.read()
     response = client.messages.parse(
         model=MODEL,
@@ -45,13 +44,14 @@ def rate(client: anthropic.Anthropic, file: File) -> Rating:
             {"role": "user", "content": f"{content}"},
         ],
         output_format=Rating,
+        output_config={"effort": "low"},
     )
     return response.parsed_output
 
 
 (
     dc.read_storage(DATA, type="text", anon=True)
-    .filter(C("file.path").glob("*.txt"))
+    .filter(dc.C("file.path").glob("*.txt"))
     .limit(4)
     .settings(parallel=2, cache=True)
     .setup(client=lambda: anthropic.Anthropic(api_key=API_KEY))

@@ -62,7 +62,7 @@ class DatasetStateNotLoadedError(DataChainError):
     pass
 
 
-class DatasetInvalidVersionError(Exception):
+class DatasetInvalidVersionError(DataChainError):
     pass
 
 
@@ -100,6 +100,10 @@ class QueryScriptAbortError(QueryScriptRunError):
     would be wasteful. The distinction allows handlers to differentiate between
     "user clicked Cancel" and "job already dead, stop working".
     """
+
+
+class DataChainSkipException(Exception):  # noqa: N818
+    """Raised by `skip_execution` to end a Studio job early as complete."""
 
 
 class ClientError(RuntimeError):
@@ -140,3 +144,15 @@ class JobNotFoundError(NotFoundError):
 
 class JobAncestryDepthExceededError(DataChainError):
     pass
+
+
+class RowEncodeError(ValueError):
+    """A value its column cannot take; `column` is the column's index."""
+
+    def __init__(self, column: int, value: object) -> None:
+        self.column = column
+        self.value = value
+        super().__init__(f"invalid value {value!r} for column {column}")
+
+    def __reduce__(self):
+        return RowEncodeError, (self.column, self.value)

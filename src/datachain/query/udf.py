@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
 if TYPE_CHECKING:
     from sqlalchemy import Select, Table
@@ -23,6 +23,9 @@ class UdfInfo(TypedDict):
     cache: bool
     rows_total: int
     batch_size: int | None
+    parts: "Table | None"
+    read_granule_size: NotRequired[int]
+    min_task_size: NotRequired[int]
 
 
 class AbstractUDFDistributor(ABC):
@@ -46,6 +49,8 @@ class AbstractUDFDistributor(ABC):
         continued: bool = False,
         rows_reused: int = 0,
         output_rows_reused: int = 0,
+        *,
+        parts: "Table | None" = None,  # last and optional: older distributors
     ) -> None: ...
 
     @abstractmethod

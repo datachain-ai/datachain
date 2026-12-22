@@ -1,13 +1,15 @@
+import io
 import logging
+import re
+import sys
 from argparse import ArgumentTypeError
 
 import pytest
 
-from datachain.cli import get_logging_level, get_parser
+from datachain.cli import get_logging_level, get_parser, main
 from datachain.cli.parser.utils import CustomArgumentParser as ArgumentParser
 from datachain.cli.parser.utils import find_columns_type
 from datachain.cli.utils import CommaSeparatedArgs, determine_flavors
-from datachain.error import DataChainError
 
 
 def test_find_columns_type():
@@ -91,13 +93,6 @@ def test_bucket_status_account_name():
     assert args.uri == "az://my-container/"
 
 
-def test_bucket_no_subcommand():
-    parser = get_parser()
-    args = parser.parse_args(("bucket",))
-    assert args.command == "bucket"
-    assert args.bucket_cmd is None
-
-
 def test_ls_flavor_defaults():
     parser = get_parser()
     args = parser.parse_args(("ls", "s3://example/"))
@@ -115,24 +110,128 @@ def test_datasets_ls_flavor_defaults():
 
 
 @pytest.mark.parametrize(
-    "studio,local,all,token,expected",
+    "studio,local,all,logged_in,expected",
     [
-        # No flags defaults to local-only (regardless of token presence)
-        (False, False, False, None, (False, True, False)),
-        (False, False, False, "tok", (False, True, False)),
-        # Explicit --all keeps both on with a token, downgrades to local without
-        (False, False, True, "tok", (True, False, False)),
-        (False, False, True, None, (False, True, False)),
-        # Explicit single-source flags clear --all
-        (True, False, False, "tok", (False, False, True)),
-        (False, True, False, None, (False, True, False)),
-        (True, True, False, "tok", (False, True, True)),
+        # (show_local, show_studio). None: the login must not be checked.
+        # No flags: local only.
+        (False, False, False, None, (True, False)),
+        # --all: both with a token for the team, local only without one.
+        (False, False, True, True, (True, True)),
+        (False, False, True, False, (True, False)),
+        # --studio or --local: as given, and --all is cleared.
+        (True, False, False, None, (False, True)),
+        (False, True, False, None, (True, False)),
+        (True, True, False, None, (True, True)),
+        (True, False, True, None, (False, True)),
+        (False, True, True, None, (True, False)),
+        (True, True, True, None, (True, True)),
     ],
 )
-def test_determine_flavors(studio, local, all, token, expected):
-    assert determine_flavors(studio, local, all, token) == expected
+def test_determine_flavors(studio, local, all, logged_in, expected):
+    def check_login():
+        if logged_in is None:
+            raise AssertionError("credentials read")
+        return logged_in
+
+    assert determine_flavors(studio, local, all, check_login) == expected
 
 
-def test_determine_flavors_studio_without_token():
-    with pytest.raises(DataChainError, match="Not logged in to Studio"):
-        determine_flavors(studio=True, local=False, all=False, token=None)
+def test_dataset_describe_parser():
+    args = get_parser().parse_args(("dataset", "describe", "labels@1.0.0", "--json"))
+    assert (args.name, args.json_output) == ("labels@1.0.0", True)
+    args = get_parser().parse_args(
+        ("dataset", "describe", "dev.proj.labels", "--studio")
+    )
+    assert args.studio is True
+    with pytest.raises(SystemExit):
+        get_parser().parse_args(("dataset", "describe", "labels", "--version", "1.0.0"))
+
+
+@pytest.mark.parametrize(
+    "command,subcommands",
+    [
+        ("dataset", {"pull", "edit", "ls", "describe", "rm"}),
+        ("", {"auth", "bucket", "dataset", "job", "pipeline", "skill"}),
+        ("bucket", {"status"}),
+    ],
+)
+def test_help_lists_subcommands(capsys, monkeypatch, command, subcommands):
+    monkeypatch.setenv("PYTHON_COLORS", "0")
+    with pytest.raises(SystemExit) as exc:
+        get_parser().parse_args([*command.split(), "--help"])
+    assert exc.value.code == 0
+    listed = set(re.findall(r"^ {4}(\S+)", capsys.readouterr().out, re.MULTILINE))
+    assert subcommands <= listed
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["", "dataset", "ds", "ds --anon", "bucket", "skill", "job", "pipeline", "auth"],
+)
+def test_command_without_subcommand_prints_its_help(
+    capsys, monkeypatch, tmp_path, command
+):
+    args = command.split()
+    monkeypatch.setenv("PYTHON_COLORS", "0")
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        main([*args, "--help"])
+    assert exc.value.code == 0
+    help_output = capsys.readouterr()
+    assert main(args) == 1
+    output = capsys.readouterr()
+    assert (help_output.err, output.out) == ("", "")
+    assert output.err == help_output.out
+    assert list(tmp_path.iterdir()) == []
+
+
+class FakeTTY(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+@pytest.fixture
+def auto_color(monkeypatch):
+    for name in ("PYTHON_COLORS", "NO_COLOR", "FORCE_COLOR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TERM", "xterm")
+    if sys.platform == "win32" and sys.version_info >= (3, 14):
+        monkeypatch.setattr("nt._supports_virtual_terminal", lambda: True)
+
+
+@pytest.mark.usefixtures("auto_color")
+def test_command_without_subcommand_keeps_help_uncolored_when_only_stdout_is_a_terminal(
+    capsys, monkeypatch
+):
+    tty = FakeTTY()
+    monkeypatch.setattr(sys, "stdout", tty)
+
+    assert main(["bucket"]) == 1
+    assert tty.getvalue() == ""
+    err = capsys.readouterr().err
+    assert "Available Commands:" in err
+    assert "\x1b[" not in err
+
+    with pytest.raises(SystemExit) as exc:
+        main(["bucket", "--help"])
+    assert exc.value.code == 0
+    assert capsys.readouterr().err == ""
+    help_out = tty.getvalue()
+    assert "Available Commands:" in help_out
+    if sys.version_info >= (3, 14):
+        assert "\x1b[" in help_out
+
+
+@pytest.mark.usefixtures("auto_color")
+def test_command_without_subcommand_colors_help_when_both_streams_are_terminals(
+    monkeypatch,
+):
+    out, err = FakeTTY(), FakeTTY()
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", err)
+
+    assert main(["bucket"]) == 1
+    assert out.getvalue() == ""
+    assert "Available Commands:" in err.getvalue()
+    if sys.version_info >= (3, 14):
+        assert "\x1b[" in err.getvalue()

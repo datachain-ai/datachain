@@ -236,6 +236,19 @@ def postgres_connection(postgres_session_database):
         yield conn
 
 
+@pytest.fixture
+def postgres_psycopg3_connection(postgres_session_database):
+    url = postgres_session_database["engine"].url.set(drivername="postgresql+psycopg")
+    engine = sqlalchemy.create_engine(
+        url, connect_args={"options": "-c search_path=psycopg3"}
+    )
+    with closing(engine.connect()) as conn:
+        conn.execute(text("CREATE SCHEMA IF NOT EXISTS psycopg3"))
+        conn.commit()
+        yield conn
+    engine.dispose()
+
+
 @pytest.fixture(
     params=(
         "sqlite_connection",
@@ -243,6 +256,7 @@ def postgres_connection(postgres_session_database):
         "sqlite_session",
         "sqlite3_connection",
         "postgres_connection",
+        "postgres_psycopg3_connection",
     )
 )
 def connection(request):
@@ -272,17 +286,26 @@ def test_to_database_bare_postgresql_url(
     bare_url = postgres_session_database["engine"].url.set(drivername="postgresql")
     connection = bare_url if as_url else bare_url.render_as_string(hide_password=False)
     table = f"bare_url_table_{int(as_url)}"
-    chain = dc.read_values(id=[1, 2], name=["Alice", "Bob"], session=test_session)
+    chain = dc.read_values(
+        id=[1, 2, 3], name=["Alice", "Bob", "Eve"], session=test_session
+    )
 
-    chain.to_database(table, connection)
-
-    assert _fetch_all_rows(postgres_connection, table) == [(1, "Alice"), (2, "Bob")]
+    assert chain.to_database(table, connection, batch_size=2) == 3
+    assert _fetch_all_rows(postgres_connection, table) == [
+        (1, "Alice"),
+        (2, "Bob"),
+        (3, "Eve"),
+    ]
     read_back = dc.read_database(
         f"SELECT id, name FROM {table} ORDER BY id",  # noqa: S608
         connection,
         session=test_session,
     )
-    assert read_back.order_by("id").to_list("id", "name") == [(1, "Alice"), (2, "Bob")]
+    assert read_back.order_by("id").to_list("id", "name") == [
+        (1, "Alice"),
+        (2, "Bob"),
+        (3, "Eve"),
+    ]
 
 
 def test_to_database_with_uri(sqlite_uri, ensure_sqlite_adapter):

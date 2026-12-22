@@ -12,12 +12,76 @@ from datachain.error import (
     JobNotFoundError,
 )
 from datachain.lib.dc.datachain import DataChain
-from tests.utils import reset_session_job_state
+from datachain.lib.file import File
+from tests.utils import reset_session_job_state, skip_if_not_sqlite
 
 
 def _count_rows(metastore, table) -> int:
     query = sa.select(sa.func.count()).select_from(table)
     return next(iter(metastore.db.execute(query)))[0]
+
+
+@pytest.mark.parametrize("mode", ["map", "projected", "agg"])
+@pytest.mark.parametrize("optional", [False, True])
+def test_resume_input_checkpoint_without_added_file_column(
+    test_session, monkeypatch, optional, mode
+):
+    catalog = test_session.catalog
+    dc.read_values(
+        file=[None, File(path="a", size=3), File(path="b", size=4)]
+        if optional
+        else [File(path="a", size=3), File(path="b", size=4)],
+        output={"file": File | None if optional else File},
+        session=test_session,
+    ).save("file_source")
+    fail = True
+
+    def size(file) -> int:
+        if file is None:
+            return 0
+        if fail and file.size == 4:
+            raise CustomMapperError("first attempt")
+        return file.size
+
+    def chain(resume=False):
+        source = dc.read_dataset("file_source", session=test_session).settings(
+            prefetch=0
+        )
+        if mode == "projected":
+            source = source.select_except("file.path")
+        if mode == "agg" and resume:
+            return source.agg(
+                n=lambda file: [sum(size(f) for f in file)],
+                output=int,
+                partition_by="file",
+            )
+        return source.map(n=size)
+
+    reset_session_job_state()
+    first_id = catalog.metastore.create_job("file-upgrade", "")
+    monkeypatch.setenv("DATACHAIN_JOB_ID", first_id)
+    with pytest.raises(CustomMapperError):
+        chain().save("first_result")
+    first = catalog.metastore.get_job(first_id)
+    tables = catalog.warehouse.db.list_tables(f"udf_{first.run_group_id}%")
+    inputs = [name for name in tables if name.endswith("_input")]
+    assert inputs
+    for name in inputs:
+        catalog.warehouse.db.execute_str(
+            f'ALTER TABLE "{name}" DROP COLUMN "file__md5"'
+        )
+        if name in catalog.warehouse.db.metadata.tables:
+            catalog.warehouse.db.metadata.remove(
+                catalog.warehouse.db.metadata.tables[name]
+            )
+    fail = False
+    reset_session_job_state()
+    second_id = catalog.metastore.create_job(
+        "file-upgrade", "", rerun_from_job_id=first_id, run_group_id=first.run_group_id
+    )
+    monkeypatch.setenv("DATACHAIN_JOB_ID", second_id)
+    result = chain(resume=True).save("resumed_result")
+    assert sorted(result.to_values("n")) == ([0, 3, 4] if optional else [3, 4])
 
 
 class CustomMapperError(Exception):
@@ -237,6 +301,23 @@ def test_checkpoints_check_valid_chain_is_returned(
     assert ds.order_by("num").to_list("num") == [(1,), (2,), (3,), (4,), (5,), (6,)]
 
 
+def test_checkpoint_reuse_reports_reused_dataset_version(
+    test_session, capsys, nums_dataset
+):
+    chain = dc.read_dataset("nums", session=test_session)
+
+    reset_session_job_state()
+    chain.save("nums_reused")
+    assert "Reusing dataset" not in capsys.readouterr().err
+
+    reset_session_job_state()
+    chain.save("nums_reused")
+    assert (
+        "Reusing dataset 'nums_reused@1.0.0' (skipping recompute)"
+        in capsys.readouterr().err
+    )
+
+
 def test_checkpoint_reuse_records_output_and_direct_input_access(
     test_session, monkeypatch, nums_dataset
 ):
@@ -314,8 +395,13 @@ def test_checkpoint_reuse_skips_missing_or_removed_dependencies(
     assert accessed == [(dataset.name, "1.0.0")]
 
 
-def test_checkpoint_reuse_without_starting_step_skips_access_recording(monkeypatch):
-    dataset_version = SimpleNamespace(version="1.0.0", id=1)
+@pytest.mark.parametrize("is_external", [False, True])
+def test_checkpoint_reuse_without_starting_step_skips_access_recording(
+    monkeypatch, is_external
+):
+    dataset_version = SimpleNamespace(
+        version="1.0.0", id=1, job_id=None, is_external=is_external
+    )
     reused = SimpleNamespace(_query=SimpleNamespace(starting_step=None))
     project = SimpleNamespace(
         namespace=SimpleNamespace(name="namespace"), name="project"
@@ -342,7 +428,7 @@ def test_checkpoint_reuse_without_starting_step_skips_access_recording(monkeypat
         instance, "output", project, "checkpoint-hash", {}
     )
 
-    assert resolved is reused
+    assert resolved is (None if is_external else reused)
     assert accessed == []
 
 
@@ -749,7 +835,6 @@ def test_reordering_chains_no_invalidation(test_session, nums_dataset):
 
 
 def test_try_except_identical_chains(test_session, nums_dataset):
-
     def compute(num) -> int:
         if num > 3:
             raise CustomMapperError("Simulated failure")
@@ -1016,3 +1101,147 @@ def test_retry_loop_generator_accumulates_partial_progress(test_session, nums_da
         (50,),
         (60,),
     ]
+
+
+def test_delta_sibling_saves_reuse_udf(test_session):
+    processed = []
+
+    def record(id) -> int:
+        processed.append(id)
+        return id * 10
+
+    def chain():
+        return dc.read_dataset(
+            "sibling_source", delta=True, delta_on="id", session=test_session
+        ).map(value=record)
+
+    def save():
+        chain().filter(dc.C.value < 50).save("small")
+        chain().filter(dc.C.value >= 50).save("big")
+
+    dc.read_values(id=[1, 2, 3], session=test_session).save("sibling_source")
+    save()
+    dc.read_values(id=list(range(1, 9)), session=test_session).save("sibling_source")
+    processed.clear()
+    save()
+    assert sorted(processed) == [4, 5, 6, 7, 8]
+    assert sorted(dc.read_dataset("small").to_values("id")) == [1, 2, 3, 4]
+    assert sorted(dc.read_dataset("big").to_values("id")) == [5, 6, 7, 8]
+
+
+def test_persist_materializations_do_not_share_udf_results(test_session):
+    processed = []
+
+    def double(value) -> int:
+        processed.append(value)
+        return value * 2
+
+    source = dc.read_values(value=[1, 2], session=test_session).save("persist_source")
+    for _ in range(2):
+        processed.clear()
+        result = source.persist().map(doubled=double).to_values("doubled")
+        assert sorted(result) == [2, 4]
+        assert sorted(processed) == [1, 2]
+
+
+@skip_if_not_sqlite
+@pytest.mark.parametrize(
+    "target_kind,primary,alternate",
+    [
+        ("file", "out.parquet", "out2.parquet"),
+        ("directory", "runs", "runs2"),
+        ("lance", "tbl.lance", "t2.lance"),
+    ],
+)
+def test_external_save_checkpoint_reuse_on_job_retry(
+    tmp_dir, test_session, monkeypatch, target_kind, primary, alternate
+):
+    if target_kind == "lance":
+        pytest.importorskip("lance")
+    catalog = test_session.catalog
+    dc.read_values(x=[1, 2, 3], session=test_session).save("ext_ck_src")
+    calls = []
+
+    def double(x: int) -> int:
+        calls.append(x)
+        return x * 2
+
+    def save_to(path):
+        return (
+            dc.read_dataset("ext_ck_src", session=test_session)
+            .map(y=double)
+            .save("ext_ck_out", to=path)
+        )
+
+    def start_job(**kw):
+        reset_session_job_state()
+        job_id = catalog.metastore.create_job("ext-save-retry", "", **kw)
+        monkeypatch.setenv("DATACHAIN_JOB_ID", job_id)
+        return job_id
+
+    dest, alt_dest = tmp_dir / primary, tmp_dir / alternate
+
+    # Job 1: saves external dataset successfully, then fails later in the job.
+    job1_id = start_job()
+    s1 = save_to(dest)
+    assert s1.version == "1.0.0"
+    assert sorted(calls) == [1, 2, 3]
+    retry_kw = {
+        "rerun_from_job_id": job1_id,
+        "run_group_id": catalog.metastore.get_job(job1_id).run_group_id,
+    }
+
+    # Job 2 (retry of Job 1): reuses ext_ck_out@1.0.0 without rewriting or failing.
+    calls.clear()
+    start_job(**retry_kw)
+    s2 = save_to(dest)
+    assert s2.version == "1.0.0"
+    assert calls == []
+    assert sorted(s2.to_values("y")) == [2, 4, 6]
+    ds = catalog.get_dataset("ext_ck_out", versions=None)
+    assert [v.version for v in ds.versions] == ["1.0.0"]
+
+    # Changing destination misses checkpoint and creates a new version.
+    assert save_to(alt_dest).version == "1.0.1"
+
+    # Modifying the saved file invalidates checkpoint reuse on a subsequent retry.
+    if target_kind == "file":
+        dest.write_bytes(b"corrupted")
+        start_job(**retry_kw)
+        with pytest.raises(FileExistsError):
+            save_to(dest)
+
+
+@skip_if_not_sqlite
+def test_external_save_checkpoint_not_hijacked_by_register_dataset(
+    tmp_dir, test_session, monkeypatch
+):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    catalog = test_session.catalog
+    reset_session_job_state()
+    job_id = catalog.metastore.create_job("ext-save-vs-register", "")
+    monkeypatch.setenv("DATACHAIN_JOB_ID", job_id)
+
+    a_path = tmp_dir / "a.parquet"
+    b_path = tmp_dir / "b.parquet"
+    pq.write_table(pa.table({"x": [99]}), b_path)
+
+    chain = dc.read_values(x=[1, 2], session=test_session)
+    saved_a = chain.save("mixed_d", to=a_path)
+    assert saved_a.version == "1.0.0"
+
+    reg_b = dc.register_dataset("mixed_d", b_path, session=test_session)
+    assert reg_b.version == "1.0.1"
+    assert reg_b.to_values("x") == [99]
+
+    # Repeating the first save in the same job must reuse a.parquet (1.0.0), NOT 1.0.1.
+    reused = chain.save("mixed_d", to=a_path)
+    assert reused.version == "1.0.0"
+    assert sorted(reused.to_values("x")) == [1, 2]
+
+    # Corrupting a.parquet must invalidate the 1.0.0 pin instead of returning 1.0.1.
+    a_path.write_bytes(b"corrupted")
+    with pytest.raises(FileExistsError):
+        chain.save("mixed_d", to=a_path)

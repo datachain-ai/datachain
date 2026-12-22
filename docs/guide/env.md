@@ -2,9 +2,16 @@
 
 List of environment variables used to configure DataChain behavior.
 
+### Project files
+
+DataChain keeps its local database, configuration and downloaded-file cache in a `.datachain` directory. Inside a Git repository, it uses the nearest `.datachain` with a `db` or `config` file between the current directory and the repository root. If none exists, it creates `.datachain` at the repository root. Outside Git, it uses the current directory. Worktrees and submodules follow the same rule. A Git repository in your home directory follows this rule too: subdirectories share its state unless they have their own `.datachain` with a `db` or `config` file, or their own Git repository.
+
+To choose a different directory, set `DATACHAIN_DIR` or `DATACHAIN_ROOT_DIR` (see below). Local configuration, the database and the default cache and temporary directories follow that choice.
+
 ### Core Configuration
 
-- `DATACHAIN_ROOT_DIR` – Specifies the root directory where DataChain will create the `.datachain` folder to store its internal data. (default: the current working directory).
+- `DATACHAIN_DIR` – Sets the directory directly: `DATACHAIN_DIR=/work/state` uses `/work/state`. Takes priority over `DATACHAIN_ROOT_DIR`.
+- `DATACHAIN_ROOT_DIR` – Sets its parent: `DATACHAIN_ROOT_DIR=/work/project` uses `/work/project/.datachain`.
 - `DATACHAIN_SYSTEM_CONFIG_DIR` – Overrides the system-wide configuration directory (default depends on the platform).
 - `DATACHAIN_GLOBAL_CONFIG_DIR` – Overrides the user's global configuration directory (default depends on the platform).
 - `DATACHAIN_NO_ANALYTICS` – Disables telemetry.
@@ -21,7 +28,16 @@ List of environment variables used to configure DataChain behavior.
 - `DATACHAIN_NAMESPACE` – Namespace name to use as default.
 - `DATACHAIN_PROJECT` – Project name or combination of namespace name and project name separated by `.` to use as default, example: `DATACHAIN_PROJECT=dev.analytics`
 
+### Parallel and distributed execution
+
+- `DATACHAIN_SETTINGS_PARALLEL` – Number of processes for Python operations that do not set `parallel` (default: 1).
+- `DATACHAIN_JOB_WORKERS` – Number of workers a Studio job starts with, from 1 to 10,000 (default: 1).
+- `DATACHAIN_UDF_TASKS_PER_WORKER` – Most tasks a Python operation is split into for each worker it asks for in a Studio job (default: 4).
+
+See [Scaling and Performance](scaling.md) for how processes, workers and tasks work together.
+
 ### Checkpoints
-.- `DATACHAIN_IGNORE_CHECKPOINTS` – When set to `1` or `true`, ignores all existing checkpoints and runs the script from scratch, forcing DataChain to recreate all datasets.
+
+- `DATACHAIN_IGNORE_CHECKPOINTS` – Set to `1` or `true` to ignore saved checkpoints for that run.
 
 Note: Some environment variables are used internally and may not be documented here. For the most up-to-date list, refer to the source code.

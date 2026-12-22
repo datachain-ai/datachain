@@ -14,6 +14,7 @@ from typing import Optional
 
 import pandas as pd
 import pyarrow.parquet as pq
+import pytest
 
 import datachain as dc
 from datachain.lib.data_model import DataModel, unwrap_optional
@@ -24,6 +25,10 @@ from tests.utils import skip_if_not_sqlite
 class _Inner(DataModel):
     score: int = 0
     label: str = ""
+
+
+class _Payload(DataModel):
+    name: Optional[str] = None
 
 
 class _WithFloat(DataModel):
@@ -1055,6 +1060,33 @@ def test_count_optional_datamodel_empty_is_zero(test_session):
     assert rows == [{"present": 0}]
 
 
+def test_count_optional_datamodel_window(test_session):
+    from datachain import func
+
+    def maybe(score: int) -> _Inner | None:
+        return _Inner(score=score, label="ok") if score > 0 else None
+
+    w_cum = func.window(partition_by="grp", order_by="step", rows=(None, 0))
+    w_prev = func.window(partition_by="grp", order_by="step", rows=(-2, -1))
+    chain = dc.read_values(
+        grp=["a", "a", "a"],
+        step=[1, 2, 3],
+        score=[1, 0, 2],
+        session=test_session,
+    ).map(item=maybe)
+    ds = chain.mutate(
+        cum_present=func.count("item").over(w_cum),
+        prev_present=func.count("item").over(w_prev),
+    )
+    assert ds.schema["cum_present"] is int
+    assert ds.schema["prev_present"] is int
+    assert sorted(ds.to_list("step", "cum_present", "prev_present")) == [
+        (1, 1, 0),
+        (2, 1, 1),
+        (3, 2, 1),
+    ]
+
+
 def test_aggregates_over_optional_datamodel_leaf(test_session):
     """SUM/AVG/MIN/MAX on a leaf under ``Optional[DataModel]`` skip absent
     rows on both SQLite and ClickHouse: the leaf is genuinely Nullable, so an
@@ -1494,9 +1526,9 @@ def test_concat_all_null_group_is_none(test_session):
 
 
 def test_outer_merge_unmatched_model_is_none(test_session):
-    """An outer/full merge of a plain DataModel returns None for unmatched rows
-    on both backends, not a default-filled instance (the model's leaves widen to
-    nullable, so the all-NULL row hydrates as None)."""
+    """An outer/full merge of a plain DataModel widens it to Optional and
+    returns None for unmatched rows on both backends, not a default-filled
+    instance."""
     left = dc.read_values(k=[1], session=test_session, output={"k": int})
     right = dc.read_values(
         k=[2],
@@ -1504,5 +1536,118 @@ def test_outer_merge_unmatched_model_is_none(test_session):
         output={"k": int, "m": _Inner},
         session=test_session,
     )
-    got = left.merge(right, on="k", full=True).order_by("k").to_values("m")
+    merged = left.merge(right, on="k", full=True)
+    assert merged.signals_schema.values["m"] == _Inner | None
+    got = merged.order_by("k").to_values("m")
     assert got == [None, _Inner(score=9, label="x")]
+
+
+@pytest.mark.parametrize("full", [False, True], ids=["left", "full"])
+def test_outer_merge_distinguishes_matched_all_null_model_from_unmatched(
+    test_session, full
+):
+    empty = _Payload(name=None)
+    left = dc.read_values(
+        k=[1, 2],
+        lp=[empty, empty],
+        output={"k": int, "lp": _Payload},
+        session=test_session,
+    )
+    right = dc.read_values(
+        k=[1, 3] if full else [1],
+        rp=[empty, empty] if full else [empty],
+        output={"k": int, "rp": _Payload},
+        session=test_session,
+    )
+    merged = left.merge(right, on="k", full=full)
+
+    def rows(chain):
+        return {
+            (k, rk): (lp, rp)
+            for k, rk, lp, rp in chain.to_list("k", "right_k", "lp", "rp")
+        }
+
+    expected = {
+        (1, 1): (_Payload(name=None), _Payload(name=None)),
+        (2, None): (_Payload(name=None), None),
+    }
+    if full:
+        expected[(None, 3)] = (None, _Payload(name=None))
+
+    assert rows(merged.filter(dc.C("k").is_(None) | (dc.C("k") > 0))) == expected
+    assert merged.filter(dc.func.isnone("rp")).to_values("k") == [2]
+    if full:
+        assert merged.filter(dc.func.isnone("lp")).to_values("right_k") == [3]
+
+    extra = dc.read_values(
+        k=[4],
+        lp=[_Payload(name="z")],
+        right_k=[4],
+        rp=[_Payload(name="z")],
+        output={"k": int, "lp": _Payload, "right_k": int, "rp": _Payload},
+        session=test_session,
+    )
+    expected_union = {**expected, (4, 4): (_Payload(name="z"), _Payload(name="z"))}
+    assert rows(merged.union(extra)) == expected_union
+    assert rows(extra.union(merged)) == expected_union
+
+    ds_name = f"outer_merge_all_null_{full}"
+    merged.save(ds_name)
+    assert rows(dc.read_dataset(ds_name, session=test_session)) == expected
+
+
+def test_outer_merge_typed_map_distinguishes_all_null_model_from_unmatched(
+    test_session,
+):
+    left = dc.read_values(k=[1, 2], output={"k": int}, session=test_session)
+    right = dc.read_values(
+        k=[1],
+        p=[_Payload(name=None)],
+        output={"k": int, "p": _Payload},
+        session=test_session,
+    )
+
+    def is_absent(p: _Payload | None) -> bool:
+        return p is None
+
+    merged = left.merge(right, on="k").map(absent=is_absent).order_by("k")
+    assert merged.to_list("p", "absent") == [
+        (_Payload(name=None), False),
+        (None, True),
+    ]
+
+
+def test_left_merge_optional_check_mutate_status_roundtrip(test_session):
+    from datachain import C
+    from datachain.checks import Check
+
+    left = dc.read_values(k=[1, 2, 3], output={"k": int}, session=test_session)
+    right = dc.read_values(
+        k=[1, 3],
+        chk=[
+            Check(status="pass"),
+            Check(status="fail", rules=["r"], details=["d"]),
+        ],
+        output={"k": int, "chk": Check},
+        session=test_session,
+    )
+
+    mutated = left.merge(right, on="k").mutate(st=C("chk.status"))
+    assert mutated.order_by("k").to_list("k", "st") == [
+        (1, "pass"),
+        (2, None),
+        (3, "fail"),
+    ]
+
+    mutated.save("optional_check_mutate_readback")
+    reloaded = dc.read_dataset("optional_check_mutate_readback", session=test_session)
+    assert reloaded.order_by("k").to_list("k", "st") == [
+        (1, "pass"),
+        (2, None),
+        (3, "fail"),
+    ]
+    assert reloaded.order_by("k").to_values("chk") == [
+        Check(status="pass"),
+        None,
+        Check(status="fail", rules=["r"], details=["d"]),
+    ]

@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 
 import pytest
 from tomlkit import TOMLDocument, dump
@@ -51,7 +52,9 @@ def create_local_config(current_dir):
         "local-conf": "exists",
     }
 
-    with open(DataChainDir(os.path.join(current_dir, ".datachain")).config, "w") as f:
+    root = os.path.join(current_dir, ".datachain")
+    os.makedirs(root, exist_ok=True)
+    with open(DataChainDir(root).config, "w") as f:
         dump(conf, f)
 
 
@@ -60,6 +63,31 @@ def test_get_dir(global_config_dir, system_config_dir, current_dir):
     assert Config.get_dir(ConfigLevel.SYSTEM) == system_config_dir
 
     assert Config.get_dir(ConfigLevel.LOCAL) == os.path.join(current_dir, ".datachain")
+
+
+@pytest.mark.parametrize("location", [".", "scripts/nested"])
+def test_child_config_overrides_parent_catalog(current_dir, monkeypatch, location):
+    parent = Path(current_dir)
+    (parent / ".git").mkdir()
+    (parent / ".datachain").mkdir()
+    create_local_config(parent)
+    (parent / ".datachain" / "db").touch()
+    parent_config = (parent / ".datachain" / "config").read_text()
+    child = parent / "child"
+    (child / ".datachain").mkdir(parents=True)
+    create_local_config(child)
+    child_config = child / ".datachain" / "config"
+    child_config.write_text(
+        child_config.read_text().replace("local-token", "child-token")
+    )
+    cwd = child / location
+    cwd.mkdir(parents=True, exist_ok=True)
+    monkeypatch.chdir(cwd)
+
+    assert Config().read()["studio"]["token"] == "child-token"  # noqa: S105
+    assert Config(ConfigLevel.LOCAL).config_file() == str(child_config)
+    assert DataChainDir.find().root == str(child / ".datachain")
+    assert (parent / ".datachain" / "config").read_text() == parent_config
 
 
 def test_read_config(global_config_dir, system_config_dir, current_dir):
@@ -171,3 +199,21 @@ def test_edit_config_global_level(global_config_dir):
             "global-conf": "exists",
         },
     }
+
+
+def test_reading_creates_no_directories(global_config_dir, current_dir):
+    os.rmdir(global_config_dir)
+
+    assert Config().read() == {}
+    assert Config(ConfigLevel.GLOBAL).read() == {}
+
+    assert not os.path.exists(os.path.join(current_dir, ".datachain"))
+    assert not os.path.exists(global_config_dir)
+
+
+def test_writing_creates_the_directory(current_dir):
+    with Config(ConfigLevel.LOCAL).edit() as config:
+        config["key"] = "value"
+
+    assert os.listdir(os.path.join(current_dir, ".datachain")) == ["config"]
+    assert Config().read() == {"key": "value"}

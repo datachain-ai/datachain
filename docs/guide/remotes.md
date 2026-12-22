@@ -17,7 +17,7 @@ DataChain uses [fsspec](https://filesystem-spec.readthedocs.io/en/latest/) to in
 - AWS S3 storage: `s3://bucket-name/path/to/data`
 - Google Cloud Storage: `gs://bucket-name/path/to/data`
 - Azure Blob Storage: `az://container-name/path/to/data`
-- Hugging Face: `hf://dataset-name`
+- Hugging Face: `hf://datasets/<org>/<name>/path/to/data`
 
 ## Export placement strategies
 
@@ -25,6 +25,8 @@ Both `File.export` and `DataChain.to_storage` expose a `placement`
 parameter that controls how the target path is built for each file. Choose the
 strategy that fits your destination layout:
 
+- `relpath`: place [`TreeFile`](../references/data-types/treefile.md) entries
+    at `<output>/<TreeFile.relpath>`. Default for `TreeFile` signals.
 - `filename`: keep only the original file name (no directories). Simple, but
     colliding names overwrite each other.
 - `filepath`: preserve the relative directory structure inside the dataset.
@@ -32,7 +34,7 @@ strategy that fits your destination layout:
     the destination.
 - `fullpath`: for remote sources, prefix paths with the storage host (for
     example `s3://bucket/data/a.jpg` exports to `<output>/bucket/data/a.jpg`).
-    Local sources behave the same as `filepath`.
+    Local sources behave the same as `filepath`. Default for `File` signals.
 - `etag`: use the file ETag with the original extension to guarantee unique
     names when your storage exposes object digests.
 - `checksum`: reserved for future use. Calling it currently raises
@@ -50,11 +52,12 @@ For the configuration parameters to the filesystem, you can pass the key and val
 
 DataChain uses [s3fs](https://s3fs.readthedocs.io/en/latest/) to interact with AWS S3 storage. Authentication can be configured using standard AWS credential locations, such as `~/.aws/credentials` and `~/.aws/config`. You can also pass the following configuration parameters to the s3fs filesystem as `client_config` dictionary.
 
-- `anon`: `bool` (default: `False`)
+- `anon`: `bool | None` (default: `None`)
 
-    Whether to use anonymous connection (public buckets only). If `False`,
-    uses the key/secret given, or boto's credential resolver (client_kwargs,
-    environment, variables, config files, EC2 IAM server, in that order)
+    `True` connects anonymously (public buckets only). `None` detects a public
+    bucket in `read_storage` and otherwise uses credentials when found. `False`
+    requires credentials: the key/secret given, or boto's credential resolver
+    (client_kwargs, environment, variables, config files, EC2 IAM server, in that order)
 
 - `endpoint_url`: `string` (default: `None`)
 
@@ -63,17 +66,18 @@ DataChain uses [s3fs](https://s3fs.readthedocs.io/en/latest/) to interact with A
 
 - `key`: `string` (default: `None`)
 
-    If not anonymous, use this access key ID, if specified. Takes precedence
-    over `aws_access_key_id` in client_kwargs.
+    If not anonymous, use this access key ID, if specified.
 
 - `secret`: `string` (default: `None`)
 
-    If not anonymous, use this secret access key, if specified. Takes
-    precedence over `aws_secret_access_key` in client_kwargs.
+    If not anonymous, use this secret access key, if specified.
 
 - `token`: `string` (default: `None`)
 
-    If not anonymous, use this security token, if specified
+    If not anonymous, use this security token, if specified.
+
+    `client_config` also accepts the boto3 names `aws_access_key_id`,
+    `aws_secret_access_key` and `aws_session_token` for `key`, `secret` and `token`.
 
 - `use_ssl`: `bool` (default: `True`)
 
@@ -356,14 +360,18 @@ DataChain uses [adlfs](https://fsspec.github.io/adlfs/) to interact with Azure B
 
 ### Hugging Face
 
-DataChain uses [huggingface_hub](https://pypi.org/project/huggingface-hub/) to interact with Hugging Face. You can pass the following parameters to client config to interact with Hugging Face.
+DataChain uses [huggingface_hub](https://pypi.org/project/huggingface-hub/) to interact with Hugging Face.
+
+- URIs: `hf://datasets/<org>/<repo>/<path>`, `hf://<org>/<model>/<path>` and `hf://buckets/<org>/<bucket>/<path>`. Add `@<rev>` after a repository to read a branch, tag or commit: `hf://datasets/<org>/<repo>@<rev>/<path>`.
+
+You can pass the following parameters to client config to interact with Hugging Face.
 
 - `token`: `str` or `bool` (default: `None`)
 
     A valid user access token (string). Defaults to the locally saved
     token, which is the recommended method for authentication (see
     https://huggingface.co/docs/huggingface_hub/quick-start#authentication).
-    To disable authentication, pass `False`.
+    To disable authentication, pass `False`; `anon=True` does the same.
 
 - `endpoint`: `str` (default: `None`)
 

@@ -1,10 +1,16 @@
+import asyncio
 import itertools
 import json
 import os
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
-from functools import reduce
+from functools import partial
+from operator import call
 from typing import TYPE_CHECKING
+
+from attrs import evolve
 
 import datachain.lib.listing as listing_lib
 from datachain.client import Client
@@ -14,11 +20,26 @@ from datachain.lib.dc.storage_pattern import (
     path_filter,
     storage_sources,
 )
+from datachain.lib.dc.utils import is_studio
 from datachain.lib.file import File, FileRow, FileType, get_file_type
-from datachain.lib.storage_config import client_configs, session_for
+from datachain.lib.listing import Versions
+from datachain.lib.storage_config import (
+    _session_client_config,
+    client_configs,
+    session_for,
+)
 from datachain.query import Session
+from datachain.query.dataset import SQLUnion
+from datachain.utils import safe_closing
 
-from .utils import is_studio
+
+class _DefaultDeltaOn(tuple[str, ...]):
+    """Keep the documented default while distinguishing explicit field tuples."""
+
+    __slots__ = ()
+
+
+DEFAULT_DELTA_ON = _DefaultDeltaOn(("file.path", "file.etag", "file.version"))
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -30,7 +51,17 @@ if TYPE_CHECKING:
     from .datachain import DataChain
 
 
-def read_storage(  # noqa: PLR0913
+def _normalize_versions(versions: object) -> Versions:
+    if versions is None:
+        return False
+    if isinstance(versions, bool):
+        return versions
+    if versions == "all":
+        return "all"
+    raise ValueError(f"versions must be True, False, None or 'all', got {versions!r}")
+
+
+def read_storage(
     uri: str | os.PathLike[str] | list[str] | list[os.PathLike[str]],
     *,
     type: FileType = "binary",
@@ -38,28 +69,21 @@ def read_storage(  # noqa: PLR0913
     settings: dict | None = None,
     in_memory: bool = False,
     recursive: bool | None = True,
-    column: str = "file",
     update: bool = False,
     anon: bool | None = None,
-    versions: bool = True,
+    versions: Versions | None = True,
     delta: bool | None = False,
-    delta_on: str | Sequence[str] | None = (
-        "file.path",
-        "file.etag",
-        "file.version",
-    ),
+    delta_on: str | Sequence[str] | None = DEFAULT_DELTA_ON,
     delta_result_on: str | Sequence[str] | None = None,
     delta_compare: str | Sequence[str] | None = None,
     delta_retry: bool | str | None = None,
     delta_unsafe: bool = False,
     client_config: dict | None = None,
 ) -> "DataChain":
-    """A chain of the files of storage(s), over a saved snapshot of a listing.
+    """Create a DataChain of `File` objects from cloud or local storage.
 
-    A saved listing of the URI, or of a prefix above it, younger than 4 hours
-    is reused; otherwise the storage is listed and saved, as
-    `dc.list_storage(uri).save()` does. The chain holds current objects. To list a
-    storage without saving it, use `dc.list_storage()`.
+    Listings are cached for 4 hours and narrowed automatically by URI globs and
+    `file.*` filters. Use `dc.list_storage()` to list without saving.
 
     In a Studio job, a local path is listed again on each call into a
     temporary dataset that the session drops, since the job's files live only
@@ -69,31 +93,38 @@ def read_storage(  # noqa: PLR0913
         uri: Storage path(s) or URI(s). Can be a local path or start with a
             storage prefix like `s3://`, `gs://`, `az://`, `hf://` or "file:///".
             Supports glob patterns:
-              - `*` : wildcard
-              - `**` : recursive wildcard
-              - `?` : single character
-              - `{a,b}` : brace expansion list
-              - `{1..9}` : brace numeric or alphabetic range
-        type: read file as "binary", "text", or "image" data. Default is "binary".
+              - `*` : any characters in one file or folder name
+              - `?` : one character in a name
+              - `[abc]`, `[a-z]`, `[^a]` : one character of a set
+              - `**` : any number of folders, none too: `dir/**/*.jpg`
+              - `{a,b}` : alternatives
+              - `{1..9}`, `{01..10}`, `{a..z}` : ranges
+        type: read file as "binary", "text", "image", "audio", or "video" data.
+            Default is "binary".
         recursive: search recursively for the given path.
-        column: Column name that will contain File objects. Default is "file".
         update: list the storage again instead of reusing a saved listing.
             Default is False.
-        anon: If True, we will treat cloud bucket as public one.
-        versions: The chain holds current files either way: old versions are
-            not included. If True, the default, on a versioned bucket each file
-            carries its version id, and the saved listing keeps old versions
-            too. If False, no version ids, and the listing is faster.
+        anon: True reads without credentials; None (default) detects a public
+            bucket; False requires credentials.
+        versions: If False, list only current objects, without versions.
+            If True, list every version and return the latest ones. If "all",
+            return retained versions and rows for deleted objects (see Notes),
+            from the same saved listing as True. None is equivalent to False.
         client_config: Optional client configuration for the storage client.
             Replaces the session's.
         delta: If True, only process new or changed files instead of reprocessing
             everything. This saves time by skipping files that were already processed in
             previous versions. The optimization is working when a new version of the
             dataset is created.
+            New `Optional` fields are filled with `None` on unchanged rows;
+            incompatible schema changes raise `SchemaDriftError`.
             Default is False.
         delta_on: Field(s) that uniquely identify each record in the source data.
             Used to detect which records are new or changed.
-            Default is ("file.path", "file.etag", "file.version").
+            Default is ("file.path", "file.etag", "file.version"). On GCS the
+            default skips the etag, so a metadata-only change is not
+            reprocessed: the key is the generation (`file.version`) with
+            versions, the content is compared by `file.md5` without.
         delta_result_on: Field(s) in the result dataset that match `delta_on` fields.
             Only needed if you rename the identifying fields during processing.
             Default is None.
@@ -105,14 +136,38 @@ def read_storage(  # noqa: PLR0913
               (error mode)
             - True: Reprocess records missing from the result dataset (missing mode)
             - None: No retry processing (default)
-        delta_unsafe: Allow restricted ops in delta: merge, union, subtract,
-            diff, file_diff, agg, group_by, distinct. When multiple delta
-            sources participate in one composed query, this must be enabled on
-            every participating delta source. Caller must ensure datasets are
-            consistent and not partially updated.
+        delta_unsafe: Allow restricted ops inside a delta chain: merge, union,
+            subtract, diff, file_diff, agg, group_by, distinct, unnest,
+            group_runs, sample, and window functions. To run these safely on
+            the full dataset, call `.save()` first — `.save()` executes the
+            delta update and returns a normal (non-delta) DataChain. When
+            multiple delta sources participate in one composed query,
+            `delta_unsafe=True` must be enabled on every participating delta
+            source, and the caller must ensure datasets are consistent.
 
     Returns:
         DataChain: A DataChain object containing the file information.
+
+    Notes:
+        With ``versions="all"``:
+
+        - A row for a deleted object has ``is_deleted`` True, ``size`` 0, an
+          empty ``etag`` and ``is_latest`` False; ``version`` and
+          ``last_modified`` describe the delete. Opening it raises an error.
+        - Only the history the storage retains appears.
+        - S3, GCS, and Azure require verified version history. Refresh an older
+          or unverified cached listing with ``update=True`` before using
+          ``versions="all"``.
+        - GCS and Azure report one deleted row only while no current version
+          remains. GCS uses the latest retained version's archive time
+          (``timeDeleted``), which can precede the final deletion if versions
+          were removed; noncurrent generations keep their mutable ``updated``
+          timestamp as ``last_modified``, so editing metadata on a noncurrent
+          generation after deletion can make its ``last_modified`` later than
+          the ``deleted:<generation>`` row (affecting time-ordered cutoff
+          queries). Azure uses epoch 0.
+        - A URI naming a single object returns only its current version.
+        - ``delta`` is not supported.
 
     Examples:
         Simple call from s3:
@@ -146,6 +201,12 @@ def read_storage(  # noqa: PLR0913
         dc.read_storage("s3://my-bucket/my-dir", versions=False)
         ```
 
+        Every version and every delete of a versioned bucket:
+        ```python
+        history = dc.read_storage("s3://my-bucket/my-dir", versions="all")
+        deleted = history.filter(dc.C("file.is_deleted"))
+        ```
+
         With AWS S3-compatible storage:
         ```python
         dc.read_storage(
@@ -157,8 +218,17 @@ def read_storage(  # noqa: PLR0913
     uris = uri if isinstance(uri, (list, tuple)) else [uri]
     if not uris:
         raise ValueError("No URIs provided")
+    versions = _normalize_versions(versions)
+    if versions == "all" and delta:
+        raise ValueError("delta is not supported with versions='all'")
+    _listing_config(
+        uris, _session_client_config(session, client_config, in_memory), versions
+    )
     session_config, client_config = client_configs(
-        uris, session, anon, client_config, versions
+        uris, session, anon, client_config, bool(versions), in_memory
+    )
+    delta_on, delta_compare, compare_md5 = _delta_keys(
+        uris, client_config, delta_on, delta_compare, delta_result_on
     )
     session = session_for(session, session_config, in_memory)
     return _read_storage(
@@ -169,16 +239,44 @@ def read_storage(  # noqa: PLR0913
         settings=settings,
         in_memory=in_memory,
         recursive=recursive,
-        column=column,
         update=update,
         versions=versions,
         delta=delta,
         delta_on=delta_on,
         delta_result_on=delta_result_on,
         delta_compare=delta_compare,
+        compare_md5=compare_md5,
         delta_retry=delta_retry,
         delta_unsafe=delta_unsafe,
     )
+
+
+def _gcs_bucket(uri: str) -> str:
+    return uri.split("://", 1)[1].split("/", 1)[0]
+
+
+def _delta_keys(uris, client_config, on, compare, right_on=None):
+    """The default delta key on GCS: a generation, or MD5 without versions,
+    changes with the content, not with metadata, which changes the etag.
+    """
+    gcs = all(os.fspath(u).startswith(("gs://", "gcs://")) for u in uris)
+    default = on is DEFAULT_DELTA_ON
+    if default:
+        on = tuple(on)
+    if gcs and default and compare is None and right_on is None:
+        multi_bucket = len({_gcs_bucket(os.fspath(u)) for u in uris}) > 1
+        if client_config.get("version_aware") is False:
+            key: str | tuple[str, ...] = (
+                ("file.source", "file.path") if multi_bucket else "file.path"
+            )
+            return key, ("file.size", "file.etag"), True
+        key = (
+            ("file.source", "file.path", "file.version")
+            if multi_bucket
+            else ("file.path", "file.version")
+        )
+        return key, "file.size", False
+    return on, compare, False
 
 
 def _read_storage(
@@ -190,58 +288,69 @@ def _read_storage(
     settings: dict | None = None,
     in_memory: bool = False,
     recursive: bool | None = True,
-    column: str = "file",
     update: bool = False,
-    versions: bool = True,
+    versions: Versions = True,
     delta: bool | None = False,
     delta_on: str | Sequence[str] | None = None,
     delta_result_on: str | Sequence[str] | None = None,
     delta_compare: str | Sequence[str] | None = None,
+    compare_md5: bool = False,
     delta_retry: bool | str | None = None,
     delta_unsafe: bool = False,
 ) -> "DataChain":
     from .records import read_records
 
+    client_config = _listing_config(uris, client_config, versions)
     file_type = get_file_type(type)
     cache = session.catalog.cache
     chains = []
-    file_values = []
+    object_uris = []
     prepared_listings: dict[str, str] = {}
 
-    for list_uri_to_use, glob_pattern in storage_sources(uris):
+    for list_uri_to_use, patterns in storage_sources(uris, recursive):
         dc, list_uri, list_path = _prepare_listing(
             list_uri_to_use,
             session,
             client_config,
             prepared_listings,
             file_type=file_type,
-            column=column,
             update=update,
             versions=versions,
             settings=settings,
-            in_memory=in_memory,
             delta=delta,
             delta_on=delta_on,
             delta_result_on=delta_result_on,
             delta_compare=delta_compare,
+            compare_md5=compare_md5,
             delta_retry=delta_retry,
             delta_unsafe=delta_unsafe,
         )
+        # Union and merge read this chain's files with the config they were listed with.
+        source = Client.parse_url(list_uri)[0]
+        session.catalog.source_client_configs[source] = session.catalog.client_config
         if dc is None:
-            file_values.append(
-                listing_lib.get_file_info(list_uri, cache, client_config=client_config)
-            )
+            object_uris.append(list_uri)
             continue
 
         chains.append(
             listing_lib.select_paths(
-                dc, path_filter(list_path, glob_pattern, recursive), column
+                dc,
+                path_filter(list_path, patterns, recursive),
+                latest=versions != "all",
             )
         )
 
-    storage_chain = None if not chains else reduce(lambda x, y: x.union(y), chains)
-
-    if file_values:
+    if object_uris:
+        clients = listing_lib.ListingClients()
+        lookups = [
+            _file_lookup(clients.get(uri, cache, client_config), uri)
+            for uri in object_uris
+        ]
+        if len(lookups) == 1:
+            file_values = [lookups[0]()]
+        else:
+            with ThreadPoolExecutor(listing_lib.MAX_CONCURRENT_SCANS) as pool:
+                file_values = list(pool.map(call, lookups))
         # Use read_records directly (not read_values) so the chain hash is
         # derived from the flattened File records (deterministic across runs) —
         # needed for checkpoint reuse on single-file read_storage /
@@ -253,21 +362,28 @@ def _read_storage(
             settings=settings,
             in_memory=in_memory,
         )
-        file_chain.signals_schema = file_chain.signals_schema.mutate(
-            {f"{column}": file_type}
-        )
-        storage_chain = storage_chain.union(file_chain) if storage_chain else file_chain
+        chains.append(file_chain)
 
-    assert storage_chain is not None
+    def union(group: Sequence["DataChain"]) -> "DataChain":
+        if len(group) == 1:
+            return group[0]
+        mid = (len(group) + 1) // 2
+        merged = union(group[:mid]).union(union(group[mid:]))
+        # one read's URIs: the filters after the union narrow each listing
+        step = merged._query.steps[-1]
+        assert isinstance(step, SQLUnion)
+        merged._query.steps[-1] = evolve(step, from_storage=True)
+        return merged
 
-    return storage_chain
+    assert chains
+    return union(chains)
 
 
 def list_storage(
     uri: str | os.PathLike[str] | list[str] | list[os.PathLike[str]],
     *,
     recursive: bool | None = True,
-    versions: bool = True,
+    versions: Versions | None = True,
     anon: bool | None = None,
     client_config: dict | None = None,
     session: Session | None = None,
@@ -279,6 +395,8 @@ def list_storage(
     the storage each time you use the result. Use it to count, sum or check
     files; use `read_storage` to process them.
 
+    Rows of several URIs come in no fixed order.
+
     Each row is a `dc.FileRow` with the columns of `File` (`path`, `size`,
     `etag`, `last_modified`, ...) and its path helpers (`name`, `parent`,
     `get_file_ext()`). Rows don't read files: `to_objects()` gives `File`
@@ -288,16 +406,17 @@ def list_storage(
         uri: Storage URI(s), as in `read_storage`: buckets, folders or files,
             with glob patterns (`*`, `**`, `?`, `{a,b}`, `{1..9}`).
         recursive: If False, list only the files directly in the folder.
-        versions: As in `read_storage`, the rows are current files. If True,
-            the default, on a versioned bucket they carry their version id. If
-            False, they don't, and the listing is faster.
+        versions: True, the default, returns current files with version ids.
+            False omits version ids for a faster listing. "all" includes every
+            retained version and rows for deleted objects, as in `read_storage`.
+            None is equivalent to False.
         anon: If True, read the bucket as public, without credentials. If
             None, the default, a public bucket is detected.
         client_config: Client configuration, such as credentials or an
             endpoint. Replaces the session's.
         session: The session to take the client configuration from and to
             save into with `save()`.
-        in_memory: Make the session that `save()` creates, if any, in memory.
+        in_memory: If True, `save()` stores the listing in memory.
 
     Returns:
         Listing: The files of `uri`.
@@ -314,11 +433,15 @@ def list_storage(
         table = dc.list_storage(uri).to_arrow()
         ```
     """
+    versions = _normalize_versions(versions)
     uris = [os.fspath(u) for u in (uri if isinstance(uri, (list, tuple)) else [uri])]
     if not uris:
         raise ValueError("No URIs provided")
+    _listing_config(
+        uris, _session_client_config(session, client_config, in_memory), versions
+    )
     session_config, config = client_configs(
-        uris, session, anon, client_config, versions
+        uris, session, anon, client_config, bool(versions), in_memory
     )
     return Listing(
         uris,
@@ -333,9 +456,8 @@ def list_storage(
 
 @dataclass(frozen=True)
 class _Object:
-    """A URI of a single object: read its info, not a listing."""
-
     uri: str
+    lookup: Callable[[], File]
 
 
 @dataclass(frozen=True)
@@ -350,6 +472,11 @@ class _Scan:
     scope: "ListScope | None" = None
 
 
+def _file_lookup(client: Client, uri: str) -> Callable[[], File]:
+    _ = client.fs  # Initialize on the caller before dispatch to the executor.
+    return partial(client.get_file_info, Client.parse_url(uri)[1])
+
+
 class Listing:
     """The objects of storage URIs, from `dc.list_storage()`: iterate over it
     for `dc.FileRow` rows, or call `to_list()`, `to_objects()`, `to_arrow()`,
@@ -362,10 +489,10 @@ class Listing:
         uris: list[str],
         *,
         recursive: bool | None = True,
-        versions: bool,
+        versions: Versions,
         client_config: dict,
+        session_config: dict,
         session: Session | None = None,
-        session_config: dict | None = None,
         in_memory: bool = False,
     ) -> None:
         """Use `dc.list_storage()` to create a listing."""
@@ -388,60 +515,127 @@ class Listing:
         return self._save_session
 
     def __repr__(self) -> str:  # noqa: D105
-        return f"Listing({self.uris!r}, versions={self.versions})"
+        return f"Listing({self.uris!r}, versions={self.versions!r})"
 
     def __iter__(self) -> Iterator[FileRow]:
         """List the storage, yielding `dc.FileRow` rows."""
-        return itertools.chain.from_iterable(self._pages())  # type: ignore[arg-type]
+        return itertools.chain.from_iterable(self._pages())
 
-    def _pages(self) -> Iterator[Sequence[tuple]]:
+    def _pages(self, *, exclude_hidden: bool = False) -> Iterator[Sequence[FileRow]]:
         session = self._session or Session.active()
         cache = session.catalog.cache if session else None
-        for source in self._sources(cache):
-            if isinstance(source, _Object):
-                info = listing_lib.get_file_info(source.uri, cache, self.client_config)
-                yield [listing_lib.file_row(info)]
-                continue
-            if source.scope is None:
-                pages = listing_lib.list_pages(source.uri, cache, self.client_config)
-            else:
-                pages = listing_lib.list_scope_pages(
-                    source.uri, source.scope, cache, self.client_config
+        config = _listing_config(self.uris, self.client_config, self.versions)
+        client_for = partial(
+            listing_lib.ListingClients().get, cache=cache, config=config
+        )
+        sources = self._sources(client_for)
+        if exclude_hidden:
+            sources = [
+                s
+                for s in sources
+                if not any(
+                    p.startswith(".datachain-staging-")
+                    for p in s.uri.replace("\\", "/").split("/")
                 )
-            # current objects, as read_storage's chain: a listing with versions
-            # holds old ones too, listed for the version ids of current ones
-            latest = self.versions
-            if source.filters == (listing_lib.PathFilter(),) and not latest:
-                yield from pages
-                continue
-            matchers = [f.matcher() for f in source.filters]
-            for page in pages:
-                yield [
-                    r
-                    for r in page
-                    if not latest or r[_IS_LATEST]
-                    for match in matchers
-                    if match(r[_PATH])
-                ]
+            ]
+            if not sources:
+                return
+        roots = [
+            Client.parse_url(s.uri)[1].rstrip("/") + "/"
+            if exclude_hidden and isinstance(s, _Scan)
+            else ""
+            for s in sources
+        ]
 
-    def _sources(self, cache) -> "list[_Object | _Scan]":
-        """What to list: one scan per part of a listing that a client can list
-        alone (S3, GCS, Azure), or one whole scan when a URI needs all of it.
-        URIs of single objects come last, as ``read_storage`` unions them.
-        """
+        # current objects, as read_storage's chain: a listing with versions
+        # holds old ones too, listed for the version ids of current ones
+        latest = self.versions is True
+        matchers = [
+            [f.matcher() for f in source.filters]
+            if isinstance(source, _Scan)
+            and (latest or source.filters != (listing_lib.PathFilter(),))
+            else []
+            for source in sources
+        ]
+        indexed: Iterator
+        with ExitStack() as stack:
+            if len(sources) == 1:
+                source = sources[0]
+                if isinstance(source, _Object):
+                    info = source.lookup()
+                    if not exclude_hidden or not info.name.startswith((".", "_")):
+                        yield [listing_lib.file_row(info)]
+                    return
+                pages = listing_lib.list_pages(
+                    source.uri,
+                    cache,
+                    config,
+                    scope=source.scope,
+                    client=client_for(source.uri),
+                )
+                stack.enter_context(safe_closing(pages))
+                indexed = ((0, page) for page in pages)
+            else:
+                if any(isinstance(source, _Object) for source in sources):
+                    pool = stack.enter_context(
+                        ThreadPoolExecutor(listing_lib.MAX_CONCURRENT_SCANS)
+                    )
+
+                async def object_info(obj: _Object):
+                    info = await asyncio.get_running_loop().run_in_executor(
+                        pool, obj.lookup
+                    )
+                    if not exclude_hidden or not info.name.startswith((".", "_")):
+                        yield [listing_lib.file_row(info)]
+
+                def stream(source):
+                    if isinstance(source, _Scan):
+                        return listing_lib.scan_pages(
+                            client_for(source.uri),
+                            source.uri,
+                            source.scope,
+                            queue_size=2,
+                        )
+                    return object_info(source)
+
+                indexed = stack.enter_context(
+                    safe_closing(listing_lib.list_many_pages(map(stream, sources)))
+                )
+            for index, page in indexed:
+                page = listing_lib.listing_page(page)
+                filters = matchers[index]
+                root = roots[index]
+                if filters or (exclude_hidden and isinstance(sources[index], _Scan)):
+                    yield [
+                        r
+                        for r in page
+                        if not latest or r[_IS_LATEST]
+                        if not exclude_hidden
+                        or not any(
+                            part.startswith((".", "_"))
+                            for part in r[_PATH].removeprefix(root).split("/")
+                        )
+                        for match in (filters or (lambda _: True,))
+                        if match(r[_PATH])
+                    ]
+                else:
+                    yield page
+
+    def _sources(self, client_for) -> "list[_Object | _Scan]":
+        """One scan per scope and listing, plus individual objects."""
         from datachain.client.fsspec import RangeListedClient
 
         scans: dict[str, dict[ListScope | None, list[listing_lib.PathFilter]]] = {}
         objects: list[_Object | _Scan] = []
         described: dict[str, tuple[str, str, str] | None] = {}
-        for uri, pattern in storage_sources(self.uris):
-            client = Client.get_client(uri, cache, **self.client_config)  # type: ignore[arg-type]
-            if uri not in described:  # braces expand to URIs with one base
+        for uri, patterns in storage_sources(self.uris, self.recursive):
+            client = client_for(uri)
+            if uri not in described:  # URIs and braces can share a base
                 described[uri] = listing_lib.describe_listing(
-                    client, uri, self.versions
+                    client, uri, bool(self.versions)
                 )
             if (listing := described[uri]) is None:
-                objects.append(_Object(uri))
+                objects.append(_Object(uri, _file_lookup(client, uri)))
                 continue
             _, list_uri, list_path = listing
             # the listing of a prefix holds only paths under it, so a recursive
@@ -449,11 +643,11 @@ class Listing:
             whole = list_path == Client.parse_url(list_uri)[1]
             paths = (
                 listing_lib.PathFilter()
-                if pattern is None and self.recursive and whole
-                else path_filter(list_path, pattern, self.recursive)
+                if not patterns and self.recursive and whole
+                else path_filter(list_path, patterns, self.recursive)
             )
             scope = (
-                list_scope(list_path, pattern, self.recursive)
+                list_scope(list_path, patterns, self.recursive, client.match_glob)
                 if isinstance(client, RangeListedClient)
                 else None
             )
@@ -495,6 +689,7 @@ class Listing:
         else:
             catalog = session.catalog.copy(db=False)
         catalog.client_config = self.client_config
+        catalog.source_client_configs = {}
         return catalog
 
     def to_arrow(self) -> "pa.Table":
@@ -537,6 +732,19 @@ class Listing:
         return chain
 
 
+_VERSIONED_PREFIXES = frozenset({"s3://", "gs://", "az://"})
+
+
+def _listing_config(uris: Sequence, config: dict, versions: Versions) -> dict:
+    if versions != "all":
+        return config
+    if config.get("version_aware") is False and any(
+        Client.get_implementation(uri).PREFIX in _VERSIONED_PREFIXES for uri in uris
+    ):
+        raise ValueError("versions='all' requires version_aware=True")
+    return config | {Client._REQUIRE_VERSIONS: True}
+
+
 _PATH = FileRow._fields.index("path")
 _IS_LATEST = FileRow._fields.index("is_latest")
 
@@ -553,6 +761,8 @@ def _arrow_schema() -> "pa.Schema":
         "is_latest": pa.bool_(),
         "last_modified": pa.timestamp("us", tz="UTC"),
         "location": pa.string(),
+        "md5": pa.string(),
+        "is_deleted": pa.bool_(),
     }
     return pa.schema([(name, types[name]) for name in FileRow._fields])
 
@@ -576,21 +786,21 @@ def _prepare_listing(
     prepared: dict[str, str],
     *,
     file_type: type[File] = File,
-    column: str = "file",
     update: bool = False,
-    versions: bool = True,
+    versions: Versions = True,
     settings: dict | None = None,
-    in_memory: bool = False,
     delta: bool | None = False,
     delta_on: str | Sequence[str] | None = None,
     delta_result_on: str | Sequence[str] | None = None,
     delta_compare: str | Sequence[str] | None = None,
+    compare_md5: bool = False,
     delta_retry: bool | str | None = None,
     delta_unsafe: bool = False,
 ) -> tuple["DataChain | None", str, str]:
     """Select a snapshot and attach its full-prefix refresh, without reading rows.
 
-    A single file has no snapshot. Return its URI and the path used to filter rows.
+    A single file has no snapshot. Return the URI of the snapshot, or of the file,
+    and the path used to filter rows.
     In Studio, a local directory gets a session-only snapshot, listed again each call.
     """
     from .datasets import read_dataset
@@ -599,7 +809,7 @@ def _prepare_listing(
     if is_studio() and issubclass(Client.get_implementation(uri), FileClient):
         uri = os.fspath(uri)
         client = Client.get_client(uri, session.catalog.cache, **client_config)
-        described = listing_lib.describe_listing(client, uri, versions)
+        described = listing_lib.describe_listing(client, uri, bool(versions))
         if described is None:
             return None, uri, Client.parse_url(uri)[1]
         if delta:
@@ -608,14 +818,7 @@ def _prepare_listing(
             )
         _, list_uri, list_path = described
         temp_name = listing_lib.ensure_session_listing(
-            list_uri,
-            session,
-            client_config,
-            prepared,
-            column=column,
-            file_type=file_type,
-            settings=settings,
-            in_memory=in_memory,
+            list_uri, session, client_config, prepared
         )
         chain = read_dataset(
             temp_name,
@@ -624,11 +827,11 @@ def _prepare_listing(
             session=session,
             settings=settings,
         )
-        chain.signals_schema = chain.signals_schema.mutate({column: file_type})
+        chain.signals_schema = chain.signals_schema.mutate({"file": file_type})
         return chain, list_uri, list_path
 
     name, list_uri, list_path, _ = listing_lib.get_listing(
-        uri, session, update=update, versions=versions
+        uri, session, update=update, versions=bool(versions)
     )
     if name is None:
         return None, list_uri, list_path
@@ -648,19 +851,17 @@ def _prepare_listing(
         delta_unsafe=delta_unsafe,
     )
     # A snapshot shared by several URIs is prepared once per operation.
+    if compare_md5 and chain._query.delta_spec is not None:
+        chain._query.delta_spec = evolve(chain._query.delta_spec, compare_md5=True)
     prepared[name] = name
-    chain.signals_schema = chain.signals_schema.mutate({column: file_type})
+    chain.signals_schema = chain.signals_schema.mutate({"file": file_type})
     # A reused snapshot can cover a parent: always refresh its whole prefix.
+    snapshot_uri = listing_lib.listing_uri_from_name(name)
     chain._query.set_listing_fn(
-        lambda: listing_lib.write_listing(
-            listing_lib.listing_uri_from_name(name),
-            name,
-            session,
-            client_config,
-            column=column,
-            file_type=file_type,
-            settings=settings,
-            in_memory=in_memory,
-        )
+        listing_lib.ListingWrite(snapshot_uri, name, session, client_config)
     )
-    return chain, list_uri, list_path
+    chain._query.require_complete_listing = (
+        versions == "all"
+        and Client.get_implementation(list_uri).PREFIX in _VERSIONED_PREFIXES
+    )
+    return chain, snapshot_uri, list_path

@@ -5,6 +5,7 @@ from urllib.parse import urlparse
 
 import pytest
 import requests
+from google.oauth2 import service_account
 
 import datachain as dc
 import datachain.lib.listing as listing_lib
@@ -125,6 +126,44 @@ def test_find_names_columns(cloud_test_catalog, cloud_type):
             ["4", "cat2", f"{src_uri}/cats/cat2", "4", "f"],
         ]
     }
+
+
+def test_find_file_with_matching_filters_prints_its_columns(cloud_test_catalog):
+    src_uri = cloud_test_catalog.src_uri
+    catalog = cloud_test_catalog.catalog
+    uri = f"{src_uri}/dogs/dog1"
+
+    assert list(
+        catalog.find(
+            [uri],
+            names=["dog*"],
+            inames=["DOG1"],
+            paths=["*dog1"],
+            ipaths=["*DOG1"],
+            size="4",
+            typ="f",
+            columns=["du", "name", "path", "size", "type"],
+        )
+    ) == [f"4\tdog1\t{uri}\t4\tf"]
+
+
+@pytest.mark.parametrize(
+    "filters",
+    [
+        {"names": ["DOG1"]},
+        {"inames": ["cat*"]},
+        {"paths": ["*cat*"]},
+        {"ipaths": ["*CAT*"]},
+        {"size": "5"},
+        {"size": "-3"},
+        {"typ": "d"},
+    ],
+)
+def test_find_file_with_failing_filter_prints_nothing(cloud_test_catalog, filters):
+    src_uri = cloud_test_catalog.src_uri
+    catalog = cloud_test_catalog.catalog
+
+    assert list(catalog.find([f"{src_uri}/dogs/dog1"], **filters)) == []
 
 
 @pytest.mark.parametrize(
@@ -518,6 +557,16 @@ def test_du(cloud_test_catalog, cloud_type):
     assert set(results) == set(expected_results)
 
 
+def test_du_file_and_dir_reports_each_size(cloud_test_catalog):
+    src_uri = cloud_test_catalog.src_uri
+    catalog = cloud_test_catalog.catalog
+
+    assert set(catalog.du([f"{src_uri}/dogs/dog1", f"{src_uri}/cats/"], depth=1)) == {
+        (f"{src_uri}/dogs/dog1", 4),
+        (f"{src_uri}/cats/", 8),
+    }
+
+
 def test_ls_glob(cloud_test_catalog):
     src_uri = cloud_test_catalog.src_uri
     catalog = cloud_test_catalog.catalog
@@ -749,13 +798,21 @@ def test_garbage_collect_temp_tables(cloud_test_catalog, from_cli, capsys):
 
 
 @pytest.fixture
-def gcs_fake_credentials(monkeypatch):
-    # For signed URL tests to work we need to setup some fake credentials
-    # that looks like real ones
-    monkeypatch.setenv(
-        "GOOGLE_APPLICATION_CREDENTIALS",
-        os.path.dirname(__file__) + "/fake-service-account-credentials.json",
+def gcs_fake_credentials(cloud_test_catalog):
+    # GCS signed URLs need a service account key, so give the client a fake one.
+    # Pass it as an argument, not GOOGLE_APPLICATION_CREDENTIALS: fsspec caches the
+    # filesystem by its arguments, so credentials from the env var would stay in it
+    # for later tests.
+    if cloud_test_catalog.server.kind != "gs":
+        return
+    credentials = service_account.Credentials.from_service_account_file(
+        Path(__file__).parent / "fake-service-account-credentials.json"
     )
+    # Without a token, gcsfs asks Google for one before each request, and Google
+    # rejects the fake account.
+    credentials.token = "fake-token"  # noqa: S105
+    catalog = cloud_test_catalog.catalog
+    catalog.client_config = {**catalog.client_config, "token": credentials}
 
 
 @pytest.mark.parametrize("is_studio", (False,))
@@ -1173,11 +1230,11 @@ def literal_brace_folder(cloud_test_catalog, monkeypatch):
     expected_name, expected_path = client_cls.split_url(uri)
     scandir = client_cls.scandir
 
-    async def scan_literal_folder(client, start_prefix, method="default"):
+    async def scan_literal_folder(client, start_prefix, method="default", **scan):
         # Returning x.txt alone would also pass after scanning the whole parent.
         assert client.name == expected_name
-        assert start_prefix == expected_path.rstrip("/")
-        async for page in scandir(client, start_prefix, method=method):
+        assert start_prefix.rstrip("/") == expected_path.rstrip("/")
+        async for page in scandir(client, start_prefix, method=method, **scan):
             yield page
 
     monkeypatch.setattr(client_cls, "scandir", scan_literal_folder)

@@ -1,88 +1,75 @@
+"""Evaluate chatbot dialogues from a Hugging Face dataset with `dc.evals.judge`.
+
+Demonstrates reading a Hugging Face CSV dataset, running an LLM-as-judge pass with
+token usage tracking, saving the results as a file-backed Parquet dataset via
+`.save("hf-dialog-eval", to=...)`, and querying failures back from the saved dataset.
+
+Requires: an ANTHROPIC_API_KEY in the environment (and optionally HF_TOKEN for
+higher Hugging Face Hub rate limits).
+"""
+
 import os
 import sys
-
-from huggingface_hub import InferenceClient
-from huggingface_hub.errors import HfHubHTTPError
+import tempfile
+from pathlib import Path
 
 import datachain as dc
 
-HF_TOKEN = os.environ.get("HF_TOKEN")
-
-if not HF_TOKEN:
-    print("This example requires a Hugging Face token")
-    print("Add your token using the HF_TOKEN environment variable.")
+if not os.environ.get("ANTHROPIC_API_KEY"):
+    print("This example requires an Anthropic API key")
+    print("Add your key using the ANTHROPIC_API_KEY environment variable.")
     sys.exit(1)
 
+MODEL = "anthropic/claude-haiku-4-5"
 PROMPT = """
-Was this dialog successful? Put result as a single word: Success or Failure.
-Explain the reason in a few words.
+Was the bot's response helpful and successful in addressing the user's request?
+Mark as pass if the bot gave a relevant, actionable answer; mark as fail if it
+refused unnecessarily, missed the question, or ended prematurely.
 """
 
 
-class DialogEval(dc.DataModel):
-    result: str
-    reason: str
+def main() -> None:
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        dc.Session("hfdialogeval", in_memory=True),
+    ):
+        out_path = Path(tmpdir) / "hf-dialog-eval.parquet"
 
-
-# DataChain function to evaluate dialog.
-# DataChain is using types for inputs, results to automatically infer schema.
-def eval_dialog(
-    client: InferenceClient,
-    user_input: str,
-    bot_response: str,
-) -> DialogEval:
-    try:
-        completion = client.chat_completion(
-            model="openai/gpt-oss-20b",
-            max_tokens=512,
-            messages=[
-                {
-                    "role": "user",
-                    "content": f"{PROMPT}\n\nUser: {user_input}\nBot: {bot_response}",
-                },
-            ],
-            response_format={
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "DialogEval",
-                    "schema": DialogEval.model_json_schema(),
-                },
-            },
+        # Evaluate dialogs from Hugging Face and save directly to a file-backed
+        # Parquet dataset (versions, schema, and Score model are preserved).
+        result = (
+            dc.read_csv(
+                "hf://datasets/infinite-dataset-hub/MobilePlanAssistant/data.csv",
+                source=False,
+            )
+            .limit(10)
+            .settings(llm=MODEL)
+            .map(
+                grade=dc.evals.judge(
+                    "bot_response",
+                    PROMPT,
+                    context="user_input",
+                    kind="pass_fail",
+                ),
+                cost=dc.llm.usage(),
+            )
+            .save("hf-dialog-eval", to=out_path)
         )
-    except HfHubHTTPError as e:
-        return DialogEval(result="Error", reason=str(e))
 
-    message = completion.choices[0].message
-    try:
-        return DialogEval.model_validate_json(message.content)
-    except ValueError:
-        return DialogEval(result="Error", reason="Failed to parse response.")
+        errors = result.filter(dc.C("grade.status") == "error")
+        if result.count() == errors.count():
+            for (reason,) in errors.limit(3).to_iter("grade.reason"):
+                print(reason)
+            raise RuntimeError("All LLM judge requests failed.")
+
+        # Read back from the registered file-backed dataset and inspect failures.
+        saved = dc.read_dataset("hf-dialog-eval")
+        failures = saved.filter(
+            (dc.C("grade.status") == "ok") & (dc.C("grade.value") == 0.0)
+        )
+        print(f"Evaluated {saved.count()} dialogs ({failures.count()} failures)")
+        failures.select("user_input", "grade.value", "grade.reason", "cost").show(3)
 
 
-# Run HF inference in parallel for each example.
-# Get result as Pydantic model that DataChain can understand and serialize it.
-# Save to HF as Parquet. Dataset can be previewed here:
-# https://huggingface.co/datasets/dvcorg/test-datachain-llm-eval/viewer
-(
-    dc.read_csv(
-        "hf://datasets/infinite-dataset-hub/MobilePlanAssistant/data.csv", source=False
-    )
-    .settings(parallel=True)
-    .setup(client=lambda: InferenceClient(api_key=HF_TOKEN, provider="groq"))
-    .map(response=eval_dialog)
-    .to_parquet("hf://datasets/dvcorg/test-datachain-llm-eval/data.parquet")
-)
-
-result = dc.read_parquet(
-    "hf://datasets/dvcorg/test-datachain-llm-eval/data.parquet", source=False
-)
-errors = result.filter(dc.C("response.result") == "Error")
-
-if result.count() == errors.count():
-    for (reason,) in errors.limit(3).to_iter("response.reason"):
-        print(reason)
-    raise RuntimeError("All Hugging Face inference requests failed.")
-
-# Read it back to filter and show.
-# It restores the Pydantic model from Parquet under the hood.
-result.filter(dc.C("response.result") == "Failure").show(3)
+if __name__ == "__main__":
+    main()

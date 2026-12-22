@@ -5,6 +5,7 @@ import torch
 from torchvision.transforms import v2
 from transformers.feature_extraction_utils import BatchFeature
 from transformers.image_processing_utils import BaseImageProcessor
+from transformers.modeling_outputs import BaseModelOutputWithPooling
 from transformers.modeling_utils import PreTrainedModel
 from transformers.tokenization_utils import PreTrainedTokenizer
 
@@ -39,11 +40,18 @@ def fake_hf_model():
         def __init__(self, *args, **kwargs):
             self._parameters = {"p_1": torch.nn.Parameter(torch.tensor(1.0))}
 
-        def get_text_features(self, tensor):
-            return torch.randn(len(tensor), 512)
+        # as a model whose config sets return_dict=False
+        def get_text_features(self, tensor, return_dict=None):
+            out = BaseModelOutputWithPooling(
+                pooler_output=torch.randn(len(tensor), 512)
+            )
+            return out if return_dict else out.to_tuple()
 
-        def get_image_features(self, tensor):
-            return torch.randn(len(tensor), 512)
+        def get_image_features(self, tensor, return_dict=None):
+            out = BaseModelOutputWithPooling(
+                pooler_output=torch.randn(len(tensor), 512)
+            )
+            return out if return_dict else out.to_tuple()
 
     class Tokenizer(PreTrainedTokenizer):
         def __init__(self, *args, **kwargs):

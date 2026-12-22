@@ -1,3 +1,4 @@
+import copy
 import functools
 import http.server
 import io
@@ -11,9 +12,8 @@ import threading
 import uuid
 from collections.abc import Generator
 from datetime import datetime
-from pathlib import PosixPath
+from pathlib import Path, PosixPath
 from time import sleep
-from typing import NamedTuple
 
 import attrs
 import pytest
@@ -25,7 +25,6 @@ import datachain as dc
 from datachain.catalog import Catalog
 from datachain.catalog.loader import get_metastore, get_warehouse
 from datachain.cli.utils import CommaSeparatedArgs
-from datachain.config import Config, ConfigLevel
 from datachain.data_storage import AbstractMetastore, JobQueryType, JobStatus
 from datachain.data_storage.sqlite import (
     SQLiteDatabaseEngine,
@@ -39,8 +38,8 @@ from datachain.dataset import (
     DatasetVersion,
 )
 from datachain.error import DatasetNotFoundError
-from datachain.lib.dc import Sys
 from datachain.lib.file import File
+from datachain.lib.model_store import ModelStore
 from datachain.lib.tar import build_tar_member
 from datachain.namespace import Namespace
 from datachain.project import Project
@@ -53,7 +52,13 @@ from datachain.utils import (
     DataChainDir,
 )
 
-from .utils import DEFAULT_TREE, instantiate_tree, make_tar, reset_session_job_state
+from .utils import (
+    DEFAULT_TREE,
+    instantiate_tree,
+    make_tar,
+    reset_session_job_state,
+    studio_login,
+)
 
 # gcsfs 2026.3+ turns on HNS/zonal support by default, so every gs op probes the
 # Storage Control API over gRPC. The mock gcs server can't answer that, so the
@@ -65,6 +70,17 @@ DEFAULT_DATACHAIN_BIN = "datachain"
 DEFAULT_DATACHAIN_GIT_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 collect_ignore = ["setup.py"]
+
+
+@pytest.fixture
+def empty_model_store():
+    """Give the test an empty ModelStore and restore the previous one after it."""
+    snapshot = copy.deepcopy(ModelStore.store)
+    ModelStore.store = {}
+    try:
+        yield
+    finally:
+        ModelStore.store = snapshot
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -90,29 +106,6 @@ def system_config_dir(monkeypatch, tmp_path_factory):
     system_dir = str(tmp_path_factory.mktemp("studio-login-system"))
     monkeypatch.setenv(ENV_DATACHAIN_SYSTEM_CONFIG_DIR, system_dir)
     yield system_dir
-
-
-@pytest.fixture(autouse=True)
-def virtual_memory(mocker):
-    class VirtualMemory(NamedTuple):
-        total: int
-        available: int
-        percent: int
-        used: int
-        free: int
-
-    return mocker.patch(
-        "psutil.virtual_memory",
-        return_value=VirtualMemory(
-            total=1073741824,
-            available=5368709120,
-            # prevent dumping of smaller batches to db in process_udf_outputs
-            # we want to avoid this due to tests running concurrently (xdist)
-            percent=50,
-            used=5368709120,
-            free=5368709120,
-        ),
-    )
 
 
 @pytest.fixture(autouse=True)
@@ -144,6 +137,14 @@ def clean_session() -> Generator[None, None, None]:
     Session.cleanup_for_tests()
 
 
+@pytest.fixture
+def clean_job_state(monkeypatch):
+    monkeypatch.delenv("DATACHAIN_JOB_ID", raising=False)
+    reset_session_job_state()
+    yield
+    reset_session_job_state()
+
+
 @pytest.fixture(scope="session", autouse=True)
 def clean_environment(
     monkeypatch_session: MonkeyPatch,
@@ -153,9 +154,23 @@ def clean_environment(
     Make sure we have a clean environment and won't write to userspace.
     """
     working_dir = str(tmp_path_factory.mktemp("default_working_dir"))
+    # Ancestor repositories outside pytest's temporary tree are not test projects.
+    outer_git_markers = {
+        str(parent / ".git") for parent in tmp_path_factory.getbasetemp().parents
+    }
+    path_exists = os.path.exists
+    monkeypatch_session.setattr(
+        os.path,
+        "exists",
+        lambda path: str(path) not in outer_git_markers and path_exists(path),
+    )
+    (Path(working_dir) / ".git").mkdir()
     monkeypatch_session.chdir(working_dir)
     monkeypatch_session.delenv(DataChainDir.ENV_VAR, raising=False)
     monkeypatch_session.delenv(DataChainDir.ENV_VAR_DATACHAIN_ROOT, raising=False)
+    # A developer's own Studio login must not reach the tests.
+    for var in ("TOKEN", "URL", "TEAM"):
+        monkeypatch_session.delenv(f"DATACHAIN_STUDIO_{var}", raising=False)
 
 
 def _create_job(metastore: AbstractMetastore) -> str:
@@ -669,12 +684,17 @@ def _moto_lists_after_key_marker(monkeypatch):
     monkeypatch.setattr(S3Backend, "list_object_versions", list_object_versions)
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture
 def cloud_server(
-    request, tmp_upath_factory, cloud_type, version_aware, tree, monkeypatch_session
+    request, tmp_upath_factory, cloud_type, version_aware, tree, monkeypatch
 ):
     if cloud_type == "s3":
-        _moto_lists_after_key_marker(monkeypatch_session)
+        _moto_lists_after_key_marker(monkeypatch)
+        # Avoid 6-char global random() bucket collisions in pytest-servers.
+        monkeypatch.setattr(
+            "pytest_servers.factory.random_string",
+            lambda *_args, **_kw: uuid.uuid4().hex,
+        )
     if cloud_type == "azure" and version_aware:
         if conn_str := request.config.getoption("--azure-connection-string"):
             src_path = tmp_upath_factory.azure(conn_str)
@@ -705,17 +725,15 @@ def datachain_job_id(test_session, monkeypatch):
     yield _create_job(test_session.catalog.metastore)
 
 
-@pytest.fixture(scope="session")
-def cloud_server_credentials(cloud_server, monkeypatch_session):
+@pytest.fixture
+def cloud_server_credentials(cloud_server, monkeypatch):
     if cloud_server.kind == "s3":
         cfg = cloud_server.src.fs.client_kwargs
-        monkeypatch_session.delenv("AWS_PROFILE", raising=False)
-        monkeypatch_session.setenv("AWS_ACCESS_KEY_ID", cfg["aws_access_key_id"])
-        monkeypatch_session.setenv(
-            "AWS_SECRET_ACCESS_KEY", cfg["aws_secret_access_key"]
-        )
-        monkeypatch_session.setenv("AWS_SESSION_TOKEN", cfg["aws_session_token"])
-        monkeypatch_session.setenv("AWS_DEFAULT_REGION", cfg["region_name"])
+        monkeypatch.delenv("AWS_PROFILE", raising=False)
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", cfg["aws_access_key_id"])
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", cfg["aws_secret_access_key"])
+        monkeypatch.setenv("AWS_SESSION_TOKEN", cfg["aws_session_token"])
+        monkeypatch.setenv("AWS_DEFAULT_REGION", cfg["region_name"])
 
 
 def get_cloud_test_catalog(cloud_server, tmp_path, metastore, warehouse):
@@ -1045,8 +1063,7 @@ def dataset_rows():
 
 @pytest.fixture
 def studio_token():
-    with Config(ConfigLevel.GLOBAL).edit() as conf:
-        conf["studio"] = {"token": "isat_access_token", "team": "team_name"}
+    studio_login(default_team="team_name")
 
 
 @pytest.fixture
@@ -1146,48 +1163,6 @@ def studio_datasets(requests_mock, studio_token):
             "&name=dogs&team_name=team_name"
         ),
         json=dogs_dataset,
-    )
-
-
-@pytest.fixture
-def not_random_ds(test_session):
-    # `sys__rand` column is carefully crafted to ensure that `train_test_split` func
-    # will always return columns in the `sys__id` order if no seed is provided.
-    return dc.read_records(
-        [
-            {"sys__id": 1, "sys__rand": 8025184816406567794, "fib": 0},
-            {"sys__id": 2, "sys__rand": 8264763963075908010, "fib": 1},
-            {"sys__id": 3, "sys__rand": 338514328625642097, "fib": 1},
-            {"sys__id": 4, "sys__rand": 508807229144041274, "fib": 2},
-            {"sys__id": 5, "sys__rand": 8730460072520445744, "fib": 3},
-            {"sys__id": 6, "sys__rand": 154987448000528066, "fib": 5},
-            {"sys__id": 7, "sys__rand": 6310705427500864020, "fib": 8},
-            {"sys__id": 8, "sys__rand": 2154127460471345108, "fib": 13},
-            {"sys__id": 9, "sys__rand": 2584481985215516118, "fib": 21},
-            {"sys__id": 10, "sys__rand": 5771949255753972681, "fib": 34},
-        ],
-        session=test_session,
-        schema={"sys": Sys, "fib": int},
-    )
-
-
-@pytest.fixture
-def pseudo_random_ds(test_session):
-    return dc.read_records(
-        [
-            {"sys__id": 1, "sys__rand": 2406827533654413759, "fib": 0},
-            {"sys__id": 2, "sys__rand": 743035223448130834, "fib": 1},
-            {"sys__id": 3, "sys__rand": 8572034894545971037, "fib": 1},
-            {"sys__id": 4, "sys__rand": 3413911135601125438, "fib": 2},
-            {"sys__id": 5, "sys__rand": 8036488725627198326, "fib": 3},
-            {"sys__id": 6, "sys__rand": 2020789040280779494, "fib": 5},
-            {"sys__id": 7, "sys__rand": 8478782014085172114, "fib": 8},
-            {"sys__id": 8, "sys__rand": 1374262678671783922, "fib": 13},
-            {"sys__id": 9, "sys__rand": 7728884931956308771, "fib": 21},
-            {"sys__id": 10, "sys__rand": 5591681088079559562, "fib": 34},
-        ],
-        session=test_session,
-        schema={"sys": Sys, "fib": int},
     )
 
 
@@ -1352,18 +1327,17 @@ def remote_project(remote_namespace):
 
 
 @pytest.fixture
-def compressed_parquet_data():
+def parquet_data():
     """
-    Factory fixture that creates lz4-compressed parquet for datasets.
+    Factory fixture that creates parquet for datasets.
     Returns a function that can be called with different data.
     """
     import io
     from datetime import datetime
 
-    import lz4.frame
     import pandas as pd
 
-    def create_compressed_parquet(data, src_uri=None):
+    def create_parquet(data, src_uri=None):
         def _adapt_row(row):
             """
             Adjusting row values to match remote response
@@ -1389,9 +1363,9 @@ def compressed_parquet_data():
         buffer = io.BytesIO()
         df.to_parquet(buffer)
 
-        return lz4.frame.compress(buffer.getvalue())
+        return buffer.getvalue()
 
-    return create_compressed_parquet
+    return create_parquet
 
 
 @pytest.fixture
@@ -1464,24 +1438,26 @@ def numbers_table(warehouse, numbers_ds) -> Generator[sqlalchemy.Table, None, No
 
 
 @pytest.fixture
-def mock_parquet_data(compressed_parquet_data, dog_entries, version="1.0.0"):
-    return compressed_parquet_data(dog_entries(version))
+def mock_parquet_data(parquet_data, dog_entries, version="1.0.0"):
+    return parquet_data(dog_entries(version))
 
 
 @pytest.fixture
-def mock_parquet_data_cloud(compressed_parquet_data, dog_entries, cloud_test_catalog):
+def mock_parquet_data_cloud(parquet_data, dog_entries, cloud_test_catalog):
     src_uri = cloud_test_catalog.src_uri
-    return compressed_parquet_data(dog_entries("1.0.0"), src_uri)
+    return parquet_data(dog_entries("1.0.0"), src_uri)
 
 
 @pytest.fixture
 def fetched_bytes(monkeypatch):
     from adlfs.spec import AzureBlobFile
-    from gcsfs.core import GCSFile
+    from gcsfs import GCSFileSystem
     from s3fs.core import S3File
 
+    from datachain.client.fsspec import _CheckedFile
+
     fetched = [0, 0]
-    for cls in (S3File, GCSFile, AzureBlobFile):
+    for cls in (S3File, AzureBlobFile, _CheckedFile):
 
         def fetch_range(self, *args, _orig=cls._fetch_range, **kwargs):
             data = _orig(self, *args, **kwargs)
@@ -1490,10 +1466,36 @@ def fetched_bytes(monkeypatch):
             return data
 
         monkeypatch.setattr(cls, "_fetch_range", fetch_range)
+    # GCS full reads can bypass GCSFile._fetch_range.
+    original_call = GCSFileSystem._call
+
+    async def call(self, method, *args, **kwargs):
+        response = await original_call(self, method, *args, **kwargs)
+        if method == "GET" and not kwargs.get("json_out"):
+            fetched[0] += len(response[1])
+            fetched[1] += 1
+        return response
+
+    monkeypatch.setattr(GCSFileSystem, "_call", call)
     return fetched
 
 
 class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def send_head(self):
+        # Close the file before the body goes out, so tests can delete it on Windows
+        f = super().send_head()
+        if f is None or isinstance(f, io.BytesIO) or self.command != "GET":
+            return f
+        with f:
+            return io.BytesIO(f.read())
+
+    def end_headers(self):
+        path = Path(self.translate_path(self.path))
+        if path.is_file():
+            stat = path.stat()
+            self.send_header("ETag", f'"{stat.st_mtime_ns:x}-{stat.st_size:x}"')
+        super().end_headers()
+
     def log_message(self, format, *args):
         pass
 
@@ -1516,9 +1518,13 @@ class _RangeHandler(_QuietHandler):
         return io.BytesIO(body)
 
 
+class _Server(socketserver.TCPServer):
+    request_queue_size = 64  # concurrent reads connect at once
+
+
 def _serve(directory, handler_class):
     handler = functools.partial(handler_class, directory=str(directory))
-    with socketserver.TCPServer(("127.0.0.1", 0), handler) as server:
+    with _Server(("127.0.0.1", 0), handler) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -1538,3 +1544,20 @@ def http_server(tmp_path):
 def http_server_without_ranges(tmp_path):
     """Serve `tmp_path` over HTTP without range support; yields its base URL."""
     yield from _serve(tmp_path, _QuietHandler)
+
+
+@pytest.fixture
+def arrow_reads(monkeypatch):
+    from datachain.lib import arrow
+
+    reads = []
+    for name in ("read_batches", "filter_batches"):
+        fn = getattr(arrow, name)
+
+        def record(ds, *args, _fn=fn, **kw):
+            columns = kw.get("columns")
+            reads.append(ds.schema.names if columns is None else columns)
+            return _fn(ds, *args, **kw)
+
+        monkeypatch.setattr(arrow, name, record)
+    return reads

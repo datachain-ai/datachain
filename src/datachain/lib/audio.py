@@ -30,7 +30,7 @@ def audio_info(file: "File | AudioFile") -> "Audio":
     file = file.as_audio_file()
 
     try:
-        with file.open(block_size=PARTIAL_READ_BLOCK_SIZE) as f:
+        with file._open_read(block_size=PARTIAL_READ_BLOCK_SIZE, cache=False) as f:
             info = sf.info(f)
 
             sample_rate = int(info.samplerate)
@@ -54,6 +54,8 @@ def audio_info(file: "File | AudioFile") -> "Audio":
                 bits_per_sample * sample_rate * channels if bits_per_sample > 0 else -1
             )
 
+    except FileError:
+        raise
     except Exception as exc:
         raise FileError(
             "unable to extract metadata from audio file", file.source, file.path
@@ -143,6 +145,8 @@ def audio_to_np(
             # (frames, channels) for multi-channel
             # We keep this format as it matches expected output
             return audio_np, int(sr)
+    except FileError:
+        raise
     except Exception as exc:
         raise FileError(
             "unable to read audio fragment", audio.source, audio.path
@@ -219,6 +223,8 @@ def save_audio(
         output_file = posixpath.join(destination, f"{audio.get_file_stem()}.{format}")
         try:
             audio_bytes = audio_to_bytes(audio, format, start=0, duration=None)
+        except FileError:
+            raise
         except Exception as exc:
             raise FileError(
                 "unable to convert audio file", audio.source, audio.path
@@ -230,6 +236,8 @@ def save_audio(
         )
         try:
             audio_bytes = audio_to_bytes(audio, format, start=start, duration=None)
+        except FileError:
+            raise
         except Exception as exc:
             raise FileError(
                 "unable to save audio fragment", audio.source, audio.path
@@ -251,6 +259,8 @@ def save_audio(
 
         try:
             audio_bytes = audio_to_bytes(audio, format, start, duration)
+        except FileError:
+            raise
         except Exception as exc:
             raise FileError(
                 "unable to save audio fragment", audio.source, audio.path
