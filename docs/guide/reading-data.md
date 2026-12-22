@@ -399,6 +399,39 @@ ds = (
 loader = DataLoader(ds, batch_size=32, shuffle=True, num_workers=4)
 ```
 
+## RLDS / TFRecord Episodes (`dc.read_rlds`)
+
+`dc.read_rlds()` reads RLDS / Open X-Embodiment (DROID, OXE, Bridge, TFDS) TFRecord shards as one [`RldsEpisode`](../references/data-types/rlds.md) row per episode in pure Python, with zero TensorFlow dependency. It supports both flattened `tf.train.Example` (`steps/*`) and `tf.train.SequenceExample` (`feature_lists`) encodings, verifies masked CRC32C checksums on both length headers and payloads (install `google-crc32c` for native speed), and handles uncompressed or gzip-compressed shards (`compression="auto"|"none"|"gzip"`).
+
+During indexing, `read_rlds()` performs a single pass over each TFRecord shard to verify checksums, extract episode-level metadata (`num_steps`, `language_instruction`, `has_terminal`, `step_keys`, `metadata_json`, `issues`), and record each episode's byte offset (`record_offset`, `record_length`).
+
+**Filter episodes in SQL without decoding step payloads:**
+
+```python
+import datachain as dc
+
+episodes = dc.read_rlds("s3://bucket/droid_100/", anon=True)
+pick_eps = episodes.filter(
+    (dc.C("episode.num_steps") > 50)
+    & (dc.func.array.length("episode.issues") == 0)
+    & dc.C("episode.language_instruction").glob("*pick*")
+)
+```
+
+**Read only the step features you need lazily with `ep.read_steps(...)`.** On uncompressed shards, `read_steps()` seeks directly to `record_offset` in O(1) and decodes only the requested columns (gzip-compressed shards decompress sequentially from byte 0 on each seek):
+
+```python
+def mean_reward(episode: dc.RldsEpisode) -> float:
+    steps = episode.read_steps(columns=["reward", "is_reward_valid"])
+    vals = [s["reward"] for s in steps if s["is_reward_valid"] and s["reward"] is not None]
+    return float(sum(vals) / len(vals)) if vals else 0.0
+
+
+scored = pick_eps.settings(parallel=8).map(mean_reward=mean_reward, params=["episode"])
+```
+
+By default (`missing="raise"`), corrupt or truncated TFRecords raise `FileError`; pass `missing="keep"` to keep a row with diagnostics in `issues` (`num_steps=0`), or `missing="skip"` to drop corrupt records with a warning.
+
 ## SQL Databases
 
 `read_database()` connects to any SQLAlchemy-compatible database:

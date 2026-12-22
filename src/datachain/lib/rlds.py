@@ -1020,6 +1020,20 @@ class RldsEpisode(DataModel):
     flattened `steps/*` keys as in TFDS/DROID/OXE, or `tf.train.SequenceExample`
     with `feature_lists`). Call `read_steps()` to seek directly to `record_offset`
     and decode only the requested step features on demand.
+
+    Attributes:
+        uid: Unique episode identifier (`"<source>/<path>#<record_index>"`).
+        file: Backing TFRecord shard `File`.
+        record_index: Zero-based episode index within the shard.
+        record_offset: Byte offset of the TFRecord frame in the (uncompressed) stream.
+        record_length: Payload byte length of the TFRecord frame.
+        num_steps: Number of steps in the episode (`0` if corrupt or empty).
+        language_instruction: Extracted natural-language task instruction, or `""`.
+        has_terminal: Whether any step has `is_terminal=True`.
+        step_keys: Sorted list of normalized step feature keys (without `steps/`).
+        metadata_json: JSON-encoded episode-level metadata features.
+        compression: Resolved shard compression (`"none"` or `"gzip"`).
+        issues: Diagnostic messages for corrupt records or step-shape anomalies.
     """
 
     uid: str
@@ -1057,6 +1071,10 @@ class RldsEpisode(DataModel):
                 when present in the TFRecord, and synthesized as `not is_last`
                 (or `step_index < num_steps - 1` when `is_last` is absent) only
                 when absent.
+
+        Returns:
+            List of step dictionaries (length `num_steps`), each mapping
+            normalized step feature keys to decoded Python values.
         """
         if self.issues and self.num_steps == 0:
             raise FileError(self.issues[0], self.file.source, self.file.path)

@@ -87,11 +87,12 @@ def read_rlds(
 
     Reads TensorFlow TFRecord files (DROID, OXE, Bridge, TFDS) in pure Python
     with zero TensorFlow dependency. Supports both flattened `tf.train.Example`
-    (`steps/*`) and `tf.train.SequenceExample` (`feature_lists`) encodings,
-    verifies masked CRC32C checksums on both length headers and payloads, and
-    records byte offsets so `RldsEpisode.read_steps()` seeks directly to each
-    episode on demand (note: gzip-compressed shards decompress sequentially
-    from byte 0 on each seek).
+    (`steps/*`) and `tf.train.SequenceExample` (`feature_lists`) encodings, and
+    verifies masked CRC32C checksums on both length headers and payloads.
+    Indexing scans each TFRecord shard once to extract episode metadata and
+    record each episode's byte offset so `RldsEpisode.read_steps()` can perform
+    lazy random-access reads on demand (note: gzip-compressed shards decompress
+    sequentially from byte 0 on each seek).
 
     Under `delta=True`, unchanged shards are skipped when the input selection,
     `column`, `compression`, and `missing` stay the same; changing any of them
