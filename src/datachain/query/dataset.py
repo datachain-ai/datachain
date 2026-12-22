@@ -541,12 +541,6 @@ class QueryStep:
 
     def hash(self) -> str:
         v = self.version_obj
-        project = self.dataset.project
-        in_listing_project = self.catalog.metastore.is_listing_project(
-            project.name, project.namespace.name
-        )
-        is_listing = in_listing_project or is_listing_dataset(self.dataset.name)
-
         if v.storage is not None:
             sql_schema = {
                 k: t.to_dict() if isinstance(t, SQLType) else str(t)
@@ -560,7 +554,12 @@ class QueryStep:
                 sql_schema,
             ]
             anchor = json.dumps(items, sort_keys=True)
-        elif v.content_hash is not None and not is_listing:
+        elif v.content_hash is not None and not (
+            is_listing_dataset(self.dataset.name)
+            or self.catalog.metastore.is_listing_project(
+                self.dataset.project.name, self.dataset.project.namespace.name
+            )
+        ):
             anchor = v.content_hash
         else:
             anchor = v.uuid
