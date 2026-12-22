@@ -563,6 +563,25 @@ class TimeWindow(DataModel):
         nanoseconds. For boot-relative MCAP logs, pass `clock="episode"`, or
         supply `epoch_origin_ns` / `epoch_origin_s` with an absolute clock
         (`"utc_epoch"` or `"log_ns"`) to shift relative timestamps into wall time.
+
+        Parameters:
+            slice: Source `McapSlice` with nanosecond `start` and `end`.
+            uid: Optional episode or recording identifier; defaults to the MCAP
+                file stem (or path).
+            reason: Optional rule or finding tag.
+            severity: Finding severity (`"info"`, `"warn"`, or `"fail"`).
+            clock: Target clock domain (`"log_ns"`, `"utc_epoch"`, or `"episode"`).
+            epoch_origin_s: Optional Unix-epoch origin in seconds to add to
+                relative MCAP timestamps (requires an absolute `clock`).
+            epoch_origin_ns: Optional Unix-epoch origin in nanoseconds to add to
+                relative MCAP timestamps (mutually exclusive with
+                `epoch_origin_s`).
+            streams: Optional topic or sequence of topics; defaults to
+                `slice.topics`.
+            measurements: Optional mapping of JSON-serializable metric values.
+
+        Returns:
+            `TimeWindow` preserving exact `start_ns`/`end_ns` nanoseconds.
         """
         if clock == "header_stamp":
             raise ValueError(
@@ -630,6 +649,21 @@ class TimeWindow(DataModel):
         `epoch_origin_s` is required to convert the video's relative offsets into
         absolute wall-clock timestamps. For relative clocks, `epoch_origin_s`
         must be `None`.
+
+        Parameters:
+            fragment: Source `VideoFragment` with second-based `start` and `end`.
+            uid: Optional episode or recording identifier; defaults to the video
+                file stem (or path).
+            reason: Optional rule or finding tag.
+            severity: Finding severity (`"info"`, `"warn"`, or `"fail"`).
+            clock: Target clock domain (default `"episode"`).
+            epoch_origin_s: Unix-epoch origin in seconds; required for absolute
+                clocks and disallowed for relative clocks.
+            streams: Optional camera or stream name(s).
+            measurements: Optional mapping of JSON-serializable metric values.
+
+        Returns:
+            `TimeWindow` referencing `fragment.video`.
         """
         start = float(fragment.start)
         end = float(fragment.end)
@@ -703,6 +737,16 @@ class TimeWindow(DataModel):
         `"header_stamp"`), `time` is omitted because a relative offset cannot be
         converted to an absolute RFC3339 seek timestamp without an external epoch
         origin.
+
+        Parameters:
+            base_url: Foxglove Studio base URL (default `"https://app.foxglove.dev"`).
+            file_url: Optional explicit `http://` or `https://` URL to the remote
+                recording; overrides `self.source` and presigned URL lookup.
+            expires: Presigned URL expiration in seconds when resolving a
+                catalog-backed cloud `File`.
+
+        Returns:
+            Foxglove Studio deep-link URL string.
         """
         parts = _validate_http_url(base_url, name="base_url")
         if file_url is not None:
@@ -759,7 +803,24 @@ class TimeWindow(DataModel):
         timeline: str = "time",
         clock: str | None = None,
     ) -> Path:
-        """Export this `TimeWindow` (and optional frames/scalars) to a `.rrd` file."""
+        """Export this `TimeWindow` (and optional frames/scalars) to a `.rrd` file.
+
+        Parameters:
+            output_path: Local destination `.rrd` file path.
+            application_id: Rerun application identifier.
+            recording_id: Optional Rerun recording identifier.
+            frames: Optional mapping of entity path -> sequence of `(time_s, image)`
+                pairs where `image` is encoded PNG/JPEG/WEBP/GIF `bytes`, a
+                `PIL.Image.Image`, or a `numpy.ndarray`.
+            scalars: Optional mapping of entity path -> sequence of `(time_s, value)`
+                scalar samples.
+            timeline: Rerun timeline name (default `"time"`).
+            clock: Optional explicit clock domain for `frames`/`scalars` (must be
+                compatible with `self.clock`).
+
+        Returns:
+            `Path` to the written `.rrd` file.
+        """
         return to_rerun(
             [self],
             output_path,
@@ -904,7 +965,7 @@ def to_rerun(
     Rerun timeline type: either absolute timestamps (`"log_ns"`, `"utc_epoch"`)
     or relative durations (`"episode"`, `"header_stamp"`).
 
-    Args:
+    Parameters:
         windows: A `TimeWindow` or iterable of `TimeWindow` instances.
         output_path: Destination `.rrd` file path.
         application_id: Rerun application identifier.
