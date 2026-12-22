@@ -162,9 +162,9 @@ Align multi-rate sensor streams to a sorted target clock in the same clock domai
 - `asof_drift_summary(aligned)` (or `aligned.summary()`) returns a saveable `AsofDriftSummary` (`DataModel`: `count`, `valid_count`, `missing_count`, `missing_fraction`, `max_abs_dt`, `p95_abs_dt`, `median_abs_dt`, `mean_dt`), so it can be returned from `.map()` and saved.
 - `asof_gap_windows(target_ts, valid_mask, *, min_gap_duration=0.0, min_gap_samples=1, clock="episode", unit=None, streams="asof", reason="asof_alignment_gap", severity="warn", uid="", file=None)` (or `aligned.gap_windows(...)`) returns `list[dc.TimeWindow]`. Integer `log_ns` and `header_stamp` inputs default to `unit="ns"` and preserve exact nanosecond bounds (pass `unit="s"` or `"ns"` explicitly when needed; Foxglove wall-clock seeks require epoch-referenced `log_ns`).
 
-## HDF5 episodes
+## HDF5 groups & episodes
 
-`dc.read_hdf5(path, *, profile="auto", episode_group=None, column="episode", missing="raise")` (`pip install 'datachain[hdf5]'`) emits one `dc.Hdf5Episode` row per episode for ALOHA (one file per episode), robomimic and Isaac Lab (`/data/<demo>` groups), or generic containers (`episode_group=`). Only metadata is indexed; `episode.read_dataset("actions", start=0, stop=10)` (robomimic/Isaac Lab key; ALOHA uses `"action"`) opens the file read-only per call, so it is fork-safe under `parallel`. For state-only QA, pass a dict of named arrays (with `timestamp` in seconds) to `dc.checks.check_episode(cols, videos=None, checks=[...], uid=episode.uid, file=episode.file)`.
+`dc.read_hdf5(path, *, profile="auto", group=None, column="hdf5", missing="raise")` (`pip install 'datachain[hdf5]'`) emits one `dc.Hdf5Group` row per group/episode (default column `hdf5`) for ALOHA (one file per episode), robomimic and Isaac Lab (`/data/<demo>` groups), or generic containers (`group=`). Only metadata is indexed; `hdf5.read_dataset("actions", start=0, stop=10)` (robomimic/Isaac Lab key; ALOHA uses `"action"`) opens the file read-only per call, so it is fork-safe under `parallel`. For state-only QA, pass a dict of named arrays (with `timestamp` in seconds) to `dc.checks.check_episode(cols, videos=None, checks=[...], uid=hdf5.uid, file=hdf5.file)`.
 
 ## RLDS / TFRecord episodes
 
