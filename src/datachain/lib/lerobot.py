@@ -91,7 +91,8 @@ def read_episode_jsonl(file: File) -> pa.Table:
     """Read v2 episode metadata, including fields introduced after the first row."""
     file._raise_if_deleted()
     with open_uncached(file) as stream:
-        rows = list(_json_objects(stream, file.path))
+        raw = stream.read()
+    rows = list(_json_objects(io.BytesIO(raw), file.path))
     if not rows:
         raise ValueError(f"Empty {file.path}")
     for row in rows:

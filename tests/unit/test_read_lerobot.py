@@ -143,6 +143,7 @@ def test_tasks_jsonl_line_numbers():
 def test_read_lerobot_does_not_eagerly_materialize_data_or_video_files(
     tmp_dir, test_session, mocker
 ):
+    from datachain.data_storage.sqlite import SQLiteWarehouse
     from datachain.lib.lerobot import LeRobotGenerator
 
     camp = _make_minimal_lerobot_campaign(tmp_dir / "camp_lazy")
@@ -210,17 +211,18 @@ def test_read_lerobot_does_not_eagerly_materialize_data_or_video_files(
     [(frames, videos)] = chain.to_list("frames", "videos")
     assert lookup_spy.call_count == 1
     assert wh_lookup_spy.call_count == 1
-    spec = next(iter(gen.campaigns.values()))
-    indexes = [
-        row[1]
-        for row in test_session.catalog.warehouse.db.execute_str(
-            f'PRAGMA index_list("{spec.listing_table}")'
-        ).fetchall()
-    ]
-    assert any(
-        idx.startswith("ix_dc_listing_") and idx.endswith("_src_path")
-        for idx in indexes
-    )
+    if isinstance(test_session.catalog.warehouse, SQLiteWarehouse):
+        spec = next(iter(gen.campaigns.values()))
+        indexes = [
+            row[1]
+            for row in test_session.catalog.warehouse.db.execute_str(
+                f'PRAGMA index_list("{spec.listing_table}")'
+            ).fetchall()
+        ]
+        assert any(
+            idx.startswith("ix_dc_listing_") and idx.endswith("_src_path")
+            for idx in indexes
+        )
     assert frames.file.path.endswith("data/chunk-000/file-000.parquet")
     assert frames.file.size > 0
     assert frames.file.etag
@@ -239,3 +241,51 @@ def test_read_lerobot_does_not_eagerly_materialize_data_or_video_files(
     # Works with in_memory=True as well.
     mem_chain = dc.read_lerobot(camp, in_memory=True)
     assert mem_chain.count() == 1
+
+
+def test_read_episode_jsonl_single_remote_read(mocker):
+    from fsspec.spec import AbstractBufferedFile, AbstractFileSystem
+
+    from datachain.client.fileslice import FileWrapper
+    from datachain.lib.file import File
+    from datachain.lib.lerobot import read_episode_jsonl
+
+    payload = (
+        "\n".join(
+            json.dumps({"episode_index": i, "tasks": ["pick"], "length": i + 1})
+            for i in range(50)
+        )
+        + "\n"
+    ).encode()
+    range_requests: list[tuple[int, int]] = []
+
+    class _DummyFS(AbstractFileSystem):
+        protocol = "dummy"
+
+    class _CountingRemoteFile(AbstractBufferedFile):
+        def _fetch_range(self, start: int, end: int) -> bytes:
+            range_requests.append((start, end))
+            return payload[start:end]
+
+    remote = _CountingRemoteFile(
+        _DummyFS(),
+        "meta/episodes.jsonl",
+        mode="rb",
+        block_size=0,
+        cache_type="none",
+        size=len(payload),
+    )
+    wrapper = FileWrapper(remote)
+    client = mocker.Mock()
+    client.open_object.return_value = wrapper
+    catalog = mocker.Mock()
+    catalog.get_client.return_value = client
+
+    file = File(source="s3://bucket", path="meta/episodes.jsonl", size=len(payload))
+    file._set_stream(catalog, caching_enabled=False)
+
+    table = read_episode_jsonl(file)
+    assert table.num_rows == 50
+    assert table["episode_index"].to_pylist() == list(range(50))
+    assert len(range_requests) == 1
+    assert range_requests[0] == (0, len(payload))
