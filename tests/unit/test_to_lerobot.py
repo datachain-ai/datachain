@@ -383,3 +383,182 @@ def test_declared_task_feature_not_required_in_frame_parquet(
     np.testing.assert_array_equal(sample["action"].numpy(), [1.0, 2.0])
     if compute_stats:
         np.testing.assert_array_equal(ds.meta.stats["action"]["mean"], [2.0, 3.0])
+
+
+def test_to_pytorch_lerobot_renumbered_episodes_use_original_stats(
+    tmp_dir, test_session
+):
+    root = tmp_dir / "v21_renumber"
+    (root / "meta").mkdir(parents=True)
+    info = {
+        "codebase_version": "v2.1",
+        "robot_type": "aloha",
+        "fps": 10.0,
+        "total_episodes": 2,
+        "chunks_size": 1000,
+        "features": {"action": {"dtype": "float32", "shape": [2]}},
+        "data_path": (
+            "data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet"
+        ),
+    }
+    (root / "meta" / "info.json").write_text(json.dumps(info))
+    (root / "meta" / "episodes.jsonl").write_text(
+        "\n".join(
+            json.dumps({"episode_index": ep, "tasks": ["pick"], "length": 2})
+            for ep in (0, 1)
+        )
+        + "\n"
+    )
+    ep_stats = [
+        {
+            "episode_index": 0,
+            "stats": {
+                "action": {
+                    "mean": [0.0, 0.0],
+                    "std": [0.0, 0.0],
+                    "min": [0.0, 0.0],
+                    "max": [0.0, 0.0],
+                    "count": [2],
+                }
+            },
+        },
+        {
+            "episode_index": 1,
+            "stats": {
+                "action": {
+                    "mean": [10.0, 10.0],
+                    "std": [0.0, 0.0],
+                    "min": [10.0, 10.0],
+                    "max": [10.0, 10.0],
+                    "count": [2],
+                }
+            },
+        },
+    ]
+    (root / "meta" / "episodes_stats.jsonl").write_text(
+        "\n".join(json.dumps(row) for row in ep_stats) + "\n"
+    )
+    for ep, val in ((0, 0.0), (1, 10.0)):
+        dpath = root / "data" / "chunk-000" / f"episode_{ep:06d}.parquet"
+        dpath.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(
+            pa.table(
+                {
+                    "index": [ep * 2, ep * 2 + 1],
+                    "episode_index": [ep, ep],
+                    "action": pa.array(
+                        [[val, val], [val, val]], pa.list_(pa.float32())
+                    ),
+                }
+            ),
+            dpath,
+        )
+
+    chain = dc.read_lerobot(root, session=test_session)
+    subset = chain.filter(dc.C("episode_index") == 1).mutate(
+        episode_index=dc.C("episode_index") - 1
+    )
+    ds = subset.to_pytorch_lerobot()
+    assert ds[0]["episode_index"] == 0
+    np.testing.assert_array_equal(ds[0]["action"].numpy(), [10.0, 10.0])
+    np.testing.assert_array_equal(ds.meta.stats["action"]["mean"], [10.0, 10.0])
+
+    # If original episode identity cannot be established, stored stats are declined.
+    (uid, task, frames, source) = chain.filter(dc.C("episode_index") == 1).to_list(
+        "uid", "task", "frames", "source"
+    )[0]
+    unknown_frames = frames.model_copy(update={"episode_index": None})
+    synth = dc.read_values(
+        uid=[uid],
+        episode_index=[0],
+        task=[task],
+        frames=[unknown_frames],
+        source=[source],
+        session=test_session,
+    )
+    assert synth.to_pytorch_lerobot().meta.stats == {}
+
+
+def test_lazy_stats_lock_is_fork_safe(monkeypatch):
+    import os
+    import signal
+    import threading
+    import time
+
+    from datachain.lib.lerobot_dataset import LeRobotMetadata
+
+    # 1. Cross-platform PID-change check: even if the old lock is held,
+    # a changed PID recreates the lock and avoids deadlock.
+    meta = LeRobotMetadata(
+        features={"action": {"dtype": "float32", "shape": [1]}},
+        fps=10.0,
+        tasks={0: "pick"},
+    )
+    expected = {"action": {"mean": np.array([42.0])}}
+    meta._set_lazy_stats(lambda: expected)
+    old_lock = meta._stats_lock
+    old_lock.acquire()
+    try:
+        real_pid = os.getpid()
+        monkeypatch.setattr(os, "getpid", lambda: real_pid + 1)
+        assert meta.stats is expected
+        assert meta._stats_lock is not old_lock
+        assert meta._stats_lock_pid == real_pid + 1
+    finally:
+        monkeypatch.undo()
+        old_lock.release()
+
+    # 2. Real os.fork() check while a parent thread holds the stats lock.
+    if not hasattr(os, "fork"):
+        return
+
+    parent_pid = os.getpid()
+    entered = threading.Event()
+    release = threading.Event()
+    fork_meta = LeRobotMetadata(
+        features={"action": {"dtype": "float32", "shape": [1]}},
+        fps=10.0,
+        tasks={0: "pick"},
+    )
+
+    def _loader():
+        if os.getpid() == parent_pid:
+            entered.set()
+            release.wait(timeout=5.0)
+        return {"action": {"mean": np.array([42.0])}}
+
+    fork_meta._set_lazy_stats(_loader)
+    parent_result: list[dict] = []
+    worker = threading.Thread(target=lambda: parent_result.append(fork_meta.stats))
+    worker.start()
+    assert entered.wait(timeout=5.0)
+
+    child_pid = os.fork()
+    if child_pid == 0:
+        try:
+            stats = fork_meta.stats
+            ok = np.array_equal(stats["action"]["mean"], np.array([42.0]))
+            os._exit(0 if ok else 2)
+        except Exception:  # noqa: BLE001
+            os._exit(3)
+
+    status = None
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            pid, status = os.waitpid(child_pid, os.WNOHANG)
+            if pid == child_pid:
+                break
+            time.sleep(0.01)
+        else:
+            os.kill(child_pid, signal.SIGKILL)
+            os.waitpid(child_pid, 0)
+            pytest.fail("Forked child deadlocked accessing lazy meta.stats")
+    finally:
+        release.set()
+        worker.join(timeout=5.0)
+
+    assert status is not None
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+    assert parent_result
+    np.testing.assert_array_equal(parent_result[0]["action"]["mean"], [42.0])

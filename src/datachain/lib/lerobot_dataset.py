@@ -3,6 +3,7 @@
 import io
 import json
 import logging
+import os
 import threading
 from bisect import bisect_right
 from collections import Counter, defaultdict
@@ -129,10 +130,21 @@ class LeRobotMetadata:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "_stats_lock", threading.Lock())
+        object.__setattr__(self, "_stats_lock_pid", os.getpid())
         object.__setattr__(self, "_stats_loader", None)
 
+    def _get_stats_lock(self) -> threading.Lock:
+        pid = os.getpid()
+        d = object.__getattribute__(self, "__dict__")
+        lock = d.get("_stats_lock")
+        if lock is None or d.get("_stats_lock_pid") != pid:
+            lock = threading.Lock()
+            object.__setattr__(self, "_stats_lock", lock)
+            object.__setattr__(self, "_stats_lock_pid", pid)
+        return lock
+
     def _set_lazy_stats(self, loader: "Callable[[], Stats]") -> None:
-        with object.__getattribute__(self, "_stats_lock"):
+        with object.__getattribute__(self, "_get_stats_lock")():
             object.__setattr__(self, "_stats_loader", loader)
             object.__setattr__(self, "stats", _LAZY_STATS)
 
@@ -140,7 +152,7 @@ class LeRobotMetadata:
         if name == "stats":
             val = object.__getattribute__(self, "stats")
             if val is _LAZY_STATS:
-                lock = object.__getattribute__(self, "_stats_lock")
+                lock = object.__getattribute__(self, "_get_stats_lock")()
                 with lock:
                     val = object.__getattribute__(self, "stats")
                     if val is _LAZY_STATS:
@@ -154,8 +166,8 @@ class LeRobotMetadata:
     def __setattr__(self, name: str, value: Any) -> None:
         if name == "stats" and value is not _LAZY_STATS:
             d = object.__getattribute__(self, "__dict__")
-            lock = d.get("_stats_lock")
-            if lock is not None:
+            if "_stats_lock" in d:
+                lock = object.__getattribute__(self, "_get_stats_lock")()
                 with lock:
                     object.__setattr__(self, "stats", value)
                     object.__setattr__(self, "_stats_loader", None)
@@ -165,6 +177,7 @@ class LeRobotMetadata:
     def __getstate__(self) -> dict[str, Any]:
         state = dict(object.__getattribute__(self, "__dict__"))
         state.pop("_stats_lock", None)
+        state.pop("_stats_lock_pid", None)
         if state.get("stats") is _LAZY_STATS:
             state["stats"] = None
             state["_lazy_stats"] = True
@@ -177,6 +190,7 @@ class LeRobotMetadata:
         state.setdefault("_stats_loader", None)
         object.__getattribute__(self, "__dict__").update(state)
         object.__setattr__(self, "_stats_lock", threading.Lock())
+        object.__setattr__(self, "_stats_lock_pid", os.getpid())
 
     def __repr__(self) -> str:
         raw_stats = object.__getattribute__(self, "stats")
@@ -287,11 +301,23 @@ def _campaign_stats(
 ) -> Stats:
     allowed = features.keys() - _IDS
     retained: dict[str, Counter[int]] = defaultdict(Counter)
+    unknown_identity: set[str] = set()
     for ep in episodes:
-        retained[ep.uri][ep.index] += 1
+        orig_idx = ep.frames.episode_index
+        if type(orig_idx) is not int or orig_idx < 0:
+            unknown_identity.add(ep.uri)
+        else:
+            retained[ep.uri][orig_idx] += 1
 
     summaries: list[dict[str, dict]] = []
     for uri, source in sources.items():
+        if uri in unknown_identity:
+            _warn_stats(
+                "Cannot determine original episode identity for %s. "
+                "Skipping stored stats.",
+                source.uri,
+            )
+            return {}
         counts = retained[uri]
         summary = _source_stats(source, counts, allowed)
         if not summary:
