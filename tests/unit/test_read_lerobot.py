@@ -191,6 +191,7 @@ def test_read_lerobot_does_not_eagerly_materialize_data_or_video_files(
 
     mocker.patch.object(dc.DataChain, "to_values", spy_to_values)
     lookup_spy = mocker.spy(LeRobotGenerator, "_lookup_listing_files")
+    wh_lookup_spy = mocker.spy(test_session.catalog.warehouse, "lookup_listing_files")
 
     chain = dc.read_lerobot(camp, session=test_session)
     assert seen_files
@@ -203,10 +204,23 @@ def test_read_lerobot_does_not_eagerly_materialize_data_or_video_files(
     for spec in gen.campaigns.values():
         assert not hasattr(spec, "files")
     assert lookup_spy.call_count == 0
+    assert wh_lookup_spy.call_count == 0
 
     # Execution resolves data and video File handles lazily from the pinned listing.
     [(frames, videos)] = chain.to_list("frames", "videos")
     assert lookup_spy.call_count == 1
+    assert wh_lookup_spy.call_count == 1
+    spec = next(iter(gen.campaigns.values()))
+    indexes = [
+        row[1]
+        for row in test_session.catalog.warehouse.db.execute_str(
+            f'PRAGMA index_list("{spec.listing_table}")'
+        ).fetchall()
+    ]
+    assert any(
+        idx.startswith("ix_dc_listing_") and idx.endswith("_src_path")
+        for idx in indexes
+    )
     assert frames.file.path.endswith("data/chunk-000/file-000.parquet")
     assert frames.file.size > 0
     assert frames.file.etag
