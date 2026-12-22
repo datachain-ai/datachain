@@ -41,7 +41,7 @@ dataset = train.settings(cache=True).to_pytorch_lerobot(compute_stats=True)
 
 Each `TimeWindow` records the episode `uid`, `[start_s, end_s)` interval, affected `streams`, `reason`, and `measurements`; pass `windows` to `to_rerun(windows, "review.rrd")` from `datachain.lib.time_window` (`rerun-sdk`) to export flagged intervals, logs, and measurements (plus optional frames) to Rerun.
 
-- **Evidence, not scores:** each episode gets a `RoboticsCheck` — frozen, black or blurred cameras, idle head/tail, gripper no-ops, timestamp drift, joint spikes and action-chunk boundaries — with a `TimeWindow` per finding.
+- **Evidence, not scores:** each episode gets a `RoboticsCheck` — frozen, black or blurred cameras, idle head/tail, gripper no-ops, timestamp drift, joint spikes and action-chunk boundaries — with up to 64 `TimeWindow` findings per episode (`qa.total_windows` records the uncapped count).
 - **Nothing passes silently:** I/O and codec failures set `status="error"` (or `"fail"` if another rule fired); inapplicable checks (missing column, short clip, or missing camera under `missing="keep"`) record in `qa.abstained`. Requiring `status == "pass"` and `len(qa.abstained) == 0` enforces full coverage; audit gaps with `qa.filter(dc.func.or_(dc.C("qa.status") == "error", dc.func.array.length("qa.abstained") > 0))`.
 - **Saved, versioned selections:** `episode_qa` stays queryable in the local Dataset DB; `train_episodes` is a named, versioned Parquet manifest under `manifests/train/`.
 - **Stats for what you kept:** `compute_stats=True` computes `dataset.meta.stats` from the retained frames (numeric features; pixels excluded). Without it, the loader merges usable per-episode JSONL summaries (or a verified full-campaign summary) and returns `{}` rather than silently reusing a stale pre-filter `meta/stats.json` — pass `compute_stats=True` for filtered LeRobot v3 datasets.
@@ -101,8 +101,11 @@ dc.read_dataset("droid_qa").filter(
 `update=True` re-lists the bucket so new uploads are seen. The first run is the baseline; after that,
 `read_dataset(..., delta=True, delta_on="uid")` checks only new or changed episodes.
 Changing the selection policy — tolerating a rule, excluding a campaign, or filtering per-camera windows via
-`.unnest("qa.windows", output="w")` — is a SQL query over saved `droid_qa`, with no video re-decoding. A looser
-detection threshold is different: only threshold crossings are saved, so re-run the checks.
+`.unnest("qa.windows", output="w")` — is a SQL query over saved `droid_qa`, with no video re-decoding.
+Changing detection thresholds, enabled checks, or check implementations is different: `delta=True` compares
+source rows and does not invalidate previously saved QA results when check parameters change, so run a full
+recomputation with `dc.read_dataset("droid_episodes", delta=False)` first, then resume `delta=True` for new
+episodes.
 The saved results, schema and producing code stay inspectable from a new shell or agent session:
 
 ```bash

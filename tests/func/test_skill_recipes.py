@@ -735,6 +735,9 @@ def test_readme_quickstart_end_to_end(test_session_tmpfile, tmp_path, monkeypatc
     quickstart = quickstart.replace(
         '"s3://robolake/droid/droid_100/", anon=True, ',
         f"{root.as_uri()!r}, ",
+    ).replace(
+        "train_test_split(clean, [0.8, 0.2], seed=42)",
+        "train_test_split(clean, [0.8, 0.2], seed=42, exact=True)",
     )
 
     monkeypatch.chdir(tmp_path)
@@ -747,8 +750,11 @@ def test_readme_quickstart_end_to_end(test_session_tmpfile, tmp_path, monkeypatc
     assert any(w.uid == f"{root.as_uri()}:4" for w in ns["windows"])
 
     train_eps = sorted(ns["train"].to_values("episode_index"))
+    val_eps = sorted(ns["val"].to_values("episode_index"))
     assert len(train_eps) >= 1
-    assert set(train_eps).issubset({0, 1, 2, 3})
+    assert len(val_eps) >= 1
+    assert set(train_eps).isdisjoint(val_eps)
+    assert set(train_eps) | set(val_eps) == {0, 1, 2, 3}
     assert (tmp_path / "manifests" / "train").exists()
 
     ds = ns["dataset"]
