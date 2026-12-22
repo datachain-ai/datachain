@@ -369,3 +369,25 @@ def test_mixed_float32_float64_30hz_grid(direction):
         else:
             assert (res.dt[res.valid_mask] <= 0).all()
             assert (np.abs(res.dt[res.valid_mask]) <= 1e-5).all()
+
+
+def test_mixed_python_sequence_with_large_int_rejected_before_coercion():
+    t = 1_700_000_000_000_000_000
+    with pytest.raises(ValueError, match="float64 precision"):
+        asof_align([0.0, t], [0.0, t + 1], tolerance=0)
+    with pytest.raises(ValueError, match="float64 precision"):
+        asof_align((0.0, t), [0.0, 1.0], tolerance=0)
+    with pytest.raises(ValueError, match="float64 precision"):
+        asof_align([0.0, 1.0], [0.0, np.uint64(2**53 + 1)], tolerance=0)
+    with pytest.raises(ValueError, match="float64 precision"):
+        asof_align([-(2**53 + 1), 0.0], [0.0], tolerance=0)
+    with pytest.raises(ValueError, match="float64 precision"):
+        asof_gap_windows([0.0, t], [True, False])
+
+    # Homogeneous int64 arrays still preserve exact nanosecond causality
+    res = asof_align(
+        np.array([0, t], dtype=np.int64),
+        np.array([0, t + 1], dtype=np.int64),
+        tolerance=0,
+    )
+    assert res.indices.tolist() == [0, -1]

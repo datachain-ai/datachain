@@ -58,6 +58,16 @@ def test_filtered_v21_round_trip(tmp_path, test_session):
                 "source_episode_index": 1,
             }
         ],
+        "files": [
+            "_manifest.json",
+            "data/chunk-000/file-000.parquet",
+            "meta/episodes/chunk-000/file-000.parquet",
+            "meta/info.json",
+            "meta/stats.json",
+            "meta/tasks.parquet",
+            "quarantine.jsonl",
+            f"videos/{TOP}/chunk-000/file-000.mp4",
+        ],
         "skipped_uids": [],
         "kept_count": 1,
         "skipped_count": 0,
@@ -401,11 +411,7 @@ def test_overwrite_restores_on_interrupt(tmp_path, test_session, monkeypatch):
     rename = Path.rename
 
     def interrupt(path, dest):
-        if (
-            path.parent.name == "dataset"
-            and path.name == "meta"
-            and dest == out / "meta"
-        ):
+        if path.parent.parent.name == "dataset" and dest == prior_info:
             raise KeyboardInterrupt
         return rename(path, dest)
 
@@ -819,3 +825,194 @@ def test_camera_stats_written_to_stats_json(tmp_path, test_session):
     )
     stats_v3 = json.loads((out_v3 / "meta/stats.json").read_text())
     assert stats_v3[TOP] == custom_cam
+
+
+def test_overwrite_preserves_unrelated_files_in_subdirs_and_quarantine(
+    tmp_path, test_session
+):
+    src = _v2_campaign(tmp_path / "src")
+    chain = dc.read_lerobot(src, session=test_session)
+    out = tmp_path / "out"
+    (out / "data").mkdir(parents=True)
+    (out / "videos").mkdir(parents=True)
+    (out / "meta").mkdir(parents=True)
+    raw_csv = out / "data/raw.csv"
+    vacation = out / "videos/vacation.mp4"
+    notes = out / "meta/notes.txt"
+    unrelated_q = out / "quarantine.jsonl"
+    raw_csv.write_text("a,b\n1,2\n")
+    vacation.write_bytes(b"not-a-lerobot-video")
+    notes.write_text("keep me")
+    unrelated_q.write_text('{"custom": true}\n')
+
+    # Case 1: overwrite into non-empty dir WITHOUT _manifest.json
+    chain.to_lerobot(out, overwrite=True)
+    assert raw_csv.read_text() == "a,b\n1,2\n"
+    assert vacation.read_bytes() == b"not-a-lerobot-video"
+    assert notes.read_text() == "keep me"
+    assert unrelated_q.read_text() == '{"custom": true}\n'
+    assert (out / "data/chunk-000/file-001.parquet").exists()
+
+    # Case 2: overwrite into dir WITH _manifest.json (unrelated quarantine.jsonl
+    # not in manifest must be preserved; stale prior export file must be removed)
+    chain.filter(dc.C("episode_index") == 0).to_lerobot(out, overwrite=True)
+    assert raw_csv.read_text() == "a,b\n1,2\n"
+    assert vacation.read_bytes() == b"not-a-lerobot-video"
+    assert notes.read_text() == "keep me"
+    assert unrelated_q.read_text() == '{"custom": true}\n'
+    assert not (out / "data/chunk-000/file-001.parquet").exists()
+
+    # Case 3: exporter-owned quarantine.jsonl IS removed on subsequent export without it
+    out_q = tmp_path / "out_owned_q"
+    chain.filter(dc.C("episode_index") == 1).to_lerobot(
+        out_q, quarantine_chain=chain.filter(dc.C("episode_index") == 0)
+    )
+    assert (out_q / "quarantine.jsonl").exists()
+    chain.filter(dc.C("episode_index") == 1).to_lerobot(out_q, overwrite=True)
+    assert not (out_q / "quarantine.jsonl").exists()
+
+    # Case 4: corrupt or missing-'files' _manifest.json refuses overwrite safely
+    (out / "_manifest.json").write_text('{"format": "lerobot_v3.0"}')
+    with pytest.raises(ValueError, match="missing 'files'"):
+        chain.to_lerobot(out, overwrite=True)
+    assert raw_csv.read_text() == "a,b\n1,2\n"
+    assert vacation.read_bytes() == b"not-a-lerobot-video"
+    assert unrelated_q.read_text() == '{"custom": true}\n'
+
+
+def test_trimmed_multitask_episode_preserves_frame_task_labels(tmp_path, test_session):
+    src = _v2_campaign(tmp_path / "src")
+    with (src / "meta/tasks.jsonl").open("a") as stream:
+        stream.write('{"task_index":3,"task":"carry"}\n')
+    ep_path = next(src.rglob("episode_000001.parquet"))
+    ep_table = pq.read_table(ep_path)
+    pq.write_table(
+        ep_table.set_column(
+            ep_table.schema.get_field_index("task_index"),
+            "task_index",
+            pa.array([1, 3, 3]),
+        ),
+        ep_path,
+    )
+    chain = dc.read_lerobot(src, session=test_session).filter(
+        dc.C("episode_index") == 1
+    )
+    [row] = chain.to_list(*chain.schema)
+    columns = {key: [value] for key, value in zip(chain.schema, row, strict=True)}
+    assert columns["task"][0] == "fold"
+    # Trim off frame 0 ("fold"), leaving only frames 1-2 ("carry")
+    columns["frames"][0].start = 1
+    trimmed = dc.read_values(session=test_session, **columns)
+
+    out = trimmed.to_lerobot(tmp_path / "out")
+    assert _load_tasks((out / "meta/tasks.parquet").read_bytes(), "tasks.parquet") == {
+        0: "carry"
+    }
+    [(task, frames)] = dc.read_lerobot(out, session=test_session).to_list(
+        "task", "frames"
+    )
+    assert task == "carry"
+    assert frames.to_arrow()["task_index"].to_pylist() == [0, 0]
+
+
+def test_singleton_list_features_normalized_to_scalar_arrow(tmp_path, test_session):
+    src = _v2_campaign(tmp_path / "src")
+    info_path = src / "meta/info.json"
+    info = json.loads(info_path.read_text())
+    info["features"]["action"] = {"dtype": "float64", "shape": [1]}
+    info["features"]["scalar_fixed"] = {"dtype": "float32", "shape": [1]}
+    info_path.write_text(json.dumps(info))
+
+    for ep_path in sorted((src / "data").rglob("*.parquet")):
+        table = pq.read_table(ep_path)
+        n = len(table)
+        table = table.set_column(
+            table.schema.get_field_index("action"),
+            "action",
+            pa.array([[float(i)] for i in range(n)], type=pa.list_(pa.float64())),
+        )
+        table = table.set_column(
+            table.schema.get_field_index("timestamp"),
+            "timestamp",
+            pa.array([[i / 10.0] for i in range(n)], type=pa.list_(pa.float64())),
+        )
+        table = table.append_column(
+            "scalar_fixed",
+            pa.array(
+                [[float(i)] for i in range(n)],
+                type=pa.list_(pa.float32(), 1),
+            ),
+        )
+        pq.write_table(table, ep_path)
+
+    out = dc.read_lerobot(src, session=test_session).to_lerobot(tmp_path / "out")
+    out_table = pq.read_table(out / "data/chunk-000/file-000.parquet")
+    assert pa.types.is_floating(out_table.schema.field("action").type)
+    assert pa.types.is_floating(out_table.schema.field("timestamp").type)
+    assert pa.types.is_floating(out_table.schema.field("scalar_fixed").type)
+    out_info = json.loads((out / "meta/info.json").read_text())
+    assert out_info["features"]["action"]["shape"] == [1]
+    assert out_info["features"]["timestamp"]["shape"] == [1]
+    assert out_info["features"]["scalar_fixed"]["shape"] == [1]
+
+
+def test_four_digit_shard_indices_lexicographic_order(tmp_path, test_session):
+    from datachain.lib.lerobot_export import _path_templates
+
+    # 1001 chunks with chunks_size=1 -> chunk_index uses 4-digit width
+    data_tpl, video_tpl = _path_templates(1001, 1)
+    assert "{chunk_index:04d}" in data_tpl
+    assert "{chunk_index:04d}" in video_tpl
+    chunk_paths = [data_tpl.format(chunk_index=i, file_index=0) for i in range(1001)]
+    assert chunk_paths == sorted(chunk_paths)
+
+    # chunks_size=1001 -> file_index uses 4-digit width
+    data_tpl2, video_tpl2 = _path_templates(1001, 1001)
+    assert "{file_index:04d}" in data_tpl2
+    assert "{file_index:04d}" in video_tpl2
+    file_paths = [data_tpl2.format(chunk_index=0, file_index=i) for i in range(1001)]
+    assert file_paths == sorted(file_paths)
+
+    # End-to-end export with chunks_size=1001 writes 4-digit file names and round-trips
+    src = _v2_campaign(tmp_path / "src")
+    out = dc.read_lerobot(src, session=test_session).to_lerobot(
+        tmp_path / "out", chunks_size=1001
+    )
+    info = json.loads((out / "meta/info.json").read_text())
+    assert (
+        info["data_path"]
+        == "data/chunk-{chunk_index:03d}/file-{file_index:04d}.parquet"
+    )
+    assert (out / "data/chunk-000/file-0000.parquet").exists()
+    assert (out / "data/chunk-000/file-0001.parquet").exists()
+    assert dc.read_lerobot(out, session=test_session).count() == 2
+
+
+def test_uid_validation_symmetric_non_null_string(tmp_path, test_session):
+    src = _v2_campaign(tmp_path / "src")
+    chain = dc.read_lerobot(src, session=test_session)
+
+    # Non-string UIDs on quarantine_chain (int, float("inf")) must be rejected
+    int_q = dc.read_values(uid=[1], reason=["bad"], session=test_session)
+    with pytest.raises(ValueError, match="non-string 'uid'"):
+        chain.to_lerobot(tmp_path / "out_q_int", quarantine_chain=int_q)
+
+    inf_q = dc.read_values(uid=[float("inf")], reason=["bad"], session=test_session)
+    with pytest.raises(ValueError, match="non-string 'uid'"):
+        chain.to_lerobot(tmp_path / "out_q_inf", quarantine_chain=inf_q)
+
+    # Non-string or null UIDs on exported chain must also be rejected
+    int_chain = chain.mutate(uid=dc.func.literal(1))
+    with pytest.raises(ValueError, match="non-string 'uid'"):
+        int_chain.to_lerobot(tmp_path / "out_e_int")
+
+    inf_chain = chain.mutate(uid=dc.func.literal(float("inf")))
+    with pytest.raises(ValueError, match="non-string 'uid'"):
+        inf_chain.to_lerobot(tmp_path / "out_e_inf")
+
+    [row] = chain.filter(dc.C("episode_index") == 0).to_list(*chain.schema)
+    cols = {k: [v] for k, v in zip(chain.schema, row, strict=True)}
+    cols["uid"] = [None]
+    null_chain = dc.read_values(session=test_session, **cols)
+    with pytest.raises(ValueError, match="null 'uid'"):
+        null_chain.to_lerobot(tmp_path / "out_e_null")

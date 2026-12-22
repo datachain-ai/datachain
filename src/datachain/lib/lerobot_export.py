@@ -7,9 +7,9 @@ import shutil
 import subprocess
 from collections import Counter
 from contextlib import ExitStack
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -44,12 +44,36 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("datachain")
 
-_DATA = "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet"
-_VIDEO = "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4"
 _DEFAULT_DATA_FILES_SIZE_IN_MB = 100
 _DEFAULT_VIDEO_FILES_SIZE_IN_MB = 500
 _IMAGENET_MEAN = [[[0.485]], [[0.456]], [[0.406]]]
 _IMAGENET_STD = [[[0.229]], [[0.224]], [[0.225]]]
+
+
+def _path_templates(num_episodes: int, chunks_size: int) -> tuple[str, str]:
+    max_chunk = max(0, num_episodes - 1) // chunks_size
+    chunk_width = max(3, len(str(max_chunk)))
+    file_width = max(3, len(str(chunks_size - 1)))
+    data_tpl = (
+        f"data/chunk-{{chunk_index:0{chunk_width}d}}"
+        f"/file-{{file_index:0{file_width}d}}.parquet"
+    )
+    video_tpl = (
+        f"videos/{{video_key}}/chunk-{{chunk_index:0{chunk_width}d}}"
+        f"/file-{{file_index:0{file_width}d}}.mp4"
+    )
+    return data_tpl, video_tpl
+
+
+def _validate_uid(uid: Any, *, source: str) -> str:
+    if uid is None:
+        raise ValueError(f"{source} contains a null 'uid' value")
+    if not isinstance(uid, str):
+        raise ValueError(  # noqa: TRY004
+            f"{source} contains a non-string 'uid' value: {uid!r} "
+            f"(expected str, got {type(uid).__name__})"
+        )
+    return uid
 
 
 def _parquet(path: Path, table: pa.Table) -> None:
@@ -218,6 +242,37 @@ def _video(
         }
 
 
+def _normalize_singleton_list_columns(table: pa.Table) -> pa.Table:
+    for pos, field in enumerate(table.schema):
+        col_type = field.type
+        if not (
+            pa.types.is_list(col_type)
+            or pa.types.is_large_list(col_type)
+            or pa.types.is_fixed_size_list(col_type)
+        ):
+            continue
+        val_type = col_type.value_type
+        if not (
+            pa.types.is_integer(val_type)
+            or pa.types.is_floating(val_type)
+            or pa.types.is_boolean(val_type)
+        ):
+            continue
+        col = table.column(pos)
+        array = col.chunk(0) if col.num_chunks == 1 else col.combine_chunks()
+        if not len(array) or array.null_count:
+            continue
+        if pa.types.is_fixed_size_list(col_type):
+            if col_type.list_size != 1:
+                continue
+        else:
+            lengths = array.value_lengths().to_numpy(zero_copy_only=False)
+            if not (lengths == 1).all():
+                continue
+        table = table.set_column(pos, field.name, array.flatten())
+    return table
+
+
 def _frame_table(
     ep: _Episode,
     index: int,
@@ -266,6 +321,7 @@ def _frame_table(
             table = table.set_column(pos, key, pa.array(values))
         else:
             table = table.append_column(key, pa.array(values))
+    table = _normalize_singleton_list_columns(table)
     return table.replace_schema_metadata(None)
 
 
@@ -297,6 +353,7 @@ def _write_videos(
     rows: list[dict],
     fps: float,
     mode: Literal["auto", "copy", "reencode"],
+    video_tpl: str,
 ) -> dict[str, dict]:
     if not episodes[0].cameras:
         return {}
@@ -332,7 +389,9 @@ def _write_videos(
                 lifetime, src = inputs[file_id]
                 clip_offset, properties = _video(
                     root
-                    / _VIDEO.format(video_key=key, chunk_index=chunk, file_index=file),
+                    / video_tpl.format(
+                        video_key=key, chunk_index=chunk, file_index=file
+                    ),
                     src,
                     frag,
                     duration,
@@ -419,6 +478,10 @@ def _write_dataset(
 ) -> dict:
     selection = _read_episodes(chain, missing)
     episodes, sources = selection.episodes, selection.sources
+    for ep in episodes:
+        _validate_uid(ep.uid, source="exported chain")
+    for skipped_uid in selection.skipped_uids:
+        _validate_uid(skipped_uid, source="exported chain")
     episodes.sort(key=lambda ep: (ep.uri, ep.index, ep.uid))
     if quarantined_uids:
         exported_uids = {ep.uid for ep in episodes}
@@ -427,6 +490,7 @@ def _write_dataset(
                 "Overlapping UIDs between exported episodes and quarantine_chain: "
                 f"{overlap[:5]}"
             )
+    data_tpl, video_tpl = _path_templates(len(episodes), chunks_size)
     for key in episodes[0].cameras:
         if Path(key).name != key or key in (".", "..", ""):
             raise ValueError(f"Invalid video key {key!r}")
@@ -468,7 +532,7 @@ def _write_dataset(
         features = current_features
         numeric = sorted(_numeric_keys(features))
         _accumulate_numeric_stats(stats, _columns(table.select(numeric), features))
-        _parquet(root / _DATA.format(**coords), table)
+        _parquet(root / data_tpl.format(**coords), table)
         row = {
             "episode_index": index,
             "length": len(table),
@@ -483,7 +547,7 @@ def _write_dataset(
         rows.append(row)
         offset += len(table)
 
-    video_info = _write_videos(root, episodes, rows, fps, video_mode)
+    video_info = _write_videos(root, episodes, rows, fps, video_mode, video_tpl)
     for key, common in video_info.items():
         source_info = features[key].get("info", {})
         if "video.is_depth_map" in source_info:
@@ -520,8 +584,8 @@ def _write_dataset(
         "chunks_size": chunks_size,
         "fps": fps,
         "splits": {"train": f"0:{len(rows)}"},
-        "data_path": _DATA,
-        "video_path": _VIDEO if video_info else None,
+        "data_path": data_tpl,
+        "video_path": video_tpl if video_info else None,
         "data_files_size_in_mb": _DEFAULT_DATA_FILES_SIZE_IN_MB,
         "video_files_size_in_mb": _DEFAULT_VIDEO_FILES_SIZE_IN_MB,
         "features": features,
@@ -607,8 +671,7 @@ def _quarantine(
         use_qa_default = "_qa" in cols
         for row in chain.to_iter(*cols.values()):
             raw = dict(zip(cols, row, strict=True))
-            if raw["uid"] is None:
-                raise ValueError("quarantine_chain contains a null 'uid' value")
+            raw["uid"] = _validate_uid(raw["uid"], source="quarantine_chain")
             if use_qa_default:
                 qa = raw.pop("_qa")
                 issues = raw.pop("_issues", None)
@@ -636,7 +699,7 @@ def _quarantine(
             stream.write(
                 json.dumps(record, sort_keys=True, default=str, allow_nan=False) + "\n"
             )
-    uids = {str(r["uid"]) for r in records if r.get("uid") is not None}
+    uids = {r["uid"] for r in records}
     return len(records), uids
 
 
@@ -695,26 +758,55 @@ def _validate_local_path(path: str | os.PathLike[str], *, name: str = "path") ->
     return Path(raw)
 
 
-_EXPORTER_OWNED_ENTRIES = ("meta", "data", "videos", "_manifest.json")
+def _parse_manifest_relpath(raw: Any, out: Path) -> Path:
+    if not isinstance(raw, str) or not raw:
+        raise ValueError(f"Invalid file entry {raw!r} in {out / '_manifest.json'}")
+    posix = PurePosixPath(raw)
+    if posix.is_absolute() or any(part in ("", ".", "..") for part in posix.parts):
+        raise ValueError(f"Unsafe file entry {raw!r} in {out / '_manifest.json'}")
+    return Path(*posix.parts)
 
 
-def _install_targets(
-    root: Path,
-    out: Path,
-    overwrite: bool,
-    internal_quarantine: Path | None,
-) -> list[Path]:
-    names = set(_EXPORTER_OWNED_ENTRIES)
-    if (root / "quarantine.jsonl").exists() or (
-        overwrite
-        and (out / "_manifest.json").exists()
-        and (out / "quarantine.jsonl").exists()
-    ):
-        names.add("quarantine.jsonl")
-    targets = [Path(name) for name in sorted(names)]
-    if internal_quarantine is not None and internal_quarantine not in targets:
-        targets.append(internal_quarantine)
-    return targets
+def _previous_owned_files(out: Path) -> list[Path]:
+    manifest_path = out / "_manifest.json"
+    if not manifest_path.exists() and not manifest_path.is_symlink():
+        return []
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise ValueError(f"Cannot safely overwrite {out}: _manifest.json is not a file")
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"Cannot safely overwrite {out}: invalid _manifest.json"
+        ) from exc
+    if not isinstance(data, dict) or not isinstance(data.get("files"), list):
+        raise ValueError(  # noqa: TRY004
+            f"Cannot safely overwrite {out}: _manifest.json is missing 'files'"
+        )
+    owned = [_parse_manifest_relpath(entry, out) for entry in data["files"]]
+    manifest_rel = Path("_manifest.json")
+    if manifest_rel not in owned:
+        owned.append(manifest_rel)
+    return owned
+
+
+def _validate_target_path(out: Path, rel: Path, *, creating: bool) -> None:
+    cur = out
+    for part in rel.parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Refusing to traverse symlink {cur}")
+        if cur.exists() and not cur.is_dir():
+            if creating:
+                raise FileExistsError(f"Refusing to overwrite non-directory {cur}")
+            return
+        if not cur.exists():
+            return
+    target = out / rel
+    if target.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink {target}")
+    if target.exists() and not target.is_file():
+        raise FileExistsError(f"Refusing to overwrite non-file path {target}")
 
 
 def _ensure_parent_dirs(path: Path, stop: Path, created: list[Path]) -> None:
@@ -752,31 +844,36 @@ def _install_dataset_in_place(
     backup: Path,
     overwrite: bool,
     staged: tuple[Path, Path] | None,
-    internal_quarantine: Path | None = None,
+    written_files: list[str],
 ) -> None:
     if out.is_symlink() or not out.is_dir() or (not overwrite and any(out.iterdir())):
         raise FileExistsError(out)
-    targets = _install_targets(root, out, overwrite, internal_quarantine)
+    prev_owned = _previous_owned_files(out) if overwrite else []
+    new_paths = [Path(*PurePosixPath(rel).parts) for rel in written_files]
+    new_set = set(new_paths)
+    prev_set = set(prev_owned)
+    to_backup = sorted(prev_set | new_set)
+    for rel in to_backup:
+        _validate_target_path(out, rel, creating=rel in new_set)
     backup.mkdir()
     backed_up: list[tuple[Path, Path]] = []
     installed: list[tuple[Path, Path]] = []
     created_dirs: list[Path] = []
     try:
-        for i, rel in enumerate(targets):
+        for i, rel in enumerate(to_backup):
             existing = out / rel
-            if existing.exists() or existing.is_symlink():
+            if existing.exists():
                 if not overwrite:
                     raise FileExistsError(existing)
                 bkp = backup / f"entry_{i}"
                 existing.rename(bkp)
                 backed_up.append((existing, bkp))
-        for rel in targets:
+        for rel in new_paths:
             src = root / rel
-            if src.exists():
-                dest = out / rel
-                _ensure_parent_dirs(dest, out, created_dirs)
-                src.rename(dest)
-                installed.append((src, dest))
+            dest = out / rel
+            _ensure_parent_dirs(dest, out, created_dirs)
+            src.rename(dest)
+            installed.append((src, dest))
         if staged is not None:
             dest, external = staged
             if overwrite:
@@ -786,6 +883,14 @@ def _install_dataset_in_place(
     except BaseException:
         _rollback_install(installed, backed_up, created_dirs)
         raise
+    for rel in sorted(prev_set - new_set, reverse=True):
+        cur = (out / rel).parent
+        while cur != out:
+            try:
+                cur.rmdir()
+            except OSError:
+                break
+            cur = cur.parent
 
 
 def _install_dataset(
@@ -794,12 +899,10 @@ def _install_dataset(
     backup: Path,
     overwrite: bool,
     staged: tuple[Path, Path] | None,
-    internal_quarantine: Path | None = None,
+    written_files: list[str],
 ) -> None:
     if out.exists() or out.is_symlink():
-        _install_dataset_in_place(
-            root, out, backup, overwrite, staged, internal_quarantine
-        )
+        _install_dataset_in_place(root, out, backup, overwrite, staged, written_files)
         return
     try:
         root.rename(out)
@@ -857,28 +960,36 @@ def export_lerobot(
         count = 0
         quarantined_uids: set[str] = set()
         staged = None
-        internal_quarantine: Path | None = None
         if quarantine_chain is not None or quarantine_path is not None:
             dest, external, name = _quarantine_target(
                 out, root, quarantine_path, overwrite, cleanup
             )
             if external is not None:
                 staged = dest, external
-            else:
-                internal_quarantine = Path(name)
             count, quarantined_uids = _quarantine(
                 dest, quarantine_chain, quarantine_reason_col
             )
         manifest = _write_dataset(
             chain, root, missing, video_mode, chunks_size, quarantined_uids
         )
+        written_files = sorted(
+            [
+                *(
+                    p.relative_to(root).as_posix()
+                    for p in root.rglob("*")
+                    if p.is_file()
+                ),
+                "_manifest.json",
+            ]
+        )
         manifest.update(
             source_revision=source_revision,
             quarantined_count=count,
             quarantine_file=name,
+            files=written_files,
         )
         (root / "_manifest.json").write_text(json.dumps(manifest, sort_keys=True))
         _install_dataset(
-            root, out, Path(tmp) / "previous", overwrite, staged, internal_quarantine
+            root, out, Path(tmp) / "previous", overwrite, staged, written_files
         )
     return out

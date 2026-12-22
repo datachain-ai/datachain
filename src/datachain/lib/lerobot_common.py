@@ -570,7 +570,7 @@ def _task_vocabulary(
                     ids = _columns(table, {})["task_index"]
                     frame_names = _frame_task_names(ep, ids, mapping)
             if frame_names is not None:
-                if ep.task and ep.task not in frame_names:
+                if ep.task and ep.task not in mapping.values():
                     names.add(ep.task)
                 else:
                     names.update(frame_names)
@@ -599,8 +599,8 @@ def _task_ids(
     if (local or source_tasks) and ids is not None:
         unique_ids, inverse = np.unique(ids, return_inverse=True)
         if source_tasks:
-            frame_names = _frame_task_names(ep, unique_ids, source_tasks)
-            if ep.task and ep.task not in frame_names:
+            _frame_task_names(ep, unique_ids, source_tasks)
+            if ep.task and ep.task not in source_tasks.values():
                 return np.full(n, indices[ep.task], dtype=np.int64)
         try:
             return np.array([local[int(i)] for i in unique_ids], dtype=np.int64)[

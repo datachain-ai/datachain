@@ -111,7 +111,28 @@ class AsofAlignment:
         )
 
 
+def _check_mixed_sequence(values: ArrayLike) -> None:
+    if isinstance(values, (np.ndarray, str, bytes, bytearray, memoryview, range)):
+        return
+    if not isinstance(values, Sequence):
+        return
+    has_float = False
+    has_large_int = False
+    for item in values:
+        if isinstance(item, (float, np.floating)):
+            has_float = True
+        elif (
+            isinstance(item, (int, np.integer))
+            and not isinstance(item, (bool, np.timedelta64))
+            and abs(int(item)) > 2**53
+        ):
+            has_large_int = True
+        if has_float and has_large_int:
+            raise ValueError("Mixed integer/float timestamps exceed float64 precision")
+
+
 def _timestamps(values: ArrayLike) -> np.ndarray:
+    _check_mixed_sequence(values)
     ts = np.asarray(values)
     if ts.ndim != 1 or ts.dtype.kind not in "iuf":
         raise ValueError("Expected one-dimensional real timestamps")
