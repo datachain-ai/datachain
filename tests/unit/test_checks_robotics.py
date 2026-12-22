@@ -212,7 +212,10 @@ def test_column_projection(tmp_path, test_session):
     )
     frames = LeRobotFrames(file=dc.File.at(path, session=test_session), start=0, end=3)
     with patch.object(
-        LeRobotFrames, "to_arrow", autospec=True, side_effect=LeRobotFrames.to_arrow
+        LeRobotFrames,
+        "_read_arrow",
+        autospec=True,
+        side_effect=LeRobotFrames._read_arrow,
     ) as read:
         qa = check_episode(
             frames,
@@ -220,7 +223,9 @@ def test_column_projection(tmp_path, test_session):
             timestamp_col="t",
             gripper_state_col="grip",
         )
-    read.assert_called_once_with(frames, columns=["t", "grip"])
+    read.assert_called_once_with(
+        frames, columns=["t", "action", "grip"], missing_ok=True
+    )
     assert qa.rules == ["gripper_noop"]
     assert qa.windows[0].streams == ["grip"]
     assert len(qa.abstained) == 1

@@ -13,13 +13,17 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pyarrow as pa
-import pyarrow.parquet as pq
 from pydantic import AliasChoices, BaseModel, Field
 
-from datachain.checks.security import _MAX_CHECK_DETAILS
+from datachain.checks.security import _MAX_CHECK_DETAILS, _cap_details
 from datachain.checks.types import Check
 from datachain.lib.file import PARTIAL_READ_BLOCK_SIZE, VideoFile, VideoFragment
-from datachain.lib.lerobot import LeRobotFrames
+from datachain.lib.lerobot import LeRobotFrames, LeRobotSource
+from datachain.lib.lerobot_common import (
+    _declared_video_keys,
+    _fps_grid_violations,
+    _match_video_fields,
+)
 from datachain.lib.time_window import TimeWindow, _serialize_measurements
 from datachain.lib.udf import BoundSpec
 from datachain.lib.utils import DataChainParamsError
@@ -42,12 +46,13 @@ class RoboticsCheck(Check):
 
 
 def _result(windows=(), abstained=()):
-    details = [
-        f"{w.reason}: {', '.join(w.streams)} [{w.start_s:g}, {w.end_s:g})"
-        for w in windows[:_MAX_CHECK_DETAILS]
-    ]
-    if len(windows) > _MAX_CHECK_DETAILS:
-        details.append(f"... (+{len(windows) - _MAX_CHECK_DETAILS} more)")
+    details = _cap_details(
+        [
+            f"{w.reason}: {', '.join(w.streams)} [{w.start_s:g}, {w.end_s:g})"
+            for w in windows[:_MAX_CHECK_DETAILS]
+        ],
+        total=len(windows),
+    )
     return RoboticsCheck(
         status="fail" if windows else "error" if abstained else "pass",
         rules=list(dict.fromkeys(w.reason for w in windows)),
@@ -519,16 +524,23 @@ def timestamp_drift(
     max_dt_ratio=2.5,
     min_gap_excess_s=0.001,
     max_duration_mismatch_s=0.5,
+    expected_fps=None,
+    fps_tolerance_s=1e-4,
     signal_name="timestamp",
     uid="episode",
     source="",
 ) -> RoboticsCheck:
-    """Check timestamp ordering, inter-sample gaps, and optional camera durations."""
+    """Check timestamp ordering, inter-sample gaps, optional FPS grid, and durations."""
     _validate_threshold("max_dt_ratio", max_dt_ratio)
     _validate_threshold("min_gap_excess_s", min_gap_excess_s)
     _validate_threshold("max_duration_mismatch_s", max_duration_mismatch_s)
+    _validate_threshold("fps_tolerance_s", fps_tolerance_s)
     if max_dt_s is not None:
         _validate_threshold("max_dt_s", max_dt_s)
+    if expected_fps is not None and (
+        not _finite_number(expected_fps) or expected_fps <= 0
+    ):
+        raise ValueError("expected_fps must be a positive finite number")
     try:
         t = _times(timestamps)
     except (TypeError, ValueError) as exc:
@@ -553,6 +565,27 @@ def timestamp_drift(
         )
         for i in np.flatnonzero(gaps | (dt <= 0))
     ]
+    if expected_fps is not None and not windows:
+        bad = _fps_grid_violations(t, float(expected_fps), float(fps_tolerance_s))
+        if bad.size:
+            i = int(bad[0])
+            prev = max(0, i - 1)
+            windows.append(
+                _window(
+                    "timestamp_drift",
+                    uid,
+                    source,
+                    [signal_name],
+                    t[prev],
+                    max(t[prev], t[i]),
+                    kind="fps_grid_drift",
+                    frame_index=i,
+                    expected_s=float(t[0] + i / float(expected_fps)),
+                    actual_s=float(t[i]),
+                    fps=float(expected_fps),
+                    tolerance_s=float(fps_tolerance_s),
+                )
+            )
     abstained = []
     start, end = t.min(), t.max()
     joint = end - start
@@ -751,6 +784,7 @@ class _Options:
     max_dt_ratio: float = 2.5
     min_gap_excess_s: float = 0.001
     max_duration_mismatch_s: float = 0.5
+    fps_tolerance_s: float = 1e-4
     joint_limits: tuple[Sequence[float], Sequence[float]] | None = None
     max_vel: float = 10.0
     max_jerk: float | None = None
@@ -828,12 +862,9 @@ def _columns(frames, selected, opt):
             ]
         )
     if isinstance(frames, LeRobotFrames):
-        with frames.file.open(block_size=0) as stream:
-            available = pq.read_schema(stream).names
-        columns = [n for n in dict.fromkeys(names) if n in available]
-        if not columns:
+        frames = frames._read_arrow(columns=list(dict.fromkeys(names)), missing_ok=True)
+        if not frames.num_columns:
             return {}
-        frames = frames.to_arrow(columns=columns)
     if isinstance(frames, pa.Table):
         return {
             n: _arrow_column(frames[n])
@@ -843,10 +874,17 @@ def _columns(frames, selected, opt):
     pd_mod = sys.modules.get("pandas")
     if pd_mod is not None and isinstance(frames, pd_mod.DataFrame):
         return {n: frames[n].tolist() for n in dict.fromkeys(names) if n in frames}
-    return frames if frames is not None else {}
+    if frames is None:
+        return {}
+    if isinstance(frames, Mapping):
+        return frames
+    raise TypeError(
+        f"unsupported frames type {type(frames).__name__}; expected LeRobotFrames, "
+        "pyarrow.Table, pandas.DataFrame, or a mapping of column names to arrays"
+    )
 
 
-def _kinematics(rule, cols, durations, opt, ctx):
+def _kinematics(rule, cols, durations, opt, ctx, lerobot_source=None):
     t = cols.get(opt.timestamp_col)
     q = cols.get(opt.state_col)
     if rule in ("idle_head", "idle_tail"):
@@ -893,6 +931,13 @@ def _kinematics(rule, cols, durations, opt, ctx):
             **ctx,
         )
     if rule == "timestamp_drift":
+        expected_fps = (
+            lerobot_source.fps
+            if lerobot_source is not None
+            and _finite_number(lerobot_source.fps)
+            and lerobot_source.fps > 0
+            else None
+        )
         return timestamp_drift(
             t,
             video_durations=durations,
@@ -901,6 +946,8 @@ def _kinematics(rule, cols, durations, opt, ctx):
             max_dt_ratio=opt.max_dt_ratio,
             min_gap_excess_s=opt.min_gap_excess_s,
             max_duration_mismatch_s=opt.max_duration_mismatch_s,
+            expected_fps=expected_fps,
+            fps_tolerance_s=opt.fps_tolerance_s,
             **ctx,
         )
     return action_chunk_boundary(
@@ -914,7 +961,7 @@ def _kinematics(rule, cols, durations, opt, ctx):
     )
 
 
-def _cameras(videos):
+def _cameras(videos, lerobot_source: LeRobotSource | None = None):
     if isinstance(videos, Mapping):
         if not all(isinstance(name, str) for name in videos):
             raise ValueError("camera names must be strings")
@@ -922,19 +969,30 @@ def _cameras(videos):
     if isinstance(videos, BaseModel) and not isinstance(
         videos, (VideoFile, VideoFragment)
     ):
-        cameras = {}
+        if lerobot_source is not None:
+            keys = _declared_video_keys(lerobot_source)
+            fields, _ = _match_video_fields(videos, lerobot_source, keys)
+            cameras = {k: getattr(videos, field) for k, field in fields.items()}
+            unresolved: set[str] | None = set(keys) - fields.keys()
+            if not unresolved:
+                return cameras
+        else:
+            cameras = {}
+            unresolved = None
         for name, field in type(videos).model_fields.items():
             # LeRobot uses AliasChoices(normalized_name, original_camera_name).
             alias = field.validation_alias
             key = field.alias or name
             if isinstance(alias, AliasChoices) and isinstance(alias.choices[-1], str):
                 key = alias.choices[-1]
+            if unresolved is not None and key not in unresolved:
+                continue
             cameras[key] = getattr(videos, name)
         return cameras
     return {"camera": videos} if videos is not None else {}
 
 
-def _camera_results(videos, selected, opt, ctx):
+def _camera_results(videos, selected, opt, ctx, lerobot_source=None):
     durations = {}
     results = {rule: [] for rule in selected if rule in _VIDEO_NAMES}
     thresholds = {
@@ -943,7 +1001,7 @@ def _camera_results(videos, selected, opt, ctx):
         "blur_camera": (opt.blur_threshold, opt.min_blur_s),
     }
     try:
-        cameras = _cameras(videos)
+        cameras = _cameras(videos, lerobot_source)
     except ValueError as exc:
         return {rule: [_result(abstained=[f"{rule}: {exc}"])] for rule in results}, {
             "camera": None
@@ -982,26 +1040,35 @@ def _camera_results(videos, selected, opt, ctx):
 
 
 def _evaluate(selected, opt, frames=None, videos=None, uid="episode", source=""):
-    if hasattr(source, "uri"):
-        source = source.uri
-    elif hasattr(source, "get_fs_path"):
-        source = source.get_fs_path()
-    ctx = {"uid": uid, "source": source}
+    lerobot_source = source if isinstance(source, LeRobotSource) else None
+    source_uri = source
+    if hasattr(source_uri, "uri"):
+        source_uri = source_uri.uri
+    elif hasattr(source_uri, "get_fs_path"):
+        source_uri = source_uri.get_fs_path()
+    ctx = {"uid": uid, "source": source_uri}
     results = {}
     durations = {}
     if set(selected).intersection((*_VIDEO_NAMES, "timestamp_drift")):
-        results, durations = _camera_results(videos, selected, opt, ctx)
+        results, durations = _camera_results(
+            videos, selected, opt, ctx, lerobot_source=lerobot_source
+        )
     kinematics = set(selected) - set(_VIDEO_NAMES)
     if kinematics:
         try:
             cols = _columns(frames, kinematics, opt)
-        except Exception as exc:  # noqa: BLE001 - unreadable parquet
+        except Exception as exc:  # noqa: BLE001 - unreadable parquet / unsupported type
             results.update(
                 {rule: [_result(abstained=[f"{rule}: {exc}"])] for rule in kinematics}
             )
         else:
             for rule in kinematics:
-                results[rule] = [_kinematics(rule, cols, durations, opt, ctx)]
+                try:
+                    results[rule] = [
+                        _kinematics(rule, cols, durations, opt, ctx, lerobot_source)
+                    ]
+                except Exception as exc:  # noqa: BLE001 - abstain instead of crashing
+                    results[rule] = [_result(abstained=[f"{rule}: {exc}"])]
     ordered = [item for rule in selected for item in results[rule]]
     return _result(
         [w for item in ordered for w in item.windows],
@@ -1036,8 +1103,22 @@ class RoboticsCheckSpec(BoundSpec):
     checks: tuple[str, ...]
     options: _Options
 
+    def _resolved_columns(self, ctx=None) -> tuple[tuple[str, str], ...]:
+        cols = list(self.columns)
+        schema = getattr(ctx, "schema", None) if ctx is not None else None
+        if schema is not None:
+            keys = {k for k, _ in cols}
+            if "uid" not in keys and "uid" in schema:
+                cols.append(("uid", "uid"))
+            if "source" not in keys and "source" in schema:
+                cols.append(("source", "source"))
+        return tuple(cols)
+
     def input_columns(self) -> list[str]:
         return list(dict.fromkeys(col for _, col in self.columns))
+
+    def bind_columns(self, ctx) -> list[str]:
+        return list(dict.fromkeys(col for _, col in self._resolved_columns(ctx)))
 
     @property
     def output_count(self) -> int:
@@ -1051,15 +1132,20 @@ class RoboticsCheckSpec(BoundSpec):
         )
         return hashlib.sha256(raw.encode()).hexdigest()
 
-    def evaluate(self, *values, **inputs) -> RoboticsCheck:
-        cols = self.input_columns()
+    def _evaluate_columns(
+        self, resolved: tuple[tuple[str, str], ...], values, inputs
+    ) -> RoboticsCheck:
+        cols = list(dict.fromkeys(col for _, col in resolved))
         if len(values) > len(cols):
             raise TypeError("too many positional episode inputs")
         row = dict(zip(cols[: len(values)], values, strict=True))
-        mapped = {key: row[col] for key, col in self.columns if col in row}
+        mapped = {key: row[col] for key, col in resolved if col in row}
         if overlap := mapped.keys() & inputs.keys():
             raise TypeError(f"duplicate episode inputs: {sorted(overlap)}")
         return _evaluate(self.checks, self.options, **mapped, **inputs)
+
+    def evaluate(self, *values, **inputs) -> RoboticsCheck:
+        return self._evaluate_columns(self.columns, values, inputs)
 
     def bind(self, ctx):
         if getattr(ctx.target, "is_output_batched", False) or getattr(
@@ -1069,10 +1155,11 @@ class RoboticsCheckSpec(BoundSpec):
                 "robotics() processes one row at a time; use .map()"
             )
 
+        resolved = self._resolved_columns(ctx)
         cache_id = self.identity()
 
         def run(*values, _id=cache_id) -> RoboticsCheck:
-            return self.evaluate(*values)
+            return self._evaluate_columns(resolved, values, {})
 
         run.__name__ = run.__qualname__ = "checks_robotics"
         return run
