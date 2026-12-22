@@ -1,5 +1,4 @@
 import io
-import json
 import struct
 
 import pytest
@@ -208,7 +207,7 @@ def test_summarize_payload_extracts_instruction_and_terminal():
     assert summary["has_terminal"] is True
     assert "observation/image" in summary["step_keys"]
     assert "is_terminal" in summary["step_keys"]
-    assert "/droid/ep1.h5" in summary["metadata_json"]
+    assert summary["metadata"]["episode_metadata/file_path"] == "/droid/ep1.h5"
     assert summary["issues"] == []
 
 
@@ -277,7 +276,7 @@ def test_summarize_metadata_nan_inf_is_valid_json():
     assert summary["num_steps"] == 2
     assert summary["has_terminal"] is False
     assert summary["issues"] == []
-    assert json.loads(summary["metadata_json"])["episode_metadata/stats"] == [
+    assert summary["metadata"]["episode_metadata/stats"] == [
         1.0,
         None,
         None,
@@ -331,7 +330,7 @@ def test_sequence_example_context_steps_prefix_and_empty_instruction():
     assert summary["language_instruction"] == "go"
     assert summary["has_terminal"] is False
     assert "is_terminal" not in summary["step_keys"]
-    assert json.loads(summary["metadata_json"])["steps/is_terminal"] == 1
+    assert summary["metadata"]["steps/is_terminal"] == 1
     assert summary["issues"] == []
 
 
@@ -543,10 +542,10 @@ def test_summarize_caps_large_binary_metadata_and_flags_zero_steps():
     summary = _summarize_payload(payload)
     assert summary["num_steps"] == 2
     assert summary["issues"] == []
-    meta = json.loads(summary["metadata_json"])
+    meta = summary["metadata"]
     assert "__base64__" in meta["episode_metadata/thumb"]
     assert meta["episode_metadata/goal_image"] == {"__bytes__": len(large_bin)}
-    assert len(summary["metadata_json"]) < 1000
+    assert len(meta["episode_metadata/thumb"]["__base64__"]) < 1000
 
     # Non-RLDS image TFRecord with no step features -> num_steps=0 + issue
     non_rlds = encode_example(
@@ -558,5 +557,5 @@ def test_summarize_caps_large_binary_metadata_and_flags_zero_steps():
     non_rlds_summary = _summarize_payload(non_rlds)
     assert non_rlds_summary["num_steps"] == 0
     assert any("no step features" in i for i in non_rlds_summary["issues"])
-    non_rlds_meta = json.loads(non_rlds_summary["metadata_json"])
+    non_rlds_meta = non_rlds_summary["metadata"]
     assert non_rlds_meta["image/encoded"] == {"__bytes__": len(large_bin)}

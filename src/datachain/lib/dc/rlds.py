@@ -1,7 +1,8 @@
 import os
 from collections.abc import Sequence
-from functools import reduce
 from typing import TYPE_CHECKING, Any, Literal
+
+from sqlalchemy import and_, or_
 
 from datachain.query import Session
 
@@ -22,6 +23,42 @@ _TFRECORD_GLOBS = (
     "*.tfrecords-*[0-9]",
     "*.tfrecords-*.gz",
 )
+_TFRECORD_BRACE = "{" + ",".join(_TFRECORD_GLOBS) + "}"
+
+
+def _rewrite_directory_uris(
+    uris: list[str],
+    recursive: bool | None,
+) -> tuple[list[str], bool]:
+    """Rewrite known directory URIs and directory globs to TFRecord globs.
+
+    Returns ``(rewritten_uris, has_ambiguous_bare)`` where ``has_ambiguous_bare``
+    is True only when at least one URI has no trailing ``/`` and no glob
+    wildcards (so it may be either a bare directory or an extensionless file).
+    """
+    from .storage_pattern import _segments, storage_sources
+
+    rewritten: list[str] = []
+    has_ambiguous_bare = False
+    recursive_prefix = "**/" if recursive else ""
+
+    for base, patterns in storage_sources(uris, recursive):
+        if patterns:
+            for pat in patterns:
+                last = _segments(pat)[-1]
+                if last == "**":
+                    rewritten.append(f"{base}{pat}/{_TFRECORD_BRACE}")
+                elif last == "*":
+                    rewritten.append(f"{base}{pat[:-1]}{_TFRECORD_BRACE}")
+                else:
+                    rewritten.append(f"{base}{pat}")
+        elif base.endswith("/"):
+            rewritten.append(f"{base}{recursive_prefix}{_TFRECORD_BRACE}")
+        else:
+            rewritten.append(base)
+            has_ambiguous_bare = True
+
+    return rewritten, has_ambiguous_bare
 
 
 def _filter_tfrecord_files(
@@ -33,7 +70,7 @@ def _filter_tfrecord_files(
     from datachain.lib.listing import names_object
 
     from .datachain import C
-    from .storage_pattern import _glob, _segments, storage_sources
+    from .storage_pattern import _segments, path_filter, storage_sources
 
     catalog = chain.session.catalog
     has_directories = False
@@ -51,6 +88,9 @@ def _filter_tfrecord_files(
             if file_patterns:
                 explicit_globs.append((source, rel_path, file_patterns))
             continue
+        if base.endswith("/"):
+            has_directories = True
+            continue
         client_cfg = catalog.source_client_configs.get(source, catalog.client_config)
         client = Client.get_client(base, catalog.cache, **client_cfg)
         if names_object(client, base):
@@ -66,11 +106,9 @@ def _filter_tfrecord_files(
     for source, rel_path in explicit_files:
         preds.append((C("file.source") == source) & (p == rel_path))
     for source, prefix, patterns in explicit_globs:
-        prefix_head = f"{prefix.rstrip('/')}/" if prefix else ""
-        for pat in patterns:
-            glob_pat = prefix_head + _glob(_segments(pat))
-            preds.append((C("file.source") == source) & p.glob(glob_pat))
-    return chain.filter(reduce(lambda a, b: a | b, preds))
+        pf = path_filter(prefix, patterns, recursive)
+        preds.append(and_(C("file.source") == source, *pf.sql(p)))
+    return chain.filter(or_(*preds))
 
 
 def read_rlds(
@@ -141,10 +179,18 @@ def read_rlds(
         raise ValueError("versions='all' is not supported by read_rlds()")
 
     storage_uri = normalize_reader_paths(path, "RLDS TFRecord")
-    chain = read_storage(storage_uri, session=session, settings=settings, **kwargs)
-
     uris = [storage_uri] if isinstance(storage_uri, str) else storage_uri
-    chain = _filter_tfrecord_files(chain, uris, kwargs.get("recursive", True))
+    recursive = kwargs.get("recursive", True)
+    rewritten_uris, has_ambiguous_bare = _rewrite_directory_uris(uris, recursive)
+
+    chain = read_storage(
+        rewritten_uris if len(rewritten_uris) > 1 else rewritten_uris[0],
+        session=session,
+        settings=settings,
+        **kwargs,
+    )
+    if has_ambiguous_bare:
+        chain = _filter_tfrecord_files(chain, rewritten_uris, recursive)
 
     configure_file_delta(
         chain, storage_uri, (column, compression, missing), f"{column}.file.", kwargs

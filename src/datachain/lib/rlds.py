@@ -1,7 +1,6 @@
 import base64
 import gzip
 import hashlib
-import json
 import logging
 import math
 import struct
@@ -829,14 +828,14 @@ def _summarize_payload(payload: bytes) -> dict[str, Any]:
         ),
         "has_terminal": any(summary_step_features.get("is_terminal") or ()),
         "step_keys": sorted(step_keys_set),
-        "metadata_json": json.dumps(meta_dict, sort_keys=True, allow_nan=False),
+        "metadata": meta_dict,
         "issues": issues,
     }
 
 
 @contextmanager
 def _open_tfrecord_stream(
-    file: File, compression: str, *, random_access: bool = False
+    file: File, compression: Literal["none", "gzip"], *, random_access: bool = False
 ) -> Iterator[BinaryIO]:
     open_kwargs: dict[str, Any] = (
         {"block_size": 0} if (random_access and compression != "gzip") else {}
@@ -1031,7 +1030,7 @@ class RldsEpisode(DataModel):
         language_instruction: Extracted natural-language task instruction, or `""`.
         has_terminal: Whether any step has `is_terminal=True`.
         step_keys: Sorted list of normalized step feature keys (without `steps/`).
-        metadata_json: JSON-encoded episode-level metadata features.
+        metadata: Episode-level metadata features.
         compression: Resolved shard compression (`"none"` or `"gzip"`).
         issues: Diagnostic messages for corrupt records or step-shape anomalies.
     """
@@ -1045,13 +1044,9 @@ class RldsEpisode(DataModel):
     language_instruction: str = ""
     has_terminal: bool = False
     step_keys: list[str] = Field(default_factory=list)
-    metadata_json: str = "{}"
-    compression: str = "none"
+    metadata: dict = Field(default_factory=dict)
+    compression: Literal["none", "gzip"] = "none"
     issues: list[str] = Field(default_factory=list)
-
-    def metadata(self) -> dict[str, Any]:
-        """Return episode-level metadata parsed from `metadata_json`."""
-        return json.loads(self.metadata_json)
 
     def read_steps(
         self,
@@ -1166,7 +1161,7 @@ class RldsGenerator(Generator):
     def _on_error(
         self,
         file: File,
-        comp: str,
+        comp: Literal["none", "gzip"],
         message: str,
         exc: Exception,
         *,
@@ -1207,7 +1202,7 @@ class RldsGenerator(Generator):
             )
 
     def _scan_stream(
-        self, file: File, stream: BinaryIO, comp: str
+        self, file: File, stream: BinaryIO, comp: Literal["none", "gzip"]
     ) -> Iterator[RldsEpisode]:
         offset = 0
         record_index = 0

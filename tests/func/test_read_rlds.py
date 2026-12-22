@@ -148,7 +148,7 @@ def test_read_rlds_example_shards_and_lazy_read_steps(tmp_path, test_session):
     assert episodes[0].record_offset == 0
     assert episodes[1].record_offset == 12 + len(ep0) + 4
     assert episodes[1].record_length == len(ep1)
-    assert episodes[0].metadata()["episode_metadata/episode_id"] == 0
+    assert episodes[0].metadata["episode_metadata/episode_id"] == 0
 
     all_steps = episodes[1].read_steps()
     assert len(all_steps) == 5
@@ -193,7 +193,7 @@ def test_read_rlds_sequence_example(tmp_path, test_session):
     assert ep.num_steps == 4
     assert ep.language_instruction == "wipe table"
     assert ep.has_terminal is True
-    assert ep.metadata()["episode_metadata/episode_id"] == 10
+    assert ep.metadata["episode_metadata/episode_id"] == 10
 
     steps = ep.read_steps()
     assert len(steps) == 4
@@ -346,7 +346,12 @@ def test_read_rlds_filter_save_and_cold_reload(tmp_path, test_session):
     assert ep.num_steps == 6
     assert ep.language_instruction == "long terminal ep"
     assert ep.has_terminal is True
-    assert ep.metadata()["episode_metadata/episode_id"] == 1
+    assert ep.compression == "none"
+    assert isinstance(ep.metadata, dict)
+    assert ep.metadata == {
+        "episode_metadata/episode_id": 1,
+        "episode_metadata/file_path": "/droid/ep_1.h5",
+    }
 
     steps = ep.read_steps(columns=["action", "reward", "is_action_valid"])
     assert len(steps) == 6
@@ -627,6 +632,51 @@ def test_read_rlds_remote_single_object_uri_not_filtered(monkeypatch, test_sessi
         "droid/train.tfrecord-00000-of-00001"
     ]
 
+    # Mixed directory + explicit single-level glob must not let `*` cross `/`
+    mixed_files = [
+        File(source="s3://bucket", path="train/direct.bin"),
+        File(source="s3://bucket", path="train/sub/sidecar.bin"),
+        File(source="s3://bucket", path="train/sub/ep.tfrecord"),
+    ]
+    mixed_chain = dc.read_values(file=mixed_files, session=test_session)
+    mixed_filtered = _filter_tfrecord_files(
+        mixed_chain,
+        ["s3://bucket/train/", "s3://bucket/train/*.bin"],
+        recursive=True,
+    )
+    assert sorted(f.path for f in mixed_filtered.to_values("file")) == [
+        "train/direct.bin",
+        "train/sub/ep.tfrecord",
+    ]
+
+
+def test_read_rlds_mixed_dir_and_explicit_glob_no_slash_crossing(
+    tmp_path, test_session
+):
+    train_dir = tmp_path / "train"
+    sub_dir = train_dir / "sub"
+    sub_dir.mkdir(parents=True)
+
+    direct_ep = _make_example_episode(2, instruction="direct bin", episode_id=1)
+    nested_ep = _make_example_episode(3, instruction="nested tfrecord", episode_id=2)
+    (train_dir / "direct.bin").write_bytes(write_tfrecords([direct_ep]))
+    (sub_dir / "ep.tfrecord").write_bytes(write_tfrecords([nested_ep]))
+    (sub_dir / "sidecar.bin").write_bytes(b"not a tfrecord")
+
+    eps = list(
+        dc.read_rlds(
+            [f"{train_dir}/", str(train_dir / "*.bin")],
+            session=test_session,
+        )
+        .order_by("episode.language_instruction")
+        .to_values("episode")
+    )
+    assert [e.language_instruction for e in eps] == [
+        "direct bin",
+        "nested tfrecord",
+    ]
+    assert [e.file.path for e in eps] == ["direct.bin", "sub/ep.tfrecord"]
+
 
 def test_read_rlds_preserves_recorded_validity_flags(tmp_path, test_session):
     shard = tmp_path / "explicit_validity.tfrecord"
@@ -728,7 +778,7 @@ def test_read_rlds_oxe_codepoints_inner_shape_and_binary_cap(tmp_path, test_sess
     ep = dc.read_rlds(shard, session=test_session).to_values("episode")[0]
     assert ep.issues == []
     assert ep.language_instruction == "push the blue block"
-    assert ep.metadata()["episode_metadata/goal_image"] == {
+    assert ep.metadata["episode_metadata/goal_image"] == {
         "__bytes__": len(large_goal_img)
     }
     steps = ep.read_steps(columns=["boxes"])
@@ -747,4 +797,4 @@ def test_read_rlds_oxe_codepoints_inner_shape_and_binary_cap(tmp_path, test_sess
     img_ep = dc.read_rlds(img_shard, session=test_session).to_values("episode")[0]
     assert img_ep.num_steps == 0
     assert any("no step features" in i for i in img_ep.issues)
-    assert img_ep.metadata()["image/encoded"] == {"__bytes__": len(large_goal_img)}
+    assert img_ep.metadata["image/encoded"] == {"__bytes__": len(large_goal_img)}
