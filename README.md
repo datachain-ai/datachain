@@ -54,9 +54,7 @@ import datachain as dc
 
 def velocity_spike(mcap: dc.McapSlice) -> dc.TimeWindow | None:
     if any(
-        abs(v) > 3.0
-        for msg in mcap.messages()
-        for v in msg.to_joint_state().velocity
+        abs(v) > 3.0 for msg in mcap.messages() for v in msg.to_joint_state().velocity
     ):
         return dc.TimeWindow.from_mcap_slice(mcap, reason="velocity_spike")
     return None
