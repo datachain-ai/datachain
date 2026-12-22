@@ -327,7 +327,25 @@ def _rows_to_arrays(
 
 
 class LeRobotSource(DataModel):
-    """Shared LeRobot campaign metadata from `meta/info.json`."""
+    """Shared LeRobot campaign metadata from `meta/info.json`.
+
+    Attributes:
+        uri: Normalized root URI of the LeRobot dataset.
+        name: Campaign name derived from the root URI.
+        robot_type: Robot identifier from `meta/info.json`, if present.
+        fps: Recording frame rate in frames per second.
+        codebase_version: LeRobot dataset format version (e.g. `"v2.0"`, `"v2.1"`,
+            `"v3.0"`).
+        features_json: JSON-encoded `features` map from `meta/info.json`.
+        tasks_file: Pointer to `meta/tasks.parquet` or `meta/tasks.jsonl`, if present.
+        stats_file: Pointer to campaign-level `meta/stats.json`, if present.
+        video_fields_json: JSON-encoded mapping of normalized `videos.*` column names
+            to original LeRobot camera feature keys.
+        modality_file: Pointer to `meta/modality.json` (GR00T / v2), if present.
+        episodes_stats_file: Pointer to per-episode `meta/episodes_stats.jsonl` (v2.1),
+            if present.
+        total_episodes: Total episode count declared in `meta/info.json`, if present.
+    """
 
     _version: ClassVar[int] = 2
     _compat_versions: ClassVar[tuple[type[DataModel], ...]] = ()
