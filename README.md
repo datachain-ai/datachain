@@ -4,7 +4,7 @@
 [![Python Version](https://img.shields.io/pypi/pyversions/datachain)](https://pypi.org/project/datachain/)
 [![Tests](https://github.com/datachain-ai/datachain/actions/workflows/tests.yml/badge.svg)](https://github.com/datachain-ai/datachain/actions/workflows/tests.yml)
 
-DataChain reads LeRobot (v2.0, v2.1, v3), MCAP / ROS 2, HDF5 and RLDS recordings in place on S3, GCS, Azure or local storage.
+DataChain reads LeRobot (v2.0+), MCAP / ROS 2, HDF5 and RLDS recordings in place on S3, GCS, Azure or local storage.
 `dc.checks.robotics` runs deterministic, PTS-sampled QA on LeRobot episodes, returning sampled `TimeWindow` evidence for inspection and Rerun (and Foxglove for MCAP logs); clean episodes become versioned splits loaded into PyTorch or exported to LeRobot v3 with normalization stats recomputed for what you kept.
 
 ## Quickstart — audit and split robot episodes
@@ -15,7 +15,7 @@ Install with `pip install 'datachain[video,torch]'`.
 import datachain as dc
 from datachain.toolkit import train_test_split
 
-# LeRobot v2.0, v2.1 or v3; missing="keep" sends missing files to QA instead of raising
+# LeRobot v2.0+; missing="keep" sends missing files to QA instead of raising
 episodes = dc.read_lerobot("s3://robolake/droid/droid_100/", anon=True, missing="keep")
 qa = (
     episodes.settings(parallel=4, prefetch=0)
@@ -113,7 +113,7 @@ datachain show droid_relaxed --limit 3
 
 | Format | Read with | Notes |
 |---|---|---|
-| **LeRobot (v2.0, v2.1, v3)** | `dc.read_lerobot` | One row per episode; `to_pytorch_lerobot()` for training, `to_lerobot()` for v3 export |
+| **LeRobot (v2.0+)** | `dc.read_lerobot` | One row per episode; `to_pytorch_lerobot()` for training, `to_lerobot()` for v3 export |
 | **ROS 2 / MCAP** | `dc.read_mcap` | Footer-indexed; typed `RosJointState` / `RosImu` / `RosImage` / `RosDiagnosticArray` |
 | **HDF5** | `dc.read_hdf5` | `profile="aloha"`, `"robomimic"`, `"isaac_lab"` or generic; fork-safe lazy reads (`datachain[hdf5]`) |
 | **RLDS / TFRecord** | `dc.read_rlds` | No TensorFlow needed: DROID, OXE, Bridge, TFDS shards |

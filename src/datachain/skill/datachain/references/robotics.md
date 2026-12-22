@@ -2,13 +2,17 @@
 
 ## LeRobot datasets
 
-`dc.read_lerobot(path, *, missing="raise", **kwargs)` reads one or more LeRobot v2.0, v2.1, or v3 dataset roots as one row per episode in one schema. Only `meta/info.json`, the task metadata, and the episode index (v2.0/v2.1 `meta/episodes.jsonl`; v3 `meta/episodes/*.parquet` footers) are read upfront; v3 episode shards read lazily so `.filter()` and `.select()` push down, and videos and parquet frames open lazily on access. v2.1 `meta/episodes_stats.jsonl` is picked up as `source.episodes_stats_file`.
+`dc.read_lerobot(path, *, missing="raise", **kwargs)` reads one or more LeRobot v2.0+ dataset roots as one row per episode in one schema. Only dataset metadata and the episode index are read upfront; v3 episode shards push down `.filter()` / `.select()`, and videos and parquet frames open lazily on access. Per-episode stats metadata (when present) is exposed as `source.episodes_stats_file`.
 
 - **Columns:** `uid` (`<uri>:<episode_index>` or `<uri>:row:<idx>`), `source` (`dc.LeRobotSource`: `uri`, `fps`, `robot_type`, `stats_file`, ...), `task`, `frames` (`dc.LeRobotFrames` with `.to_pandas(columns=...)` / `.to_arrow(columns=...)`), `videos.<cam>` (`dc.VideoFragment | None`, dots normalized to `_`), `issues` (`list[str]`), plus episode metadata columns (stats excluded; for v3, `dc.read_parquet(f"{root}/meta/episodes/")` has every episode and its stats).
 - **`missing=`:** `"raise"` (default — fails on missing data/video), `"keep"` (`None` + diagnostics in `issues`), `"skip"` (drops incomplete rows with a warning).
 - **No `delta=True` in `read_lerobot()`** (explicit `delta=False` is allowed): `.save("episodes")` first, then `dc.read_dataset("episodes", delta=True, delta_on="uid")`.
 
-Episode QA: `dc.checks.robotics()` returns a `RoboticsCheck` per episode (`status`, `rules`, `windows: list[dc.TimeWindow]`, `abstained`); call `dc.checks.check_episode(frames, videos, ...)` directly for single-episode or custom checks. `uid` and `source` columns are auto-bound from the schema when present (pass `uid_col=`/`source_col=` to override, or `False` to disable). Video checks (`frozen_camera`, `black_camera`, `blur_camera`) decode `num_frames=16` PTS-sampled frames per camera (reported intervals are sampled evidence); kinematic checks (`idle_head`, `idle_tail`, `gripper_noop`, `timestamp_drift`, `joint_spikes`, `action_chunk_boundary`) run on the frames table. I/O or codec failures set `status="error"` (or `"fail"` if another check fired); inapplicable checks (missing optional column, short clip, or missing camera under `missing="keep"`) record the reason in `abstained` without turning `status` into `"error"`. Filter with `status == "pass"` and `len(abstained) == 0` for strict full-coverage selection.
+### Episode QA (`dc.checks.robotics`)
+
+- **API:** `dc.checks.robotics()` returns a `RoboticsCheck` per episode (`status`, `rules`, `windows: list[dc.TimeWindow]`, `abstained`); call `dc.checks.check_episode(frames, videos, ...)` directly for single-episode or custom checks. `uid` and `source` are auto-bound from the schema when present (pass `uid_col=`/`source_col=` to override, or `False` to disable).
+- **Checks:** video checks (`frozen_camera`, `black_camera`, `blur_camera`) decode `num_frames=16` PTS-sampled frames per camera (reported intervals are sampled evidence); kinematic checks (`idle_head`, `idle_tail`, `gripper_noop`, `timestamp_drift`, `joint_spikes`, `action_chunk_boundary`) run on `frames`.
+- **Errors & coverage:** I/O or codec failures set `status="error"` (or `"fail"` if another check fired); inapplicable checks (missing optional column, short clip, or missing camera under `missing="keep"`) record the reason in `abstained` without setting `status="error"`. Filter with `status == "pass"` and `len(abstained) == 0` for strict full-coverage selection.
 
 ```python
 import datachain as dc
@@ -47,7 +51,11 @@ Pick checks with `checks=[...]`; use `videos_col=None` for state/action-only epi
 
 ### PyTorch training (`DataChain.to_pytorch_lerobot`)
 
-Campaigns must share compatible `fps` and feature dtype/shape/names. Normalization stats (`ds.meta.stats`) never silently reuse a stale pre-filter `meta/stats.json`: by default the retained episodes' usable per-episode JSONL summaries (`episodes_stats.jsonl`) are merged (campaign-wide summaries only when full, nonduplicated coverage is verified), else `ds.meta.stats == {}` — for filtered LeRobot v3 datasets, pass `compute_stats=True`. `compute_stats=True` computes exact `{min, max, mean, std, count}` from the retained frames for numeric features (image/video pixels excluded). `delta_timestamps` offsets must align to the dataset's FPS grid (e.g., `[-1 / fps, 0.0]`). Pass `.settings(cache=True)` for shuffled `DataLoader` reads. Continuing from the QA recipe above, train on strict `qa.status == "pass"` episodes with `len(qa.abstained) == 0`:
+- **Compatibility:** merged campaigns must share `fps` and feature dtype/shape/names; `delta_timestamps` offsets must align to the FPS grid (e.g., `[-1 / fps, 0.0]`). Pass `.settings(cache=True)` for shuffled `DataLoader` reads.
+- **Normalization stats (`ds.meta.stats`):** never silently reuses a stale pre-filter `meta/stats.json`. By default, usable per-episode summaries are merged (campaign-wide summaries only when full, nonduplicated coverage is verified), else `ds.meta.stats == {}`.
+- **`compute_stats=True`:** computes exact `{min, max, mean, std, count}` from retained frames for numeric features (image/video pixels excluded) — pass this for filtered LeRobot v3 datasets.
+
+Continuing from the QA recipe above, train on strict `qa.status == "pass"` episodes with `len(qa.abstained) == 0`:
 
 ```python
 import datachain as dc
