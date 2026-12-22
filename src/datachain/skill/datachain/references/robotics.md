@@ -11,7 +11,7 @@
 **Episode QA (`dc.checks.robotics`):**
 
 - **API:** `dc.checks.robotics()` returns a `RoboticsCheck` per episode (`status`, `rules`, `windows: list[dc.TimeWindow]`, `abstained`); call `dc.checks.check_episode(frames, videos, ...)` directly for single-episode or custom checks. `uid` is auto-bound from the schema when present (pass `uid_col=` to override, or `False` to disable), and each `TimeWindow.file` pointer is populated from the originating video or frames file.
-- **Checks:** video checks (`frozen_camera`, `black_camera`, `blur_camera`) decode `num_frames=16` PTS-sampled frames per camera (reported intervals are sampled evidence); kinematic checks (`idle_head`, `idle_tail`, `gripper_noop`, `timestamp_drift`, `joint_spikes`, `action_chunk_boundary`) run on `frames`.
+- **Checks:** video checks (`frozen_camera`, `black_camera`, `blur_camera`) use adaptive PTS-sampled frames per camera by default (`num_frames=None`: at least 16 frames scaled to cover check thresholds, or pass explicit `num_frames=`; reported intervals are sampled evidence); kinematic checks (`idle_head`, `idle_tail`, `gripper_noop`, `timestamp_drift`, `joint_spikes`, `action_chunk_boundary`) run on `frames`.
 - **Errors & coverage:** I/O or codec failures set `status="error"` (or `"fail"` if another check fired); inapplicable checks (missing optional column, short clip, or missing camera under `missing="keep"`) record the reason in `abstained` without setting `status="error"`. Filter with `status == "pass"` and `len(abstained) == 0` for strict full-coverage selection.
 
 ```python
