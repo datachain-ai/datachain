@@ -530,32 +530,54 @@ def _merge_stats(total: Stats, group: dict[str, dict], repeat: int = 1) -> set[s
     return extras
 
 
+def _frame_task_names(
+    ep: _Episode, ids: np.ndarray, mapping: dict[int, str]
+) -> set[str]:
+    try:
+        return {mapping[int(i)] for i in np.unique(ids)}
+    except KeyError as exc:
+        raise ValueError(f"Unknown task_index {exc} in {ep.uid}") from exc
+
+
 def _task_vocabulary(
     episodes: list[_Episode],
     sources: dict[str, "LeRobotSource"],
     *,
     retained_only: bool = False,
+    source_tasks: dict[str, dict[int, str]] | None = None,
 ) -> tuple[dict[int, str], dict[str, int], dict[str, dict[int, int]]]:
-    local = {
-        uri: _load_tasks(s.tasks_file.read(), s.tasks_file.path) if s.tasks_file else {}
-        for uri, s in sources.items()
-    }
-    names = {ep.task for ep in episodes if ep.task is not None}
+    local = (
+        source_tasks
+        if source_tasks is not None
+        else {
+            uri: _load_tasks(s.tasks_file.read(), s.tasks_file.path)
+            if s.tasks_file
+            else {}
+            for uri, s in sources.items()
+        }
+    )
     if retained_only:
+        names: set[str] = set()
         for ep in episodes:
             mapping = local[ep.uri]
-            if names.issuperset(mapping.values()):
-                continue
-            try:
-                table = ep.frames.to_arrow(columns=["task_index"])
-            except KeyError:
-                continue
-            ids = _columns(table, {})["task_index"]
-            try:
-                names.update(mapping[i] for i in np.unique(ids))
-            except KeyError as exc:
-                raise ValueError(f"Unknown task_index {exc} in {ep.uid}") from exc
+            frame_names: set[str] | None = None
+            if mapping:
+                try:
+                    table = ep.frames.to_arrow(columns=["task_index"])
+                except KeyError:
+                    table = None
+                if table is not None:
+                    ids = _columns(table, {})["task_index"]
+                    frame_names = _frame_task_names(ep, ids, mapping)
+            if frame_names is not None:
+                if ep.task and ep.task not in frame_names:
+                    names.add(ep.task)
+                else:
+                    names.update(frame_names)
+            elif ep.task is not None:
+                names.add(ep.task)
     else:
+        names = {ep.task for ep in episodes if ep.task is not None}
         names.update(t for ts in local.values() for t in ts.values())
     tasks = dict(enumerate(sorted(names)))
     indices = {name: i for i, name in tasks.items()}
@@ -572,11 +594,18 @@ def _task_ids(
     n: int,
     indices: dict[str, int],
     local: dict[int, int],
+    source_tasks: dict[int, str] | None = None,
 ) -> np.ndarray:
-    if local and ids is not None:
-        ids, inverse = np.unique(ids, return_inverse=True)
+    if (local or source_tasks) and ids is not None:
+        unique_ids, inverse = np.unique(ids, return_inverse=True)
+        if source_tasks:
+            frame_names = _frame_task_names(ep, unique_ids, source_tasks)
+            if ep.task and ep.task not in frame_names:
+                return np.full(n, indices[ep.task], dtype=np.int64)
         try:
-            return np.array([local[i] for i in ids], dtype=np.int64)[inverse]
+            return np.array([local[int(i)] for i in unique_ids], dtype=np.int64)[
+                inverse
+            ]
         except KeyError as exc:
             raise ValueError(f"Unknown task_index {exc} in {ep.uid}") from exc
     elif ep.task is not None:

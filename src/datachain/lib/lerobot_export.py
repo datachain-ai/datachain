@@ -19,6 +19,7 @@ import pyarrow.parquet as pq
 from pydantic import BaseModel
 
 from datachain.lib.data_model import unwrap_optional
+from datachain.lib.lerobot import _load_tasks
 from datachain.lib.lerobot_common import (
     _IDS,
     Features,
@@ -26,6 +27,8 @@ from datachain.lib.lerobot_common import (
     _columns,
     _default_meta,
     _Episode,
+    _fps_grid_violations,
+    _merge_stats,
     _numeric_keys,
     _read_episodes,
     _required_frame_cols,
@@ -36,12 +39,17 @@ from datachain.lib.lerobot_common import (
 if TYPE_CHECKING:
     from datachain.lib.dc.datachain import DataChain
     from datachain.lib.file import VideoFragment
+    from datachain.lib.lerobot import LeRobotSource
     from datachain.lib.lerobot_common import Stats
 
 logger = logging.getLogger("datachain")
 
 _DATA = "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet"
 _VIDEO = "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4"
+_DEFAULT_DATA_FILES_SIZE_IN_MB = 100
+_DEFAULT_VIDEO_FILES_SIZE_IN_MB = 500
+_IMAGENET_MEAN = [[[0.485]], [[0.456]], [[0.406]]]
+_IMAGENET_STD = [[[0.229]], [[0.224]], [[0.225]]]
 
 
 def _parquet(path: Path, table: pa.Table) -> None:
@@ -136,7 +144,9 @@ def _video(
         if mode == "copy" and start > 0:
             # Keep ffmpeg on the selected keyframe when seek rounded down.
             seek = max(0.0, seek + 0.5 * float(stream.time_base))
-        even_size = not (stream.width % 2 or stream.height % 2)
+        even_size = not (
+            stream.codec_context.width % 2 or stream.codec_context.height % 2
+        )
 
     if not full_mp4:
         args = [
@@ -191,9 +201,13 @@ def _video(
         return offset, {
             "video.codec": stream.codec_context.name,
             "video.pix_fmt": stream.codec_context.pix_fmt,
-            "video.width": stream.width,
-            "video.height": stream.height,
-            "video.channels": len(stream.format.components),
+            "video.width": stream.codec_context.width,
+            "video.height": stream.codec_context.height,
+            "video.channels": (
+                len(stream.codec_context.format.components)
+                if stream.codec_context.format is not None
+                else 3
+            ),
             "video.fps": written_fps,
             "has_audio": bool(written.streams.audio),
         }
@@ -207,6 +221,7 @@ def _frame_table(
     features: Features,
     indices: dict[str, int],
     local: dict[int, int],
+    source_tasks: dict[int, str],
 ) -> pa.Table:
     table = ep.frames.to_arrow()
     frame = np.arange(len(table), dtype=np.int64)
@@ -219,9 +234,26 @@ def _frame_table(
         "index": frame + offset,
         "episode_index": np.full(len(table), index, dtype=np.int64),
         "frame_index": frame,
-        "task_index": _task_ids(ep, ids, len(table), indices, local),
+        "task_index": _task_ids(ep, ids, len(table), indices, local, source_tasks),
     }
-    if "timestamp" not in table.column_names:
+    if "timestamp" in table.column_names:
+        raw_ts = _columns(table.select(["timestamp"]), features)["timestamp"]
+        times = raw_ts.astype(float, copy=False)
+        if (
+            not np.isfinite(times).all()
+            or (len(times) > 1 and not np.all(np.diff(times) > 0))
+            or _fps_grid_violations(raw_ts, fps).size > 0
+        ):
+            raise ValueError(f"Frame timestamp exceeds FPS grid tolerance in {ep.uid}")
+        if len(times) > 0 and times[0] < -1e-4:
+            raise ValueError(
+                f"Negative starting frame timestamp {times[0]} in {ep.uid}"
+            )
+        if len(times) > 0 and (
+            (ep.frames.start is not None and ep.frames.start > 0) or times[0] > 0.0
+        ):
+            updates["timestamp"] = (times - times[0]).astype(raw_ts.dtype, copy=False)
+    else:
         updates["timestamp"] = _default_meta("timestamp", frame, features, fps)
     for key, values in updates.items():
         pos = table.schema.get_field_index(key)
@@ -322,6 +354,56 @@ def _write_videos(
     return video_info
 
 
+def _default_camera_stats(channels: int, count: int) -> dict[str, list]:
+    if channels == 3:
+        mean = _IMAGENET_MEAN
+        std = _IMAGENET_STD
+    else:
+        mean = [[[0.5]]] * channels
+        std = [[[0.5]]] * channels
+    return {
+        "mean": mean,
+        "std": std,
+        "min": [[[0.0]]] * channels,
+        "max": [[[1.0]]] * channels,
+        "count": [count],
+    }
+
+
+def _source_camera_stats(
+    sources: dict[str, "LeRobotSource"],
+    video_keys: set[str],
+) -> dict[str, dict[str, list]]:
+    if not video_keys or not all(s.stats_file for s in sources.values()):
+        return {}
+    loaded: list[dict] = []
+    for source in sources.values():
+        assert source.stats_file is not None
+        try:
+            raw = json.loads(source.stats_file.read())
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        loaded.append(raw)
+    merged: Stats = {}
+    for key in sorted(video_keys):
+        if not all(key in raw and isinstance(raw[key], dict) for raw in loaded):
+            continue
+        try:
+            key_merged: Stats = {}
+            for raw in loaded:
+                _merge_stats(key_merged, {key: raw[key]})
+            if key in key_merged:
+                merged[key] = key_merged[key]
+        except ValueError:
+            continue
+    return {
+        key: {name: x.tolist() for name, x in entry.items()}
+        for key, entry in merged.items()
+    }
+
+
 def _write_dataset(
     chain: "DataChain",
     root: Path,
@@ -339,7 +421,13 @@ def _write_dataset(
     source_features = json.loads(sources[episodes[0].uri].features_json)
     required_cols = _required_frame_cols(source_features)
     features: Features = {}
-    tasks, indices, local = _task_vocabulary(episodes, sources, retained_only=True)
+    source_tasks = {
+        uri: _load_tasks(s.tasks_file.read(), s.tasks_file.path) if s.tasks_file else {}
+        for uri, s in sources.items()
+    }
+    tasks, indices, local = _task_vocabulary(
+        episodes, sources, retained_only=True, source_tasks=source_tasks
+    )
     stats: Stats = {}
     rows = []
     offset = 0
@@ -348,7 +436,14 @@ def _write_dataset(
         chunk, file = divmod(index, chunks_size)
         coords = {"chunk_index": chunk, "file_index": file}
         table = _frame_table(
-            ep, index, offset, fps, source_features, indices, local[ep.uri]
+            ep,
+            index,
+            offset,
+            fps,
+            source_features,
+            indices,
+            local[ep.uri],
+            source_tasks[ep.uri],
         )
         if missing_features := sorted(required_cols - set(table.column_names)):
             raise ValueError(
@@ -381,9 +476,15 @@ def _write_dataset(
         if "video.is_depth_map" in source_info:
             common["video.is_depth_map"] = source_info["video.is_depth_map"]
         features[key] = {**features[key], "info": common}
+    camera_stats = _source_camera_stats(sources, set(video_info))
+    for key, common in video_info.items():
+        if key not in camera_stats:
+            channels = int(common.get("video.channels") or 3)
+            camera_stats[key] = _default_camera_stats(channels, offset)
     if video_info:
         logger.warning(
-            "Video pixel features are excluded from recomputed meta/stats.json: %s",
+            "Video pixel features are excluded from recomputed meta/stats.json; "
+            "using source or default ImageNet stats: %s",
             ", ".join(sorted(video_info)),
         )
     meta = root / "meta"
@@ -408,14 +509,8 @@ def _write_dataset(
         "splits": {"train": f"0:{len(rows)}"},
         "data_path": _DATA,
         "video_path": _VIDEO if video_info else None,
-        "data_files_size_in_mb": sum(
-            p.stat().st_size for p in (root / "data").rglob("*.parquet")
-        )
-        / 1e6,
-        "video_files_size_in_mb": sum(
-            p.stat().st_size for p in (root / "videos").rglob("*.mp4")
-        )
-        / 1e6,
+        "data_files_size_in_mb": _DEFAULT_DATA_FILES_SIZE_IN_MB,
+        "video_files_size_in_mb": _DEFAULT_VIDEO_FILES_SIZE_IN_MB,
         "features": features,
     }
     (meta / "info.json").write_text(json.dumps(info, sort_keys=True, allow_nan=False))
@@ -423,6 +518,7 @@ def _write_dataset(
         key: {name: x.tolist() for name, x in entry.items()}
         for key, entry in stats.items()
     }
+    stats_json.update(camera_stats)
     (meta / "stats.json").write_text(
         json.dumps(stats_json, sort_keys=True, allow_nan=False)
     )
@@ -504,7 +600,10 @@ def _quarantine(
                     reasons.extend(getattr(qa, "rules", None) or ())
                     reasons.extend(getattr(qa, "abstained", None) or ())
                 if not reasons and issues:
-                    reasons.extend(issues)
+                    if isinstance(issues, (list, tuple)):
+                        reasons.extend(issues)
+                    else:
+                        reasons.append(issues)
                 raw["reason"] = reasons
             records.append(_quarantine_value(raw))
     records.sort(

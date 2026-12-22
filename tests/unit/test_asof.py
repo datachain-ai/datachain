@@ -336,3 +336,16 @@ def test_asof_drift_summary_is_datamodel(test_session):
     assert summary.count == 2
     assert summary.valid_count == 2
     assert summary.missing_count == 0
+
+
+@pytest.mark.parametrize("direction", ["backward", "forward", "nearest"])
+def test_mixed_float32_float64_30hz_grid(direction):
+    t64 = np.arange(300, dtype=np.float64) / 30.0
+    t32 = t64.astype(np.float32)
+    expected = np.arange(300, dtype=np.int64)
+
+    for target, source in [(t32, t64), (t64, t32)]:
+        res = asof_align(target, source, direction=direction, tolerance=0.0)
+        np.testing.assert_array_equal(res.indices, expected)
+        assert res.valid_mask.all()
+        np.testing.assert_array_equal(res.dt, np.zeros(300, dtype=np.float64))

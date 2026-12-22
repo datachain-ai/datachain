@@ -182,6 +182,27 @@ def _prepare_timestamp_pair(
         )
     if _large_integers(target) or _large_integers(source):
         raise ValueError("Mixed integer/float timestamps exceed float64 precision")
+    if (
+        target.dtype.kind == "f"
+        and source.dtype.kind == "f"
+        and target.dtype != source.dtype
+    ):
+        cmp_dtype = (
+            target.dtype
+            if target.dtype.itemsize < source.dtype.itemsize
+            else source.dtype
+        )
+        t_cmp = target.astype(cmp_dtype)
+        s_cmp = source.astype(cmp_dtype)
+        if not (np.isfinite(t_cmp).all() and np.isfinite(s_cmp).all()):
+            raise ValueError(f"Mixed float timestamps exceed {cmp_dtype} finite range")
+        return (
+            t_cmp,
+            s_cmp,
+            np.full(target.shape, np.nan, dtype=np.float64),
+            np.full(target.shape, np.nan, dtype=np.float64),
+            tolerance,
+        )
     dtype = np.result_type(source.dtype, target.dtype, np.float64)
     return (
         target.astype(dtype),
@@ -346,7 +367,7 @@ def asof_gap_windows(
         is_ns = unit == "ns"
     scale = 10**9 if is_ns else 1
     exact_ns = is_ns and ts.dtype.kind in "iu"
-    tail_step = 0
+    tail_step: int | float = 0
     if ts.size > 1 and not valid[-1]:
         if ts.dtype.kind in "iu":
             steps = np.sort(np.diff(ts.astype(object)))

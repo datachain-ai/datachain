@@ -103,8 +103,8 @@ def test_v3_shared_video_round_trip(tmp_path, test_session, mode, caplog):
     path = next((src / "videos" / TOP).rglob("*.mp4"))
     with av.open(str(path), "w") as video:
         stream = video.add_stream("libx264", rate=10)
-        stream.width = stream.height = 16
-        stream.pix_fmt = "yuv420p"
+        stream.codec_context.width = stream.codec_context.height = 16
+        stream.codec_context.pix_fmt = "yuv420p"
         stream.options = {"x264-params": "keyint=4:min-keyint=4:scenecut=0:bframes=2"}
         for i in range(12):
             image = np.full((16, 16, 3), i * 20, dtype=np.uint8)
@@ -123,11 +123,10 @@ def test_v3_shared_video_round_trip(tmp_path, test_session, mode, caplog):
     out = chain.to_lerobot(tmp_path / "out", video_mode=mode)
     assert "excluded from recomputed meta/stats.json" in caplog.text
     info = json.loads((out / "meta/info.json").read_text())
-    for kind, folder, ext in [("data", "data", "parquet"), ("video", "videos", "mp4")]:
-        assert (
-            info[f"{kind}_files_size_in_mb"]
-            == sum(p.stat().st_size for p in (out / folder).rglob(f"*.{ext}")) / 1e6
-        )
+    assert info["data_files_size_in_mb"] == 100
+    assert info["video_files_size_in_mb"] == 500
+    assert info["data_files_size_in_mb"] > 0
+    assert info["video_files_size_in_mb"] > 0
     if mode == "auto":
         with av.open(str(next((out / "videos" / TOP).rglob("*.mp4")))) as video:
             properties = info["features"][TOP]["info"]
@@ -163,7 +162,10 @@ def test_multicampaign_camera_free(tmp_path, test_session):
     )
     out = chain.to_lerobot(tmp_path / "out", chunks_size=1)
     assert not (out / "videos").exists()
-    assert json.loads((out / "meta/info.json").read_text())["video_path"] is None
+    info = json.loads((out / "meta/info.json").read_text())
+    assert info["video_path"] is None
+    assert info["data_files_size_in_mb"] > 0
+    assert info["video_files_size_in_mb"] > 0
     assert _load_tasks((out / "meta/tasks.parquet").read_bytes(), "tasks.parquet") == {
         0: "assemble",
         1: "fold",
@@ -506,8 +508,8 @@ def test_full_matroska_odd_dimensions_export_as_mp4(tmp_path):
     src = tmp_path / "source.mkv"
     with av.open(str(src), "w") as video:
         stream = video.add_stream("ffv1", rate=10)
-        stream.width, stream.height = 17, 19
-        stream.pix_fmt = "yuv444p"
+        stream.codec_context.width, stream.codec_context.height = 17, 19
+        stream.codec_context.pix_fmt = "yuv444p"
         for _ in range(3):
             frame = av.VideoFrame.from_ndarray(np.zeros((19, 17, 3), np.uint8), "rgb24")
             video.mux(stream.encode(frame))
@@ -632,8 +634,8 @@ def test_short_video_rejected_before_publish(tmp_path, test_session):
     vid_path = next((src / "videos").rglob("episode_000000.mp4"))
     with av.open(str(vid_path), "w") as container:
         stream = container.add_stream("libx264", rate=10)
-        stream.width = stream.height = 16
-        stream.pix_fmt = "yuv420p"
+        stream.codec_context.width = stream.codec_context.height = 16
+        stream.codec_context.pix_fmt = "yuv420p"
         frame = av.VideoFrame.from_ndarray(np.zeros((16, 16, 3), np.uint8), "rgb24")
         container.mux(stream.encode(frame))
         container.mux(stream.encode())
@@ -684,3 +686,94 @@ def test_quarantine_robotics_check_and_overlap_rejected(tmp_path, test_session):
     # Overlapping UIDs between exported and quarantine_chain are rejected
     with pytest.raises(ValueError, match="Overlapping UIDs"):
         chain.to_lerobot(tmp_path / "out3", quarantine_chain=rejected)
+
+
+def test_relabelled_task_is_honored_on_export(tmp_path, test_session):
+    src = _v2_campaign(tmp_path / "src")
+    chain = dc.read_lerobot(src, session=test_session)
+    out = chain.mutate(task=dc.func.literal("NEW LABEL")).to_lerobot(tmp_path / "out")
+
+    info = json.loads((out / "meta/info.json").read_text())
+    assert info["total_tasks"] == 1
+    assert _load_tasks((out / "meta/tasks.parquet").read_bytes(), "tasks.parquet") == {
+        0: "NEW LABEL"
+    }
+    rows = (
+        dc.read_lerobot(out, session=test_session)
+        .order_by("episode_index")
+        .to_list("task", "frames")
+    )
+    assert [task for task, _ in rows] == ["NEW LABEL", "NEW LABEL"]
+    for _, frames in rows:
+        table = frames.to_arrow()
+        assert table["task_index"].to_pylist() == [0] * len(table)
+
+
+def test_trimmed_episode_shifts_timestamps_and_validates_fps_grid(
+    tmp_path, test_session
+):
+    src = _v2_campaign(tmp_path / "src", video=True)
+    chain = dc.read_lerobot(src, session=test_session).filter(
+        dc.C("episode_index") == 1
+    )
+    [row] = chain.to_list(*chain.schema)
+    columns = {key: [value] for key, value in zip(chain.schema, row, strict=True)}
+    columns["frames"][0].start = 1
+    columns["videos"][0].observation_images_top.start = 0.1
+    trimmed = dc.read_values(session=test_session, **columns)
+
+    out = trimmed.to_lerobot(tmp_path / "out")
+    read = dc.read_lerobot(out, session=test_session)
+    [(frames, frag)] = read.to_list("frames", "videos.observation_images_top")
+    table = frames.to_arrow()
+    assert table["frame_index"].to_pylist() == [0, 1]
+    np.testing.assert_allclose(table["timestamp"].to_pylist(), [0.0, 0.1])
+    assert _frame_values(frag) == [20, 40]
+
+    # Non-uniform timestamps exceeding FPS grid tolerance must be rejected
+    bad_src = _v2_campaign(tmp_path / "bad_src")
+    ep_path = next((bad_src / "data").rglob("episode_000001.parquet"))
+    ep_table = pq.read_table(ep_path)
+    ep_table = ep_table.set_column(
+        ep_table.schema.get_field_index("timestamp"),
+        "timestamp",
+        pa.array([0.0, 0.15, 0.2], type=pa.float64()),
+    )
+    pq.write_table(ep_table, ep_path)
+    bad_chain = dc.read_lerobot(bad_src, session=test_session).filter(
+        dc.C("episode_index") == 1
+    )
+    with pytest.raises(ValueError, match="FPS grid tolerance"):
+        bad_chain.to_lerobot(tmp_path / "bad_out")
+
+
+def test_camera_stats_written_to_stats_json(tmp_path, test_session):
+    # Fallback to ImageNet stats when source has no camera stats
+    src = _v2_campaign(tmp_path / "src_v2", video=True)
+    out = dc.read_lerobot(src, session=test_session).to_lerobot(tmp_path / "out_v2")
+    stats = json.loads((out / "meta/stats.json").read_text())
+    assert TOP in stats
+    cam_stats = stats[TOP]
+    assert cam_stats["mean"] == [[[0.485]], [[0.456]], [[0.406]]]
+    assert cam_stats["std"] == [[[0.229]], [[0.224]], [[0.225]]]
+    assert cam_stats["min"] == [[[0.0]], [[0.0]], [[0.0]]]
+    assert cam_stats["max"] == [[[1.0]], [[1.0]], [[1.0]]]
+    assert cam_stats["count"] == [5]
+
+    # Preserve source camera stats when present in source stats.json
+    src_v3 = _make_v3_dataset(tmp_path / "src_v3")
+    custom_cam = {
+        "mean": [[[0.25]], [[0.5]], [[0.75]]],
+        "std": [[[0.1]], [[0.2]], [[0.3]]],
+        "min": [[[0.0]], [[0.0]], [[0.0]]],
+        "max": [[[1.0]], [[1.0]], [[1.0]]],
+        "count": [12],
+    }
+    (src_v3 / "meta/stats.json").write_text(json.dumps({TOP: custom_cam}))
+    out_v3 = (
+        dc.read_lerobot(src_v3, session=test_session)
+        .filter(dc.C("episode_index") == 0)
+        .to_lerobot(tmp_path / "out_v3")
+    )
+    stats_v3 = json.loads((out_v3 / "meta/stats.json").read_text())
+    assert stats_v3[TOP] == custom_cam
