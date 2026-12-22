@@ -1,16 +1,12 @@
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, Literal
-
-from sqlalchemy import and_, or_
 
 from datachain.query import Session
 
 from .utils import configure_file_delta, normalize_reader_paths, validate_output_column
 
 if TYPE_CHECKING:
-    from datachain.dataset import StorageURI
-
     from .datachain import DataChain
 
 _TFRECORD_GLOBS = (
@@ -29,86 +25,45 @@ _TFRECORD_BRACE = "{" + ",".join(_TFRECORD_GLOBS) + "}"
 def _rewrite_directory_uris(
     uris: list[str],
     recursive: bool | None,
-) -> tuple[list[str], bool]:
-    """Rewrite known directory URIs and directory globs to TFRecord globs.
+    *,
+    is_object: Callable[[str], bool] | None = None,
+) -> list[str]:
+    """Rewrite directory URIs and directory globs to TFRecord globs.
 
-    Returns ``(rewritten_uris, has_ambiguous_bare)`` where ``has_ambiguous_bare``
-    is True only when at least one URI has no trailing ``/`` and no glob
-    wildcards (so it may be either a bare directory or an extensionless file).
+    Preserves brace alternatives sharing a base as a single brace expression so
+    ``read_storage()`` evaluates them in one listing pass instead of
+    ``UNION ALL``. When ``is_object`` is provided, bare URIs (no trailing ``/``
+    and no glob wildcards) that do not name a single object are rewritten to
+    TFRecord directory globs before listing.
     """
     from .storage_pattern import _segments, storage_sources
 
     rewritten: list[str] = []
-    has_ambiguous_bare = False
     recursive_prefix = "**/" if recursive else ""
 
     for base, patterns in storage_sources(uris, recursive):
         if patterns:
+            rewritten_pats: list[str] = []
             for pat in patterns:
                 last = _segments(pat)[-1]
                 if last == "**":
-                    rewritten.append(f"{base}{pat}/{_TFRECORD_BRACE}")
+                    rewritten_pats.append(f"{pat}/{_TFRECORD_BRACE}")
                 elif last == "*":
-                    rewritten.append(f"{base}{pat[:-1]}{_TFRECORD_BRACE}")
+                    rewritten_pats.append(f"{pat[:-1]}{_TFRECORD_BRACE}")
                 else:
-                    rewritten.append(f"{base}{pat}")
+                    rewritten_pats.append(pat)
+            if len(rewritten_pats) == 1:
+                rewritten.append(f"{base}{rewritten_pats[0]}")
+            else:
+                rewritten.append(f"{base}{{{','.join(rewritten_pats)}}}")
         elif base.endswith("/"):
             rewritten.append(f"{base}{recursive_prefix}{_TFRECORD_BRACE}")
+        elif is_object is not None and not is_object(base):
+            rewritten.append(f"{base}/{recursive_prefix}{_TFRECORD_BRACE}")
         else:
             rewritten.append(base)
-            has_ambiguous_bare = True
 
-    return rewritten, has_ambiguous_bare
-
-
-def _filter_tfrecord_files(
-    chain: "DataChain",
-    uris: list[str],
-    recursive: bool | None,
-) -> "DataChain":
-    from datachain.client import Client
-    from datachain.lib.listing import names_object
-
-    from .datachain import C
-    from .storage_pattern import _segments, path_filter, storage_sources
-
-    catalog = chain.session.catalog
-    has_directories = False
-    explicit_files: list[tuple[StorageURI, str]] = []
-    explicit_globs: list[tuple[StorageURI, str, tuple[str, ...]]] = []
-
-    for base, patterns in storage_sources(uris, recursive):
-        source, rel_path = Client.parse_url(base)
-        if patterns:
-            file_patterns = tuple(
-                pat for pat in patterns if _segments(pat)[-1] not in ("*", "**")
-            )
-            if len(file_patterns) < len(patterns):
-                has_directories = True
-            if file_patterns:
-                explicit_globs.append((source, rel_path, file_patterns))
-            continue
-        if base.endswith("/"):
-            has_directories = True
-            continue
-        client_cfg = catalog.source_client_configs.get(source, catalog.client_config)
-        client = Client.get_client(base, catalog.cache, **client_cfg)
-        if names_object(client, base):
-            explicit_files.append((source, rel_path))
-        else:
-            has_directories = True
-
-    if not has_directories:
-        return chain
-
-    p = C("file.path")
-    preds: list[Any] = [p.glob(pattern) for pattern in _TFRECORD_GLOBS]
-    for source, rel_path in explicit_files:
-        preds.append((C("file.source") == source) & (p == rel_path))
-    for source, prefix, patterns in explicit_globs:
-        pf = path_filter(prefix, patterns, recursive)
-        preds.append(and_(C("file.source") == source, *pf.sql(p)))
-    return chain.filter(or_(*preds))
+    return rewritten
 
 
 def read_rlds(
@@ -181,7 +136,38 @@ def read_rlds(
     storage_uri = normalize_reader_paths(path, "RLDS TFRecord")
     uris = [storage_uri] if isinstance(storage_uri, str) else storage_uri
     recursive = kwargs.get("recursive", True)
-    rewritten_uris, has_ambiguous_bare = _rewrite_directory_uris(uris, recursive)
+
+    resolved_session: Session | None = None
+    resolved_client_config: dict[str, Any] = {}
+
+    def _is_object(uri: str) -> bool:
+        nonlocal resolved_session, resolved_client_config
+        if resolved_session is None:
+            from datachain.lib.storage_config import client_configs, session_for
+
+            from .storage import _normalize_versions
+
+            versions = _normalize_versions(kwargs.get("versions", True))
+            in_memory = kwargs.get("in_memory", False)
+            session_config, resolved_client_config = client_configs(
+                uris,
+                session,
+                kwargs.get("anon"),
+                kwargs.get("client_config"),
+                bool(versions),
+                in_memory,
+            )
+            resolved_session = session_for(session, session_config, in_memory)
+
+        from datachain.client import Client
+        from datachain.lib.listing import names_object
+
+        client = Client.get_client(
+            uri, resolved_session.catalog.cache, **resolved_client_config
+        )
+        return names_object(client, uri)
+
+    rewritten_uris = _rewrite_directory_uris(uris, recursive, is_object=_is_object)
 
     chain = read_storage(
         rewritten_uris if len(rewritten_uris) > 1 else rewritten_uris[0],
@@ -189,8 +175,6 @@ def read_rlds(
         settings=settings,
         **kwargs,
     )
-    if has_ambiguous_bare:
-        chain = _filter_tfrecord_files(chain, rewritten_uris, recursive)
 
     configure_file_delta(
         chain, storage_uri, (column, compression, missing), f"{column}.file.", kwargs

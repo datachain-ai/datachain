@@ -502,8 +502,11 @@ def test_read_rlds_tfds_sibling_ragged_and_nested_ragged(tmp_path, test_session)
     ep = dc.read_rlds(shard, session=test_session).to_values("episode")[0]
     assert ep.issues == []
     assert "tok" in ep.step_keys
+    assert "tok/ragged_flat_values" not in ep.step_keys
     assert [s["tok"] for s in ep.read_steps()] == [[10], [20, 30, 40]]
     assert [s["tok"] for s in ep.read_steps(columns=["tok"])] == [[10], [20, 30, 40]]
+    with pytest.raises(KeyError, match="Unknown RLDS step column"):
+        ep.read_steps(columns=["tok/ragged_flat_values"])
 
     # Nested ragged (ragged_row_lengths_1) is reported explicitly as an issue
     nested = tmp_path / "nested_ragged.tfrecord"
@@ -594,60 +597,29 @@ def test_read_rlds_extensionless_brace_and_mixed_dir_file(tmp_path, test_session
     ]
 
 
-def test_read_rlds_remote_single_object_uri_not_filtered(monkeypatch, test_session):
-    from datachain.client import Client
-    from datachain.lib import listing as listing_lib
-    from datachain.lib.dc.rlds import _filter_tfrecord_files
-    from datachain.lib.file import File
+def test_read_rlds_remote_single_object_uri_not_filtered():
+    from datachain.lib.dc.rlds import _TFRECORD_BRACE, _rewrite_directory_uris
 
-    monkeypatch.setattr(Client, "get_client", staticmethod(lambda *a, **kw: object()))
+    # Remote single extensionless file & brace-expanded remote files are NOT rewritten
+    assert _rewrite_directory_uris(
+        ["s3://bucket/shard-000"], recursive=True, is_object=lambda _u: True
+    ) == ["s3://bucket/shard-000"]
 
-    # Remote single extensionless file & brace-expanded remote files are NOT filtered
-    remote_files = [
-        File(source="s3://bucket", path="shard-000"),
-        File(source="gs://bucket", path="episodes.rlds"),
-    ]
-    chain = dc.read_values(file=remote_files, session=test_session)
-    monkeypatch.setattr(listing_lib, "names_object", lambda _client, _uri: True)
+    assert _rewrite_directory_uris(
+        ["s3://bucket/shard-{000..001}"], recursive=True, is_object=lambda _u: True
+    ) == ["s3://bucket/shard-000", "s3://bucket/shard-001"]
 
-    kept_single = _filter_tfrecord_files(
-        chain, ["s3://bucket/shard-000"], recursive=True
-    )
-    assert len(list(kept_single.to_values("file"))) == 2
+    # Remote bare directory prefix IS rewritten to a TFRecord glob
+    assert _rewrite_directory_uris(
+        ["s3://bucket/droid"], recursive=True, is_object=lambda _u: False
+    ) == [f"s3://bucket/droid/**/{_TFRECORD_BRACE}"]
 
-    kept_brace = _filter_tfrecord_files(
-        chain, ["s3://bucket/shard-{000..001}"], recursive=True
-    )
-    assert len(list(kept_brace.to_values("file"))) == 2
-
-    # Remote directory prefix IS filtered to TFRecord globs
-    dir_files = [
-        File(source="s3://bucket", path="droid/dataset_info.json"),
-        File(source="s3://bucket", path="droid/train.tfrecord-00000-of-00001"),
-    ]
-    dir_chain = dc.read_values(file=dir_files, session=test_session)
-    monkeypatch.setattr(listing_lib, "names_object", lambda _client, _uri: False)
-    filtered = _filter_tfrecord_files(dir_chain, ["s3://bucket/droid/"], recursive=True)
-    assert [f.path for f in filtered.to_values("file")] == [
-        "droid/train.tfrecord-00000-of-00001"
-    ]
-
-    # Mixed directory + explicit single-level glob must not let `*` cross `/`
-    mixed_files = [
-        File(source="s3://bucket", path="train/direct.bin"),
-        File(source="s3://bucket", path="train/sub/sidecar.bin"),
-        File(source="s3://bucket", path="train/sub/ep.tfrecord"),
-    ]
-    mixed_chain = dc.read_values(file=mixed_files, session=test_session)
-    mixed_filtered = _filter_tfrecord_files(
-        mixed_chain,
-        ["s3://bucket/train/", "s3://bucket/train/*.bin"],
+    # Overlapping brace alternatives sharing a base remain a single brace URI
+    assert _rewrite_directory_uris(
+        ["s3://bucket/d/{*.tfrecord,train*}"],
         recursive=True,
-    )
-    assert sorted(f.path for f in mixed_filtered.to_values("file")) == [
-        "train/direct.bin",
-        "train/sub/ep.tfrecord",
-    ]
+        is_object=lambda _u: False,
+    ) == ["s3://bucket/d/{*.tfrecord,train*}"]
 
 
 def test_read_rlds_mixed_dir_and_explicit_glob_no_slash_crossing(
@@ -798,3 +770,133 @@ def test_read_rlds_oxe_codepoints_inner_shape_and_binary_cap(tmp_path, test_sess
     assert img_ep.num_steps == 0
     assert any("no step features" in i for i in img_ep.issues)
     assert img_ep.metadata["image/encoded"] == {"__bytes__": len(large_goal_img)}
+
+
+def test_read_rlds_overlapping_brace_glob_no_duplicates(tmp_path, test_session):
+    d = tmp_path / "d"
+    d.mkdir()
+    ep = _make_example_episode(2, instruction="unique ep", episode_id=0)
+    (d / "train.tfrecord").write_bytes(write_tfrecords([ep]))
+    (d / "dataset_info.json").write_text("{}")
+
+    eps = list(
+        dc.read_rlds(f"{d}/{{*.tfrecord,train*}}", session=test_session).to_values(
+            "episode"
+        )
+    )
+    assert len(eps) == 1
+    assert eps[0].language_instruction == "unique ep"
+
+    eps_wild = list(
+        dc.read_rlds(f"{d}/{{*.tfrecord,*}}", session=test_session).to_values("episode")
+    )
+    assert len(eps_wild) == 1
+    assert eps_wild[0].language_instruction == "unique ep"
+
+
+def test_read_rlds_cached_parent_listing_retains_explicit_sub_glob(
+    tmp_path, test_session
+):
+    data_dir = tmp_path / "data"
+    sub_dir = data_dir / "sub"
+    sub_dir.mkdir(parents=True)
+
+    root_ep = _make_example_episode(2, instruction="root tfrecord", episode_id=1)
+    sub_ep = _make_example_episode(3, instruction="sub bin shard", episode_id=2)
+    (data_dir / "root.tfrecord").write_bytes(write_tfrecords([root_ep]))
+    (data_dir / "dataset_info.json").write_text("{}")
+    (sub_dir / "shard.bin").write_bytes(write_tfrecords([sub_ep]))
+    (sub_dir / "other.txt").write_text("ignore me")
+
+    # Populate cached parent listing for data_dir first.
+    dc.list_storage(data_dir, session=test_session).save()
+
+    eps = list(
+        dc.read_rlds(
+            [data_dir, str(sub_dir / "*.bin")],
+            session=test_session,
+        )
+        .order_by("episode.language_instruction")
+        .to_values("episode")
+    )
+    assert [e.language_instruction for e in eps] == [
+        "root tfrecord",
+        "sub bin shard",
+    ]
+    assert [e.file.path for e in eps] == ["root.tfrecord", "sub/shard.bin"]
+
+
+def test_read_rlds_surrogate_codepoint_sqlite_persistence(tmp_path, test_session):
+    shard = tmp_path / "surrogate.tfrecord"
+    shard.write_bytes(
+        write_tfrecords(
+            [
+                encode_example(
+                    {
+                        "steps/is_first": encode_int64_feature([1]),
+                        "steps/is_last": encode_int64_feature([1]),
+                        "steps/observation/instruction": encode_int64_feature(
+                            [0xD800, 0]
+                        ),
+                    }
+                )
+            ]
+        )
+    )
+
+    dc.read_rlds(shard, session=test_session).save("rlds_surrogate_ds")
+    reloaded = list(
+        dc.read_dataset("rlds_surrogate_ds", session=test_session).to_values("episode")
+    )
+    assert len(reloaded) == 1
+    assert reloaded[0].language_instruction == "\ufffd"
+    assert reloaded[0].issues == []
+
+
+def test_read_rlds_malformed_ragged_row_lengths_missing_policies(
+    tmp_path, test_session
+):
+    bad_float = encode_example(
+        {
+            "steps/is_first": encode_int64_feature([1, 0]),
+            "steps/is_last": encode_int64_feature([0, 1]),
+            "steps/tok/ragged_flat_values": encode_int64_feature([10, 20]),
+            "steps/tok/ragged_row_lengths_0": encode_float_feature([0.5, 1.5]),
+        }
+    )
+    bad_inf = encode_example(
+        {
+            "steps/is_first": encode_int64_feature([1, 0]),
+            "steps/is_last": encode_int64_feature([0, 1]),
+            "steps/tok/ragged_flat_values": encode_int64_feature([10, 20]),
+            "steps/tok/ragged_row_lengths_0": encode_float_feature([float("inf"), 1.0]),
+        }
+    )
+    good = _make_example_episode(2, instruction="good trailing ep", episode_id=9)
+    shard = tmp_path / "bad_ragged_lengths.tfrecord"
+    shard.write_bytes(write_tfrecords([bad_float, bad_inf, good]))
+
+    with pytest.raises(FileError, match="Expected integer ragged_row_lengths_0"):
+        dc.read_rlds(shard, missing="raise", session=test_session).to_values("episode")
+
+    skipped = list(
+        dc.read_rlds(shard, missing="skip", session=test_session)
+        .order_by("episode.record_index")
+        .to_values("episode")
+    )
+    assert len(skipped) == 1
+    assert skipped[0].language_instruction == "good trailing ep"
+
+    kept = list(
+        dc.read_rlds(shard, missing="keep", session=test_session)
+        .order_by("episode.record_index")
+        .to_values("episode")
+    )
+    assert len(kept) == 3
+    assert kept[0].num_steps == 0
+    assert "Expected integer ragged_row_lengths_0" in kept[0].issues[0]
+    assert kept[1].num_steps == 0
+    assert "Expected integer ragged_row_lengths_0" in kept[1].issues[0]
+    assert kept[2].num_steps == 2
+    assert kept[2].language_instruction == "good trailing ep"
+    assert kept[2].issues == []

@@ -558,8 +558,12 @@ def _decode_codepoints(values: Sequence[int]) -> str:
     for code in values:
         if code == 0:
             break
-        if 0 < code <= 0x10FFFF:
+        if 0xD800 <= code <= 0xDFFF:
+            chars.append("\ufffd")
+        elif 0 < code <= 0x10FFFF:
             chars.append(chr(code))
+        else:
+            chars.append("\ufffd")
     return "".join(chars).strip()
 
 
@@ -624,6 +628,18 @@ def _extract_language_instruction(
         ):
             return text
     return ""
+
+
+def _parse_row_lengths(values: Sequence[Any], key: str) -> list[int]:
+    result: list[int] = []
+    for x in values:
+        if not isinstance(x, int) or isinstance(x, bool):
+            raise ValueError(  # noqa: TRY004
+                f"Expected integer ragged_row_lengths_0 values for {key!r}, "
+                f"got {type(x).__name__}"
+            )
+        result.append(x)
+    return result
 
 
 def _valid_row_lengths(rlen: list[int], num_steps: int, count: int) -> bool:
@@ -735,7 +751,7 @@ def _record_example_step_key(
     elif norm.endswith(_RAGGED_SUFFIX):
         rvals = _decode_feature_spans(buf, val_spans)
         base_key = norm.removesuffix(_RAGGED_SUFFIX)
-        ragged_lengths[base_key] = [int(x) for x in rvals]
+        ragged_lengths[base_key] = _parse_row_lengths(rvals, base_key)
         step_counts[norm] = len(rvals)
     elif _is_nested_ragged_key(norm):
         nested_ragged.add(norm)
@@ -807,6 +823,7 @@ def _summarize_payload(payload: bytes) -> dict[str, Any]:
     else:
         for base_key in ragged_flat_bases & ragged_lengths.keys():
             step_keys_set.add(base_key)
+            step_keys_set.discard(f"{base_key}{_RAGGED_FLAT_SUFFIX}")
         num_steps, issues = _infer_num_steps_example(step_counts, ragged_lengths)
         issues.extend(
             _check_step_shape_issues(
@@ -963,7 +980,7 @@ def _build_steps(
             if k.startswith(_STEPS_PREFIX)
         }
         ragged_map: dict[str, list[list[Any]] | None] = {}
-        ragged_flat_keys: set[str] = set()
+        ragged_flat_keys: dict[str, str] = {}
         for k, v in ex_data.items():
             if k.endswith(_RAGGED_SUFFIX):
                 base = k.removesuffix(_RAGGED_SUFFIX)
@@ -977,18 +994,19 @@ def _build_steps(
                 )
                 if src_key is not None:
                     ragged_map[base] = _split_ragged(
-                        ex_data[src_key], [int(x) for x in v], num_steps
+                        ex_data[src_key], _parse_row_lengths(v, base), num_steps
                     )
                     if src_key == flat_key:
-                        ragged_flat_keys.add(flat_key)
-        present_keys = (set(ex_data) - ragged_flat_keys) | set(ragged_map)
+                        ragged_flat_keys[flat_key] = base
+        present_keys = (set(ex_data) - set(ragged_flat_keys)) | set(ragged_map)
         out_keys = (
             list(requested_norm) if requested_norm is not None else sorted(present_keys)
         )
 
         def value_at(k: str, t: int) -> Any:
-            if k in ragged_map:
-                rslices = ragged_map[k]
+            target = ragged_flat_keys.get(k, k)
+            if target in ragged_map:
+                rslices = ragged_map[target]
                 return rslices[t] if rslices is not None else None
             return _unpack_example_step_value(k, ex_data.get(k, []), num_steps, t)
 
@@ -1106,9 +1124,12 @@ class RldsEpisode(DataModel):
                 companion = f"{k}{_RAGGED_SUFFIX}"
                 if companion in step_keys_set:
                     decode_norm.add(companion)
-                flat_companion = f"{k}{_RAGGED_FLAT_SUFFIX}"
-                if flat_companion in step_keys_set:
-                    decode_norm.add(flat_companion)
+                    decode_norm.add(f"{k}{_RAGGED_FLAT_SUFFIX}")
+                elif k.endswith(_RAGGED_FLAT_SUFFIX):
+                    base = k.removesuffix(_RAGGED_FLAT_SUFFIX)
+                    base_companion = f"{base}{_RAGGED_SUFFIX}"
+                    if base_companion in step_keys_set:
+                        decode_norm.add(base_companion)
             if need_validity:
                 decode_norm.add("is_last")
             include_features = {f"{_STEPS_PREFIX}{k}" for k in decode_norm}

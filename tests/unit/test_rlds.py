@@ -559,3 +559,68 @@ def test_summarize_caps_large_binary_metadata_and_flags_zero_steps():
     assert any("no step features" in i for i in non_rlds_summary["issues"])
     non_rlds_meta = non_rlds_summary["metadata"]
     assert non_rlds_meta["image/encoded"] == {"__bytes__": len(large_bin)}
+
+
+def test_ragged_flat_values_excluded_from_step_keys_and_aligned():
+    payload = encode_example(
+        {
+            "steps/is_first": encode_int64_feature([1, 0]),
+            "steps/is_last": encode_int64_feature([0, 1]),
+            "steps/tok/ragged_flat_values": encode_int64_feature([10, 20, 30, 40]),
+            "steps/tok/ragged_row_lengths_0": encode_int64_feature([1, 3]),
+        }
+    )
+    summary = _summarize_payload(payload)
+    assert summary["issues"] == []
+    assert "tok" in summary["step_keys"]
+    assert "tok/ragged_flat_values" not in summary["step_keys"]
+
+    parsed = _decode_tf_record_proto(payload)
+    assert [s["tok"] for s in _build_steps(parsed, 2, ["tok"], False)] == [
+        [10],
+        [20, 30, 40],
+    ]
+    # Defense in depth: direct projection of the physical key stays ragged-aligned.
+    assert [
+        s["tok/ragged_flat_values"]
+        for s in _build_steps(parsed, 2, ["tok/ragged_flat_values"], False)
+    ] == [[10], [20, 30, 40]]
+
+
+def test_codepoints_sanitize_surrogates_and_out_of_range():
+    payload = encode_example(
+        {
+            "steps/is_first": encode_int64_feature([1]),
+            "steps/is_last": encode_int64_feature([1]),
+            "steps/observation/instruction": encode_int64_feature(
+                [0xD800, 0xDFFF, ord("x"), 0x110000, -5, 0]
+            ),
+        }
+    )
+    summary = _summarize_payload(payload)
+    assert summary["language_instruction"] == "\ufffd\ufffdx\ufffd\ufffd"
+    summary["language_instruction"].encode("utf-8")
+
+
+@pytest.mark.parametrize(
+    "bad_lengths",
+    [
+        encode_float_feature([0.5, 1.5]),
+        encode_float_feature([float("inf"), 1.0]),
+        encode_bytes_feature([b"1", b"2"]),
+    ],
+)
+def test_ragged_row_lengths_rejects_non_int(bad_lengths):
+    payload = encode_example(
+        {
+            "steps/is_first": encode_int64_feature([1, 0]),
+            "steps/is_last": encode_int64_feature([0, 1]),
+            "steps/tok/ragged_flat_values": encode_int64_feature([10, 20, 30]),
+            "steps/tok/ragged_row_lengths_0": bad_lengths,
+        }
+    )
+    with pytest.raises(ValueError, match="Expected integer ragged_row_lengths_0"):
+        _summarize_payload(payload)
+    parsed = _decode_tf_record_proto(payload)
+    with pytest.raises(ValueError, match="Expected integer ragged_row_lengths_0"):
+        _build_steps(parsed, 2, ["tok"], False)
