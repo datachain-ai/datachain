@@ -401,24 +401,35 @@ loader = DataLoader(ds, batch_size=32, shuffle=True, num_workers=4)
 
 ## HDF5 Files (`dc.read_hdf5`)
 
-`dc.read_hdf5()` is a general-purpose lazy HDF5 reader for scientific, ML, simulation, and robotics data (`*.h5`, `*.hdf5`). It emits one [`Hdf5Group`](../references/data-types/hdf5.md) row per group (root `/` or subgroups via `group=`). It requires `pip install 'datachain[hdf5]'`.
+`dc.read_hdf5()` indexes HDF5 files (`*.h5`, `*.hdf5`) into a `DataChain` with one row per HDF5 group in an `hdf5` ([`Hdf5Group`](../references/data-types/hdf5.md)) column. Requires `pip install 'datachain[hdf5]'`.
 
-Layout profiles are auto-detected per file (`profile="auto"`): `generic` (root `/` or subgroups of `group=`), plus built-in robotics layouts `aloha` (root `/`), `robomimic`, and `isaac_lab` (subgroups under `/data/<demo>`). Only metadata (`uid`, `group_path`, `profile`, `num_steps`, `datasets`, `attrs`, `issues`) is indexed upfront, so filtering by array length or attributes runs in SQL without reading array payloads:
+HDF5 is a hierarchical container (like a filesystem inside a single file): **groups** act like folders, and **datasets** inside them hold the actual n-dimensional arrays. `read_hdf5()` only indexes group and dataset metadata (`shape`, `dtype`, `attrs`) upfront — **the array bytes stay inside the `.h5` file** and are not loaded until you explicitly read a slice.
 
 ```python
 import datachain as dc
 
 groups = dc.read_hdf5("s3://bucket/experiments/", group="/runs")
+groups.show(2)
+```
+
+```text
+    hdf5.file.path          hdf5.group_path  hdf5.num_steps  hdf5.datasets                                         hdf5.attrs
+0   experiments/exp_01.h5   /runs/run_0      1200            [{name: "measurements", shape: [1200, 14], ...}, ...]  {"sensor": "imu"}
+1   experiments/exp_01.h5   /runs/run_1      850             [{name: "measurements", shape: [850, 14], ...}, ...]   {"sensor": "imu"}
+```
+
+Layout profiles are auto-detected per file (`profile="auto"`): `generic` (root `/` or subgroups of `group=`), plus built-in robotics layouts `aloha` (root `/`), `robomimic`, and `isaac_lab` (subgroups under `/data/<demo>`).
+
+**Filter on metadata first, then read array slices lazily with `Hdf5Group.read_dataset()`.** Each call opens the `.h5` file read-only, reads only the requested slice along axis 0, and closes it — no `h5py.File` handle is kept on models or inherited across forked worker processes:
+
+```python
 valid = groups.filter(
     (dc.C("hdf5.num_steps") >= 100) & (dc.func.array.length("hdf5.issues") == 0)
 )
-```
 
-**Read bounded slices lazily in parallel with `grp.read_dataset()`.** Each call opens the HDF5 file read-only, reads only the requested slice along axis 0, and closes it again — no `h5py.File` handle is kept on models or inherited across forked worker processes:
 
-```python
-def mean_signal_norm(grp: dc.Hdf5Group) -> float:
-    values = grp.read_dataset("measurements", start=0, stop=64)
+def mean_signal_norm(group: dc.Hdf5Group) -> float:
+    values = group.read_dataset("measurements", start=0, stop=64)
     return float((values**2).sum(axis=-1).mean() ** 0.5)
 
 
