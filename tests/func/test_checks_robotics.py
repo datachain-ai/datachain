@@ -49,11 +49,11 @@ def test_persist_episode_evidence(tmp_path, test_session):
         3,
         ["observation.state"],
     )
+    assert window.reason == "idle_head"
+    assert window.duration_s == 3.0
     assert window.measurements == {"idle_s": 3, "max_delta": 0}
-    from datachain.lib.time_window import contact_sheet_html
-
-    html = contact_sheet_html(qa.windows)
-    assert "idle_head" in html and "max_delta" in html
+    fg_url = window.foxglove_url(file_url="https://example.com/trial.mcap")
+    assert "ds=remote-file" in fg_url and "trial.mcap" in fg_url
 
 
 def test_unsupported_frames_abstains_instead_of_crashing(test_session):
