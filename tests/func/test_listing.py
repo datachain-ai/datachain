@@ -530,6 +530,10 @@ def test_read_storage_in_studio_rejects_delta_on_local_paths(
         dc.read_storage(
             local_tree.as_uri(), delta=True, delta_on="file.path", session=test_session
         )
+    temp = test_session.catalog.metastore.list_datasets_by_prefix(
+        test_session.get_temp_prefix()
+    )
+    assert not list(temp)
 
 
 @pytest.mark.parametrize("is_studio", [True])
@@ -543,10 +547,14 @@ def test_read_storage_in_studio_chunks_local_files(test_session, tmp_dir, studio
 
 
 @pytest.mark.parametrize("is_studio", [True])
+@pytest.mark.parametrize(
+    "patterns", [["/*.{txt,csv}"], ["/*.txt", "/*.csv"]], ids=["braces", "two-uris"]
+)
 def test_read_storage_in_studio_lists_a_directory_once_per_call(
-    test_session, local_tree, studio_job
+    test_session, local_tree, studio_job, patterns
 ):
-    chain = dc.read_storage(local_tree.as_uri() + "/*.{txt,csv}", session=test_session)
+    uris = [local_tree.as_uri() + pattern for pattern in patterns]
+    chain = dc.read_storage(uris, session=test_session)
     assert sorted(chain.to_values("file.path")) == ["a.txt", "b.csv"]
     temp = test_session.catalog.metastore.list_datasets_by_prefix(
         test_session.get_temp_prefix()
@@ -688,3 +696,23 @@ def test_removed_and_rereserved_listing_does_not_clobber_replacement(test_sessio
     ds = catalog.get_dataset(name, versions=None, include_incomplete=True)
     assert ds.get_version("2.0.0").uuid == replacement_ds.versions[0].uuid
     assert ds.get_version("2.0.0").status == DatasetStatus.CREATED
+
+
+@pytest.mark.parametrize("is_studio", [True])
+def test_read_storage_in_studio_reads_a_local_file_rewritten_in_place(
+    test_session, tmp_dir, studio_job
+):
+    path = tmp_dir / "a.txt"
+    path.write_text("old")
+    stat = path.stat()
+
+    def texts():
+        chain = dc.read_storage(tmp_dir.as_uri(), session=test_session)
+        return chain.map(text=lambda file: file.read_text(), output=str).to_values(
+            "text"
+        )
+
+    assert texts() == ["old"]
+    path.write_text("new")
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert texts() == ["new"]

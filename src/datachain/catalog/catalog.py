@@ -51,7 +51,7 @@ from datachain.error import (
     TableMissingError,
 )
 from datachain.lib.external_storage import validate_storage
-from datachain.lib.listing import describe_listing, get_listing, is_listing_dataset
+from datachain.lib.listing import get_listing, is_listing_dataset
 from datachain.lib.utils import DataChainParamsError
 from datachain.node import DirType, Node, NodeWithPath
 from datachain.nodes_thread_pool import NodesThreadPool
@@ -713,11 +713,10 @@ class Catalog:
             normalize_storage_uri,
             split_uri_pattern,
         )
-        from datachain.lib.dc.utils import is_studio
         from datachain.lib.listing import (
             ensure_listing,
-            ensure_session_listing,
             listing_uri_from_name,
+            select_listing,
             write_listing,
         )
         from datachain.lib.storage_config import client_configs, session_for
@@ -732,38 +731,18 @@ class Catalog:
         session = session_for(self.session, session_config, in_memory=False)
         source_uri, pattern = split_uri_pattern(source)
         prepared = {} if _prepared_listings is None else _prepared_listings
-
-        session_listing_uri = None
-        if is_studio() and is_local:
-            client = Client.get_client(source_uri, self.cache, **config)
-            described = describe_listing(client, source_uri)
-            if described is None:
-                list_ds_name = None
-                list_uri, list_path = source_uri, Client.parse_url(source_uri)[1]
-            else:
-                _, list_uri, list_path = described
-                list_ds_name = ensure_session_listing(
-                    list_uri, session, config, prepared
-                )
-                session_listing_uri = list_uri
-        else:
-            list_ds_name, list_uri, list_path, _ = get_listing(
-                source_uri, session, update=update
+        list_ds_name, list_uri, list_path, session_only = select_listing(
+            source_uri, session, config, prepared, update=update
+        )
+        if list_ds_name is not None and not session_only:
+            snapshot_uri = listing_uri_from_name(list_ds_name)
+            ensure_listing(
+                list_ds_name,
+                session.catalog,
+                lambda: write_listing(snapshot_uri, list_ds_name, session, config),
+                update=update and snapshot_uri not in prepared,
             )
-            if list_ds_name is not None:
-                ensure_listing(
-                    list_ds_name,
-                    session.catalog,
-                    lambda: write_listing(
-                        listing_uri_from_name(list_ds_name),
-                        list_ds_name,
-                        session,
-                        config,
-                    ),
-                    update=update and list_ds_name not in prepared,
-                )
-                prepared[list_ds_name] = list_ds_name
-
+            prepared[snapshot_uri] = list_ds_name
         if pattern is not None:
             if is_local:
                 list_path = posixpath.join(list_path, pattern)
@@ -779,7 +758,7 @@ class Catalog:
                 self.warehouse.clone(),
                 client,
                 dataset_name=list_ds_name,
-                uri=session_listing_uri,
+                uri=list_uri if session_only else None,
             )
 
         return lst, client, list_path
