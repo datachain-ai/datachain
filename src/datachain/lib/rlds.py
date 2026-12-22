@@ -26,7 +26,6 @@ _CRC32C_POLY = 0x82F63B78
 _MASK_DELTA = 0xA282EAD8
 _HEADER_STRUCT = struct.Struct("<QI")
 _FOOTER_STRUCT = struct.Struct("<I")
-_FLOAT_STRUCT = struct.Struct("<f")
 _MAX_RECORD_BYTES = 1 << 31  # 2 GiB safety cap per TFRecord frame
 _READ_CHUNK_SIZE = 8 * 1024 * 1024
 _MAX_GROUP_DEPTH = 64
@@ -34,6 +33,7 @@ _MAX_FIELD_NUM = (1 << 29) - 1
 
 _STEPS_PREFIX = "steps/"
 _RAGGED_SUFFIX = "/ragged_row_lengths_0"
+_RAGGED_FLAT_SUFFIX = "/ragged_flat_values"
 _STANDARD_SCALAR_STEP_KEYS = (
     "is_first",
     "is_last",
@@ -305,23 +305,34 @@ def _skip_field(
     raise ValueError(f"Unsupported protobuf wire type: {wire_type}")
 
 
-def _decode_bytes_list(buf: memoryview, pos: int, end: int) -> list[bytes]:
-    values: list[bytes] = []
+def _iter_len_fields(
+    buf: memoryview,
+    pos: int,
+    end: int,
+    field_nums: tuple[int, ...],
+    label: str,
+) -> Iterator[tuple[int, int, int]]:
     while pos < end:
         field_num, wire_type, pos = _read_tag(buf, pos, end)
-        if field_num == 1 and wire_type == 2:
+        if field_num in field_nums and wire_type == 2:
             length, pos = _read_varint(buf, pos, end)
-            if pos + length > end:
-                raise ValueError("Truncated BytesList value")
-            values.append(bytes(buf[pos : pos + length]))
-            pos += length
+            sub_end = pos + length
+            if sub_end > end:
+                raise ValueError(f"Truncated {label}")
+            yield field_num, pos, sub_end
+            pos = sub_end
         else:
             pos = _skip_field(buf, pos, end, wire_type, field_num)
-    return values
 
 
-def _decode_float_list(buf: memoryview, pos: int, end: int) -> list[float]:
-    values: list[float] = []
+def _decode_bytes_list(buf: memoryview, pos: int, end: int) -> list[bytes]:
+    return [
+        bytes(buf[s:e])
+        for _, s, e in _iter_len_fields(buf, pos, end, (1,), "BytesList value")
+    ]
+
+
+def _iter_float_runs(buf: memoryview, pos: int, end: int) -> Iterator[tuple[int, int]]:
     while pos < end:
         field_num, wire_type, pos = _read_tag(buf, pos, end)
         if field_num == 1 and wire_type == 2:
@@ -330,20 +341,25 @@ def _decode_float_list(buf: memoryview, pos: int, end: int) -> list[float]:
                 raise ValueError("Truncated packed FloatList")
             if length % 4 != 0:
                 raise ValueError(f"Invalid packed FloatList byte length: {length}")
-            values.extend(struct.unpack_from(f"<{length // 4}f", buf, pos))
+            yield pos, length // 4
             pos += length
         elif field_num == 1 and wire_type == 5:
             if pos + 4 > end:
                 raise ValueError("Truncated unpacked FloatList value")
-            values.append(_FLOAT_STRUCT.unpack_from(buf, pos)[0])
+            yield pos, 1
             pos += 4
         else:
             pos = _skip_field(buf, pos, end, wire_type, field_num)
+
+
+def _decode_float_list(buf: memoryview, pos: int, end: int) -> list[float]:
+    values: list[float] = []
+    for offset, count in _iter_float_runs(buf, pos, end):
+        values.extend(struct.unpack_from(f"<{count}f", buf, offset))
     return values
 
 
-def _decode_int64_list(buf: memoryview, pos: int, end: int) -> list[int]:
-    values: list[int] = []
+def _iter_int64_raw(buf: memoryview, pos: int, end: int) -> Iterator[int]:
     while pos < end:
         field_num, wire_type, pos = _read_tag(buf, pos, end)
         if field_num == 1 and wire_type == 2:
@@ -353,30 +369,23 @@ def _decode_int64_list(buf: memoryview, pos: int, end: int) -> list[int]:
                 raise ValueError("Truncated packed Int64List")
             while pos < sub_end:
                 val, pos = _read_varint(buf, pos, sub_end)
-                values.append(_to_int64(val))
+                yield val
         elif field_num == 1 and wire_type == 0:
             val, pos = _read_varint(buf, pos, end)
-            values.append(_to_int64(val))
+            yield val
         else:
             pos = _skip_field(buf, pos, end, wire_type, field_num)
-    return values
+
+
+def _decode_int64_list(buf: memoryview, pos: int, end: int) -> list[int]:
+    return [_to_int64(v) for v in _iter_int64_raw(buf, pos, end)]
 
 
 def _iter_feature_kinds(
     buf: memoryview, spans: Sequence[tuple[int, int]]
 ) -> Iterator[tuple[int, int, int]]:
     for pos, end in spans:
-        while pos < end:
-            field_num, wire_type, pos = _read_tag(buf, pos, end)
-            if field_num in (1, 2, 3) and wire_type == 2:
-                length, pos = _read_varint(buf, pos, end)
-                sub_end = pos + length
-                if sub_end > end:
-                    raise ValueError("Truncated Feature submessage")
-                yield field_num, pos, sub_end
-                pos = sub_end
-            else:
-                pos = _skip_field(buf, pos, end, wire_type, field_num)
+        yield from _iter_len_fields(buf, pos, end, (1, 2, 3), "Feature submessage")
 
 
 def _decode_feature_spans(
@@ -400,34 +409,11 @@ def _decode_feature_spans(
 
 
 def _count_list_kind(buf: memoryview, pos: int, end: int, kind: int) -> int:
-    if kind == 3:
-        return len(_decode_int64_list(buf, pos, end))
-    count = 0
-    while pos < end:
-        field_num, wire_type, pos = _read_tag(buf, pos, end)
-        if field_num != 1:
-            pos = _skip_field(buf, pos, end, wire_type, field_num)
-            continue
-        if kind == 1 and wire_type == 2:
-            slen, pos = _read_varint(buf, pos, end)
-            if pos + slen > end:
-                raise ValueError("Truncated BytesList value")
-            pos += slen
-            count += 1
-        elif kind == 2 and wire_type == 2:
-            slen, pos = _read_varint(buf, pos, end)
-            if pos + slen > end or slen % 4 != 0:
-                raise ValueError("Truncated or invalid packed FloatList")
-            pos += slen
-            count += slen // 4
-        elif kind == 2 and wire_type == 5:
-            if pos + 4 > end:
-                raise ValueError("Truncated unpacked FloatList")
-            pos += 4
-            count += 1
-        else:
-            pos = _skip_field(buf, pos, end, wire_type, field_num)
-    return count
+    if kind == 1:
+        return sum(1 for _ in _iter_len_fields(buf, pos, end, (1,), "BytesList value"))
+    if kind == 2:
+        return sum(count for _, count in _iter_float_runs(buf, pos, end))
+    return sum(1 for _ in _iter_int64_raw(buf, pos, end))
 
 
 def _count_feature_spans(buf: memoryview, spans: Sequence[tuple[int, int]]) -> int:
@@ -447,17 +433,8 @@ def _iter_feature_list_items(
     buf: memoryview, spans: Sequence[tuple[int, int]]
 ) -> Iterator[tuple[int, int]]:
     for pos, end in spans:
-        while pos < end:
-            field_num, wire_type, pos = _read_tag(buf, pos, end)
-            if field_num == 1 and wire_type == 2:
-                length, pos = _read_varint(buf, pos, end)
-                sub_end = pos + length
-                if sub_end > end:
-                    raise ValueError("Truncated FeatureList entry")
-                yield pos, sub_end
-                pos = sub_end
-            else:
-                pos = _skip_field(buf, pos, end, wire_type, field_num)
+        for _, s, e in _iter_len_fields(buf, pos, end, (1,), "FeatureList entry"):
+            yield s, e
 
 
 def _decode_feature_list_spans(
@@ -482,60 +459,30 @@ def _parse_map_entry(
 ) -> tuple[str, list[tuple[int, int]]]:
     key = ""
     val_spans: list[tuple[int, int]] = []
-    while pos < end:
-        field_num, wire_type, pos = _read_tag(buf, pos, end)
-        if field_num == 1 and wire_type == 2:
-            length, pos = _read_varint(buf, pos, end)
-            if pos + length > end:
-                raise ValueError("Truncated protobuf map key")
+    for field_num, s, e in _iter_len_fields(buf, pos, end, (1, 2), "protobuf map"):
+        if field_num == 1:
             try:
-                key = bytes(buf[pos : pos + length]).decode("utf-8")
+                key = bytes(buf[s:e]).decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise ValueError(f"Invalid UTF-8 protobuf map key: {exc}") from exc
-            pos += length
-        elif field_num == 2 and wire_type == 2:
-            length, pos = _read_varint(buf, pos, end)
-            if pos + length > end:
-                raise ValueError("Truncated protobuf map value")
-            val_spans.append((pos, pos + length))
-            pos += length
         else:
-            pos = _skip_field(buf, pos, end, wire_type, field_num)
+            val_spans.append((s, e))
     return key, val_spans
 
 
 def _iter_map_entries(
     buf: memoryview, pos: int, end: int
 ) -> Iterator[tuple[str, list[tuple[int, int]]]]:
-    while pos < end:
-        field_num, wire_type, pos = _read_tag(buf, pos, end)
-        if field_num == 1 and wire_type == 2:
-            mlen, pos = _read_varint(buf, pos, end)
-            mend = pos + mlen
-            if mend > end:
-                raise ValueError("Truncated protobuf map entry")
-            yield _parse_map_entry(buf, pos, mend)
-            pos = mend
-        else:
-            pos = _skip_field(buf, pos, end, wire_type, field_num)
+    for _, s, e in _iter_len_fields(buf, pos, end, (1,), "protobuf map entry"):
+        yield _parse_map_entry(buf, s, e)
 
 
 def _top_level_sections(
     buf: memoryview,
 ) -> tuple[bool, list[tuple[int, int, int]]]:
-    sections: list[tuple[int, int, int]] = []
-    pos, end = 0, len(buf)
-    while pos < end:
-        field_num, wire_type, pos = _read_tag(buf, pos, end)
-        if field_num in (1, 2) and wire_type == 2:
-            length, pos = _read_varint(buf, pos, end)
-            sub_end = pos + length
-            if sub_end > end:
-                raise ValueError("Truncated top-level protobuf message")
-            sections.append((field_num, pos, sub_end))
-            pos = sub_end
-        else:
-            pos = _skip_field(buf, pos, end, wire_type, field_num)
+    sections = list(
+        _iter_len_fields(buf, 0, len(buf), (1, 2), "top-level protobuf message")
+    )
     return any(fn == 2 for fn, _, _ in sections), sections
 
 
@@ -657,22 +604,43 @@ def _infer_num_steps_sequence(norm_counts: dict[str, int]) -> tuple[int, list[st
     return max(lengths), issues
 
 
+def _is_nested_ragged_key(norm: str) -> bool:
+    if "/" not in norm:
+        return False
+    leaf = norm.rsplit("/", 1)[-1]
+    if not leaf.startswith("ragged_row_lengths_"):
+        return False
+    suffix = leaf.removeprefix("ragged_row_lengths_")
+    return suffix.isascii() and suffix.isdigit() and suffix.strip("0") != ""
+
+
 def _check_step_shape_issues(
     step_counts: dict[str, int],
     ragged_lengths: dict[str, list[int]],
     num_steps: int,
+    nested_ragged: set[str] | None = None,
 ) -> list[str]:
+    issues: list[str] = [
+        f"Unsupported nested ragged feature {key!r}"
+        for key in sorted(nested_ragged or ())
+    ]
     if num_steps <= 0:
-        return []
-    issues: list[str] = []
+        return issues
     for key, count in sorted(step_counts.items()):
-        if key.endswith(_RAGGED_SUFFIX):
+        if key.endswith(_RAGGED_SUFFIX) or (nested_ragged and key in nested_ragged):
             continue
-        if key in ragged_lengths:
-            rlen = ragged_lengths[key]
+        base: str | None = None
+        if key.endswith(_RAGGED_FLAT_SUFFIX):
+            stripped = key.removesuffix(_RAGGED_FLAT_SUFFIX)
+            if stripped in ragged_lengths:
+                base = stripped
+        if base is None and key in ragged_lengths:
+            base = key
+        if base is not None:
+            rlen = ragged_lengths[base]
             if not _valid_row_lengths(rlen, num_steps, count):
                 issues.append(
-                    f"Invalid ragged_row_lengths_0 for {key!r}: "
+                    f"Invalid ragged_row_lengths_0 for {base!r}: "
                     f"len={len(rlen)}, sum={sum(rlen)}, count={count}, "
                     f"num_steps={num_steps}"
                 )
@@ -685,6 +653,36 @@ def _check_step_shape_issues(
     return issues
 
 
+def _record_example_step_key(
+    buf: memoryview,
+    norm: str,
+    val_spans: list[tuple[int, int]],
+    summary_step_features: dict[str, list[Any]],
+    step_counts: dict[str, int],
+    ragged_lengths: dict[str, list[int]],
+    ragged_flat_bases: set[str],
+    nested_ragged: set[str],
+) -> None:
+    if norm in _SUMMARY_STEP_KEYS:
+        vals = _decode_feature_spans(buf, val_spans)
+        summary_step_features[norm] = vals
+        step_counts[norm] = len(vals)
+    elif norm.endswith(_RAGGED_SUFFIX):
+        rvals = _decode_feature_spans(buf, val_spans)
+        base_key = norm.removesuffix(_RAGGED_SUFFIX)
+        ragged_lengths[base_key] = [int(x) for x in rvals]
+        step_counts[norm] = len(rvals)
+    elif _is_nested_ragged_key(norm):
+        nested_ragged.add(norm)
+        step_counts[norm] = _count_feature_spans(buf, val_spans)
+    elif norm.endswith(_RAGGED_FLAT_SUFFIX):
+        base_key = norm.removesuffix(_RAGGED_FLAT_SUFFIX)
+        ragged_flat_bases.add(base_key)
+        step_counts[norm] = _count_feature_spans(buf, val_spans)
+    else:
+        step_counts[norm] = _count_feature_spans(buf, val_spans)
+
+
 def _summarize_payload(payload: bytes) -> dict[str, Any]:
     buf = memoryview(payload)
     is_seq, sections = _top_level_sections(buf)
@@ -693,6 +691,8 @@ def _summarize_payload(payload: bytes) -> dict[str, Any]:
     summary_step_features: dict[str, list[Any]] = {}
     step_counts: dict[str, int] = {}
     ragged_lengths: dict[str, list[int]] = {}
+    ragged_flat_bases: set[str] = set()
+    nested_ragged: set[str] = set()
     step_keys_set: set[str] = set()
     seq_norm_counts: dict[str, int] = {}
     seq_raw_by_norm: dict[str, str] = {}
@@ -703,17 +703,16 @@ def _summarize_payload(payload: bytes) -> dict[str, Any]:
                 if not is_seq and key.startswith(_STEPS_PREFIX):
                     norm = _normalize_step_key(key)
                     step_keys_set.add(norm)
-                    if norm in _SUMMARY_STEP_KEYS:
-                        vals = _decode_feature_spans(buf, val_spans)
-                        summary_step_features[norm] = vals
-                        step_counts[norm] = len(vals)
-                    elif norm.endswith(_RAGGED_SUFFIX):
-                        rvals = _decode_feature_spans(buf, val_spans)
-                        base_key = norm.removesuffix(_RAGGED_SUFFIX)
-                        ragged_lengths[base_key] = [int(x) for x in rvals]
-                        step_counts[norm] = len(rvals)
-                    else:
-                        step_counts[norm] = _count_feature_spans(buf, val_spans)
+                    _record_example_step_key(
+                        buf,
+                        norm,
+                        val_spans,
+                        summary_step_features,
+                        step_counts,
+                        ragged_lengths,
+                        ragged_flat_bases,
+                        nested_ragged,
+                    )
                 else:
                     meta_features[key] = _decode_feature_spans(buf, val_spans)
         else:
@@ -738,8 +737,14 @@ def _summarize_payload(payload: bytes) -> dict[str, Any]:
     if is_seq:
         num_steps, issues = _infer_num_steps_sequence(seq_norm_counts)
     else:
+        for base_key in ragged_flat_bases & ragged_lengths.keys():
+            step_keys_set.add(base_key)
         num_steps, issues = _infer_num_steps_example(step_counts, ragged_lengths)
-        issues.extend(_check_step_shape_issues(step_counts, ragged_lengths, num_steps))
+        issues.extend(
+            _check_step_shape_issues(
+                step_counts, ragged_lengths, num_steps, nested_ragged
+            )
+        )
 
     meta_dict = {k: _json_safe_feature(v) for k, v in sorted(meta_features.items())}
     return {
@@ -872,15 +877,28 @@ def _build_steps(
             if k.startswith(_STEPS_PREFIX)
         }
         ragged_map: dict[str, list[list[Any]] | None] = {}
+        ragged_flat_keys: set[str] = set()
         for k, v in ex_data.items():
             if k.endswith(_RAGGED_SUFFIX):
                 base = k.removesuffix(_RAGGED_SUFFIX)
-                if base in ex_data:
+                flat_key = f"{base}{_RAGGED_FLAT_SUFFIX}"
+                src_key = (
+                    flat_key
+                    if flat_key in ex_data
+                    else base
+                    if base in ex_data
+                    else None
+                )
+                if src_key is not None:
                     ragged_map[base] = _split_ragged(
-                        ex_data[base], [int(x) for x in v], num_steps
+                        ex_data[src_key], [int(x) for x in v], num_steps
                     )
+                    if src_key == flat_key:
+                        ragged_flat_keys.add(flat_key)
         out_keys = (
-            list(requested_norm) if requested_norm is not None else sorted(ex_data)
+            list(requested_norm)
+            if requested_norm is not None
+            else sorted((set(ex_data) - ragged_flat_keys) | set(ragged_map))
         )
 
         def value_at(k: str, t: int) -> Any:
@@ -972,6 +990,9 @@ class RldsEpisode(DataModel):
                 companion = f"{k}{_RAGGED_SUFFIX}"
                 if companion in self.step_keys:
                     decode_norm.add(companion)
+                flat_companion = f"{k}{_RAGGED_FLAT_SUFFIX}"
+                if flat_companion in self.step_keys:
+                    decode_norm.add(flat_companion)
             if need_validity:
                 decode_norm.add("is_last")
             include_features = {f"{_STEPS_PREFIX}{k}" for k in decode_norm}
@@ -1031,7 +1052,7 @@ class RldsGenerator(Generator):
         record_index: int = 0,
         offset: int = 0,
         length: int = 0,
-    ) -> RldsEpisode | None:
+    ) -> Iterator[RldsEpisode]:
         if self.missing == "raise":
             raise FileError(message, file.source, file.path) from exc
         if self.missing == "skip":
@@ -1042,8 +1063,8 @@ class RldsGenerator(Generator):
                 file.path,
                 message,
             )
-            return None
-        return RldsEpisode(
+            return
+        yield RldsEpisode(
             uid=_episode_uid(file, record_index),
             file=file,
             record_index=record_index,
@@ -1060,9 +1081,9 @@ class RldsGenerator(Generator):
             with _open_tfrecord_stream(file, comp) as stream:
                 yield from self._scan_stream(file, stream, comp)
         except (gzip.BadGzipFile, zlib.error, EOFError) as exc:
-            err_ep = self._on_error(file, comp, f"Failed to open TFRecord: {exc}", exc)
-            if err_ep is not None:
-                yield err_ep
+            yield from self._on_error(
+                file, comp, f"Failed to open TFRecord: {exc}", exc
+            )
 
     def _scan_stream(
         self, file: File, stream: BinaryIO, comp: str
@@ -1073,7 +1094,7 @@ class RldsGenerator(Generator):
             try:
                 payload = _read_single_tfrecord(stream, offset)
             except TFRecordCorruptionError as exc:
-                err_ep = self._on_error(
+                yield from self._on_error(
                     file,
                     comp,
                     str(exc),
@@ -1082,8 +1103,6 @@ class RldsGenerator(Generator):
                     offset=exc.offset,
                     length=exc.length,
                 )
-                if err_ep is not None:
-                    yield err_ep
                 if exc.framing_intact:
                     offset += 12 + exc.length + 4
                     record_index += 1
@@ -1104,7 +1123,7 @@ class RldsGenerator(Generator):
                     f"Malformed protobuf in record {record_index} "
                     f"at offset {rec_offset}: {exc}"
                 )
-                err_ep = self._on_error(
+                yield from self._on_error(
                     file,
                     comp,
                     msg,
@@ -1113,8 +1132,6 @@ class RldsGenerator(Generator):
                     offset=rec_offset,
                     length=rec_length,
                 )
-                if err_ep is not None:
-                    yield err_ep
                 record_index += 1
                 continue
 

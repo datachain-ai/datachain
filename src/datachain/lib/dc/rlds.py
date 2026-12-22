@@ -1,14 +1,13 @@
 import glob
-import hashlib
 import os
 from collections.abc import Sequence
 from functools import reduce
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import unquote, urlparse
 
-import attrs
-
 from datachain.query import Session
+
+from .utils import configure_file_delta, normalize_reader_paths, validate_output_column
 
 if TYPE_CHECKING:
     from .datachain import DataChain
@@ -23,60 +22,6 @@ _TFRECORD_GLOBS = (
     "*.tfrecords-*[0-9]",
     "*.tfrecords-*.gz",
 )
-
-
-def _map_delta_key(key: str, prefix: str) -> str:
-    if key == "file":
-        return prefix.rstrip(".")
-    if key.startswith("file."):
-        return prefix + key.removeprefix("file.")
-    return key
-
-
-def _map_delta_result_on(on: str | Sequence[str], prefix: str) -> str | tuple[str, ...]:
-    if isinstance(on, str):
-        return _map_delta_key(on, prefix)
-    return tuple(_map_delta_key(k, prefix) for k in on)
-
-
-def _configure_rlds_delta(
-    chain: "DataChain",
-    options: tuple,
-    column: str,
-    delta_result_on: Any,
-) -> None:
-    params_hash = hashlib.sha256(repr(options).encode("utf-8")).hexdigest()
-    prefix = f"{column}.file."
-    map_result_on = delta_result_on is None
-    for src in chain._query.delta_sources():
-        if (spec := src.delta_spec) is not None:
-            updates: dict[str, Any] = {"params_hash": params_hash}
-            if map_result_on and spec.right_on is None:
-                updates["right_on"] = _map_delta_result_on(spec.on, prefix)
-            src.delta_spec = attrs.evolve(spec, **updates)
-
-
-def _normalize_rlds_paths(
-    path: str | os.PathLike[str] | Sequence[str | os.PathLike[str]],
-) -> str | list[str]:
-    if isinstance(path, (bytes, bytearray)):
-        raise TypeError("path must be a string, PathLike, or sequence of paths")
-    if isinstance(path, (str, os.PathLike)):
-        uri = os.fspath(path)
-        if not isinstance(uri, str):
-            raise TypeError("path must resolve to a string path")
-        return uri
-    uris: list[str] = []
-    for p in path:
-        if isinstance(p, (bytes, bytearray)):
-            raise TypeError("path entries must be strings or PathLike objects")
-        uri = os.fspath(p)
-        if not isinstance(uri, str):
-            raise TypeError("path entries must resolve to string paths")
-        uris.append(uri)
-    if not uris:
-        raise ValueError("At least one RLDS TFRecord path is required")
-    return uris
 
 
 def _local_file_path(uri: str) -> str | None:
@@ -145,7 +90,6 @@ def read_rlds(
 
     from .datachain import C
     from .storage import read_storage
-    from .storage_pattern import storage_sources
 
     if compression not in ("auto", "none", "gzip"):
         raise ValueError(
@@ -153,12 +97,11 @@ def read_rlds(
         )
     if missing not in ("raise", "keep", "skip"):
         raise ValueError(f"missing must be 'raise', 'keep', or 'skip', got {missing!r}")
-    if not column or not column.isidentifier() or column == "sys":
-        raise ValueError(f"Invalid column name: {column!r}")
+    validate_output_column(column)
     if kwargs.get("versions") == "all":
         raise ValueError("versions='all' is not supported by read_rlds()")
 
-    storage_uri = _normalize_rlds_paths(path)
+    storage_uri = normalize_reader_paths(path, "RLDS TFRecord")
     chain = read_storage(storage_uri, session=session, settings=settings, **kwargs)
 
     uris = [storage_uri] if isinstance(storage_uri, str) else storage_uri
@@ -176,11 +119,9 @@ def read_rlds(
                 preds.append(p.glob(f"*/{fname}"))
         chain = chain.filter(reduce(lambda a, b: a | b, preds))
 
-    if kwargs.get("delta"):
-        recursive = kwargs.get("recursive", True)
-        selection = (tuple(storage_sources(uris, recursive)), bool(recursive))
-        options = (column, compression, missing, selection)
-        _configure_rlds_delta(chain, options, column, kwargs.get("delta_result_on"))
+    configure_file_delta(
+        chain, storage_uri, (column, compression, missing), f"{column}.file.", kwargs
+    )
 
     gen = RldsGenerator(compression=compression, missing=missing)
     return chain.gen(gen, params="file", output={column: RldsEpisode})

@@ -362,3 +362,30 @@ def test_sequence_example_validates_nested_feature_and_conflicts():
     summary = _summarize_payload(uneven)
     assert summary["num_steps"] == 2
     assert any("Inconsistent SequenceExample" in i for i in summary["issues"])
+
+
+def test_ragged_unicode_suffix_and_literal_flat_values_key():
+    # Unicode superscript digit in suffix must not raise ValueError via int().
+    unicode_payload = encode_example(
+        {
+            "steps/is_first": encode_int64_feature([1, 0]),
+            "steps/a/ragged_row_lengths_²": encode_int64_feature([1, 2]),
+        }
+    )
+    summary = _summarize_payload(unicode_payload)
+    assert summary["num_steps"] == 2
+    assert summary["issues"] == []
+
+    # Feature literally named a/ragged_flat_values with its own ragged_row_lengths_0.
+    literal_flat_payload = encode_example(
+        {
+            "steps/is_first": encode_int64_feature([1, 0]),
+            "steps/a/ragged_flat_values": encode_int64_feature([10, 20, 30]),
+            "steps/a/ragged_flat_values/ragged_row_lengths_0": encode_int64_feature(
+                [1, 2]
+            ),
+        }
+    )
+    summary_flat = _summarize_payload(literal_flat_payload)
+    assert summary_flat["num_steps"] == 2
+    assert summary_flat["issues"] == []

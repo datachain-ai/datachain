@@ -474,3 +474,70 @@ def test_read_rlds_ragged_row_lengths_and_mismatch(tmp_path, test_session):
     r_steps = r_ep.read_steps(columns=["tok", "is_action_valid"])
     assert [s["tok"] for s in r_steps] == [[1], [2, 3, 4]]
     assert [s["is_action_valid"] for s in r_steps] == [True, False]
+
+
+def test_read_rlds_tfds_sibling_ragged_and_nested_ragged(tmp_path, test_session):
+    shard = tmp_path / "tfds_ragged.tfrecord"
+    shard.write_bytes(
+        write_tfrecords(
+            [
+                encode_example(
+                    {
+                        "steps/is_first": encode_int64_feature([1, 0]),
+                        "steps/is_last": encode_int64_feature([0, 1]),
+                        "steps/tok/ragged_flat_values": encode_int64_feature(
+                            [10, 20, 30, 40]
+                        ),
+                        "steps/tok/ragged_row_lengths_0": encode_int64_feature([1, 3]),
+                    }
+                )
+            ]
+        )
+    )
+    ep = dc.read_rlds(shard, session=test_session).to_values("episode")[0]
+    assert ep.issues == []
+    assert "tok" in ep.step_keys
+    assert [s["tok"] for s in ep.read_steps()] == [[10], [20, 30, 40]]
+    assert [s["tok"] for s in ep.read_steps(columns=["tok"])] == [[10], [20, 30, 40]]
+
+    # Nested ragged (ragged_row_lengths_1) is reported explicitly as an issue
+    nested = tmp_path / "nested_ragged.tfrecord"
+    nested.write_bytes(
+        write_tfrecords(
+            [
+                encode_example(
+                    {
+                        "steps/is_first": encode_int64_feature([1, 0]),
+                        "steps/tok/ragged_flat_values": encode_int64_feature(
+                            [10, 20, 30, 40]
+                        ),
+                        "steps/tok/ragged_row_lengths_0": encode_int64_feature([1, 1]),
+                        "steps/tok/ragged_row_lengths_1": encode_int64_feature([1, 3]),
+                    }
+                )
+            ]
+        )
+    )
+    nested_ep = dc.read_rlds(nested, session=test_session).to_values("episode")[0]
+    assert any("Unsupported nested ragged" in issue for issue in nested_ep.issues)
+
+    ordinary = tmp_path / "ordinary_ragged_name.tfrecord"
+    ordinary.write_bytes(
+        write_tfrecords(
+            [
+                encode_example(
+                    {
+                        "steps/is_first": encode_int64_feature([1, 0]),
+                        "steps/observation/ragged_row_lengths_sensor": (
+                            encode_int64_feature([7, 8])
+                        ),
+                    }
+                )
+            ]
+        )
+    )
+    ordinary_ep = dc.read_rlds(ordinary, session=test_session).to_values("episode")[0]
+    assert ordinary_ep.issues == []
+    assert [
+        s["observation/ragged_row_lengths_sensor"] for s in ordinary_ep.read_steps()
+    ] == [7, 8]
