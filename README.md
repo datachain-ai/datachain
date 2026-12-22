@@ -101,7 +101,7 @@ dc.read_dataset("droid_qa").filter(
 `update=True` re-lists the bucket so new uploads are seen. The first run is the baseline; after that,
 `read_dataset(..., delta=True, delta_on="uid")` checks only new or changed episodes.
 Changing the selection policy — tolerating a rule, excluding a campaign, or filtering per-camera windows via
-`.unnest("qa.windows", output="w")` — is a SQL query over saved `droid_qa`, with no video re-decoding.
+`.unnest("qa.windows", output="w")` — queries saved `droid_qa` directly, with no video re-decoding.
 Changing detection thresholds, enabled checks, or check implementations is different: `delta=True` compares
 source rows and does not invalidate previously saved QA results when check parameters change, so run a full
 recomputation with `dc.read_dataset("droid_episodes", delta=False)` first, then resume `delta=True` for new
@@ -127,7 +127,7 @@ datachain show droid_relaxed --limit 3
 
 - **Selective reads:** LeRobot metadata, finalized MCAP footers and HDF5 metadata are indexed first; RLDS scans each TFRecord payload once to index episode offsets and summary counts. Frames, video and requested step columns decode only on demand — no repacking terabytes of video.
 - **Crash-safe resume:** checkpoints let an interrupted run continue instead of starting over.
-- **Incremental revisions:** `delta_on="uid"` processes only new or changed episodes; reselection is SQL over saved results, not re-decoding video.
+- **Incremental revisions:** `delta_on="uid"` processes only new or changed episodes; reselection queries saved results, not re-decoding video.
 - **Accurate normalization:** training stats describe the episodes you kept, never a stale pre-filter `meta/stats.json`.
 - **Open outputs:** `save(..., to=...)` writes Parquet, Lance or CSV you own; `save(...)` keeps a local SQLite Dataset DB; `register_dataset()` adopts existing lakes with zero copy.
 
