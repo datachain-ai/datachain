@@ -16,6 +16,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.dataset as pa_ds
 import pyarrow.parquet as pq
+import sqlalchemy as sa
 from pyarrow.fs import PyFileSystem
 
 from datachain.data_storage.codec import to_json_text
@@ -49,6 +50,7 @@ _FRAME_CTRL_COLS = (
     "dataset_to_index",
 )
 _TASK_CTRL_COLS = ("tasks", "task", "task_index")
+_LISTING_LOOKUP_BATCH = 500
 
 
 def _path_coords(c: int, fi: int) -> dict[str, int]:
@@ -705,7 +707,9 @@ class CampaignSpec:
     video_path: str | None
     tasks: dict[int, str]
     video_keys: tuple[str, ...]
-    files: dict[str, File]
+    listing_table: str
+    listing_source: str
+    listing_columns: tuple[str, ...] = ()
     is_v2: bool = False
     chunks_size: int = 1000
 
@@ -747,6 +751,7 @@ class LeRobotGenerator(Generator):
         self._file_cache: dict[tuple[str, str], tuple[Any, ...] | None] = {}
         self._video_cache: dict[tuple[str, str], tuple[Any, ...] | None] = {}
         self._source_cache: dict[str, tuple[Any, ...]] = {}
+        self._listing_tables: dict[tuple[str, tuple[str, ...]], sa.Table] = {}
         self._validators: dict[str, Any] | None = None
         self._json_kinds_cache: dict[str, tuple[bool, ...]] = {}
 
@@ -759,6 +764,7 @@ class LeRobotGenerator(Generator):
             "_file_cache",
             "_video_cache",
             "_source_cache",
+            "_listing_tables",
             "_validators",
             "_json_kinds_cache",
         ):
@@ -850,17 +856,128 @@ class LeRobotGenerator(Generator):
             self._json_kinds_cache[name] = _col_json_kinds(name, anno)
         return self._json_kinds_cache[name]
 
-    def _flat_data_file(self, camp: CampaignSpec, path: str) -> tuple[Any, ...] | None:
+    def _get_listing_table(self, warehouse: Any, camp: CampaignSpec) -> sa.Table:
+        key = (camp.listing_table, camp.listing_columns)
+        if key not in self._listing_tables:
+            all_cols = warehouse.dataset_row_cls.listing_columns()
+            if camp.listing_columns:
+                allowed = set(camp.listing_columns)
+                cols = [c for c in all_cols if c.name in allowed]
+            else:
+                cols = all_cols
+            table = sa.Table(camp.listing_table, sa.MetaData(), *cols)
+            if (
+                getattr(getattr(warehouse.db, "dialect", None), "name", None)
+                == "sqlite"
+            ):
+                idx_name = (
+                    "ix_lr_"
+                    + hashlib.sha256(camp.listing_table.encode()).hexdigest()[:16]
+                    + "_src_path"
+                )
+                idx = sa.Index(idx_name, table.c.file__source, table.c.file__path)
+                try:
+                    warehouse.db.execute(sa.schema.CreateIndex(idx, if_not_exists=True))
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(
+                        "Could not create listing lookup index %s: %s", idx_name, exc
+                    )
+            self._listing_tables[key] = table
+        return self._listing_tables[key]
+
+    def _lookup_listing_files(
+        self, warehouse: Any, camp: CampaignSpec, paths: Sequence[str]
+    ) -> dict[str, File]:
+        table = self._get_listing_table(warehouse, camp)
+        field_names = [c.name.removeprefix("file__") for c in table.columns]
+        found: dict[str, File] = {}
+        for start in range(0, len(paths), _LISTING_LOOKUP_BATCH):
+            chunk = paths[start : start + _LISTING_LOOKUP_BATCH]
+            stmt = sa.select(*table.columns).where(
+                table.c.file__source == camp.listing_source,
+                table.c.file__is_latest == sa.true(),
+                table.c.file__path.in_(chunk),
+            )
+            for row in warehouse.dataset_rows_select(stmt):
+                file_obj = File(**dict(zip(field_names, row, strict=True)))
+                found[file_obj.path] = file_obj
+        return found
+
+    def _prefetch_batch_files(
+        self,
+        warehouse: Any,
+        camp: CampaignSpec,
+        n: int,
+        ep_vals: list[Any],
+        frame_cols: tuple[list[Any], ...],
+        cam_cols: list[tuple[str, list[Any], list[Any], list[Any], list[Any]]],
+        *,
+        check_frames: bool,
+        check_videos: bool,
+    ) -> None:
+        uri = camp.source.uri
+        missing_data: set[str] = set()
+        if check_frames and camp.data_path:
+            chunks, files = frame_cols[1], frame_cols[2]
+            for i in range(n):
+                if _as_int(ep_vals[i]) is None:
+                    continue
+                c, fi = _as_int(chunks[i]), _as_int(files[i])
+                if c is not None and fi is not None and c >= 0 and fi >= 0:
+                    dpath = camp.data_path.format(**_path_coords(c, fi))
+                    if (uri, dpath) not in self._file_cache:
+                        missing_data.add(dpath)
+
+        missing_videos: set[str] = set()
+        if check_videos and camp.video_path:
+            for k, chs, fls, _, _ in cam_cols:
+                for i in range(n):
+                    c, fi = _as_int(chs[i]), _as_int(fls[i])
+                    if c is not None and fi is not None and c >= 0 and fi >= 0:
+                        vpath = camp.video_path.format(
+                            video_key=k, **_path_coords(c, fi)
+                        )
+                        if (uri, vpath) not in self._video_cache:
+                            missing_videos.add(vpath)
+
+        if not missing_data and not missing_videos:
+            return
+
+        full_paths = sorted(
+            {camp.prefix + p for p in missing_data}
+            | {camp.prefix + p for p in missing_videos}
+        )
+        found = self._lookup_listing_files(warehouse, camp, full_paths)
+        for dpath in missing_data:
+            data = found.get(camp.prefix + dpath)
+            self._file_cache[(uri, dpath)] = flatten(data) if data is not None else None
+        for vpath in missing_videos:
+            vid = found.get(camp.prefix + vpath)
+            self._video_cache[(uri, vpath)] = (
+                flatten(vid.as_video_file()) if vid is not None else None
+            )
+
+    def _flat_data_file(
+        self, warehouse: Any, camp: CampaignSpec, path: str
+    ) -> tuple[Any, ...] | None:
         key = (camp.source.uri, path)
         if key not in self._file_cache:
-            data = camp.files.get(camp.prefix + path)
+            full_path = camp.prefix + path
+            data = self._lookup_listing_files(warehouse, camp, [full_path]).get(
+                full_path
+            )
             self._file_cache[key] = flatten(data) if data is not None else None
         return self._file_cache[key]
 
-    def _flat_video_file(self, camp: CampaignSpec, path: str) -> tuple[Any, ...] | None:
+    def _flat_video_file(
+        self, warehouse: Any, camp: CampaignSpec, path: str
+    ) -> tuple[Any, ...] | None:
         key = (camp.source.uri, path)
         if key not in self._video_cache:
-            vid = camp.files.get(camp.prefix + path)
+            full_path = camp.prefix + path
+            vid = self._lookup_listing_files(warehouse, camp, [full_path]).get(
+                full_path
+            )
             self._video_cache[key] = (
                 flatten(vid.as_video_file()) if vid is not None else None
             )
@@ -944,12 +1061,14 @@ class LeRobotGenerator(Generator):
                     kw["filter"] = self.filter
                 batches = arrow.read_batches(ds, None, **kw)
 
+            warehouse = file._catalog.warehouse  # type: ignore[union-attr]
             seen_episodes = self._seen_episodes.setdefault(camp_uri, set())
             for start, batch in batches:
                 if not batch.num_rows:
                     continue
                 self._read[camp_uri] = self._read.get(camp_uri, 0) + batch.num_rows
                 result = self._process_batch(
+                    warehouse,
                     camp,
                     batch,
                     start,
@@ -964,6 +1083,7 @@ class LeRobotGenerator(Generator):
 
     def _process_batch(
         self,
+        warehouse: Any,
         camp: CampaignSpec,
         batch: pa.RecordBatch,
         start: int | pa.Array,
@@ -975,6 +1095,7 @@ class LeRobotGenerator(Generator):
         check_videos: bool,
     ) -> pa.RecordBatch | None:
         collected = self._collect_rows(
+            warehouse,
             camp,
             batch,
             start,
@@ -1058,6 +1179,7 @@ class LeRobotGenerator(Generator):
 
     def _collect_rows(
         self,
+        warehouse: Any,
         camp: CampaignSpec,
         batch: pa.RecordBatch,
         start: int | pa.Array,
@@ -1081,6 +1203,16 @@ class LeRobotGenerator(Generator):
             batch,
             check_frames=check_frames,
             need_task=need_task,
+            check_videos=check_videos,
+        )
+        self._prefetch_batch_files(
+            warehouse,
+            camp,
+            n,
+            ep_vals,
+            frame_cols,
+            cam_cols,
+            check_frames=check_frames,
             check_videos=check_videos,
         )
         row_idxs: Sequence[int] | None = None
@@ -1124,6 +1256,7 @@ class LeRobotGenerator(Generator):
 
             frame_tuple = (
                 self._resolve_frames_row(
+                    warehouse,
                     camp,
                     ep_idx,
                     frame_cols[1][i],
@@ -1141,6 +1274,7 @@ class LeRobotGenerator(Generator):
                 (
                     k,
                     self._resolve_video_row(
+                        warehouse,
                         camp,
                         k,
                         chs[i],
@@ -1266,6 +1400,7 @@ class LeRobotGenerator(Generator):
 
     def _resolve_frames_row(
         self,
+        warehouse: Any,
         camp: CampaignSpec,
         ep_idx: int | None,
         dc_chunk: Any,
@@ -1287,7 +1422,7 @@ class LeRobotGenerator(Generator):
             err = "missing_data: missing shard coordinates"
         else:
             dpath = camp.data_path.format(**_path_coords(c, fi))
-            flat_file = self._flat_data_file(camp, dpath)
+            flat_file = self._flat_data_file(warehouse, camp, dpath)
             from_idx = _as_int(raw_from)
             to_idx = _as_int(raw_to)
             ep_len = _as_int(raw_len)
@@ -1323,6 +1458,7 @@ class LeRobotGenerator(Generator):
 
     def _resolve_video_row(
         self,
+        warehouse: Any,
         camp: CampaignSpec,
         key: str,
         vc_chunk: Any,
@@ -1345,7 +1481,7 @@ class LeRobotGenerator(Generator):
             )
             return _NONE_VIDEO
         vpath = camp.video_path.format(video_key=key, **_path_coords(c, fi))
-        flat_vid = self._flat_video_file(camp, vpath)
+        flat_vid = self._flat_video_file(warehouse, camp, vpath)
         if flat_vid is None:
             record_missing(f"missing_video ({key}): {vpath}")
             return _NONE_VIDEO
