@@ -16,6 +16,11 @@
 
 ::: datachain.lib.mcap.McapMessage
 
+**Schema compatibility:** Saved `McapMessage@v1` datasets auto-upgrade on read
+to `@v2` (including `map`, `merge`, `agg`, and re-save). Unioning an older `@v1`
+dataset directly with `@v2` rows raises `UnionSchemaMismatchError` until the
+`@v1` dataset is re-saved.
+
 ## ROS 2 sensor models
 
 `McapFile.messages()` and `McapSlice.messages()` skip eager decoding by default
