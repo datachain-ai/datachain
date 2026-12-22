@@ -391,8 +391,11 @@ def test_dataset_version_storage_roundtrip(metastore):
         match=STORAGE_UPDATE_ERROR,
     ):
         metastore.update_dataset_version(ds, "1.0.0", storage=storage_v2)
+    job_id = metastore.create_job(
+        "ext-job", "q", query_type=JobQueryType.PYTHON, status=JobStatus.COMPLETE
+    )
     ds, created_v2 = metastore.create_dataset_version(
-        ds, "2.0.0", DatasetStatus.CREATED, storage=reserved
+        ds, "2.0.0", DatasetStatus.CREATED, storage=reserved, job_id=job_id
     )
     assert created_v2 and ds.get_version("2.0.0").storage == reserved
     ds_stale = metastore.get_dataset("external-roundtrip", versions=None)
@@ -447,9 +450,6 @@ def test_dataset_version_storage_roundtrip(metastore):
     assert reloaded.get_version("2.0.0").status == DatasetStatus.COMPLETE
     assert reloaded.get_version("2.0.0").storage == storage_v2
 
-    job_id = metastore.create_job(
-        "ext-job", "q", query_type=JobQueryType.PYTHON, status=JobStatus.COMPLETE
-    )
     metastore.link_dataset_version_to_job(
         reloaded.get_version("2.0.0").id, job_id, is_creator=True
     )
@@ -803,4 +803,6 @@ def test_link_as_creator_refuses_version_owned_by_another_job(metastore):
             links.c.dataset_version_id == version_id
         )
     )
-    assert sorted(rows) == sorted([(other, False), (owner, True)])
+    assert sorted((str(job), creator) for job, creator in rows) == sorted(
+        [(other, False), (owner, True)]
+    )
