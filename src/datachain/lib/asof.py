@@ -3,7 +3,7 @@
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
-from math import floor, isfinite
+from math import floor, isfinite, isnan
 from numbers import Integral, Real
 from typing import Any, Literal
 
@@ -106,7 +106,7 @@ def _fill(values: np.ndarray, fill: Any) -> tuple[np.dtype, Any]:
             return dtype, fill
     if dtype.kind in "SU" and np.asarray(fill).dtype.kind != dtype.kind:
         return np.dtype(object), fill
-    if dtype.kind in "Mm" and isinstance(fill, Real) and np.isnan(fill):
+    if dtype.kind in "Mm" and isinstance(fill, Real) and isnan(float(fill)):
         return dtype, "NaT"
     try:
         promoted = (

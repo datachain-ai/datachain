@@ -105,7 +105,9 @@ def test_v3_shared_video_round_trip(tmp_path, test_session, mode, caplog):
         stream = video.add_stream("libx264", rate=10)
         stream.codec_context.width = stream.codec_context.height = 16
         stream.codec_context.pix_fmt = "yuv420p"
-        stream.options = {"x264-params": "keyint=4:min-keyint=4:scenecut=0:bframes=2"}
+        stream.codec_context.options = {
+            "x264-params": "keyint=4:min-keyint=4:scenecut=0:bframes=2"
+        }
         for i in range(12):
             image = np.full((16, 16, 3), i * 20, dtype=np.uint8)
             video.mux(stream.encode(av.VideoFrame.from_ndarray(image, "rgb24")))

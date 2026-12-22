@@ -123,15 +123,16 @@ def _video(
             and stream_dur <= duration + 1e-6
             and stream_dur >= min_end - tol
         )
+        time_base = stream.time_base
         if full_mp4:
             shutil.copyfile(src, path)
         elif mode == "copy" and start:
-            video.seek(
-                (stream.start_time or 0) + int(start / stream.time_base), stream=stream
-            )
+            if time_base is None:
+                raise ValueError(f"Video {frag.video.path} has no stream time_base")
+            video.seek((stream.start_time or 0) + int(start / time_base), stream=stream)
             first = next(video.decode(stream), None)
             key_time = (
-                float(first.pts * stream.time_base) - origin
+                float(first.pts * time_base) - origin
                 if first is not None and first.key_frame and first.pts is not None
                 else None
             )
@@ -142,8 +143,10 @@ def _video(
             offset = max(0.0, start - key_time)
         seek = start - offset + origin - (video.start_time or 0) / av.time_base
         if mode == "copy" and start > 0:
+            if time_base is None:
+                raise ValueError(f"Video {frag.video.path} has no stream time_base")
             # Keep ffmpeg on the selected keyframe when seek rounded down.
-            seek = max(0.0, seek + 0.5 * float(stream.time_base))
+            seek = max(0.0, seek + 0.5 * float(time_base))
         even_size = not (
             stream.codec_context.width % 2 or stream.codec_context.height % 2
         )
