@@ -2761,9 +2761,12 @@ class DataChain:
             missing: How to handle incomplete episodes (missing/empty `frames` or
                 missing `videos.<cam>`): `"raise"` (default) raises `ValueError`;
                 `"skip"` drops them with a warning.
-            compute_stats: Compute stats from retained numeric frames, excluding pixels.
-                By default, episode stats count each copy of a repeated episode.
-                Campaign stats require verified coverage with no duplicates.
+            compute_stats: By default (`False`), merges usable per-episode stats
+                (`episodes_stats.jsonl`) or verified full-campaign `meta/stats.json`,
+                returning `{}` for filtered LeRobot v3 datasets rather than reusing
+                stale pre-filter stats. Pass `compute_stats=True` to compute exact
+                numeric stats lazily on first `ds.meta.stats` access (excluding
+                image/video pixels).
         """
         from datachain.lib.lerobot_dataset import LeRobotDataset
 
