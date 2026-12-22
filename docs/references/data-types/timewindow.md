@@ -10,20 +10,24 @@ to [Foxglove Studio](https://foxglove.dev) via `foxglove_url()` or export to
 
 ```python
 import datachain as dc
+from datachain.lib.mcap import McapSlice
 from datachain.lib.time_window import to_rerun
 
-win = dc.TimeWindow(
-    uid="ep_001",
-    source="https://example.com/logs/ep_001.mcap",
-    start_s=1700000010.0,
-    end_s=1700000014.5,
-    clock="utc_epoch",
-    streams=["/cam_front/image_raw"],
+mcap = dc.read_mcap("s3://my-bucket/logs/").to_values("mcap")[0]
+sl = McapSlice(
+    mcap=mcap,
+    start=1_700_000_010_000_000_000,
+    end=1_700_000_014_500_000_000,
+    topics=["/cam_front/image_raw"],
+)
+win = dc.TimeWindow.from_mcap_slice(
+    sl,
     reason="frozen_camera",
     severity="fail",
+    measurements={"luma_delta": 0.0},
 )
 
-# Deep-link to the exact timestamp in Foxglove Studio
+# Deep-link to the exact timestamp in Foxglove Studio (presigns cloud files automatically)
 url = win.foxglove_url()
 
 # Export one or more windows to a Rerun .rrd recording (requires `pip install rerun-sdk`)
