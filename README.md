@@ -53,8 +53,11 @@ import datachain as dc
 
 
 def velocity_spike(mcap: dc.McapSlice) -> dc.TimeWindow | None:
-    states = [msg.to_joint_state() for msg in mcap.messages()]
-    if any(abs(v) > 3.0 for s in states for v in s.velocity):
+    if any(
+        abs(v) > 3.0
+        for msg in mcap.messages()
+        for v in msg.to_joint_state().velocity
+    ):
         return dc.TimeWindow.from_mcap_slice(mcap, reason="velocity_spike")
     return None
 
@@ -66,11 +69,11 @@ spikes = (
     .filter(dc.C("window.reason") == "velocity_spike")
     .save("velocity_spikes")
 )
-for window, path in spikes.limit(3).to_iter("window", "mcap.mcap.path"):
-    print(window.foxglove_url(file_url=f"https://files.example.com/{path}"))
+for window in spikes.limit(3).to_values("window"):
+    print(window.foxglove_url())
 ```
 
-The bundled ROS 2 CDR decoder needs no ROS install: `to_joint_state()`, `to_imu()`, `to_image()`, `to_diagnostics()` (typed models in `datachain.lib.mcap_ros2`). `foxglove_url()` needs an `http(s)://` URL, so pass `file_url=` for local paths or `s3://` sources; pass `clock="episode"` to `from_mcap_slice()` for boot-relative logs.
+The bundled ROS 2 CDR decoder needs no ROS install: `to_joint_state()`, `to_imu()`, `to_image()`, `to_diagnostics()` (typed models in `datachain.lib.mcap_ros2`). `TimeWindow.from_mcap_slice()` persists the `File` pointer so `window.foxglove_url()` presigns cloud sources (such as `s3://` or `gs://`) automatically — even after `.save()`; pass `file_url="https://..."` for local files or custom URLs, and `clock="episode"` for boot-relative logs.
 
 ## Revise without redoing
 

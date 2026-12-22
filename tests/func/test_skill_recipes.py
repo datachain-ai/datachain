@@ -2,6 +2,7 @@ import ast
 import os
 import re
 import sys
+from pathlib import Path
 from types import ModuleType
 from unittest.mock import patch
 
@@ -321,7 +322,12 @@ def test_skill_lerobot_qa_recipe_records_evidence_and_keeps_skipped_episodes(
     camera_rules = ("frozen_camera:", "black_camera:", "blur_camera:")
     for uid, qa in rows:
         assert isinstance(qa, dc.checks.RoboticsCheck)
-        assert all(w.uid == uid and w.source == recipe["root"] for w in qa.windows)
+        assert all(
+            w.uid == uid
+            and isinstance(w.file, dc.File)
+            and Path(w.file.get_fs_path()).resolve().is_relative_to(root.resolve())
+            for w in qa.windows
+        )
         # Every camera decodes, and the fixture's spatially uniform frames are blurry.
         assert not [a for a in qa.abstained if a.startswith(camera_rules)]
         blur = [w for w in qa.windows if w.reason == "blur_camera"]
@@ -713,8 +719,6 @@ def _make_mixed_lerobot_v3(
 
 
 def test_readme_quickstart_end_to_end(test_session_tmpfile, tmp_path, monkeypatch):
-    from pathlib import Path
-
     av = pytest.importorskip("av")
     torch = pytest.importorskip("torch")
 
