@@ -4,7 +4,7 @@
 TFRecord shard, produced by
 [`read_rlds`](../datachain.md#datachain.lib.dc.rlds.read_rlds).
 It uses a pure-Python TFRecord reader (no TensorFlow required) with CRC32C verification.
-Filter on episode metadata in SQL, then call `ep.read_steps(...)` to decode only the
+Filter on episode metadata, then call `ep.read_steps(...)` to decode only the
 requested step features on demand.
 
 ```python

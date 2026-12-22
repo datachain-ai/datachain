@@ -403,7 +403,7 @@ loader = DataLoader(ds, batch_size=32, shuffle=True, num_workers=4)
 
 `dc.read_rlds()` reads RLDS / Open X-Embodiment (DROID, OXE, Bridge, TFDS) TFRecord shards as one [`RldsEpisode`](../references/data-types/rlds.md) row per episode using a pure-Python TFRecord reader (no TensorFlow required) with CRC32C verification (install `google-crc32c` for native speed). It handles uncompressed and gzip-compressed shards (`compression="auto"|"none"|"gzip"`), indexing episode metadata (`num_steps`, `language_instruction`, `has_terminal`, `step_keys`, `metadata`, `issues`) in a single pass.
 
-**Filter episodes in SQL without decoding step payloads:**
+**Filter episodes on metadata without decoding step payloads:**
 
 ```python
 import datachain as dc
