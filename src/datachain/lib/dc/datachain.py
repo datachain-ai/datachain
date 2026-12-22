@@ -2703,8 +2703,9 @@ class DataChain:
             path: Local output directory (remote URIs raise `ValueError`).
             missing: Raise on incomplete episodes by default. Use `"skip"` to
                 omit them and record their UIDs in the manifest.
-            overwrite: Allow replacement of a nonempty output directory and an
-                existing external quarantine file.
+            overwrite: Allow replacing exporter-owned files in an existing
+                output directory (preserving unrelated files) and overwriting
+                an existing external quarantine file.
             chunks_size: Maximum number of episodes per chunk directory.
             video_mode: Full MP4s are byte-copied in every mode. For partial
                 clips, `"auto"` and `"reencode"` both use lossy FFmpeg encoding.
@@ -2727,7 +2728,9 @@ class DataChain:
             ```python
             import datachain as dc
 
-            episodes = dc.read_lerobot("hf://datasets/lerobot/pusht", anon=True)
+            episodes = dc.read_lerobot(
+                "hf://datasets/lerobot/pusht", missing="keep", anon=True
+            )
             clean = episodes.filter(dc.func.array.length("issues") == 0)
             bad = episodes.filter(dc.func.array.length("issues") > 0)
             out_dir = clean.to_lerobot(

@@ -81,10 +81,11 @@ def test_gap_windows_and_fill(fill, dtype):
     np.testing.assert_equal(result.values[missing], fill)
     assert result.values.dtype == dtype
     assert result.summary().missing_fraction == 5 / 9
+    ep_file = dc.File(path="episode.mcap")
     [gap] = result.gap_windows(
-        min_gap_duration=3, min_gap_samples=4, uid="u", source="uri"
+        min_gap_duration=3, min_gap_samples=4, uid="u", file=ep_file
     )
-    assert (gap.uid, gap.source, gap.start_s, gap.end_s) == ("u", "uri", 3, 7)
+    assert (gap.uid, gap.file, gap.start_s, gap.end_s) == ("u", ep_file, 3, 7)
     assert gap.measurements == {
         "missing_samples": 4,
         "start_index": 3,
@@ -291,9 +292,10 @@ def test_empty_source_with_epoch_ns_target():
     assert aligned.target_ts.dtype == np.int64
     assert aligned.valid_mask.tolist() == [False, False]
     assert aligned.indices.tolist() == [-1, -1]
-    [gap] = aligned.gap_windows(clock="log_ns", uid="u", source="s", streams=["/cam"])
+    ep_file = dc.File(path="bag.mcap")
+    [gap] = aligned.gap_windows(clock="log_ns", uid="u", file=ep_file, streams=["/cam"])
     assert gap.uid == "u"
-    assert gap.source == "s"
+    assert gap.file == ep_file
     assert gap.streams == ["/cam"]
     assert gap.start_ns == base
     assert gap.end_ns == base + 2_000_000_000
@@ -338,6 +340,17 @@ def test_asof_drift_summary_is_datamodel(test_session):
     assert summary.missing_count == 0
 
 
+def test_mixed_float32_float64_causality_preserved():
+    res = asof_align(
+        np.array([1700000000], dtype=np.float32),
+        np.array([1700000030], dtype=np.float64),
+        direction="backward",
+        tolerance=0,
+    )
+    assert res.valid_mask.tolist() == [False]
+    assert res.indices.tolist() == [-1]
+
+
 @pytest.mark.parametrize("direction", ["backward", "forward", "nearest"])
 def test_mixed_float32_float64_30hz_grid(direction):
     t64 = np.arange(300, dtype=np.float64) / 30.0
@@ -345,7 +358,14 @@ def test_mixed_float32_float64_30hz_grid(direction):
     expected = np.arange(300, dtype=np.int64)
 
     for target, source in [(t32, t64), (t64, t32)]:
-        res = asof_align(target, source, direction=direction, tolerance=0.0)
-        np.testing.assert_array_equal(res.indices, expected)
-        assert res.valid_mask.all()
-        np.testing.assert_array_equal(res.dt, np.zeros(300, dtype=np.float64))
+        res = asof_align(target, source, direction=direction, tolerance=1e-5)
+        if direction == "nearest":
+            np.testing.assert_array_equal(res.indices, expected)
+            assert res.valid_mask.all()
+            assert (np.abs(res.dt) <= 1e-5).all()
+        elif direction == "backward":
+            assert (res.dt[res.valid_mask] >= 0).all()
+            assert (np.abs(res.dt[res.valid_mask]) <= 1e-5).all()
+        else:
+            assert (res.dt[res.valid_mask] <= 0).all()
+            assert (np.abs(res.dt[res.valid_mask]) <= 1e-5).all()

@@ -58,6 +58,8 @@ def _parquet(path: Path, table: pa.Table) -> None:
 
 
 def _last_playable_pts(container, stream, origin: float, target: float) -> float | None:
+    import av
+
     def _max_pts() -> float | None:
         last: float | None = None
         for frame in container.decode(stream):
@@ -73,7 +75,7 @@ def _last_playable_pts(container, stream, origin: float, target: float) -> float
         )
         try:
             container.seek(seek_pts, stream=stream, backward=True)
-        except Exception:  # noqa: BLE001
+        except av.error.FFmpegError:
             container.seek(0)
     last_pts = _max_pts()
     if last_pts is None and target > 1.0:
@@ -413,10 +415,18 @@ def _write_dataset(
     missing: Literal["raise", "skip"],
     video_mode: Literal["auto", "copy", "reencode"],
     chunks_size: int,
+    quarantined_uids: set[str] | None = None,
 ) -> dict:
     selection = _read_episodes(chain, missing)
     episodes, sources = selection.episodes, selection.sources
     episodes.sort(key=lambda ep: (ep.uri, ep.index, ep.uid))
+    if quarantined_uids:
+        exported_uids = {ep.uid for ep in episodes}
+        if overlap := sorted(exported_uids & quarantined_uids):
+            raise ValueError(
+                "Overlapping UIDs between exported episodes and quarantine_chain: "
+                f"{overlap[:5]}"
+            )
     for key in episodes[0].cameras:
         if Path(key).name != key or key in (".", "..", ""):
             raise ValueError(f"Invalid video key {key!r}")
@@ -556,6 +566,8 @@ def _quarantine_value(value):
 
 
 def _quarantine_columns(chain: "DataChain", reason_col: str | None) -> dict[str, str]:
+    if "uid" not in chain.schema:
+        raise ValueError("quarantine_chain must include a 'uid' column")
     cols = {key: key for key in ("uid", "episode_index") if key in chain.schema}
     if "source" in chain.schema and "uri" in getattr(
         unwrap_optional(chain.schema["source"])[0], "model_fields", {}
@@ -595,6 +607,8 @@ def _quarantine(
         use_qa_default = "_qa" in cols
         for row in chain.to_iter(*cols.values()):
             raw = dict(zip(cols, row, strict=True))
+            if raw["uid"] is None:
+                raise ValueError("quarantine_chain contains a null 'uid' value")
             if use_qa_default:
                 qa = raw.pop("_qa")
                 issues = raw.pop("_issues", None)
@@ -681,23 +695,88 @@ def _validate_local_path(path: str | os.PathLike[str], *, name: str = "path") ->
     return Path(raw)
 
 
+_EXPORTER_OWNED_ENTRIES = ("meta", "data", "videos", "_manifest.json")
+
+
+def _install_targets(
+    root: Path,
+    out: Path,
+    overwrite: bool,
+    internal_quarantine: Path | None,
+) -> list[Path]:
+    names = set(_EXPORTER_OWNED_ENTRIES)
+    if (root / "quarantine.jsonl").exists() or (
+        overwrite
+        and (out / "_manifest.json").exists()
+        and (out / "quarantine.jsonl").exists()
+    ):
+        names.add("quarantine.jsonl")
+    targets = [Path(name) for name in sorted(names)]
+    if internal_quarantine is not None and internal_quarantine not in targets:
+        targets.append(internal_quarantine)
+    return targets
+
+
+def _ensure_parent_dirs(path: Path, stop: Path, created: list[Path]) -> None:
+    missing: list[Path] = []
+    cur = path.parent
+    while not cur.exists() and cur != stop:
+        missing.append(cur)
+        cur = cur.parent
+    for directory in reversed(missing):
+        directory.mkdir()
+        created.append(directory)
+
+
+def _rollback_install(
+    installed: list[tuple[Path, Path]],
+    backed_up: list[tuple[Path, Path]],
+    created_dirs: list[Path],
+) -> None:
+    for src, dest in reversed(installed):
+        if dest.exists() or dest.is_symlink():
+            dest.rename(src)
+    for orig, bkp in reversed(backed_up):
+        if bkp.exists() or bkp.is_symlink():
+            bkp.rename(orig)
+    for directory in reversed(created_dirs):
+        try:
+            directory.rmdir()
+        except OSError:
+            pass
+
+
 def _install_dataset_in_place(
     root: Path,
     out: Path,
     backup: Path,
     overwrite: bool,
     staged: tuple[Path, Path] | None,
+    internal_quarantine: Path | None = None,
 ) -> None:
     if out.is_symlink() or not out.is_dir() or (not overwrite and any(out.iterdir())):
         raise FileExistsError(out)
+    targets = _install_targets(root, out, overwrite, internal_quarantine)
     backup.mkdir()
-    moved_new: list[str] = []
+    backed_up: list[tuple[Path, Path]] = []
+    installed: list[tuple[Path, Path]] = []
+    created_dirs: list[Path] = []
     try:
-        for entry in list(out.iterdir()):
-            entry.rename(backup / entry.name)
-        for entry in list(root.iterdir()):
-            entry.rename(out / entry.name)
-            moved_new.append(entry.name)
+        for i, rel in enumerate(targets):
+            existing = out / rel
+            if existing.exists() or existing.is_symlink():
+                if not overwrite:
+                    raise FileExistsError(existing)
+                bkp = backup / f"entry_{i}"
+                existing.rename(bkp)
+                backed_up.append((existing, bkp))
+        for rel in targets:
+            src = root / rel
+            if src.exists():
+                dest = out / rel
+                _ensure_parent_dirs(dest, out, created_dirs)
+                src.rename(dest)
+                installed.append((src, dest))
         if staged is not None:
             dest, external = staged
             if overwrite:
@@ -705,12 +784,7 @@ def _install_dataset_in_place(
             else:
                 external.hardlink_to(dest)
     except BaseException:
-        for name in moved_new:
-            installed = out / name
-            if installed.exists() or installed.is_symlink():
-                installed.rename(root / name)
-        for entry in list(backup.iterdir()):
-            entry.rename(out / entry.name)
+        _rollback_install(installed, backed_up, created_dirs)
         raise
 
 
@@ -720,19 +794,14 @@ def _install_dataset(
     backup: Path,
     overwrite: bool,
     staged: tuple[Path, Path] | None,
+    internal_quarantine: Path | None = None,
 ) -> None:
-    if out.exists() and os.path.samefile(out, Path.cwd()):
-        _install_dataset_in_place(root, out, backup, overwrite, staged)
+    if out.exists() or out.is_symlink():
+        _install_dataset_in_place(
+            root, out, backup, overwrite, staged, internal_quarantine
+        )
         return
     try:
-        if out.exists():
-            out.rename(backup)
-            if (
-                backup.is_symlink()
-                or not backup.is_dir()
-                or (not overwrite and any(backup.iterdir()))
-            ):
-                raise FileExistsError(out)
         root.rename(out)
         if staged is not None:
             dest, external = staged
@@ -744,9 +813,7 @@ def _install_dataset(
     except BaseException as exc:
         if not root.exists() and out.exists():
             out.rename(root)
-        if backup.exists():
-            backup.rename(out)
-        elif (
+        if (
             isinstance(exc, OSError)
             and not overwrite
             and out.is_dir()
@@ -790,27 +857,28 @@ def export_lerobot(
         count = 0
         quarantined_uids: set[str] = set()
         staged = None
+        internal_quarantine: Path | None = None
         if quarantine_chain is not None or quarantine_path is not None:
             dest, external, name = _quarantine_target(
                 out, root, quarantine_path, overwrite, cleanup
             )
             if external is not None:
                 staged = dest, external
+            else:
+                internal_quarantine = Path(name)
             count, quarantined_uids = _quarantine(
                 dest, quarantine_chain, quarantine_reason_col
             )
-        manifest = _write_dataset(chain, root, missing, video_mode, chunks_size)
-        exported_uids = {ep["source_uid"] for ep in manifest["episodes"]}
-        if overlap := sorted(exported_uids & quarantined_uids):
-            raise ValueError(
-                "Overlapping UIDs between exported episodes and quarantine_chain: "
-                f"{overlap[:5]}"
-            )
+        manifest = _write_dataset(
+            chain, root, missing, video_mode, chunks_size, quarantined_uids
+        )
         manifest.update(
             source_revision=source_revision,
             quarantined_count=count,
             quarantine_file=name,
         )
         (root / "_manifest.json").write_text(json.dumps(manifest, sort_keys=True))
-        _install_dataset(root, out, Path(tmp) / "previous", overwrite, staged)
+        _install_dataset(
+            root, out, Path(tmp) / "previous", overwrite, staged, internal_quarantine
+        )
     return out

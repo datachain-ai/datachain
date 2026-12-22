@@ -202,7 +202,7 @@ def test_missing_and_overwrite(tmp_path, test_session):
     assert sentinel.exists()
     quarantine = tmp_path / "custom.jsonl"
     chain.to_lerobot(out, overwrite=True, missing="skip", quarantine_path=quarantine)
-    assert not sentinel.exists()
+    assert sentinel.exists()
     manifest = json.loads((out / "_manifest.json").read_text())
     assert manifest["skipped_count"] == manifest["kept_count"] == 1
     assert manifest["skipped_uids"] == [src.as_uri() + ":0"]
@@ -390,16 +390,22 @@ def test_quarantine_validation_precedes_export(tmp_path, test_session, monkeypat
 
 
 def test_overwrite_restores_on_interrupt(tmp_path, test_session, monkeypatch):
-
     chain = dc.read_lerobot(_v2_campaign(tmp_path / "src"), session=test_session)
     out = tmp_path / "out"
     out.mkdir()
     sentinel = out / "original"
     sentinel.touch()
+    (out / "meta").mkdir()
+    prior_info = out / "meta/info.json"
+    prior_info.write_text('{"prior": true}')
     rename = Path.rename
 
     def interrupt(path, dest):
-        if path.name == "dataset" and dest == out:
+        if (
+            path.parent.name == "dataset"
+            and path.name == "meta"
+            and dest == out / "meta"
+        ):
             raise KeyboardInterrupt
         return rename(path, dest)
 
@@ -407,6 +413,7 @@ def test_overwrite_restores_on_interrupt(tmp_path, test_session, monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         chain.to_lerobot(out, overwrite=True)
     assert sentinel.is_file()
+    assert prior_info.read_text() == '{"prior": true}'
 
 
 def test_rewritten_frame_schema(tmp_path, test_session):
@@ -587,13 +594,46 @@ def test_existing_external_quarantine(tmp_path, test_session, monkeypatch):
 def test_quarantine_nonfinite_reason(tmp_path, test_session):
     chain = dc.read_lerobot(_v2_campaign(tmp_path / "src"), session=test_session)
     audit = dc.read_values(
-        reason=[[1.0, float("nan"), float("inf"), float("-inf")]], session=test_session
+        uid=["q0"],
+        reason=[[1.0, float("nan"), float("inf"), float("-inf")]],
+        session=test_session,
     )
     out = chain.to_lerobot(tmp_path / "out", quarantine_chain=audit)
     record = json.loads(
         (out / "quarantine.jsonl").read_text(), parse_constant=pytest.fail
     )
-    assert record == {"reason": [1.0, None, None, None]}
+    assert record == {"uid": "q0", "reason": [1.0, None, None, None]}
+
+
+def test_quarantine_uid_required_and_disjoint_before_write(
+    tmp_path, test_session, monkeypatch
+):
+    src = _v2_campaign(tmp_path / "src", video=True)
+    chain = dc.read_lerobot(src, session=test_session)
+
+    # Missing uid column in quarantine_chain
+    no_uid = dc.read_values(reason=["bad"], session=test_session)
+    with pytest.raises(ValueError, match="must include a 'uid' column"):
+        chain.to_lerobot(tmp_path / "out_no_uid", quarantine_chain=no_uid)
+
+    # Null uid value in quarantine_chain
+    null_uid = dc.read_values(
+        uid=["q0", None], reason=["ok", "bad"], session=test_session
+    )
+    with pytest.raises(ValueError, match="null 'uid'"):
+        chain.to_lerobot(tmp_path / "out_null_uid", quarantine_chain=null_uid)
+
+    # Overlapping uid must fail before any parquet or video writing occurs
+    def unexpected(*args, **kwargs):
+        pytest.fail("export wrote data/videos before checking UID disjointness")
+
+    monkeypatch.setattr("datachain.lib.lerobot_export._parquet", unexpected)
+    monkeypatch.setattr("datachain.lib.lerobot_export._write_videos", unexpected)
+    with pytest.raises(ValueError, match="Overlapping UIDs"):
+        chain.to_lerobot(
+            tmp_path / "out_overlap",
+            quarantine_chain=chain.filter(dc.C("episode_index") == 0),
+        )
 
 
 def test_tasks_parquet_uses_pandas_string_index_and_episode_meta_coords(

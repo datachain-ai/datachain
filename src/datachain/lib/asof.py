@@ -3,7 +3,6 @@
 Temporary in-memory workaround for `.map()` / UDFs until SQL `ASOF JOIN` exists.
 """
 
-import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from math import floor, isfinite, isnan
@@ -14,7 +13,13 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 from datachain.lib.data_model import DataModel
-from datachain.lib.time_window import NON_NEGATIVE_CLOCKS, TimeWindow
+from datachain.lib.file import File
+from datachain.lib.time_window import (
+    NON_NEGATIVE_CLOCKS,
+    ClockDomain,
+    Severity,
+    TimeWindow,
+)
 
 
 class AsofDriftSummary(DataModel):
@@ -82,13 +87,13 @@ class AsofAlignment:
         *,
         min_gap_duration: float = 0.0,
         min_gap_samples: int = 1,
-        clock: str = "episode",
+        clock: ClockDomain = "episode",
         unit: Literal["s", "ns"] | None = None,
         streams: str | Sequence[str] = "asof",
         reason: str = "asof_alignment_gap",
-        severity: str = "warn",
+        severity: Severity = "warn",
         uid: str = "",
-        source: str = "",
+        file: File | None = None,
     ) -> list[TimeWindow]:
         """Return contiguous missing intervals on the target clock."""
         return asof_gap_windows(
@@ -102,7 +107,7 @@ class AsofAlignment:
             reason=reason,
             severity=severity,
             uid=uid,
-            source=source,
+            file=file,
         )
 
 
@@ -217,27 +222,6 @@ def _prepare_timestamp_pair(
         )
     if _large_integers(target) or _large_integers(source):
         raise ValueError("Mixed integer/float timestamps exceed float64 precision")
-    if (
-        target.dtype.kind == "f"
-        and source.dtype.kind == "f"
-        and target.dtype != source.dtype
-    ):
-        cmp_dtype = (
-            target.dtype
-            if target.dtype.itemsize < source.dtype.itemsize
-            else source.dtype
-        )
-        t_cmp = target.astype(cmp_dtype)
-        s_cmp = source.astype(cmp_dtype)
-        if not (np.isfinite(t_cmp).all() and np.isfinite(s_cmp).all()):
-            raise ValueError(f"Mixed float timestamps exceed {cmp_dtype} finite range")
-        return (
-            t_cmp,
-            s_cmp,
-            np.full(target.shape, np.nan, dtype=np.float64),
-            np.full(target.shape, np.nan, dtype=np.float64),
-            tolerance,
-        )
     dtype = np.result_type(source.dtype, target.dtype, np.float64)
     return (
         target.astype(dtype),
@@ -378,13 +362,13 @@ def asof_gap_windows(
     *,
     min_gap_duration: float = 0.0,
     min_gap_samples: int = 1,
-    clock: str = "episode",
+    clock: ClockDomain = "episode",
     unit: Literal["s", "ns"] | None = None,
     streams: str | Sequence[str] = "asof",
     reason: str = "asof_alignment_gap",
-    severity: str = "warn",
+    severity: Severity = "warn",
     uid: str = "",
-    source: str = "",
+    file: File | None = None,
 ) -> list[TimeWindow]:
     """Return half-open missing intervals with durations in seconds.
 
@@ -408,7 +392,7 @@ def asof_gap_windows(
         reason: Reason recorded for each gap.
         severity: Severity assigned to each gap.
         uid: Source identifier stored in each window's `uid`.
-        source: Source URI stored in each window's `source`.
+        file: Optional `File` pointer stored in each window's `file`.
     """
     if unit not in (None, "s", "ns"):
         raise ValueError(f"Unknown unit {unit!r}; expected 's', 'ns', or None")
@@ -451,7 +435,7 @@ def asof_gap_windows(
             windows.append(
                 TimeWindow(
                     uid=uid,
-                    source=source,
+                    file=file,
                     start_s=begin / scale,
                     end_s=finish / scale,
                     start_ns=begin if exact_ns else None,
@@ -460,14 +444,12 @@ def asof_gap_windows(
                     streams=stream_list,
                     severity=severity,
                     reason=reason,
-                    measurements_json=json.dumps(
-                        {
-                            "missing_samples": count,
-                            "start_index": int(start),
-                            "end_index": int(stop - 1),
-                            "duration_s": duration,
-                        }
-                    ),
+                    measurements={
+                        "missing_samples": count,
+                        "start_index": int(start),
+                        "end_index": int(stop - 1),
+                        "duration_s": duration,
+                    },
                 )
             )
     return windows
