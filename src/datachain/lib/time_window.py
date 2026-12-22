@@ -481,6 +481,16 @@ class TimeWindow(DataModel):
             raise ValueError(f"measurements_json must be valid JSON: {exc}") from exc
         if not isinstance(parsed, dict):
             raise ValueError("measurements_json must encode a JSON object")  # noqa: TRY004
+        # Guard against deeply nested JSON even on runtimes with iterative JSON parsers.
+        stack: list[tuple[Any, int]] = [(parsed, 1)]
+        while stack:
+            node, depth = stack.pop()
+            if depth > 64:
+                raise ValueError("measurements_json nesting depth exceeds limit (64)")
+            if isinstance(node, dict):
+                stack.extend((v, depth + 1) for v in node.values())
+            elif isinstance(node, list):
+                stack.extend((v, depth + 1) for v in node)
         return value
 
     @model_validator(mode="after")
