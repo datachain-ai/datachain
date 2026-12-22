@@ -759,3 +759,16 @@ def test_to_rerun_real_sdk_smoke(tmp_path):
     out = to_rerun([w], tmp_path / "real.rrd")
     assert out.is_file()
     assert out.stat().st_size > 0
+
+
+def test_from_mcap_slice_rejects_header_stamp_clock():
+    from datachain.lib.mcap import McapFile, McapSlice
+
+    sl = McapSlice(
+        mcap=McapFile(path="run.mcap"),
+        start=1_700_000_000_000_000_000,
+        end=1_700_000_001_000_000_000,
+        topics=["/cam"],
+    )
+    with pytest.raises(ValueError, match="header_stamp"):
+        TimeWindow.from_mcap_slice(sl, clock="header_stamp")

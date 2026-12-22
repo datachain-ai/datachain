@@ -16,14 +16,14 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import numpy as np
-from PIL import Image as PilImage
-from PIL import UnidentifiedImageError
 from pydantic import ConfigDict, Field, field_validator, model_validator
 
 from datachain.lib.data_model import DataModel
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Callable, Iterable, Iterator
+
+    from PIL import Image as PilImage
 
     from datachain.lib.file import File, VideoFragment
     from datachain.lib.mcap import McapSlice
@@ -166,6 +166,9 @@ def _format_measurement(value: Any) -> str:
 
 
 def _detect_and_verify_image_bytes(data: bytes) -> str:
+    from PIL import Image as PilImage
+    from PIL import UnidentifiedImageError
+
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
         mime = "image/png"
     elif data.startswith(b"\xff\xd8\xff"):
@@ -235,6 +238,8 @@ def _normalize_array_to_uint8(array: np.ndarray) -> np.ndarray:
 
 
 def _normalize_pil_image(img: PilImage.Image, *, allow_la: bool) -> PilImage.Image:
+    from PIL import Image as PilImage
+
     if img.mode in ("I", "F") or img.mode.startswith("I;16"):
         return PilImage.fromarray(_normalize_array_to_uint8(np.asarray(img)))
     if img.mode == "LA":
@@ -244,28 +249,40 @@ def _normalize_pil_image(img: PilImage.Image, *, allow_la: bool) -> PilImage.Ima
     return img.convert("RGB")
 
 
-def _encode_keyframe_data_uri(frame: Any) -> str:
-    if isinstance(frame, (bytes, bytearray, memoryview)):
-        raw = bytes(frame)
+def _prepare_image(image: Any, *, allow_la: bool, kind_name: str) -> tuple[str, Any]:
+    from PIL import Image as PilImage
+
+    if isinstance(image, (bytes, bytearray, memoryview)):
+        raw = bytes(image)
         mime = _detect_and_verify_image_bytes(raw)
-    elif isinstance(frame, (PilImage.Image, np.ndarray)):
-        pil = (
-            _normalize_pil_image(frame, allow_la=True)
-            if isinstance(frame, PilImage.Image)
-            else PilImage.fromarray(_normalize_array_to_uint8(frame))
-        )
+        return ("bytes", (mime, raw))
+    if isinstance(image, PilImage.Image):
+        return ("pil", _normalize_pil_image(image, allow_la=allow_la))
+    if isinstance(image, np.ndarray):
+        return ("array", _normalize_array_to_uint8(image))
+    raise TypeError(
+        f"Unsupported {kind_name} type {type(image).__name__}; "
+        "expected bytes, PIL.Image.Image, or numpy.ndarray"
+    )
+
+
+def _encode_keyframe_data_uri(frame: Any) -> str:
+    from PIL import Image as PilImage
+
+    kind, payload = _prepare_image(frame, allow_la=True, kind_name="keyframe")
+    if kind == "bytes":
+        mime, raw = payload
+    else:
+        pil = payload if kind == "pil" else PilImage.fromarray(payload)
         buf = io.BytesIO()
         pil.save(buf, format="PNG")
         mime, raw = "image/png", buf.getvalue()
-    else:
-        raise TypeError(
-            f"Unsupported keyframe type {type(frame).__name__}; "
-            "expected bytes, PIL.Image.Image, or numpy.ndarray"
-        )
     return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
 
 
 def _normalize_window_keyframes(entry: Any) -> list[Any]:
+    from PIL import Image as PilImage
+
     if entry is None:
         return []
     if isinstance(entry, (bytes, bytearray, memoryview, PilImage.Image, np.ndarray)):
@@ -379,18 +396,12 @@ def _log_rerun_scalar(rr: Any, rec: Any, entity_path: str, value: float) -> None
 
 
 def _prepare_rerun_image(image: Any) -> tuple[str, Any]:
-    if isinstance(image, (bytes, bytearray, memoryview)):
-        raw = bytes(image)
-        _detect_and_verify_image_bytes(raw)
-        return ("bytes", raw)
-    if isinstance(image, PilImage.Image):
-        return ("array", np.asarray(_normalize_pil_image(image, allow_la=False)))
-    if isinstance(image, np.ndarray):
-        return ("array", _normalize_array_to_uint8(image))
-    raise TypeError(
-        f"Unsupported frame type {type(image).__name__}; "
-        "expected bytes, PIL.Image.Image, or numpy.ndarray"
-    )
+    kind, payload = _prepare_image(image, allow_la=False, kind_name="frame")
+    if kind == "bytes":
+        return ("bytes", payload[1])
+    if kind == "pil":
+        return ("array", np.asarray(payload))
+    return ("array", payload)
 
 
 def _log_prepared_rerun_image(
@@ -404,6 +415,8 @@ def _log_prepared_rerun_image(
         if hasattr(rr, "EncodedImage"):
             rec.log(entity_path, rr.EncodedImage(contents=payload))
         else:
+            from PIL import Image as PilImage
+
             with PilImage.open(io.BytesIO(payload)) as img:
                 norm = _normalize_pil_image(img, allow_la=False)
                 rec.log(entity_path, rr.Image(np.asarray(norm)))
@@ -580,6 +593,10 @@ class TimeWindow(DataModel):
         supply `epoch_origin_ns` / `epoch_origin_s` with an absolute clock
         (`"utc_epoch"` or `"log_ns"`) to shift relative timestamps into wall time.
         """
+        if clock == "header_stamp":
+            raise ValueError(
+                "McapSlice only carries log_time; clock='header_stamp' is not supported"
+            )
         if slice.end < slice.start:
             raise ValueError(
                 f"McapSlice end ({slice.end}) must be >= start ({slice.start})"
@@ -746,6 +763,24 @@ class TimeWindow(DataModel):
         )
 
 
+def _prepare_series(
+    series_map: Mapping[str, Sequence[tuple[float, Any]]] | None,
+    ts_name: str,
+    prepare_value: Callable[[Any], Any],
+) -> list[tuple[str, float, Any]]:
+    if series_map is None:
+        return []
+    return [
+        (
+            entity_path,
+            _validate_finite_number(ts, name=ts_name),
+            prepare_value(value),
+        )
+        for entity_path, series in series_map.items()
+        for ts, value in series
+    ]
+
+
 def _prepare_rerun_inputs(
     windows: TimeWindow | Iterable[TimeWindow],
     frames: Mapping[str, Sequence[tuple[float, Any]]] | None,
@@ -777,23 +812,12 @@ def _prepare_rerun_inputs(
         )
     timeline_kind = next(iter(kinds)) if kinds else "duration"
 
-    prepared_frames: list[tuple[str, float, tuple[str, Any]]] = []
-    if frames is not None:
-        for entity_path, series in frames.items():
-            for ts, image in series:
-                ts_val = _validate_finite_number(ts, name="frame timestamp")
-                prepared_frames.append(
-                    (entity_path, ts_val, _prepare_rerun_image(image))
-                )
-
-    prepared_scalars: list[tuple[str, float, float]] = []
-    if scalars is not None:
-        for entity_path, series in scalars.items():
-            for ts, value in series:
-                ts_val = _validate_finite_number(ts, name="scalar timestamp")
-                scalar_val = _validate_finite_number(value, name="scalar value")
-                prepared_scalars.append((entity_path, ts_val, scalar_val))
-
+    prepared_frames = _prepare_series(frames, "frame timestamp", _prepare_rerun_image)
+    prepared_scalars = _prepare_series(
+        scalars,
+        "scalar timestamp",
+        lambda v: _validate_finite_number(v, name="scalar value"),
+    )
     return window_list, timeline_kind, prepared_frames, prepared_scalars
 
 
