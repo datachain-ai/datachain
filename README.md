@@ -7,8 +7,6 @@
 DataChain reads LeRobot (v2.0, v2.1, v3), MCAP / ROS 2, HDF5 and RLDS recordings in place on S3, GCS, Azure or local storage.
 `dc.checks.robotics` runs deterministic, PTS-sampled QA on LeRobot episodes, returning sampled `TimeWindow` evidence for inspection and Rerun (and Foxglove for MCAP logs); clean episodes become versioned splits loaded into PyTorch or exported to LeRobot v3 with normalization stats recomputed for what you kept.
 
-Working with RL rollouts or agent trajectories? See [rldbg](https://github.com/datachain-ai/rldbg).
-
 ## Quickstart — audit and split robot episodes
 
 Install with `pip install 'datachain[video,torch]'`.
@@ -41,7 +39,7 @@ train = train.save("train_episodes", to="manifests/train").order_by("uid")
 dataset = train.settings(cache=True).to_pytorch_lerobot(compute_stats=True)
 ```
 
-Each `TimeWindow` records the episode `uid`, `[start_s, end_s)` interval, affected `streams`, `reason`, and `measurements`; pass `windows` to `to_rerun(windows, "review.rrd")` from `datachain.lib.time_window` (`rerun-sdk`) to scrub flagged intervals in Rerun.
+Each `TimeWindow` records the episode `uid`, `[start_s, end_s)` interval, affected `streams`, `reason`, and `measurements`; pass `windows` to `to_rerun(windows, "review.rrd")` from `datachain.lib.time_window` (`rerun-sdk`) to export flagged intervals, logs, and measurements (plus optional frames) to Rerun.
 
 - **Evidence, not scores:** each episode gets a `RoboticsCheck` — frozen, black or blurred cameras, idle head/tail, gripper no-ops, timestamp drift, joint spikes and action-chunk boundaries — with a `TimeWindow` per finding.
 - **Nothing passes silently:** I/O and codec failures set `status="error"` (or `"fail"` if another rule fired); inapplicable checks (missing column, short clip, or missing camera under `missing="keep"`) record in `qa.abstained`. Requiring `status == "pass"` and `len(qa.abstained) == 0` enforces full coverage; audit gaps with `qa.filter(dc.func.or_(dc.C("qa.status") == "error", dc.func.array.length("qa.abstained") > 0))`.
@@ -140,7 +138,7 @@ datachain skill install --target agents --local   # also: claude, codex, cursor,
 In a pre-registered held-out evaluation, Claude Code with the DataChain skill reached verified results
 [2.7× faster than without a skill](https://github.com/datachain-ai/datachain/blob/main/docs/benchmarks.md#coding-agents-on-heavy-media-tasks); Codex showed no overall gain.
 Agents start with [SKILL.md](https://github.com/datachain-ai/datachain/blob/main/src/datachain/skill/datachain/SKILL.md)
-and [llms.txt](https://github.com/datachain-ai/datachain/blob/main/llms.txt); more skills live in [datachain-ai/skills](https://github.com/datachain-ai/skills).
+and [llms.txt](https://github.com/datachain-ai/datachain/blob/main/llms.txt).
 
 **Works with:** Foxglove · Rerun · LeRobot / PyTorch · DuckDB · Polars
 

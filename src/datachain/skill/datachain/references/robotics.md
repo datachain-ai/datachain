@@ -27,7 +27,7 @@ windows = (
     .limit(50)
     .to_values("w")
 )
-# Scrub in Rerun (pip install rerun-sdk):
+# Export flagged intervals/logs to Rerun (pip install rerun-sdk):
 # from datachain.lib.time_window import to_rerun; to_rerun(windows, "review.rrd")
 incomplete = qa.filter(
     dc.func.or_(
@@ -85,7 +85,7 @@ strict_pass = dc.func.and_(
     dc.func.array.length("qa.abstained") == 0,
 )
 clean = qa.filter(strict_pass)
-rejected = qa.filter(~strict_pass)
+rejected = qa.filter(dc.func.not_(strict_pass))
 clean.to_lerobot(
     "exported_lerobot",
     quarantine_chain=rejected,
@@ -156,8 +156,8 @@ Align multi-rate sensor streams to a sorted target clock in the same clock domai
 
 ## HDF5 episodes
 
-`dc.read_hdf5(path, *, profile="auto", episode_group=None, column="episode", missing="raise")` (`pip install 'datachain[hdf5]'`) emits one `dc.Hdf5Episode` row per episode for ALOHA (one file per episode), robomimic and Isaac Lab (`/data/<demo>` groups), or generic containers (`episode_group=`). Only metadata is indexed; `episode.read_dataset("actions", start=0, stop=10)` (robomimic/Isaac Lab key; ALOHA uses `"action"`) opens the file read-only per call, so it is fork-safe under `parallel`. For state-only QA, pass a dict of named arrays (with `timestamp` in seconds) to `dc.checks.check_episode(cols, videos=None, uid=episode.uid, source=episode.file.get_uri())`.
+`dc.read_hdf5(path, *, profile="auto", episode_group=None, column="episode", missing="raise")` (`pip install 'datachain[hdf5]'`) emits one `dc.Hdf5Episode` row per episode for ALOHA (one file per episode), robomimic and Isaac Lab (`/data/<demo>` groups), or generic containers (`episode_group=`). Only metadata is indexed; `episode.read_dataset("actions", start=0, stop=10)` (robomimic/Isaac Lab key; ALOHA uses `"action"`) opens the file read-only per call, so it is fork-safe under `parallel`. For state-only QA, pass a dict of named arrays (with `timestamp` in seconds) to `dc.checks.check_episode(cols, videos=None, checks=[...], uid=episode.uid, source=episode.file.get_fs_path())`.
 
 ## RLDS / TFRecord episodes
 
-`dc.read_rlds(path, column="episode", *, compression="auto", missing="raise")` reads RLDS TFRecord shards (DROID, OXE, Bridge, TFDS) in pure Python with no TensorFlow, one `dc.RldsEpisode` row per episode. Indexing scans each TFRecord payload once to record episode offsets and summary counts; `episode.read_steps(columns=None)` decodes the requested step columns on demand and seeks to the episode by byte offset (gzip shards decompress from the start). For state-only QA, transpose `episode.read_steps(...)` into a `{name: array}` dict with `timestamp` in seconds and call `dc.checks.check_episode(cols, videos=None, uid=episode.uid, source=episode.file.get_uri())`.
+`dc.read_rlds(path, column="episode", *, compression="auto", missing="raise")` reads RLDS TFRecord shards (DROID, OXE, Bridge, TFDS) in pure Python with no TensorFlow, one `dc.RldsEpisode` row per episode. Indexing scans each TFRecord payload once to record episode offsets and summary counts; `episode.read_steps(columns=None)` decodes the requested step columns on demand and seeks to the episode by byte offset (gzip shards decompress from the start). For state-only QA, transpose `episode.read_steps(...)` into a `{name: array}` dict with `timestamp` in seconds and call `dc.checks.check_episode(cols, videos=None, checks=[...], uid=episode.uid, source=episode.file.get_fs_path())`.

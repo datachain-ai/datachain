@@ -680,8 +680,8 @@ def _make_mixed_lerobot_v3(
         vid = root / f"videos/{cam_key}/chunk-000/file-{ep:03d}.mp4"
         with av.open(str(vid), "w") as container:
             stream = container.add_stream("libx264", rate=fps)
-            stream.width = stream.height = 64
-            stream.pix_fmt = "yuv420p"
+            stream.codec_context.width = stream.codec_context.height = 64
+            stream.codec_context.pix_fmt = "yuv420p"
             for i in range(n_frames):
                 arr = (
                     np.zeros((64, 64, 3), dtype=np.uint8)
