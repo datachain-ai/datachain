@@ -625,7 +625,7 @@ def test_quarantine_uid_required_and_disjoint_before_write(
 
     # Overlapping uid must fail before any parquet or video writing occurs
     def unexpected(*args, **kwargs):
-        pytest.fail("export wrote data/videos before checking UID disjointness")
+        pytest.fail("export wrote data/videos before checking for overlapping UIDs")
 
     monkeypatch.setattr("datachain.lib.lerobot_export._parquet", unexpected)
     monkeypatch.setattr("datachain.lib.lerobot_export._write_videos", unexpected)
