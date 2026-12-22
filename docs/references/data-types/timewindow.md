@@ -1,6 +1,6 @@
 # TimeWindow
 
-`TimeWindow` is an immutable [`DataModel`](index.md#datachain.lib.data_model.DataModel)
+`TimeWindow` is a shallowly frozen [`DataModel`](index.md#datachain.lib.data_model.DataModel)
 representing an evidence interval `[start_s, end_s)` in a recording or dataset, with an
 explicit clock domain (`"episode"`, `"log_ns"`, `"header_stamp"`, or `"utc_epoch"`).
 Build windows directly or from [`McapSlice`](mcapfile.md#datachain.lib.mcap.McapSlice)
