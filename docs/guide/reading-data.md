@@ -399,11 +399,9 @@ ds = (
 loader = DataLoader(ds, batch_size=32, shuffle=True, num_workers=4)
 ```
 
-## RLDS / TFRecord Episodes (`dc.read_rlds`)
+## RLDS / TFRecord Episodes
 
-`dc.read_rlds()` reads RLDS / Open X-Embodiment (DROID, OXE, Bridge, TFDS) TFRecord shards as one [`RldsEpisode`](../references/data-types/rlds.md) row per episode in pure Python, with zero TensorFlow dependency. It supports both flattened `tf.train.Example` (`steps/*`) and `tf.train.SequenceExample` (`feature_lists`) encodings, verifies masked CRC32C checksums on both length headers and payloads (install `google-crc32c` for native speed), and handles uncompressed or gzip-compressed shards (`compression="auto"|"none"|"gzip"`).
-
-During indexing, `read_rlds()` performs a single pass over each TFRecord shard to verify checksums, extract episode-level metadata (`num_steps`, `language_instruction`, `has_terminal`, `step_keys`, `metadata_json`, `issues`), and record each episode's byte offset (`record_offset`, `record_length`).
+`dc.read_rlds()` reads RLDS / Open X-Embodiment (DROID, OXE, Bridge, TFDS) TFRecord shards as one [`RldsEpisode`](../references/data-types/rlds.md) row per episode using a pure-Python TFRecord reader (no TensorFlow required) with CRC32C verification (install `google-crc32c` for native speed). It handles uncompressed and gzip-compressed shards (`compression="auto"|"none"|"gzip"`), indexing episode metadata (`num_steps`, `language_instruction`, `has_terminal`, `step_keys`, `metadata_json`, `issues`) in a single pass.
 
 **Filter episodes in SQL without decoding step payloads:**
 
@@ -418,7 +416,7 @@ pick_eps = episodes.filter(
 )
 ```
 
-**Read only the step features you need lazily with `ep.read_steps(...)`.** On uncompressed shards, `read_steps()` seeks directly to `record_offset` in O(1) and decodes only the requested columns (gzip-compressed shards decompress sequentially from byte 0 on each seek):
+**Read only the step features you need lazily with `ep.read_steps(...)`.** Uncompressed shards seek directly to each episode and decode only the requested columns:
 
 ```python
 def mean_reward(episode: dc.RldsEpisode) -> float:
