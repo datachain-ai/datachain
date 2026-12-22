@@ -87,7 +87,7 @@ jobs:
         pyv: ['3.11', '3.12', '3.13', '3.14']
         # Split each combination across two runners (pytest-split)
         shard: [1, 2]
-        scope: ${{ fromJSON(github.event_name == 'pull_request' && '["pr"]' || '["full"]') }}
+        scope: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'push') && '["fast"]' || '["full"]') }}
         exclude:
           # macOS tests Python 3.14; Windows tests oldest and newest Python
           - {os: macos-latest, pyv: '3.11'}
@@ -95,13 +95,13 @@ jobs:
           - {os: macos-latest, pyv: '3.13'}
           - {os: windows-latest, pyv: '3.12'}
           - {os: windows-latest, pyv: '3.13'}
-          # Pull requests test only Ubuntu 3.14 and Windows 3.11; the merge
-          # queue and main run the full matrix
-          - {scope: pr, os: macos-latest}
-          - {scope: pr, os: ubuntu-latest, pyv: '3.11'}
-          - {scope: pr, os: ubuntu-latest, pyv: '3.12'}
-          - {scope: pr, os: ubuntu-latest, pyv: '3.13'}
-          - {scope: pr, os: windows-latest, pyv: '3.14'}
+          # Pull requests and main pushes test Ubuntu 3.14 and Windows 3.11;
+          # the merge queue and manual runs test the full matrix
+          - {scope: fast, os: macos-latest}
+          - {scope: fast, os: ubuntu-latest, pyv: '3.11'}
+          - {scope: fast, os: ubuntu-latest, pyv: '3.12'}
+          - {scope: fast, os: ubuntu-latest, pyv: '3.13'}
+          - {scope: fast, os: windows-latest, pyv: '3.14'}
     env:
       # No durations file: least_duration then deals tests round-robin
       SPLIT_ARGS: --splits=2 --group=${{ matrix.shard }} --splitting-algorithm=least_duration
@@ -191,6 +191,8 @@ jobs:
         run: echo 'DISABLE_REMOTES_ARG=--disable-remotes=azure,gs' >> $env:GITHUB_ENV
 
       - name: Run tests
+        env:
+          NO_COV: ${{ (github.event_name == 'merge_group' || (matrix.os == 'windows-latest' && matrix.pyv == '3.11')) && '1' || '0' }}
         run: nox -s tests-${{ matrix.pyv }} -- -m "not e2e and not examples" $DISABLE_REMOTES_ARG $SPLIT_ARGS
         shell: bash
 
@@ -199,6 +201,7 @@ jobs:
         shell: bash
 
       - name: Upload coverage report
+        if: github.event_name != 'merge_group' && !(matrix.os == 'windows-latest' && matrix.pyv == '3.11')
         uses: codecov/codecov-action@v7.1.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
@@ -214,7 +217,7 @@ jobs:
         run: nox -s docs
 
   examples:
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -286,6 +289,5 @@ jobs:
     steps:
       - uses: re-actors/alls-green@v1.3.0
         with:
-          allowed-failures: examples
           allowed-skips: examples
           jobs: ${{ toJSON(needs) }}
