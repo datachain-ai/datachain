@@ -35,7 +35,7 @@ def test_persist_episode_evidence(tmp_path, test_session):
         "action_chunk_boundary",
         "black_camera",
     ]
-    assert qa.error == "abstained: " + "; ".join(qa.abstained)
+    assert qa.error is None
     (window,) = qa.windows
     assert isinstance(window, dc.TimeWindow)
     assert (window.uid, window.source, window.clock, window.severity) == (
@@ -50,7 +50,9 @@ def test_persist_episode_evidence(tmp_path, test_session):
         ["observation.state"],
     )
     assert window.measurements == {"idle_s": 3, "max_delta": 0}
-    html = dc.contact_sheet_html(qa.windows)
+    from datachain.lib.time_window import contact_sheet_html
+
+    html = contact_sheet_html(qa.windows)
     assert "idle_head" in html and "max_delta" in html
 
 

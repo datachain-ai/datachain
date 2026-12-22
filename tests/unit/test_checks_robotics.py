@@ -114,7 +114,10 @@ def test_encoded_vfr_fragment(tmp_path, test_session):
 def test_luma_negative_controls_and_small_blur():
     samples = [(t, np.full((2, 2), 25.0)) for t in (0, 1)]
     assert black_camera(samples).status == "pass"
-    assert blur_camera(samples).status == "error"
+    small_blur = blur_camera(samples)
+    assert small_blur.status == "pass"
+    assert small_blur.error is None
+    assert small_blur.abstained == ["blur_camera: camera: image smaller than 3x3"]
     # Blue-only image has Rec. 709 luminance 7.22.
     blue = [(t, np.full((4, 4, 3), [0, 0, 100])) for t in (0, 1)]
     assert black_camera(blue).windows[0].measurements["mean_luma"] == pytest.approx(
@@ -189,19 +192,25 @@ def test_chunks():
     a[:, 1] += t // 8
     windows = action_chunk_boundary(t, a, chunk_size=8).windows
     assert [(w.start_s, w.end_s) for w in windows] == [(7, 8), (15, 16), (23, 24)]
-    assert action_chunk_boundary(t[:8], a[:8], chunk_size=8).status == "error"
+    short = action_chunk_boundary(t[:8], a[:8], chunk_size=8)
+    assert short.status == "pass"
+    assert short.error is None
+    assert short.abstained == ["action_chunk_boundary: no chunk boundary"]
 
 
 def test_missing_columns_and_capped_diagnostics():
+    from datachain.checks.robotics_checks import _MAX_CHECK_WINDOWS
+
     qa = check_episode({"timestamp": [0, 1]})
-    assert qa.status == "error" and qa.error.startswith("abstained: ")
+    assert qa.status == "pass" and qa.error is None
     assert qa.windows == qa.rules == qa.details == []
     assert len(qa.abstained) == 8
     qa = check_episode(
         {"timestamp": np.zeros(150)}, checks=["timestamp_drift", "black_camera"]
     )
-    assert qa.status == "fail" and qa.abstained and qa.error
-    assert len(qa.windows) == 149 and qa.details[-1] == "... (+49 more)"
+    assert qa.status == "fail" and qa.abstained and qa.error is None
+    assert len(qa.windows) == _MAX_CHECK_WINDOWS
+    assert qa.details[-1] == f"... (+{149 - _MAX_CHECK_WINDOWS} more)"
 
 
 def test_column_projection(tmp_path, test_session):
@@ -546,7 +555,9 @@ def test_empty_parquet_projection(tmp_path, test_session):
     with patch.object(LeRobotFrames, "to_arrow") as read:
         qa = check_episode(frames, checks=["timestamp_drift"])
     read.assert_not_called()
-    assert qa.status == "error"
+    assert qa.status == "pass"
+    assert qa.error is None
+    assert qa.abstained == ["timestamp_drift: missing timestamps"]
 
 
 @pytest.mark.parametrize("hz", [30, 50, 100])
@@ -568,7 +579,12 @@ def test_joint_spikes_static_encoder_noise(hz):
 def test_short_episode_optional_jerk():
     t = [0, 1, 2]
     assert joint_spikes(t, t).status == "pass"
-    assert joint_spikes(t, t, max_jerk=0).status == "error"
+    short_jerk = joint_spikes(t, t, max_jerk=0)
+    assert short_jerk.status == "pass"
+    assert short_jerk.error is None
+    assert short_jerk.abstained == [
+        "joint_spikes: jerk needs four consecutive increasing timestamps"
+    ]
     assert joint_spikes(t, t, max_vel=0).rules == ["joint_spikes"]
 
 
@@ -703,3 +719,114 @@ def test_duration_mismatch_allows_one_frame(fps):
     assert timestamp_drift(t, video_durations={"front": 10 / fps}).status == "pass"
     (window,) = timestamp_drift(t, video_durations={"front": 11 / fps}).windows
     assert window.measurements["kind"] == "duration_mismatch"
+
+
+def test_checkpoint_hash_callable_varies_with_options():
+    from datachain.hash_utils import hash_callable
+    from datachain.lib.udf import BindContext, Mapper
+
+    ctx = BindContext(settings=None, target=Mapper)
+    spec_a1 = dc.checks.robotics(min_idle_s=1.0)
+    spec_a2 = dc.checks.robotics(min_idle_s=1.0)
+    spec_b = dc.checks.robotics(min_idle_s=2.5)
+    spec_c = dc.checks.robotics(frozen_threshold=5.0)
+    spec_d = dc.checks.robotics(checks=["idle_head"])
+    spec_e = dc.checks.robotics(checks=["idle_tail"])
+
+    for include_body in (True, False):
+        h_a1 = hash_callable(spec_a1.bind(ctx), include_body=include_body)
+        h_a2 = hash_callable(spec_a2.bind(ctx), include_body=include_body)
+        h_b = hash_callable(spec_b.bind(ctx), include_body=include_body)
+        h_c = hash_callable(spec_c.bind(ctx), include_body=include_body)
+        h_d = hash_callable(spec_d.bind(ctx), include_body=include_body)
+        h_e = hash_callable(spec_e.bind(ctx), include_body=include_body)
+
+        assert h_a1 == h_a2
+        assert len({h_a1, h_b, h_c, h_d, h_e}) == 5
+
+    # Schema-resolved uid/source columns also change the bound callable hash.
+    ctx_with_uid = BindContext(
+        settings=None, target=Mapper, schema={"frames": object, "uid": str}
+    )
+    ctx_with_both = BindContext(
+        settings=None,
+        target=Mapper,
+        schema={"frames": object, "uid": str, "source": str},
+    )
+    spec_single = dc.checks.robotics(videos_col=None, checks=["idle_head"])
+    assert hash_callable(spec_single.bind(ctx)) != hash_callable(
+        spec_single.bind(ctx_with_uid)
+    )
+    assert hash_callable(spec_single.bind(ctx_with_uid)) != hash_callable(
+        spec_single.bind(ctx_with_both)
+    )
+
+
+def test_abstained_vs_error_contract():
+    from pydantic import ValidationError
+
+    # Healthy short episode: action_chunk_boundary abstains, missing videos abstain,
+    # status remains "pass" with error=None and abstained populated for coverage checks.
+    t = np.arange(5) * 0.1
+    qa = check_episode({"timestamp": t, "observation.state": t})
+    assert qa.status == "pass"
+    assert qa.error is None
+    assert any(a.startswith("action_chunk_boundary:") for a in qa.abstained)
+    assert any(a.startswith("frozen_camera:") for a in qa.abstained)
+
+    # Real corrupt-data / runtime errors produce status="error" with error set.
+    bad = check_episode(
+        {"timestamp": [0.0, 1.0], "observation.state": [0.0, np.nan]},
+        checks=["joint_spikes"],
+    )
+    assert bad.status == "error"
+    assert bad.error is not None
+
+    # RoboticsCheck state validator enforces windows consistency.
+    w = dc.TimeWindow(uid="ep", source="", start_s=0.0, end_s=1.0, reason="idle_head")
+    with pytest.raises(ValidationError, match="cannot have windows"):
+        dc.checks.RoboticsCheck(status="pass", windows=[w])
+    with pytest.raises(ValidationError, match="requires at least one window"):
+        dc.checks.RoboticsCheck(status="fail", rules=["idle_head"], windows=[])
+
+
+def test_windows_capped_at_max():
+    from datachain.checks.robotics_checks import _MAX_CHECK_WINDOWS
+
+    n = 10_000
+    t = np.zeros(n)
+    qa = check_episode(
+        {"timestamp": t, "observation.state": np.zeros(n)},
+        checks=["timestamp_drift", "idle_head"],
+    )
+    assert qa.status == "fail"
+    assert len(qa.windows) == _MAX_CHECK_WINDOWS
+    assert qa.details[-1] == f"... (+{n - 1 - _MAX_CHECK_WINDOWS} more)"
+    assert qa.rules == ["timestamp_drift"]
+
+
+def test_autobind_uid_source_opt_out():
+    from datachain.lib.udf import BindContext, Mapper
+
+    schema = {"frames": object, "uid": str, "source": str}
+    ctx = BindContext(settings=None, target=Mapper, schema=schema)
+
+    default_spec = dc.checks.robotics(videos_col=None, checks=["idle_head"])
+    assert default_spec.bind_columns(ctx) == ["frames", "uid", "source"]
+
+    for opt_out in (False, ""):
+        spec = dc.checks.robotics(
+            videos_col=None,
+            uid_col=opt_out,
+            source_col=opt_out,
+            checks=["idle_head"],
+        )
+        assert spec.bind_columns(ctx) == ["frames"]
+        run = spec.bind(ctx)
+        qa = run({"timestamp": [0.0, 2.0], "observation.state": [1.0, 1.0]})
+        assert qa.status == "fail"
+        assert qa.windows[0].uid == "episode"
+        assert qa.windows[0].source == ""
+
+    with pytest.raises(ValueError, match="expected non-empty input column names"):
+        dc.checks.robotics(uid_col=True)  # type: ignore[arg-type]

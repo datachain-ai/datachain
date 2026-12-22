@@ -9,13 +9,13 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, fields
 from itertools import pairwise
 from numbers import Integral
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, Self
 
 import numpy as np
 import pyarrow as pa
-from pydantic import AliasChoices, BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field, PrivateAttr, model_validator
 
-from datachain.checks.security import _MAX_CHECK_DETAILS, _cap_details
+from datachain.checks.security import _cap_details
 from datachain.checks.types import Check
 from datachain.lib.file import PARTIAL_READ_BLOCK_SIZE, VideoFile, VideoFragment
 from datachain.lib.lerobot import LeRobotFrames, LeRobotSource
@@ -36,6 +36,11 @@ EpisodeVideos = CameraInput | Mapping[str, CameraInput | None] | BaseModel
 
 
 _ROBOTICS_CHECK_VERSION = 1
+_MAX_CHECK_WINDOWS = 64
+
+
+class _AbstainError(Exception):
+    """Raised when a check is inapplicable (missing optional data or too short)."""
 
 
 class RoboticsCheck(Check):
@@ -43,24 +48,61 @@ class RoboticsCheck(Check):
 
     windows: list[TimeWindow] = Field(default_factory=list)
     abstained: list[str] = Field(default_factory=list)
+    _total_windows: int = PrivateAttr(default=0)
+
+    @model_validator(mode="after")
+    def _validate_robotics_state(self) -> Self:
+        if self.status == "fail":
+            if not self.windows:
+                raise ValueError(
+                    "RoboticsCheck(status='fail') requires at least one window"
+                )
+        elif self.windows:
+            raise ValueError(
+                f"RoboticsCheck(status={self.status!r}) cannot have windows"
+            )
+        return self
 
 
-def _result(windows=(), abstained=()):
-    details = _cap_details(
-        [
-            f"{w.reason}: {', '.join(w.streams)} [{w.start_s:g}, {w.end_s:g})"
-            for w in windows[:_MAX_CHECK_DETAILS]
-        ],
-        total=len(windows),
+def _result(
+    windows=(),
+    abstained=(),
+    errors=(),
+    *,
+    rules=None,
+    total_windows: int | None = None,
+):
+    window_list = list(windows)
+    capped_windows = window_list[:_MAX_CHECK_WINDOWS]
+    total = (
+        len(window_list)
+        if total_windows is None
+        else max(len(window_list), total_windows)
     )
-    return RoboticsCheck(
-        status="fail" if windows else "error" if abstained else "pass",
-        rules=list(dict.fromkeys(w.reason for w in windows)),
+    detail_lines = [
+        f"{w.reason}: {', '.join(w.streams)} [{w.start_s:g}, {w.end_s:g})"
+        for w in capped_windows
+    ]
+    if total > len(capped_windows):
+        detail_lines.append(f"... (+{total - len(capped_windows)} more)")
+    details = _cap_details(detail_lines)
+    error_list = list(dict.fromkeys(errors))
+    abstained_list = list(dict.fromkeys(abstained))
+    fired_rules = (
+        list(dict.fromkeys(rules))
+        if rules is not None
+        else list(dict.fromkeys(w.reason for w in window_list))
+    )
+    res = RoboticsCheck(
+        status="fail" if capped_windows else "error" if error_list else "pass",
+        rules=fired_rules,
         details=details,
-        windows=list(windows),
-        abstained=list(abstained),
-        error="abstained: " + "; ".join(abstained) if abstained else None,
+        windows=capped_windows,
+        abstained=abstained_list,
+        error="; ".join(error_list) if error_list else None,
     )
+    res._total_windows = total
+    return res
 
 
 def _window(rule, uid, source, streams, start, end, **metrics):
@@ -124,13 +166,19 @@ def _joint_limits(limits, axes=None):
 
 
 def _times(data):
+    if data is None:
+        raise _AbstainError("missing timestamps")
     t = np.asarray(data, dtype=np.float64)
-    if t.ndim != 1 or len(t) < 2 or not np.all(np.isfinite(t)) or np.any(t < 0):
+    if t.ndim != 1 or not np.all(np.isfinite(t)) or np.any(t < 0):
         raise ValueError("need at least two finite non-negative timestamps")
+    if len(t) < 2:
+        raise _AbstainError("need at least two finite non-negative timestamps")
     return t
 
 
 def _signal(data, t, name):
+    if data is None:
+        raise _AbstainError(f"{name}: missing signal")
     q = np.asarray(data, dtype=np.float64)
     if q.ndim == 1:
         q = q[:, None]
@@ -176,7 +224,7 @@ def _video_times(pairs):
 def _samples(video, num_frames, bounds=None):
     pts = None
     if video is None:
-        raise ValueError("missing video")
+        raise _AbstainError("missing video")
     if isinstance(video, (VideoFragment, VideoFile)):
         from datachain.lib.video import video_frames_at
 
@@ -238,8 +286,11 @@ def _camera(rule, video, camera_name, uid, source, num_frames, threshold, minimu
     _validate_threshold(f"min_{rule.removesuffix('_camera')}_s", minimum)
     try:
         samples = _samples(video, num_frames)
-    except Exception as exc:  # noqa: BLE001 - storage and optional codec failures
+    except _AbstainError as exc:
         return _result(abstained=[f"{rule}: {camera_name}: {exc}"])
+    except Exception as exc:  # noqa: BLE001 - storage and optional codec failures
+        msg = f"{rule}: {camera_name}: {exc}"
+        return _result(abstained=[msg], errors=[msg])
     return _camera_findings(rule, samples, camera_name, uid, source, threshold, minimum)
 
 
@@ -369,9 +420,12 @@ def _idle(
         t = _times(timestamps)
         q = _signal(state, t, signal_name)
         if np.any(np.diff(t) <= 0):
-            raise ValueError("idle duration requires increasing timestamps")
-    except (TypeError, ValueError) as exc:
+            raise _AbstainError("idle duration requires increasing timestamps")
+    except _AbstainError as exc:
         return _result(abstained=[f"{rule}: {exc}"])
+    except (TypeError, ValueError) as exc:
+        msg = f"{rule}: {exc}"
+        return _result(abstained=[msg], errors=[msg])
     anchor = q[0] if rule == "idle_head" else q[-1]
     disp = np.abs(q - anchor).max(axis=1)
     moving = np.flatnonzero(disp > motion_threshold)
@@ -484,7 +538,7 @@ def _gripper_result(timestamps, signals, gripper_index, min_actuation, uid, sour
     try:
         t = _times(timestamps)
         if np.any(np.diff(t) <= 0):
-            raise ValueError("gripper duration requires increasing timestamps")
+            raise _AbstainError("gripper duration requires increasing timestamps")
         metrics = {}
         streams = []
         for name, data, key, dedicated in signals:
@@ -494,9 +548,12 @@ def _gripper_result(timestamps, signals, gripper_index, min_actuation, uid, sour
                 metrics[key] = np.ptp(q[:, index])
                 streams.append(name)
         if not metrics:
-            raise ValueError("missing gripper state and command")
-    except (TypeError, ValueError, IndexError) as exc:
+            raise _AbstainError("missing gripper state and command")
+    except _AbstainError as exc:
         return _result(abstained=[f"gripper_noop: {exc}"])
+    except (TypeError, ValueError, IndexError) as exc:
+        msg = f"gripper_noop: {exc}"
+        return _result(abstained=[msg], errors=[msg])
     if metrics.get("state_ptp", metrics.get("command_ptp")) < min_actuation:
         mode = "stuck" if metrics.get("command_ptp", 0) >= min_actuation else "inactive"
         return _result(
@@ -543,14 +600,19 @@ def timestamp_drift(
         raise ValueError("expected_fps must be a positive finite number")
     try:
         t = _times(timestamps)
-    except (TypeError, ValueError) as exc:
+    except _AbstainError as exc:
         return _result(abstained=[f"timestamp_drift: {exc}"])
+    except (TypeError, ValueError) as exc:
+        msg = f"timestamp_drift: {exc}"
+        return _result(abstained=[msg], errors=[msg])
     dt = np.diff(t)
     positive = dt[dt > 0]
     median = np.median(positive) if positive.size else 0.0
     gaps = dt > (max_dt_s if max_dt_s is not None else max_dt_ratio * median)
     if max_dt_s is None:
         gaps &= dt - median > min_gap_excess_s
+    bad_idx = np.flatnonzero(gaps | (dt <= 0))
+    total_windows = len(bad_idx)
     windows = [
         _window(
             "timestamp_drift",
@@ -563,7 +625,7 @@ def timestamp_drift(
             dt=dt[i],
             median_pos_dt=median,
         )
-        for i in np.flatnonzero(gaps | (dt <= 0))
+        for i in bad_idx[:_MAX_CHECK_WINDOWS]
     ]
     if expected_fps is not None and not windows:
         bad = _fps_grid_violations(t, float(expected_fps), float(fps_tolerance_s))
@@ -586,29 +648,35 @@ def timestamp_drift(
                     tolerance_s=float(fps_tolerance_s),
                 )
             )
+            total_windows += 1
     abstained = []
+    errors = []
     start, end = t.min(), t.max()
     joint = end - start
     # Allow one sample period plus roundoff from subtracting timestamps.
     slack = max(max_duration_mismatch_s, median) + np.spacing(joint)
     for camera, duration in sorted((video_durations or {}).items()):
         if not _finite_number(duration) or duration < 0:
-            abstained.append(f"timestamp_drift: {camera}: missing video duration")
+            msg = f"timestamp_drift: {camera}: missing video duration"
+            abstained.append(msg)
+            errors.append(msg)
         elif abs(duration - joint) > slack:
-            windows.append(
-                _window(
-                    "timestamp_drift",
-                    uid,
-                    source,
-                    [camera, signal_name],
-                    start,
-                    max(end, start + duration),
-                    kind="duration_mismatch",
-                    video_duration=float(duration),
-                    joint_duration=joint,
+            total_windows += 1
+            if len(windows) < _MAX_CHECK_WINDOWS:
+                windows.append(
+                    _window(
+                        "timestamp_drift",
+                        uid,
+                        source,
+                        [camera, signal_name],
+                        start,
+                        max(end, start + duration),
+                        kind="duration_mismatch",
+                        video_duration=float(duration),
+                        joint_duration=joint,
+                    )
                 )
-            )
-    return _result(windows, abstained)
+    return _result(windows, abstained, errors, total_windows=total_windows)
 
 
 def _derivative(values, times, valid):
@@ -656,8 +724,11 @@ def joint_spikes(
     try:
         t = _times(timestamps)
         q = _signal(state, t, signal_name)
-    except (TypeError, ValueError) as exc:
+    except _AbstainError as exc:
         return _result(abstained=[f"joint_spikes: {exc}"])
+    except (TypeError, ValueError) as exc:
+        msg = f"joint_spikes: {exc}"
+        return _result(abstained=[msg], errors=[msg])
     # Attribute each violation to the transition ending at its sample.
     peaks = {}
     if joint_limits is not None:
@@ -665,11 +736,14 @@ def joint_spikes(
         excess = np.maximum(lower - q, q - upper).max(axis=1)
         peaks["joint_limit"] = np.maximum(excess[:-1], excess[1:])
     abstained = []
+    errors = []
     try:
         with np.errstate(over="raise", invalid="raise", divide="raise"):
             has_jerk = _spike_derivatives(q, t, max_vel, max_jerk, peaks)
     except FloatingPointError:
-        abstained.append("joint_spikes: derivative exceeds float64 range")
+        msg = "joint_spikes: derivative exceeds float64 range"
+        abstained.append(msg)
+        errors.append(msg)
     else:
         if max_jerk is not None and not has_jerk:
             abstained.append(
@@ -679,7 +753,8 @@ def joint_spikes(
     offending = np.zeros(len(t) - 1, dtype=bool)
     for peak in peaks.values():
         offending |= peak > 0
-    for i, j in _runs(offending):
+    runs = list(_runs(offending))
+    for i, j in runs[:_MAX_CHECK_WINDOWS]:
         metrics = {k: v[i:j].max() for k, v in peaks.items() if v[i:j].max() > 0}
         windows.append(
             _window(
@@ -693,7 +768,7 @@ def joint_spikes(
                 **metrics,
             )
         )
-    return _result(windows, abstained)
+    return _result(windows, abstained, errors, total_windows=len(runs))
 
 
 def action_chunk_boundary(
@@ -718,32 +793,38 @@ def action_chunk_boundary(
         t = _times(timestamps)
         a = _signal(actions, t, signal_name)
         if len(t) <= chunk_size:
-            raise ValueError("no chunk boundary")
+            raise _AbstainError("no chunk boundary")
         if np.any(np.diff(t) <= 0):
-            raise ValueError("boundary timing requires increasing timestamps")
-    except (TypeError, ValueError) as exc:
+            raise _AbstainError("boundary timing requires increasing timestamps")
+    except _AbstainError as exc:
         return _result(abstained=[f"action_chunk_boundary: {exc}"])
+    except (TypeError, ValueError) as exc:
+        msg = f"action_chunk_boundary: {exc}"
+        return _result(abstained=[msg], errors=[msg])
     steps = np.abs(np.diff(a, axis=0)).max(axis=1)
     boundary = np.arange(1, len(t)) % chunk_size == 0
     windows = []
+    total_windows = 0
     for i in np.flatnonzero(boundary & (steps > min_jump)):
         region = slice(max(0, i - chunk_size + 1), i + chunk_size)
         local = steps[region][~boundary[region]]
         median = np.median(local if local.size else steps[~boundary])
         if steps[i] > boundary_ratio * max(median, 1e-6):
-            windows.append(
-                _window(
-                    "action_chunk_boundary",
-                    uid,
-                    source,
-                    [signal_name],
-                    t[i],
-                    t[i + 1],
-                    step_norm=steps[i],
-                    intra_median=median,
+            total_windows += 1
+            if len(windows) < _MAX_CHECK_WINDOWS:
+                windows.append(
+                    _window(
+                        "action_chunk_boundary",
+                        uid,
+                        source,
+                        [signal_name],
+                        t[i],
+                        t[i + 1],
+                        step_norm=steps[i],
+                        intra_median=median,
+                    )
                 )
-            )
-    return _result(windows)
+    return _result(windows, total_windows=total_windows)
 
 
 _VIDEO = (frozen_camera, black_camera, blur_camera)
@@ -1003,12 +1084,20 @@ def _camera_results(videos, selected, opt, ctx, lerobot_source=None):
     try:
         cameras = _cameras(videos, lerobot_source)
     except ValueError as exc:
-        return {rule: [_result(abstained=[f"{rule}: {exc}"])] for rule in results}, {
-            "camera": None
-        }
+        return {
+            rule: [
+                _result(
+                    abstained=[f"{rule}: {exc}"],
+                    errors=[f"{rule}: {exc}"],
+                )
+            ]
+            for rule in results
+        }, {"camera": None}
     for name, video in sorted((cameras or {"camera": None}).items()):
         bounds = None
         try:
+            if video is None:
+                raise _AbstainError("missing video")
             if isinstance(video, (VideoFile, VideoFragment)):
                 bounds = _bounds(video)
                 durations[name] = (
@@ -1021,13 +1110,18 @@ def _camera_results(videos, selected, opt, ctx, lerobot_source=None):
                 if not bounds:
                     durations[name] = samples.end - samples.times[0]
             elif not bounds and cameras:
-                times = _video_times(video) if video is not None else None
-                durations[name] = times[-1] - times[0] if times is not None else None
+                times = _video_times(video)
+                durations[name] = times[-1] - times[0]
+        except _AbstainError as exc:
+            for rule, items in results.items():
+                items.append(_result(abstained=[f"{rule}: {name}: {exc}"]))
+            continue
         except Exception as exc:  # noqa: BLE001 - preserve other cameras' evidence
             if cameras:
                 durations.setdefault(name, None)
             for rule, items in results.items():
-                items.append(_result(abstained=[f"{rule}: {name}: {exc}"]))
+                msg = f"{rule}: {name}: {exc}"
+                items.append(_result(abstained=[msg], errors=[msg]))
             continue
         for rule, items in results.items():
             threshold, minimum = thresholds[rule]
@@ -1059,7 +1153,15 @@ def _evaluate(selected, opt, frames=None, videos=None, uid="episode", source="")
             cols = _columns(frames, kinematics, opt)
         except Exception as exc:  # noqa: BLE001 - unreadable parquet / unsupported type
             results.update(
-                {rule: [_result(abstained=[f"{rule}: {exc}"])] for rule in kinematics}
+                {
+                    rule: [
+                        _result(
+                            abstained=[f"{rule}: {exc}"],
+                            errors=[f"{rule}: {exc}"],
+                        )
+                    ]
+                    for rule in kinematics
+                }
             )
         else:
             for rule in kinematics:
@@ -1067,12 +1169,16 @@ def _evaluate(selected, opt, frames=None, videos=None, uid="episode", source="")
                     results[rule] = [
                         _kinematics(rule, cols, durations, opt, ctx, lerobot_source)
                     ]
-                except Exception as exc:  # noqa: BLE001 - abstain instead of crashing
-                    results[rule] = [_result(abstained=[f"{rule}: {exc}"])]
+                except Exception as exc:  # noqa: BLE001 - record error instead of crash
+                    msg = f"{rule}: {exc}"
+                    results[rule] = [_result(abstained=[msg], errors=[msg])]
     ordered = [item for rule in selected for item in results[rule]]
     return _result(
         [w for item in ordered for w in item.windows],
         [a for item in ordered for a in item.abstained],
+        [item.error for item in ordered if item.error],
+        rules=[r for item in ordered for r in item.rules],
+        total_windows=sum(item._total_windows or len(item.windows) for item in ordered),
     )
 
 
@@ -1102,15 +1208,17 @@ class RoboticsCheckSpec(BoundSpec):
     columns: tuple[tuple[str, str], ...]
     checks: tuple[str, ...]
     options: _Options
+    auto_uid: bool = True
+    auto_source: bool = True
 
     def _resolved_columns(self, ctx=None) -> tuple[tuple[str, str], ...]:
         cols = list(self.columns)
         schema = getattr(ctx, "schema", None) if ctx is not None else None
         if schema is not None:
             keys = {k for k, _ in cols}
-            if "uid" not in keys and "uid" in schema:
+            if self.auto_uid and "uid" not in keys and "uid" in schema:
                 cols.append(("uid", "uid"))
-            if "source" not in keys and "source" in schema:
+            if self.auto_source and "source" not in keys and "source" in schema:
                 cols.append(("source", "source"))
         return tuple(cols)
 
@@ -1127,6 +1235,14 @@ class RoboticsCheckSpec(BoundSpec):
     def identity(self) -> str:
         raw = json.dumps(
             ["robotics", _ROBOTICS_CHECK_VERSION, asdict(self)],
+            sort_keys=True,
+            allow_nan=False,
+        )
+        return hashlib.sha256(raw.encode()).hexdigest()
+
+    def _resolved_identity(self, resolved: tuple[tuple[str, str], ...]) -> str:
+        raw = json.dumps(
+            [self.identity(), [list(pair) for pair in resolved]],
             sort_keys=True,
             allow_nan=False,
         )
@@ -1156,21 +1272,53 @@ class RoboticsCheckSpec(BoundSpec):
             )
 
         resolved = self._resolved_columns(ctx)
-        cache_id = self.identity()
+        cols = list(dict.fromkeys(col for _, col in resolved))
+        cache_id = self._resolved_identity(resolved)
 
-        def run(*values, _id=cache_id) -> RoboticsCheck:
-            return self._evaluate_columns(resolved, values, {})
+        # Positional default `_id` goes into `__defaults__` so DataChain's
+        # `hash_callable()` includes the full check config in checkpoint hashes.
+        if len(cols) == 1:
+
+            def run(v0: Any, _id: str = cache_id) -> RoboticsCheck:
+                return self._evaluate_columns(resolved, (v0,), {})
+        elif len(cols) == 2:
+
+            def run(v0: Any, v1: Any, _id: str = cache_id) -> RoboticsCheck:
+                return self._evaluate_columns(resolved, (v0, v1), {})
+        elif len(cols) == 3:
+
+            def run(v0: Any, v1: Any, v2: Any, _id: str = cache_id) -> RoboticsCheck:
+                return self._evaluate_columns(resolved, (v0, v1, v2), {})
+        else:
+
+            def run(
+                v0: Any, v1: Any, v2: Any, v3: Any, _id: str = cache_id
+            ) -> RoboticsCheck:
+                return self._evaluate_columns(resolved, (v0, v1, v2, v3), {})
 
         run.__name__ = run.__qualname__ = "checks_robotics"
         return run
+
+
+def _parse_optional_col(
+    value: str | Literal[False] | None,
+) -> tuple[str | None, bool]:
+    """Return ``(explicit_col, allow_auto_bind)`` for uid_col/source_col."""
+    if value is None:
+        return None, True
+    if value is False or value == "":
+        return None, False
+    if isinstance(value, str):
+        return value, False
+    raise ValueError("expected non-empty input column names")
 
 
 def robotics(
     *,
     frames_col: str | None = "frames",
     videos_col: str | None = "videos",
-    uid_col: str | None = None,
-    source_col: str | None = None,
+    uid_col: str | Literal[False] | None = None,
+    source_col: str | Literal[False] | None = None,
     checks: Sequence[str] | None = None,
     **options,
 ) -> RoboticsCheckSpec:
@@ -1178,7 +1326,9 @@ def robotics(
 
     Use None to omit an input column, for example videos_col=None for an
     episode dataset containing only state/action samples. By default the selected
-    checks follow the available input columns.
+    checks follow the available input columns. Pass ``uid_col=False`` or ``""``
+    (and likewise for ``source_col``) to disable automatic binding of ``uid`` /
+    ``source`` columns from the chain schema.
     """
     if frames_col is None and videos_col is None:
         raise ValueError("at least one of frames_col or videos_col must be set")
@@ -1187,16 +1337,24 @@ def robotics(
             checks = _VIDEO_NAMES
         elif videos_col is None:
             checks = tuple(name for name in _ALL if name not in _VIDEO_NAMES)
+    uid_explicit, auto_uid = _parse_optional_col(uid_col)
+    source_explicit, auto_source = _parse_optional_col(source_col)
     columns = tuple(
         (key, col)
         for key, col in (
             ("frames", frames_col),
             ("videos", videos_col),
-            ("uid", uid_col),
-            ("source", source_col),
+            ("uid", uid_explicit),
+            ("source", source_explicit),
         )
         if col is not None
     )
     if any(not isinstance(col, str) or not col for _, col in columns):
         raise ValueError("expected non-empty input column names")
-    return RoboticsCheckSpec(columns, _selection(checks), _options(options))
+    return RoboticsCheckSpec(
+        columns,
+        _selection(checks),
+        _options(options),
+        auto_uid=auto_uid,
+        auto_source=auto_source,
+    )
