@@ -1,14 +1,12 @@
-import hashlib
 import logging
 import os
 from collections.abc import Iterator, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
-import attrs
-
 from datachain.lib.file import File
-from datachain.lib.udf import Generator
 from datachain.query import Session
+
+from .utils import _OptionsGenerator, configure_file_delta, normalize_reader_paths
 
 if TYPE_CHECKING:
     from datachain.lib.mcap import McapSummary
@@ -16,60 +14,6 @@ if TYPE_CHECKING:
     from .datachain import DataChain
 
 logger = logging.getLogger("datachain")
-
-
-def _map_delta_key(key: str, prefix: str) -> str:
-    if key == "file":
-        return prefix.rstrip(".")
-    if key.startswith("file."):
-        return prefix + key.removeprefix("file.")
-    return key
-
-
-def _map_delta_result_on(on: str | Sequence[str], prefix: str) -> str | tuple[str, ...]:
-    if isinstance(on, str):
-        return _map_delta_key(on, prefix)
-    return tuple(_map_delta_key(k, prefix) for k in on)
-
-
-def _normalize_mcap_paths(
-    path: str | os.PathLike[str] | Sequence[str | os.PathLike[str]],
-) -> str | list[str]:
-    if isinstance(path, (bytes, bytearray)):
-        raise TypeError("path must be a string, PathLike, or sequence of paths")
-    if isinstance(path, (str, os.PathLike)):
-        uri = os.fspath(path)
-        if not isinstance(uri, str):
-            raise TypeError("path must resolve to a string path")
-        return uri
-    uris: list[str] = []
-    for p in path:
-        if isinstance(p, (bytes, bytearray)):
-            raise TypeError("path entries must be strings or PathLike objects")
-        uri = os.fspath(p)
-        if not isinstance(uri, str):
-            raise TypeError("path entries must resolve to string paths")
-        uris.append(uri)
-    if not uris:
-        raise ValueError("At least one MCAP path is required")
-    return uris
-
-
-def _configure_mcap_delta(
-    chain: "DataChain",
-    options: tuple,
-    step: int | None,
-    delta_result_on: Any,
-) -> None:
-    params_hash = hashlib.sha256(repr(options).encode("utf-8")).hexdigest()
-    prefix = "mcap.mcap." if step is not None else "mcap."
-    map_result_on = delta_result_on is None
-    for src in chain._query.delta_sources():
-        if (spec := src.delta_spec) is not None:
-            updates: dict[str, Any] = {"params_hash": params_hash}
-            if map_result_on and spec.right_on is None:
-                updates["right_on"] = _map_delta_result_on(spec.on, prefix)
-            src.delta_spec = attrs.evolve(spec, **updates)
 
 
 def _mcap_row_generator(
@@ -190,7 +134,6 @@ def read_mcap(
 
     from .datachain import C
     from .storage import read_storage
-    from .storage_pattern import storage_sources
 
     if missing not in ("raise", "keep", "skip"):
         raise ValueError(f"missing must be 'raise', 'keep', or 'skip', got {missing!r}")
@@ -203,19 +146,14 @@ def read_mcap(
     if kwargs.get("versions") == "all":
         raise ValueError("versions='all' is not supported by read_mcap()")
 
-    storage_uri = _normalize_mcap_paths(path)
+    storage_uri = normalize_reader_paths(path, "MCAP")
     topics = _canonical_topics(topics)
     chain = read_storage(storage_uri, session=session, settings=settings, **kwargs)
     chain = chain.filter(C("file.path").glob("*.mcap"))
 
     options = (topics, step, bool(allow_full_scan), missing)
-    if kwargs.get("delta"):
-        uris = storage_uri if isinstance(storage_uri, list) else [storage_uri]
-        recursive = kwargs.get("recursive", True)
-        selection = (tuple(storage_sources(uris, recursive)), bool(recursive))
-        _configure_mcap_delta(
-            chain, (*options, selection), step, kwargs.get("delta_result_on")
-        )
+    prefix = "mcap.mcap." if step is not None else "mcap."
+    configure_file_delta(chain, storage_uri, options, prefix, kwargs)
 
     output: dict[str, Any]
     if step is not None:
@@ -225,20 +163,4 @@ def read_mcap(
     else:
         output = {"mcap": McapFile, "summary": McapSummary}
     rows = _mcap_row_generator(topics, step, allow_full_scan, missing)
-    return chain.gen(_SummaryOnly(rows, options=options), output=output)
-
-
-class _SummaryOnly(Generator):
-    """Reads only each file's summary section, so files aren't prefetched."""
-
-    prefetch_max_size = 0
-
-    def __init__(self, rows, options: tuple):
-        super().__init__()
-        self.process = rows  # type: ignore[method-assign]
-        self.options = repr(options)
-
-    def hash(self, include_body: bool = True) -> str:
-        # `rows` closes over the options, which UDF hashing doesn't see
-        base = super().hash(include_body)
-        return hashlib.sha256((base + self.options).encode()).hexdigest()
+    return chain.gen(_OptionsGenerator(rows, options=options), output=output)

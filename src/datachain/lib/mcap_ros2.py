@@ -609,11 +609,14 @@ class RosDiagnosticArray(DataModel):
     statuses: list[RosDiagnosticStatus] = Field(default_factory=list)
 
 
-def _joint_state_from(decoded: Any) -> RosJointState:
+def _header_fields(decoded: Any) -> dict[str, Any]:
     stamp_ns, frame_id = extract_ros2_header(decoded)
+    return {"header_stamp_ns": stamp_ns, "frame_id": frame_id}
+
+
+def _joint_state_from(decoded: Any) -> RosJointState:
     return RosJointState(
-        header_stamp_ns=stamp_ns,
-        frame_id=frame_id,
+        **_header_fields(decoded),
         name=[str(n) for n in _field(decoded, "name") or ()],
         position=_floats(_field(decoded, "position")),
         velocity=_floats(_field(decoded, "velocity")),
@@ -622,10 +625,8 @@ def _joint_state_from(decoded: Any) -> RosJointState:
 
 
 def _imu_from(decoded: Any) -> RosImu:
-    stamp_ns, frame_id = extract_ros2_header(decoded)
     return RosImu(
-        header_stamp_ns=stamp_ns,
-        frame_id=frame_id,
+        **_header_fields(decoded),
         orientation_xyzw=_xyz(_field(decoded, "orientation"), "xyzw"),
         orientation_covariance=_floats(_field(decoded, "orientation_covariance")),
         angular_velocity=_xyz(_field(decoded, "angular_velocity"), "xyz"),
@@ -640,10 +641,8 @@ def _imu_from(decoded: Any) -> RosImu:
 
 
 def _image_from(decoded: Any) -> RosImage:
-    stamp_ns, frame_id = extract_ros2_header(decoded)
     return RosImage(
-        header_stamp_ns=stamp_ns,
-        frame_id=frame_id,
+        **_header_fields(decoded),
         height=int(_field(decoded, "height") or 0),
         width=int(_field(decoded, "width") or 0),
         encoding=str(_field(decoded, "encoding") or ""),
@@ -671,12 +670,11 @@ def _diagnostic_status_from(
 
 
 def _diagnostic_array_from(decoded: Any) -> RosDiagnosticArray:
-    stamp_ns, frame_id = extract_ros2_header(decoded)
+    header = _header_fields(decoded)
     return RosDiagnosticArray(
-        header_stamp_ns=stamp_ns,
-        frame_id=frame_id,
+        **header,
         statuses=[
-            _diagnostic_status_from(s, stamp_ns)
+            _diagnostic_status_from(s, header["header_stamp_ns"])
             for s in _field(decoded, "status") or ()
         ],
     )

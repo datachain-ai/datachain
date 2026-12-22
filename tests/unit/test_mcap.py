@@ -1171,20 +1171,20 @@ def test_mcap_slice_windows(tmp_dir, test_session):
 
 
 def test_map_delta_result_on_keys():
-    from datachain.lib.dc.mcap import _map_delta_result_on
+    from datachain.lib.dc.utils import _map_delta_key
 
-    assert _map_delta_result_on("file", "mcap.") == "mcap"
-    assert _map_delta_result_on("file", "mcap.mcap.") == "mcap.mcap"
-    assert _map_delta_result_on(["file"], "mcap.") == ("mcap",)
-    assert _map_delta_result_on("file.path", "mcap.") == "mcap.path"
-    assert _map_delta_result_on("custom", "mcap.") == "custom"
+    assert _map_delta_key("file", "mcap.") == "mcap"
+    assert _map_delta_key("file", "mcap.mcap.") == "mcap.mcap"
+    assert _map_delta_key("file.path", "mcap.") == "mcap.path"
+    assert _map_delta_key("custom", "mcap.") == "custom"
     # GCS versioned single-bucket and multi-bucket keys
-    assert _map_delta_result_on(("file.path", "file.version"), "mcap.") == (
+    assert tuple(_map_delta_key(k, "mcap.") for k in ("file.path", "file.version")) == (
         "mcap.path",
         "mcap.version",
     )
-    assert _map_delta_result_on(
-        ("file.source", "file.path", "file.version"), "mcap.mcap."
+    assert tuple(
+        _map_delta_key(k, "mcap.mcap.")
+        for k in ("file.source", "file.path", "file.version")
     ) == ("mcap.mcap.source", "mcap.mcap.path", "mcap.mcap.version")
 
 

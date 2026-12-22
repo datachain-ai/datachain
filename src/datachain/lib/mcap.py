@@ -85,10 +85,13 @@ class McapMetadata(DataModel):
 class McapMessage(DataModel):
     """An MCAP message; times are in nanoseconds.
 
-    `messages()` decodes ROS 2 CDR messages by default (or uses its
-    `decoder_factories`). A decoded message keeps the saveable
-    `decoded_json`, `header_stamp_ns` and `frame_id`; these stay empty
-    (`""`, `0`, `""`) for messages that weren't decoded.
+    By default `messages()` does not decode payloads (`decoder_factories=()`),
+    so iterating/counting messages has zero decoding overhead; call
+    `to_joint_state()`, `to_imu()`, `to_image()`, `to_diagnostics()`, or
+    `decode_ros2()` on demand, or pass `decoder_factories=None` (best-effort
+    ROS 2 CDR) / explicit `decoder_factories=[...]`. A decoded message keeps
+    the saveable `decoded_json`, `header_stamp_ns` and `frame_id`; these stay
+    empty (`""`, `0`, `""`) for messages that weren't decoded.
 
     Attributes:
         topic: Channel topic.
@@ -925,7 +928,7 @@ class McapFile(File):
         topics: str | Sequence[str] | None = None,
         start: int | None = None,
         end: int | None = None,
-        decoder_factories: Sequence[Any] | None = None,
+        decoder_factories: Sequence[Any] | None = (),
         *,
         allow_full_scan: bool = False,
     ) -> Iterator[McapMessage]:
@@ -938,13 +941,15 @@ class McapFile(File):
 
         `decoder_factories` sets how messages get `decoded`:
 
-        - `None` (default): ROS 2 CDR messages are decoded with
-          `Ros2CdrDecoderFactory`, best effort; other messages, and messages it
-          can't decode, have `decoded=None`.
+        - An empty sequence `()` (default): no eager decoding. Call
+          `msg.to_joint_state()`, `msg.to_imu()`, `msg.to_image()`,
+          `msg.to_diagnostics()`, or `msg.decode_ros2()` on demand.
+        - `None`: ROS 2 CDR messages are decoded with `Ros2CdrDecoderFactory`,
+          best effort; other messages, and messages it can't decode, have
+          `decoded=None`.
         - Factories (e.g. `mcap_protobuf.decoder.DecoderFactory()`): every
           message is decoded by the first factory that handles it, raising
           `DecoderNotFoundError` if none does.
-        - An empty sequence: no decoding.
         """
         auto_decode = decoder_factories is None
         factories: Sequence[Any] = decoder_factories or ()
@@ -1051,15 +1056,17 @@ class McapSlice(DataModel):
     def messages(
         self,
         topics: str | Sequence[str] | None = None,
-        decoder_factories: Sequence[Any] | None = None,
+        decoder_factories: Sequence[Any] | None = (),
         *,
         allow_full_scan: bool = False,
     ) -> Iterator[McapMessage]:
         """Yield the window's messages, of `topics` or else of `self.topics`.
 
-        `decoder_factories` works as in `McapFile.messages()`: by default ROS 2
-        CDR messages are decoded. With `allow_full_scan=True`, files without a
-        complete summary fall back to reading the whole file from the start.
+        `decoder_factories` works as in `McapFile.messages()`: by default `()`
+        skips eager decoding (use `to_joint_state()`/`decode_ros2()` on demand
+        or pass `decoder_factories=None` for best-effort ROS 2 auto-decode).
+        With `allow_full_scan=True`, files without a complete summary fall back
+        to reading the whole file from the start.
         """
         if topics is None:
             topics = self.topics or None

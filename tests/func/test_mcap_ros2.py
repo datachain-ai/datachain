@@ -87,7 +87,7 @@ def expected_rgb():
 
 @pytest.mark.parametrize("allow_full_scan", [False, True])
 def test_messages_auto_decode_ros2_cdr(bag, allow_full_scan):
-    msgs = list(bag.messages(allow_full_scan=allow_full_scan))
+    msgs = list(bag.messages(decoder_factories=None, allow_full_scan=allow_full_scan))
     assert len(msgs) == 12
     first = by_topic(msgs[:6])
 
@@ -123,11 +123,30 @@ def test_messages_auto_decode_skips_malformed_known_schema(tmp_dir, test_session
     ]
     (tmp_dir / "bad.mcap").write_bytes(ros2_bag_bytes(topics, repeats=1))
     (bag,) = dc.read_mcap(tmp_dir.as_uri(), session=test_session).to_values("mcap")
-    bad, good = bag.messages()
+    bad, good = bag.messages(decoder_factories=None)
     assert (bad.topic, bad.decoded, bad.decoded_json) == ("/bad", None, "")
     assert good.decoded["header"]["frame_id"] == "base"
     with pytest.raises(ValueError, match="cannot decode '/bad' message"):
         bad.to_imu()
+
+
+def test_messages_default_does_not_decode_eagerly(bag):
+    msgs = list(bag.messages())
+    assert len(msgs) == 12
+    for msg in msgs:
+        assert msg.decoded is None
+        assert (msg.decoded_json, msg.header_stamp_ns, msg.frame_id) == ("", 0, "")
+    first = by_topic(msgs[:6])
+    assert first["/joint_states"].to_joint_state().name == ["j1", "j2"]
+    assert first["/imu/data"].to_imu().frame_id == "imu_link"
+    assert first["/camera/image_raw"].to_image().to_rgb().tolist() == expected_rgb()
+    assert [s.name for s in first["/diagnostics"].to_diagnostics().statuses] == [
+        "motor",
+        "battery",
+    ]
+    decoded = first["/joint_states"].decode_ros2()
+    assert decoded["name"] == ["j1", "j2"]
+    assert first["/joint_states"].header_stamp_ns == 1_000_000_002
 
 
 def test_empty_decoder_factories_disable_decoding(bag):
@@ -210,20 +229,21 @@ def test_slice_messages_auto_decode(bag_dir, test_session):
     windows = chain.order_by("mcap.start").to_values("mcap")
     assert len(windows) == 2
     for i, window in enumerate(windows):
-        msgs = by_topic(window.messages())
+        msgs = by_topic(window.messages(decoder_factories=None))
         assert set(msgs) == {t[0] for t in TOPICS}
         assert msgs["/imu/data"].header_stamp_ns == 3_000_000_004
         assert msgs["/joint_states"].to_joint_state().position == [0.5, -1.25]
         assert msgs["/meta"].decoded is None
         assert msgs["/joint_states"].log_time == T0 + i * 10 * SEC
     window = windows[0]
+    assert all(m.decoded is None for m in window.messages())
     assert all(m.decoded is None for m in window.messages(decoder_factories=()))
     with pytest.raises(DecoderNotFoundError):
         list(window.messages(decoder_factories=[Ros2CdrDecoderFactory()]))
 
 
 def emit_messages(mcap: McapFile):
-    yield from mcap.messages()
+    yield from mcap.messages(decoder_factories=None)
 
 
 def test_saved_messages_keep_decoded_fields(bag_dir, test_session):
@@ -480,7 +500,7 @@ def test_unknown_cdr_schema_uses_mcap_ros2_fallback(tmp_dir, test_session, monke
     bag = read_bag(
         tmp_dir, test_session, ros2_bag_bytes(topics, 1, schema_data=b"int32 x")
     )
-    (msg,) = bag.messages()
+    (msg,) = bag.messages(decoder_factories=None)
     assert (msg.header_stamp_ns, msg.frame_id) == (2 * SEC, "odom")
     assert json.loads(msg.decoded_json) == decode(b"")
 
@@ -535,7 +555,9 @@ def scan_calls(monkeypatch):
 
 
 def test_unfinalized_bag_scan_auto_decodes(unfinalized_bag, scan_calls):
-    msgs = by_topic(list(unfinalized_bag.messages(allow_full_scan=True))[:6])
+    msgs = by_topic(
+        list(unfinalized_bag.messages(decoder_factories=None, allow_full_scan=True))[:6]
+    )
     assert scan_calls == [()]
     assert msgs["/joint_states"].decoded["name"] == ["j1", "j2"]
     assert (msgs["/imu/data"].header_stamp_ns, msgs["/imu/data"].frame_id) == (
@@ -629,7 +651,9 @@ def test_diagnostic_repeated_keys_round_trip(tmp_dir, test_session):
 
 
 def emit_nan_and_image(mcap: McapFile):
-    yield from mcap.messages(["/camera/image_raw", "/nan_joint"])
+    yield from mcap.messages(
+        ["/camera/image_raw", "/nan_joint"], decoder_factories=None
+    )
 
 
 @pytest.mark.parametrize("decoded_first", [True, False])

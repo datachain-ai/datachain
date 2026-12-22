@@ -18,12 +18,14 @@
 
 ## ROS 2 sensor models
 
-`McapFile.messages()` and `McapSlice.messages()` decode ROS 2 CDR messages by default. Standard sensor
-types convert to typed models that save with a dataset, via
-`to_joint_state()`, `to_imu()`, `to_image()` and `to_diagnostics()`. Only plain CDR
+`McapFile.messages()` and `McapSlice.messages()` skip eager decoding by default
+(`decoder_factories=()`) so message scans and counts have zero decoding overhead.
+Standard ROS 2 CDR sensor types convert on demand to typed models that save with a
+dataset via `to_joint_state()`, `to_imu()`, `to_image()`, and `to_diagnostics()`,
+or pass `decoder_factories=None` for best-effort ROS 2 auto-decoding. Only plain CDR
 payloads of channels with a `ros2msg`, `ros2idl` or empty schema encoding are decoded.
-`decode_ros2()` decodes a message on demand (e.g. one read with `decoder_factories=()`)
-and fills its unset saved `decoded_json`, `header_stamp_ns` and `frame_id`. If the message
+`decode_ros2()` decodes a message on demand and fills its unset saved `decoded_json`,
+`header_stamp_ns` and `frame_id`. If the message
 already holds a custom decoder's output, `decoded` keeps it and each call decodes the
 bytes again. A message of an unsupported type that only has `decoded_json` (e.g. read from
 a saved dataset) returns the parsed JSON directly, without filling the header fields.

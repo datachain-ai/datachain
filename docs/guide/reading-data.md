@@ -281,7 +281,7 @@ inventory = (
 )
 ```
 
-**Questions about message content run your Python code on the messages.** With `duration=`, `read_mcap` gives a row per time window, an [`McapSlice`](../references/data-types/mcapfile.md). `messages()` reads only the chunks of that window and topic and decodes ROS 2 CDR messages: standard sensor types (`JointState`, `Imu`, `Image`, `DiagnosticArray`) with no extra packages, other ROS 2 types when `mcap-ros2-support` is installed. Pass `decoder_factories` for other encodings (e.g. `DecoderFactory` from `mcap_protobuf.decoder`, package `mcap-protobuf-support`). The windows are processed in parallel, and the results become columns you can filter with SQL again:
+**Questions about message content run your Python code on the messages.** With `duration=`, `read_mcap` gives a row per time window, an [`McapSlice`](../references/data-types/mcapfile.md). `messages()` reads only the chunks of that window and topic without eager decoding (`decoder_factories=()`); call `to_joint_state()`, `to_imu()`, `to_image()`, `to_diagnostics()`, or `decode_ros2()` on demand (standard sensor types need no extra packages; other ROS 2 types decode with `decoder_factories=None` when `mcap-ros2-support` is installed). Pass `decoder_factories` for other encodings (e.g. `DecoderFactory` from `mcap_protobuf.decoder`, package `mcap-protobuf-support`). The windows are processed in parallel, and the results become columns you can filter with SQL again:
 
 ```python
 def max_joint_speed(mcap: dc.McapSlice) -> float:
