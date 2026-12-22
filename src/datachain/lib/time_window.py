@@ -9,21 +9,25 @@ import tempfile
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import numpy as np
-from pydantic import ConfigDict, Field, PrivateAttr, field_validator, model_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 
 from datachain.lib.data_model import DataModel
+from datachain.lib.file import File
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Sequence
 
     from PIL import Image as PilImage
 
-    from datachain.lib.file import File, VideoFragment
+    from datachain.lib.file import VideoFragment
     from datachain.lib.mcap import McapSlice
+
+ClockDomain = Literal["episode", "log_ns", "header_stamp", "utc_epoch"]
+Severity = Literal["info", "warn", "fail"]
 
 CLOCK_DOMAINS: tuple[str, ...] = ("episode", "log_ns", "header_stamp", "utc_epoch")
 ABSOLUTE_CLOCKS: frozenset[str] = frozenset({"log_ns", "utc_epoch"})
@@ -41,38 +45,91 @@ _FOXGLOVE_PARAMS = frozenset({"ds", "ds.url", "time"})
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
-def _parse_finite_json_float(raw: str) -> float:
-    val = float(raw)
-    if not math.isfinite(val):
-        raise ValueError(f"Non-finite float in measurements_json: {raw!r}")
-    return val
+_CONTAINER_SENTINEL = object()
+_MAX_MEASUREMENTS_DEPTH = 64
 
 
-def _json_default(obj: Any) -> Any:
-    if isinstance(obj, np.generic):
-        return obj.item()
-    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
-
-
-def _serialize_measurements(measurements: Mapping[str, Any] | None) -> str:
-    if measurements is None:
-        return "{}"
-    if not isinstance(measurements, Mapping):
-        raise TypeError("measurements must be a mapping")
-    normalized: dict[str, Any] = {}
-    for key, val in measurements.items():
-        if not isinstance(key, str):
-            raise TypeError(
-                f"Measurement keys must be strings, got {type(key).__name__}"
-            )
-        normalized[key] = val
-    return json.dumps(
-        normalized,
-        separators=(",", ":"),
-        sort_keys=True,
-        allow_nan=False,
-        default=_json_default,
+def _normalize_measurement_scalar(value: Any) -> Any:
+    if isinstance(value, np.generic):
+        value = value.item()
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite float in measurements: {value!r}")
+        return value
+    if isinstance(value, (Mapping, list)):
+        return _CONTAINER_SENTINEL
+    raise ValueError(
+        f"Measurement value of type {type(value).__name__} is not JSON serializable"
     )
+
+
+def _normalize_measurement_item(
+    item: Any,
+    depth: int,
+    stack: list[tuple[Any, Any, int]],
+) -> Any:
+    norm_item = _normalize_measurement_scalar(item)
+    if norm_item is not _CONTAINER_SENTINEL:
+        return norm_item
+    next_depth = depth + 1
+    if next_depth > _MAX_MEASUREMENTS_DEPTH:
+        raise ValueError(
+            f"measurements nesting depth exceeds limit ({_MAX_MEASUREMENTS_DEPTH})"
+        )
+    child: Any = {} if isinstance(item, Mapping) else []
+    stack.append((item, child, next_depth))
+    return child
+
+
+def _normalize_measurements(value: Any) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError(  # noqa: TRY004
+            f"measurements must be a mapping, got {type(value).__name__}"
+        )
+    root: dict[str, Any] = {}
+    stack: list[tuple[Any, Any, int]] = [(value, root, 1)]
+    while stack:
+        src, dst, depth = stack.pop()
+        if isinstance(src, Mapping):
+            for key, item in src.items():
+                if not isinstance(key, str):
+                    raise ValueError(  # noqa: TRY004
+                        f"Measurement keys must be strings, got {type(key).__name__}"
+                    )
+                dst[key] = _normalize_measurement_item(item, depth, stack)
+        else:
+            for item in src:
+                dst.append(_normalize_measurement_item(item, depth, stack))
+    return root
+
+
+def _coerce_base_file(value: Any) -> Any:
+    if isinstance(value, File) and type(value) is not File:
+        base = File(
+            source=value.source,
+            path=value.path,
+            size=value.size,
+            version=value.version,
+            etag=value.etag,
+            is_latest=value.is_latest,
+            last_modified=value.last_modified,
+            location=value.location,
+            md5=value.md5 if type(value)._inherits_added_field("md5") else "",
+            is_deleted=(
+                value.is_deleted
+                if type(value)._inherits_added_field("is_deleted")
+                else False
+            ),
+        )
+        base._set_stream(
+            value._catalog,
+            caching_enabled=value._caching_enabled,
+            download_cb=value._download_cb,
+        )
+        return base
+    return value
 
 
 def _normalize_streams(
@@ -86,20 +143,21 @@ def _normalize_streams(
     return list(streams)
 
 
+def _file_uri(file: File) -> str:
+    catalog: Any = file._catalog
+    if catalog is not None and file.source:
+        return catalog.get_client(file.source).get_uri(file.path)
+    if file.source:
+        if file.source.lower().startswith("file://"):
+            from datachain.fs.utils import path_to_fsspec_uri
+
+            return path_to_fsspec_uri(file.get_fs_path())
+        return f"{file.source.rstrip('/')}/{file.path.lstrip('/')}"
+    return file.path
+
+
 def _resolve_uid(file: File, uid: str | None) -> str:
-    return uid if uid is not None else (file.get_file_stem() or file.path)
-
-
-def _resolve_source_uri(file: File) -> str:
-    """Resolve a full URI from a `File`, preserving its scheme when present."""
-    if file._catalog is not None and file.source:
-        return file._catalog.get_client(file.source).get_uri(file.path)
-    fs_path = file.get_fs_path()
-    if file.source.lower().startswith("file://"):
-        from datachain.fs.utils import path_to_fsspec_uri
-
-        return path_to_fsspec_uri(fs_path)
-    return fs_path
+    return uid if uid is not None else _file_uri(file)
 
 
 def _validate_local_output_path(output_path: str | os.PathLike[str]) -> Path:
@@ -415,7 +473,10 @@ class TimeWindow(DataModel):
 
     Attributes:
         uid: Episode or recording identifier.
-        source: URI or path of the source bag, video, or dataset.
+        file: Optional persisted `File` pointer to the source bag, video, or
+            recording. Subclasses (such as `McapFile` or `VideoFile`) are
+            coerced to a base `File` so equality holds across `save()` and
+            `read_dataset()`.
         start_s: Inclusive window start in seconds.
         end_s: Exclusive window end in seconds (`end_s >= start_s`).
         clock: Explicit clock domain (`"episode"`, `"log_ns"`, `"header_stamp"`,
@@ -423,7 +484,7 @@ class TimeWindow(DataModel):
         streams: Affected cameras, topics, or signals.
         reason: Rule or finding tag (e.g. `"frozen_camera"`, `"idle_tail"`, `"estop"`).
         severity: Finding severity (`"info"`, `"warn"`, or `"fail"`).
-        measurements_json: Compact JSON object of numeric/categorical metrics.
+        measurements: JSON-safe dictionary of numeric/categorical metrics.
         start_ns: Optional exact integer nanosecond start (e.g. from `McapSlice`).
         end_ns: Optional exact integer nanosecond end (e.g. from `McapSlice`).
     """
@@ -431,17 +492,21 @@ class TimeWindow(DataModel):
     model_config = ConfigDict(frozen=True)
 
     uid: str
-    source: str
+    file: File | None = None
     start_s: float = Field(allow_inf_nan=False)
     end_s: float = Field(allow_inf_nan=False)
-    clock: str = "episode"
+    clock: ClockDomain = "episode"
     streams: list[str] = Field(default_factory=list)
     reason: str = ""
-    severity: str = "warn"
-    measurements_json: str = "{}"
+    severity: Severity = "warn"
+    measurements: dict = Field(default_factory=dict)
     start_ns: int | None = Field(default=None, ge=_MIN_NS, le=_MAX_NS)
     end_ns: int | None = Field(default=None, ge=_MIN_NS, le=_MAX_NS)
-    _source_file: File | None = PrivateAttr(default=None)
+
+    @field_validator("file", mode="before")
+    @classmethod
+    def _coerce_file(cls, value: Any) -> Any:
+        return _coerce_base_file(value)
 
     @field_validator("start_s", "end_s", "start_ns", "end_ns", mode="before")
     @classmethod
@@ -450,48 +515,10 @@ class TimeWindow(DataModel):
             raise ValueError("Timestamp must be numeric, not bool")  # noqa: TRY004
         return value
 
-    @field_validator("clock")
+    @field_validator("measurements", mode="before")
     @classmethod
-    def _validate_clock(cls, value: str) -> str:
-        if value not in CLOCK_DOMAINS:
-            raise ValueError(
-                f"Invalid clock domain {value!r}; expected one of {CLOCK_DOMAINS}"
-            )
-        return value
-
-    @field_validator("severity")
-    @classmethod
-    def _validate_severity(cls, value: str) -> str:
-        if value not in SEVERITIES:
-            raise ValueError(
-                f"Invalid severity {value!r}; expected one of {SEVERITIES}"
-            )
-        return value
-
-    @field_validator("measurements_json")
-    @classmethod
-    def _validate_measurements_json(cls, value: str) -> str:
-        try:
-            parsed = json.loads(
-                value,
-                parse_float=_parse_finite_json_float,
-                parse_constant=_parse_finite_json_float,
-            )
-        except (json.JSONDecodeError, RecursionError) as exc:
-            raise ValueError(f"measurements_json must be valid JSON: {exc}") from exc
-        if not isinstance(parsed, dict):
-            raise ValueError("measurements_json must encode a JSON object")  # noqa: TRY004
-        # Guard against deeply nested JSON even on runtimes with iterative JSON parsers.
-        stack: list[tuple[Any, int]] = [(parsed, 1)]
-        while stack:
-            node, depth = stack.pop()
-            if depth > 64:
-                raise ValueError("measurements_json nesting depth exceeds limit (64)")
-            if isinstance(node, dict):
-                stack.extend((v, depth + 1) for v in node.values())
-            elif isinstance(node, list):
-                stack.extend((v, depth + 1) for v in node)
-        return value
+    def _validate_measurements(cls, value: Any) -> dict[str, Any]:
+        return _normalize_measurements(value)
 
     @model_validator(mode="after")
     def _validate_interval(self) -> TimeWindow:
@@ -538,11 +565,6 @@ class TimeWindow(DataModel):
             return (self.end_ns - self.start_ns) / 1e9
         return self.end_s - self.start_s
 
-    @property
-    def measurements(self) -> dict[str, Any]:
-        """Parsed dictionary from `measurements_json`."""
-        return json.loads(self.measurements_json)
-
     @classmethod
     def from_mcap_slice(
         cls,
@@ -550,8 +572,8 @@ class TimeWindow(DataModel):
         *,
         uid: str | None = None,
         reason: str = "",
-        severity: str = "warn",
-        clock: str = "log_ns",
+        severity: Severity = "warn",
+        clock: ClockDomain = "log_ns",
         epoch_origin_s: float | None = None,
         epoch_origin_ns: int | None = None,
         streams: str | Sequence[str] | None = None,
@@ -566,8 +588,8 @@ class TimeWindow(DataModel):
 
         Parameters:
             slice: Source `McapSlice` with nanosecond `start` and `end`.
-            uid: Optional episode or recording identifier; defaults to the MCAP
-                file stem (or path).
+            uid: Optional episode or recording identifier; defaults to the full
+                MCAP file URI.
             reason: Optional rule or finding tag.
             severity: Finding severity (`"info"`, `"warn"`, or `"fail"`).
             clock: Target clock domain (`"log_ns"`, `"utc_epoch"`, or `"episode"`).
@@ -581,7 +603,8 @@ class TimeWindow(DataModel):
             measurements: Optional mapping of JSON-serializable metric values.
 
         Returns:
-            `TimeWindow` preserving exact `start_ns`/`end_ns` nanoseconds.
+            `TimeWindow` preserving exact `start_ns`/`end_ns` nanoseconds and
+            a persisted `File` pointer to `slice.mcap`.
         """
         if clock == "header_stamp":
             raise ValueError(
@@ -614,9 +637,9 @@ class TimeWindow(DataModel):
 
         start_ns = slice.start + offset_ns
         end_ns = slice.end + offset_ns
-        window = cls(
+        return cls(
             uid=_resolve_uid(slice.mcap, uid),
-            source=_resolve_source_uri(slice.mcap),
+            file=slice.mcap,
             start_s=start_ns / 1e9,
             end_s=end_ns / 1e9,
             start_ns=start_ns,
@@ -625,10 +648,8 @@ class TimeWindow(DataModel):
             streams=_normalize_streams(streams, slice.topics),
             reason=reason,
             severity=severity,
-            measurements_json=_serialize_measurements(measurements),
+            measurements={} if measurements is None else measurements,  # type: ignore[arg-type]
         )
-        window._source_file = slice.mcap
-        return window
 
     @classmethod
     def from_video_fragment(
@@ -637,8 +658,8 @@ class TimeWindow(DataModel):
         *,
         uid: str | None = None,
         reason: str = "",
-        severity: str = "warn",
-        clock: str = "episode",
+        severity: Severity = "warn",
+        clock: ClockDomain = "episode",
         epoch_origin_s: float | None = None,
         streams: str | Sequence[str] | None = None,
         measurements: Mapping[str, Any] | None = None,
@@ -652,8 +673,8 @@ class TimeWindow(DataModel):
 
         Parameters:
             fragment: Source `VideoFragment` with second-based `start` and `end`.
-            uid: Optional episode or recording identifier; defaults to the video
-                file stem (or path).
+            uid: Optional episode or recording identifier; defaults to the full
+                video file URI.
             reason: Optional rule or finding tag.
             severity: Finding severity (`"info"`, `"warn"`, or `"fail"`).
             clock: Target clock domain (default `"episode"`).
@@ -663,7 +684,7 @@ class TimeWindow(DataModel):
             measurements: Optional mapping of JSON-serializable metric values.
 
         Returns:
-            `TimeWindow` referencing `fragment.video`.
+            `TimeWindow` with a persisted `File` pointer to `fragment.video`.
         """
         start = float(fragment.start)
         end = float(fragment.end)
@@ -683,37 +704,36 @@ class TimeWindow(DataModel):
                 f"epoch_origin_s requires an absolute clock, got clock={clock!r}"
             )
 
-        window = cls(
+        return cls(
             uid=_resolve_uid(fragment.video, uid),
-            source=_resolve_source_uri(fragment.video),
+            file=fragment.video,
             start_s=origin + start,
             end_s=origin + end,
             clock=clock,
             streams=_normalize_streams(streams, ()),
             reason=reason,
             severity=severity,
-            measurements_json=_serialize_measurements(measurements),
+            measurements={} if measurements is None else measurements,  # type: ignore[arg-type]
         )
-        window._source_file = fragment.video
-        return window
 
-    def _resolve_presigned_file_url(self, *, expires: int = 3600) -> str | None:
-        source_file = self._source_file
-        if (
-            source_file is None
-            or source_file._catalog is None
-            or not source_file.source
-        ):
-            return None
-        client = source_file._catalog.get_client(source_file.source)
-        try:
-            return client.url(
-                source_file.path,
-                expires=expires,
-                version_id=source_file.version or None,
-            )
-        except (TypeError, NotImplementedError):
-            return None
+    def _resolve_file_url(self, *, expires: int = 3600) -> str:
+        source_file = self.file
+        if source_file is None:
+            return ""
+        catalog: Any = source_file._catalog
+        if catalog is not None and source_file.source:
+            client = catalog.get_client(source_file.source)
+            try:
+                presigned = client.url(
+                    source_file.path,
+                    expires=expires,
+                    version_id=source_file.version or None,
+                )
+            except (TypeError, NotImplementedError):
+                presigned = None
+            if presigned:
+                return presigned
+        return _file_uri(source_file)
 
     def foxglove_url(
         self,
@@ -728,10 +748,11 @@ class TimeWindow(DataModel):
         `https://` URL), and an RFC3339 UTC `time` seek parameter when
         `self.clock` is an absolute epoch clock (`"utc_epoch"` or `"log_ns"`).
 
-        When `file_url` is omitted and `self.source` is not an `http://` or
-        `https://` URL (for example `s3://` or `gs://`), if this window was
-        constructed from a catalog-backed `File`, a presigned URL is requested
-        from its storage client via `client.url(..., expires=expires)`.
+        When `file_url` is omitted, resolves the URL from `self.file`: for
+        catalog-backed cloud files (such as `s3://` or `gs://`), requests a
+        presigned URL via `client.url(..., expires=expires)` — including after
+        `save()` and `read_dataset()`. For `http://` or `https://` files, uses
+        the file's URI directly.
 
         When `self.clock` is a relative or non-UTC clock (`"episode"` or
         `"header_stamp"`), `time` is omitted because a relative offset cannot be
@@ -741,7 +762,7 @@ class TimeWindow(DataModel):
         Parameters:
             base_url: Foxglove Studio base URL (default `"https://app.foxglove.dev"`).
             file_url: Optional explicit `http://` or `https://` URL to the remote
-                recording; overrides `self.source` and presigned URL lookup.
+                recording; overrides `self.file` and presigned URL lookup.
             expires: Presigned URL expiration in seconds when resolving a
                 catalog-backed cloud `File`.
 
@@ -752,16 +773,10 @@ class TimeWindow(DataModel):
         if file_url is not None:
             target_url = file_url
         else:
-            target_url = self.source
-            try:
-                _validate_http_url(target_url, name="file_url")
-            except ValueError:
-                presigned = self._resolve_presigned_file_url(expires=expires)
-                if presigned is not None:
-                    target_url = presigned
+            target_url = self._resolve_file_url(expires=expires)
         if not target_url or not target_url.strip():
             raise ValueError(
-                "A non-empty http:// or https:// source or file_url is required "
+                "A file or a non-empty http:// or https:// file_url is required "
                 "for Foxglove URLs"
             )
         _validate_http_url(target_url, name="file_url")
@@ -801,7 +816,7 @@ class TimeWindow(DataModel):
         frames: Mapping[str, Sequence[tuple[float, Any]]] | None = None,
         scalars: Mapping[str, Sequence[tuple[float, float]]] | None = None,
         timeline: str = "time",
-        clock: str | None = None,
+        clock: ClockDomain | None = None,
     ) -> Path:
         """Export this `TimeWindow` (and optional frames/scalars) to a `.rrd` file.
 
@@ -901,11 +916,18 @@ def _log_rerun_window(
 ) -> None:
     entity_path = f"windows/{_encode_entity_part(window.uid)}/{idx}"
     level = _RERUN_LOG_LEVELS[window.severity]
+    file_uri = _file_uri(window.file) if window.file is not None else ""
+    measurements_str = json.dumps(
+        window.measurements,
+        separators=(",", ":"),
+        sort_keys=True,
+        allow_nan=False,
+    )
     summary = (
         f"[{window.severity.upper()}] {window.reason or 'window'} "
         f"uid={window.uid} [{window.start_s:.6f}, {window.end_s:.6f}) "
         f"clock={window.clock} streams={window.streams} "
-        f"source={window.source} measurements={window.measurements_json}"
+        f"file={file_uri} measurements={measurements_str}"
     )
     _set_rerun_time(
         rec,
@@ -953,7 +975,7 @@ def to_rerun(
     frames: Mapping[str, Sequence[tuple[float, Any]]] | None = None,
     scalars: Mapping[str, Sequence[tuple[float, float]]] | None = None,
     timeline: str = "time",
-    clock: str | None = None,
+    clock: ClockDomain | None = None,
 ) -> Path:
     """Export one or more `TimeWindow` records to a Rerun `.rrd` recording.
 

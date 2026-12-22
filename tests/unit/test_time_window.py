@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import builtins
 import io
-import json
 import sys
 import types
 from pathlib import Path
@@ -14,7 +13,7 @@ from PIL import Image as PilImage
 from pydantic import ValidationError
 
 import datachain as dc
-from datachain.lib.file import VideoFile, VideoFragment
+from datachain.lib.file import File, VideoFile, VideoFragment
 from datachain.lib.mcap import McapFile, McapSlice
 from datachain.lib.time_window import TimeWindow, to_rerun
 
@@ -34,28 +33,58 @@ def test_top_level_exports():
     assert "to_rerun" not in dc.__all__
 
 
+def _make_deep_dict(depth: int) -> dict:
+    cur: dict = {"leaf": 1}
+    for _ in range(depth):
+        cur = {"a": cur}
+    return cur
+
+
 def test_time_window_defaults_and_properties():
-    w = TimeWindow(
-        uid="ep_001", source="s3://bucket/ep_001.mcap", start_s=1.5, end_s=4.0
-    )
+    w = TimeWindow(uid="ep_001", start_s=1.5, end_s=4.0)
+    assert w.file is None
     assert w.clock == "episode"
     assert w.streams == []
     assert w.reason == ""
     assert w.severity == "warn"
-    assert w.measurements_json == "{}"
     assert w.measurements == {}
     assert w.start_ns is None
     assert w.end_ns is None
     assert w.duration_s == pytest.approx(2.5)
 
 
+def test_time_window_coerces_file_subclass_to_base_file():
+    class DummyCatalog:
+        pass
+
+    catalog = DummyCatalog()
+    mcap = McapFile(
+        source="s3://bucket",
+        path="runs/ep_001.mcap",
+        size=1024,
+        version="v1",
+        etag="abc",
+        is_latest=False,
+    )
+    mcap._set_stream(catalog)  # type: ignore[arg-type]
+
+    w = TimeWindow(uid="ep_001", file=mcap, start_s=0.0, end_s=1.0)
+    assert type(w.file) is File
+    assert w.file.source == "s3://bucket"
+    assert w.file.path == "runs/ep_001.mcap"
+    assert w.file.size == 1024
+    assert w.file.version == "v1"
+    assert w.file.etag == "abc"
+    assert w.file.is_latest is False
+    assert w.file._catalog is catalog
+
+
 def test_time_window_zero_duration_and_pre_epoch_utc():
-    point = TimeWindow(uid="ep", source="s3://b/a.mcap", start_s=3.0, end_s=3.0)
+    point = TimeWindow(uid="ep", start_s=3.0, end_s=3.0)
     assert point.duration_s == 0.0
 
     pre_epoch = TimeWindow(
         uid="hist",
-        source="s3://b/h.mcap",
         start_s=-10.0,
         end_s=-5.0,
         clock="utc_epoch",
@@ -102,24 +131,23 @@ def test_time_window_zero_duration_and_pre_epoch_utc():
         },
         {"start_s": 0.0, "end_s": 1.0, "clock": "monotonic"},
         {"start_s": 0.0, "end_s": 1.0, "severity": "critical"},
-        {"start_s": 0.0, "end_s": 1.0, "measurements_json": "not json"},
-        {"start_s": 0.0, "end_s": 1.0, "measurements_json": "[1, 2, 3]"},
-        {"start_s": 0.0, "end_s": 1.0, "measurements_json": '{"x": NaN}'},
-        {"start_s": 0.0, "end_s": 1.0, "measurements_json": '{"n": 1e400}'},
-        {
-            "start_s": 0.0,
-            "end_s": 1.0,
-            "measurements_json": '{"a":' * 100_000 + "1" + "}" * 100_000,
-        },
+        {"start_s": 0.0, "end_s": 1.0, "measurements": "not a dict"},
+        {"start_s": 0.0, "end_s": 1.0, "measurements": [1, 2, 3]},
+        {"start_s": 0.0, "end_s": 1.0, "measurements": {1: "bad"}},
+        {"start_s": 0.0, "end_s": 1.0, "measurements": {"x": float("nan")}},
+        {"start_s": 0.0, "end_s": 1.0, "measurements": {"n": float("inf")}},
+        {"start_s": 0.0, "end_s": 1.0, "measurements": {"n": np.float32("nan")}},
+        {"start_s": 0.0, "end_s": 1.0, "measurements": {"bad": object()}},
+        {"start_s": 0.0, "end_s": 1.0, "measurements": _make_deep_dict(70)},
     ],
 )
 def test_time_window_validation_errors(kwargs):
     with pytest.raises(ValidationError):
-        TimeWindow(uid="ep", source="s3://b/f.mcap", **kwargs)
+        TimeWindow(uid="ep", **kwargs)
 
 
 def test_time_window_validate_assignment_prevents_invalid_mutation():
-    w = TimeWindow(uid="ep", source="s3://b/f.mcap", start_s=1.0, end_s=2.0)
+    w = TimeWindow(uid="ep", start_s=1.0, end_s=2.0)
     with pytest.raises(ValidationError):
         w.end_s = 0.0
     with pytest.raises(ValidationError):
@@ -141,8 +169,10 @@ def test_from_mcap_slice():
         severity="fail",
         measurements={"drift_ms": 18.5, "dropped": 3},
     )
-    assert w.uid == "ep_42"
-    assert w.source == "s3://robotics-bucket/runs/ep_42.mcap"
+    assert w.uid == "s3://robotics-bucket/runs/ep_42.mcap"
+    assert type(w.file) is File
+    assert w.file.source == "s3://robotics-bucket"
+    assert w.file.path == "runs/ep_42.mcap"
     assert w.clock == "log_ns"
     assert w.start_ns == t0
     assert w.end_ns == t0 + 2_500_000_000
@@ -153,7 +183,27 @@ def test_from_mcap_slice():
     assert w.reason == "frozen_camera"
     assert w.severity == "fail"
     assert w.measurements == {"drift_ms": 18.5, "dropped": 3}
-    assert w.measurements_json == '{"drift_ms":18.5,"dropped":3}'
+
+
+def test_from_mcap_slice_default_uid_avoids_stem_collisions():
+    t0 = 1_700_000_000_000_000_000
+    w_a = TimeWindow.from_mcap_slice(
+        McapSlice(
+            mcap=McapFile(source="s3://bucket", path="a/run_001.mcap"),
+            start=t0,
+            end=t0 + 1_000_000_000,
+        )
+    )
+    w_b = TimeWindow.from_mcap_slice(
+        McapSlice(
+            mcap=McapFile(source="s3://bucket", path="b/run_001.mcap"),
+            start=t0,
+            end=t0 + 1_000_000_000,
+        )
+    )
+    assert w_a.uid == "s3://bucket/a/run_001.mcap"
+    assert w_b.uid == "s3://bucket/b/run_001.mcap"
+    assert w_a.uid != w_b.uid
 
 
 def test_from_mcap_slice_preserves_one_nanosecond_interval_and_single_stream():
@@ -213,13 +263,19 @@ def test_from_mcap_slice_boot_relative_and_epoch_origin():
     with pytest.raises(ValueError, match="require an absolute clock"):
         TimeWindow.from_mcap_slice(sl, clock="episode", epoch_origin_s=1_700_000_000.0)
 
-    with pytest.raises(TypeError, match="Measurement keys must be strings"):
+    with pytest.raises(ValidationError, match="Measurement keys must be strings"):
         TimeWindow.from_mcap_slice(sl, measurements={1: "bad"})  # type: ignore[dict-item]
 
 
 def test_from_video_fragment_and_epoch_origin():
     video = VideoFile(source="gs://fleet-videos", path="cam0/clip_07.mp4")
     frag = VideoFragment(video=video, start=12.25, end=15.75)
+
+    w_default = TimeWindow.from_video_fragment(frag)
+    assert w_default.uid == "gs://fleet-videos/cam0/clip_07.mp4"
+    assert type(w_default.file) is File
+    assert w_default.file.source == "gs://fleet-videos"
+    assert w_default.file.path == "cam0/clip_07.mp4"
 
     w = TimeWindow.from_video_fragment(
         frag,
@@ -230,7 +286,9 @@ def test_from_video_fragment_and_epoch_origin():
         measurements={"luma_mean": 42.1},
     )
     assert w.uid == "custom_uid"
-    assert w.source == "gs://fleet-videos/cam0/clip_07.mp4"
+    assert type(w.file) is File
+    assert w.file.source == "gs://fleet-videos"
+    assert w.file.path == "cam0/clip_07.mp4"
     assert w.clock == "episode"
     assert w.start_s == pytest.approx(12.25)
     assert w.end_s == pytest.approx(15.75)
@@ -259,10 +317,11 @@ def test_from_video_fragment_and_epoch_origin():
 
 
 def test_foxglove_url_absolute_clocks_and_encoding():
-    source_url = "https://cdn.example.com/bags/ep 1.mcap?sig=a&b=c#frag"
+    file = File(source="https://cdn.example.com", path="bags/ep 1.mcap?sig=a&b=c#frag")
+    expected_url = "https://cdn.example.com/bags/ep 1.mcap?sig=a&b=c#frag"
     w = TimeWindow(
         uid="ep1",
-        source=source_url,
+        file=file,
         start_s=1_700_000_000.5,
         end_s=1_700_000_005.0,
         clock="log_ns",
@@ -274,16 +333,17 @@ def test_foxglove_url_absolute_clocks_and_encoding():
     assert parsed.path == "/~/view"
     qs = parse_qs(parsed.query)
     assert qs["ds"] == ["remote-file"]
-    assert qs["ds.url"] == [source_url]
+    assert qs["ds.url"] == [expected_url]
     assert qs["time"] == ["2023-11-14T22:13:20.500000Z"]
     assert "sig=a&b=c" not in parsed.query
 
 
 def test_foxglove_url_relative_clocks_omit_time():
+    http_file = File(source="https://cdn.example.com", path="ep1.mcap")
     for clock in ("episode", "header_stamp"):
         w = TimeWindow(
             uid="ep1",
-            source="https://cdn.example.com/ep1.mcap",
+            file=http_file,
             start_s=12.0,
             end_s=20.0,
             clock=clock,
@@ -297,7 +357,7 @@ def test_foxglove_url_relative_clocks_omit_time():
 def test_foxglove_url_custom_base_and_file_url_override():
     w = TimeWindow(
         uid="ep1",
-        source="/local/path/ep1.mcap",
+        file=File(source="", path="local/path/ep1.mcap"),
         start_s=1_700_000_000.0,
         end_s=1_700_000_010.0,
         clock="utc_epoch",
@@ -316,20 +376,28 @@ def test_foxglove_url_custom_base_and_file_url_override():
 
 
 @pytest.mark.parametrize(
-    "source,base_url,file_url",
+    "file,base_url,file_url",
     [
-        ("", "https://app.foxglove.dev", None),
-        ("/local/ep.mcap", "https://app.foxglove.dev", None),
-        ("s3://bucket/ep.mcap", "https://app.foxglove.dev", None),
-        ("javascript:alert(1)", "https://app.foxglove.dev", None),
-        ("https://example.com/a.mcap", "javascript:alert(1)", None),
-        ("https://example.com/a.mcap", "https://:443", None),
-        ("https://example.com/a.mcap", "https://host:99999", None),
-        ("https://example.com/a.mcap", "https://app.foxglove.dev", "data:text/html,hi"),
+        (None, "https://app.foxglove.dev", None),
+        (File(source="", path="local/ep.mcap"), "https://app.foxglove.dev", None),
+        (File(source="s3://bucket", path="ep.mcap"), "https://app.foxglove.dev", None),
+        (
+            File(source="https://example.com", path="a.mcap"),
+            "javascript:alert(1)",
+            None,
+        ),
+        (File(source="https://example.com", path="a.mcap"), "https://:443", None),
+        (File(source="https://example.com", path="a.mcap"), "https://host:99999", None),
+        (
+            File(source="https://example.com", path="a.mcap"),
+            "https://app.foxglove.dev",
+            "data:text/html,hi",
+        ),
+        (None, "https://app.foxglove.dev", "javascript:alert(1)"),
     ],
 )
-def test_foxglove_url_validation_errors(source, base_url, file_url):
-    w = TimeWindow(uid="ep1", source=source, start_s=0.0, end_s=1.0)
+def test_foxglove_url_validation_errors(file, base_url, file_url):
+    w = TimeWindow(uid="ep1", file=file, start_s=0.0, end_s=1.0)
     with pytest.raises(ValueError):
         w.foxglove_url(base_url=base_url, file_url=file_url)
 
@@ -337,7 +405,7 @@ def test_foxglove_url_validation_errors(source, base_url, file_url):
 def test_foxglove_url_out_of_range_timestamp():
     huge = TimeWindow(
         uid="ep1",
-        source="https://example.com/a.mcap",
+        file=File(source="https://example.com", path="a.mcap"),
         start_s=1e20,
         end_s=1e20 + 1,
         clock="utc_epoch",
@@ -357,7 +425,7 @@ def test_to_rerun_missing_dependency_error(monkeypatch, tmp_path):
     monkeypatch.delitem(sys.modules, "rerun", raising=False)
     monkeypatch.setattr(builtins, "__import__", fake_import)
 
-    w = TimeWindow(uid="ep1", source="s3://b/a.mcap", start_s=1.0, end_s=2.0)
+    w = TimeWindow(uid="ep1", start_s=1.0, end_s=2.0)
     with pytest.raises(ImportError, match="pip install rerun-sdk"):
         w.to_rerun(tmp_path / "out.rrd")
 
@@ -414,24 +482,22 @@ def test_to_rerun_modern_sdk_mock_and_reversible_entity_paths(monkeypatch, tmp_p
 
     w = TimeWindow(
         uid="ep/1",
-        source="s3://b/ep1.mcap",
+        file=File(source="s3://b", path="ep1.mcap"),
         start_s=10.0,
         end_s=12.5,
         clock="episode",
         streams=["/cam0"],
         reason="frozen_camera",
         severity="fail",
-        measurements_json=json.dumps(
-            {
-                "": 0.5,
-                "unnamed": 0.75,
-                "a/b": 1.0,
-                "a_b": 2.0,
-                "huge_int": 10**401,
-                "note": "dark",
-                "flag": True,
-            }
-        ),
+        measurements={
+            "": 0.5,
+            "unnamed": 0.75,
+            "a/b": 1.0,
+            "a_b": 2.0,
+            "huge_int": 10**401,
+            "note": "dark",
+            "flag": True,
+        },
     )
     out = tmp_path / "nested" / "review.rrd"
     png = _make_image_bytes("PNG")
@@ -492,19 +558,15 @@ def test_to_rerun_mixed_clocks_rejected_and_dual_absolute_clocks_keep_timestamp(
     monkeypatch, tmp_path
 ):
     events = _install_modern_fake_rerun(monkeypatch)
-    w_ep = TimeWindow(
-        uid="ep1", source="s3://b/a.mcap", start_s=1.0, end_s=2.0, clock="episode"
-    )
+    w_ep = TimeWindow(uid="ep1", start_s=1.0, end_s=2.0, clock="episode")
     w_utc = TimeWindow(
         uid="ep2",
-        source="s3://b/b.mcap",
         start_s=1_700_000_000.0,
         end_s=1_700_000_001.0,
         clock="utc_epoch",
     )
     w_log = TimeWindow(
         uid="ep3",
-        source="s3://b/c.mcap",
         start_s=1_700_000_002.0,
         end_s=1_700_000_003.0,
         clock="log_ns",
@@ -531,7 +593,7 @@ def test_to_rerun_preserves_existing_file_on_invalid_late_sample(monkeypatch, tm
     existing = tmp_path / "good.rrd"
     existing.write_bytes(b"PREVIOUS-GOOD-RRD")
 
-    w = TimeWindow(uid="ep1", source="s3://b/a.mcap", start_s=1.0, end_s=2.0)
+    w = TimeWindow(uid="ep1", start_s=1.0, end_s=2.0)
     with pytest.raises(ValueError, match="Corrupted or truncated"):
         to_rerun(
             [w],
@@ -585,7 +647,6 @@ def test_to_rerun_legacy_sdk_uses_new_recording_factory(monkeypatch, tmp_path):
 
     w = TimeWindow(
         uid="ep2",
-        source="s3://b/ep2.mcap",
         start_s=1_700_000_000.0,
         end_s=1_700_000_000.0,
         clock="log_ns",
@@ -621,7 +682,7 @@ def test_image_normalization_uint16_signed_float_and_la_pil(monkeypatch, tmp_pat
     assert _normalize_array_to_uint8(high_i64).tolist() == [[0, 255]]
 
     events = _install_modern_fake_rerun(monkeypatch)
-    w = TimeWindow(uid="ep1", source="s3://b/a.mcap", start_s=0.0, end_s=1.0)
+    w = TimeWindow(uid="ep1", start_s=0.0, end_s=1.0)
     la_img = PilImage.new("LA", (3, 2))
     i16_img = PilImage.fromarray(np.array([[0, 32768, 65535]], dtype=np.uint16))
     to_rerun(
@@ -662,7 +723,7 @@ def test_to_rerun_disconnects_before_cleanup_on_mid_export_failure(
 
     out = tmp_path / "keep.rrd"
     out.write_bytes(b"ORIGINAL")
-    w = TimeWindow(uid="ep1", source="s3://b/a.mcap", start_s=0.0, end_s=1.0)
+    w = TimeWindow(uid="ep1", start_s=0.0, end_s=1.0)
     with pytest.raises(RuntimeError, match="disk full"):
         to_rerun([w], out)
     assert events == ["disconnect"]
@@ -671,7 +732,7 @@ def test_to_rerun_disconnects_before_cleanup_on_mid_export_failure(
 
 def test_to_rerun_real_sdk_smoke(tmp_path):
     pytest.importorskip("rerun")
-    w = TimeWindow(uid="ep_real", source="s3://b/a.mcap", start_s=0.0, end_s=1.0)
+    w = TimeWindow(uid="ep_real", start_s=0.0, end_s=1.0)
     out = to_rerun(
         [w],
         tmp_path / "real.rrd",
@@ -705,14 +766,20 @@ def test_from_file_preserves_uri_scheme_and_presigned_foxglove_url(tmp_path):
     w_local = TimeWindow.from_mcap_slice(
         McapSlice(mcap=local_mcap, start=t0, end=t0 + 1)
     )
-    assert w_local.source == (runs_dir / "ep_01.mcap").as_uri()
+    assert w_local.uid == (runs_dir / "ep_01.mcap").as_uri()
+    assert type(w_local.file) is File
+    assert w_local.file.source == runs_dir.as_uri()
+    assert w_local.file.path == "ep_01.mcap"
 
     videos_dir = tmp_path / "videos"
     local_video = VideoFile(source=videos_dir.as_uri(), path="clip.mp4")
     w_vid = TimeWindow.from_video_fragment(
         VideoFragment(video=local_video, start=0.0, end=2.0)
     )
-    assert w_vid.source == (videos_dir / "clip.mp4").as_uri()
+    assert w_vid.uid == (videos_dir / "clip.mp4").as_uri()
+    assert type(w_vid.file) is File
+    assert w_vid.file.source == videos_dir.as_uri()
+    assert w_vid.file.path == "clip.mp4"
 
     # Catalog-backed cloud file resolves presigned URL for foxglove_url()
     calls: list[tuple[str, int, str | None]] = []
@@ -742,7 +809,8 @@ def test_from_file_preserves_uri_scheme_and_presigned_foxglove_url(tmp_path):
     w_cloud = TimeWindow.from_mcap_slice(
         McapSlice(mcap=cloud_mcap, start=t0, end=t0 + 1_000_000_000)
     )
-    assert w_cloud.source == "s3://robotics-bucket/runs/ep_99.mcap"
+    assert w_cloud.uid == "s3://robotics-bucket/runs/ep_99.mcap"
+    assert type(w_cloud.file) is File
     fg_url = w_cloud.foxglove_url(expires=600)
     qs = parse_qs(urlsplit(fg_url).query)
     assert qs["ds.url"] == ["https://signed.example.com/runs/ep_99.mcap?v=v42&exp=600"]
@@ -765,7 +833,7 @@ def test_from_file_preserves_uri_scheme_and_presigned_foxglove_url(tmp_path):
 )
 def test_remote_output_uri_rejected_explicitly(tmp_path, monkeypatch, remote_path):
     monkeypatch.chdir(tmp_path)
-    w = TimeWindow(uid="ep1", source="s3://b/a.mcap", start_s=0.0, end_s=1.0)
+    w = TimeWindow(uid="ep1", start_s=0.0, end_s=1.0)
 
     with pytest.raises(ValueError, match="Remote or URI output_path is not supported"):
         to_rerun([w], remote_path)
