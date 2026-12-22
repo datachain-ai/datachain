@@ -8,7 +8,7 @@
 - **`missing=`:** `"raise"` (default — fails on missing data/video), `"keep"` (`None` + diagnostics in `issues`), `"skip"` (drops incomplete rows with a warning).
 - **No `delta=True` in `read_lerobot()`** (explicit `delta=False` is allowed): `.save("episodes")` first, then `dc.read_dataset("episodes", delta=True, delta_on="uid")`.
 
-Episode QA: `dc.checks.robotics()` returns a `RoboticsCheck` per episode (`status`, `rules`, `windows: list[dc.TimeWindow]`, `abstained`). Video checks (`frozen_camera`, `black_camera`, `blur_camera`) decode `num_frames=16` PTS-accurate samples per camera; kinematic checks (`idle_head`, `idle_tail`, `gripper_noop`, `timestamp_drift`, `joint_spikes`, `action_chunk_boundary`) run on the frames table. A missing stream or column records the reason in `abstained`. Status is `error` unless another check found a failure, in which case it is `fail`. Pass `uid_col`/`source_col` so evidence carries the episode UID and source URI.
+Episode QA: `dc.checks.robotics()` returns a `RoboticsCheck` per episode (`status`, `rules`, `windows: list[dc.TimeWindow]`, `abstained`); call `dc.checks.check_episode(frames, videos, ...)` directly for single-episode or custom checks. Video checks (`frozen_camera`, `black_camera`, `blur_camera`) decode `num_frames=16` PTS-sampled frames per camera (reported intervals are sampled evidence); kinematic checks (`idle_head`, `idle_tail`, `gripper_noop`, `timestamp_drift`, `joint_spikes`, `action_chunk_boundary`) run on the frames table. A missing stream or column records the reason in `abstained`. Status is `error` unless another check found a failure, in which case it is `fail`. Pass `uid_col`/`source_col` so evidence carries the episode UID and source URI.
 
 ```python
 import datachain as dc
@@ -32,14 +32,17 @@ Pick checks with `checks=[...]`; use `videos_col=None` for state/action-only epi
 
 ### PyTorch training (`DataChain.to_pytorch_lerobot`)
 
-Campaigns must share compatible `fps` and feature dtype/shape/names. Normalization stats (`ds.meta.stats`) never silently reuse a stale pre-filter `meta/stats.json`: by default the retained episodes' usable per-episode summaries are merged (campaign-wide summaries only when full, nonduplicated coverage is verified), else `ds.meta.stats == {}`. `compute_stats=True` computes exact `{min, max, mean, std, count}` from the retained frames for numeric features (image/video pixels excluded). `delta_timestamps` offsets must align to the dataset's FPS grid (e.g., `[-1 / fps, 0.0]`). Pass `.settings(cache=True)` for shuffled `DataLoader` reads. Continuing from the QA recipe above, train on `qa.status == "pass"` episodes (abstentions and missing streams never pass):
+Campaigns must share compatible `fps` and feature dtype/shape/names. Normalization stats (`ds.meta.stats`) never silently reuse a stale pre-filter `meta/stats.json`: by default the retained episodes' usable per-episode JSONL summaries (`episodes_stats.jsonl`) are merged (campaign-wide summaries only when full, nonduplicated coverage is verified), else `ds.meta.stats == {}` — for filtered LeRobot v3 datasets, pass `compute_stats=True`. `compute_stats=True` computes exact `{min, max, mean, std, count}` from the retained frames for numeric features (image/video pixels excluded). `delta_timestamps` offsets must align to the dataset's FPS grid (e.g., `[-1 / fps, 0.0]`). Pass `.settings(cache=True)` for shuffled `DataLoader` reads. Continuing from the QA recipe above, train on `qa.status == "pass"` episodes (abstentions and missing streams never pass):
 
 ```python
 import datachain as dc
 from torch.utils.data import DataLoader
 
 episodes = dc.read_dataset("episode_qa").filter(dc.C("qa.status") == "pass")
-(fps,) = next(episodes.limit(1).to_iter("source.fps"))
+first = next(episodes.limit(1).to_iter("source.fps"), None)
+if first is None:
+    raise RuntimeError("No passing episodes to train on")
+(fps,) = first
 ds = (
     episodes.order_by("uid")
     .settings(cache=True)
@@ -52,6 +55,20 @@ loader = DataLoader(ds, batch_size=32, shuffle=True)
 
 Splits: `from datachain.toolkit import train_test_split`; `train, val = train_test_split(clean, [0.8, 0.2], seed=42)` — with several roots, add `by="source.uri"` to hold out whole campaigns (one root puts every episode in one split), or `strata="task"` for stratified episode splits.
 
+### Export & quarantine (`DataChain.to_lerobot`)
+
+`clean.to_lerobot(path, *, missing="raise", overwrite=False, chunks_size=1000, video_mode="auto", quarantine_chain=None, quarantine_path=None, quarantine_reason_col=None, source_revision=None)` writes selected episodes as a LeRobot v3 dataset with recomputed numeric stats and a manifest. Pass a disjoint `quarantine_chain` and `quarantine_reason_col` (e.g. `"qa"` or `"qa.rules"`) to emit a structured `quarantine.jsonl` audit log alongside the export:
+
+```python
+clean = qa.filter(dc.C("qa.status") == "pass")
+rejected = qa.filter(dc.C("qa.status") != "pass")
+clean.to_lerobot(
+    "exported_lerobot",
+    quarantine_chain=rejected,
+    quarantine_reason_col="qa",
+)
+```
+
 *Policy evals:* pass a single camera `dc.VideoFragment` column (e.g., `"videos.observation_images_wrist"`) directly to `dc.evals.judge(..., frames=12)`; for multi-camera prompts use `dc.llm.complete` with `{label: col}`. Compare independent campaigns **without** `on=` — never pair different campaigns by local `episode_index`.
 
 ## MCAP robot logs
@@ -60,7 +77,7 @@ Splits: `from datachain.toolkit import train_test_split`; `train, val = train_te
 
 - **Modes & optional `summary`:** without `duration`, emits `mcap` (`dc.McapFile`) + `summary` (`McapSummary`, or `McapSummary | None` under `missing="keep"` — filter on leaf fields like `dc.C("summary.messages") > 0`, never `dc.C("summary").isnot(None)`). With `duration`, emits `mcap` (`dc.McapSlice`) and disallows `missing="keep"`.
 - **Unfinalized & unindexed files:** `missing="raise"` (default) fails on missing summaries, `"skip"` drops with a warning, and `allow_full_scan=True` scans data sections (also pass `allow_full_scan=True` to `mcap.messages()` / `mcap.metadata()`). Avoid `duration=` on unindexed/`allow_full_scan=True` files — it causes `O(W * S)` full rescans; iterate `mcap.messages(topics, allow_full_scan=True)` once per file instead.
-- **ROS 2 decoding (no ROS install):** `messages()` decodes ROS 2 CDR with a bundled pure-Python decoder; `msg.to_joint_state()` / `to_imu()` / `to_image()` / `to_diagnostics()` return typed, saveable `dc.RosJointState` / `dc.RosImu` / `dc.RosImage` / `dc.RosDiagnosticArray`.
+- **ROS 2 decoding (no ROS install):** `messages()` returns raw `McapMessage` records by default (`decoder_factories=()`), and `msg.to_joint_state()` / `to_imu()` / `to_image()` / `to_diagnostics()` decode ROS 2 CDR on demand with a bundled pure-Python decoder into typed, saveable `dc.RosJointState` / `dc.RosImu` / `dc.RosImage` / `dc.RosDiagnosticArray` (pass `decoder_factories=None` to `messages()` to also populate `msg.decoded` / `msg.decoded_json`).
 - **Evidence handoff:** `dc.TimeWindow.from_mcap_slice(part, reason=...)` builds a `TimeWindow` (`clock="log_ns"` default; pass `clock="episode"` for boot-relative logs). `window.foxglove_url(file_url="https://...")` needs an `http(s)://` URL (pass `file_url=` for local or `s3://` sources). `dc.contact_sheet_html(windows, "review.html")` renders a dependency-free review page; `dc.to_rerun(windows, "review.rrd")` needs `rerun-sdk`.
 - **Delta:** `delta=True` tracks `topics`, `duration`, `allow_full_scan`, and `missing` (changing any triggers a full recompute).
 
@@ -105,10 +122,18 @@ windows = (
 )
 ```
 
+## Timestamp alignment (`dc.asof_align`)
+
+Align multi-rate sensor streams to a sorted target clock in the same clock domain:
+
+- `aligned = dc.asof_align(target_ts, source_ts, source_values=None, *, direction="backward", tolerance=None, fill_value=np.nan)` returns an `AsofAlignment` (`indices`, `matched_ts`, `dt`, `valid_mask`, `values`).
+- `dc.asof_drift_summary(aligned)` (or `aligned.summary()`) returns a saveable `dc.AsofDriftSummary` (`DataModel`: `count`, `valid_count`, `missing_count`, `missing_fraction`, `max_abs_dt`, `p95_abs_dt`, `median_abs_dt`, `mean_dt`), so it can be returned from `.map()` and saved.
+- `dc.asof_gap_windows(target_ts, valid_mask, *, min_gap_duration=0.0, min_gap_samples=1, clock="episode", unit=None, streams="asof", reason="asof_alignment_gap", severity="warn", uid="", source="")` (or `aligned.gap_windows(...)`) returns `list[dc.TimeWindow]`. Integer `log_ns` and `header_stamp` inputs default to `unit="ns"` and preserve exact nanosecond bounds (pass `unit="s"` or `"ns"` explicitly when needed; Foxglove wall-clock seeks require epoch-referenced `log_ns`).
+
 ## HDF5 episodes
 
-`dc.read_hdf5(path, profile="auto", episode_group=None, column="episode", missing="raise")` (`pip install 'datachain[hdf5]'`) emits one `Hdf5Episode` row per episode for ALOHA (one file per episode), robomimic and Isaac Lab (`/data/<demo>` groups), or generic containers (`episode_group=`). Only metadata is indexed; `episode.read_dataset("actions", start=0, stop=10)` (robomimic/Isaac Lab key; ALOHA uses `"action"`) opens the file read-only per call, so it is fork-safe under `parallel`.
+`dc.read_hdf5(path, *, profile="auto", episode_group=None, column="episode", missing="raise")` (`pip install 'datachain[hdf5]'`) emits one `Hdf5Episode` row per episode for ALOHA (one file per episode), robomimic and Isaac Lab (`/data/<demo>` groups), or generic containers (`episode_group=`). Only metadata is indexed; `episode.read_dataset("actions", start=0, stop=10)` (robomimic/Isaac Lab key; ALOHA uses `"action"`) opens the file read-only per call, so it is fork-safe under `parallel`. For state-only QA, pass a dict of named arrays (with `timestamp` in seconds) to `dc.checks.check_episode(cols, videos=None, uid=episode.uid, source=episode.file.source)`.
 
 ## RLDS / TFRecord episodes
 
-`dc.read_rlds(path, column="episode", *, compression="auto", missing="raise")` reads RLDS TFRecord shards (DROID, OXE, Bridge, TFDS) in pure Python with no TensorFlow, one `RldsEpisode` row per episode. Indexing scans each TFRecord payload once to record episode offsets; `episode.read_steps(columns=None)` decodes the requested step columns on demand and seeks to the episode by byte offset (gzip shards decompress from the start).
+`dc.read_rlds(path, column="episode", *, compression="auto", missing="raise")` reads RLDS TFRecord shards (DROID, OXE, Bridge, TFDS) in pure Python with no TensorFlow, one `RldsEpisode` row per episode. Indexing scans each TFRecord payload once to record episode offsets and summary counts; `episode.read_steps(columns=None)` decodes the requested step columns on demand and seeks to the episode by byte offset (gzip shards decompress from the start). For state-only QA, transpose `episode.read_steps(...)` into a `{name: array}` dict with `timestamp` in seconds and call `dc.checks.check_episode(cols, videos=None, uid=episode.uid, source=episode.file.source)`.

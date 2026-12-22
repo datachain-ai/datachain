@@ -5,7 +5,7 @@
 [![Tests](https://github.com/datachain-ai/datachain/actions/workflows/tests.yml/badge.svg)](https://github.com/datachain-ai/datachain/actions/workflows/tests.yml)
 
 DataChain reads LeRobot (v2.0, v2.1, v3), MCAP / ROS 2, HDF5 and RLDS recordings in place on S3, GCS, Azure or local storage.
-`dc.checks.robotics` runs deterministic, PTS-accurate QA on LeRobot episodes, returning `TimeWindow` evidence for Rerun and Foxglove; clean episodes become versioned splits loaded into PyTorch with normalization stats recomputed for what you kept.
+`dc.checks.robotics` runs deterministic, PTS-sampled QA on LeRobot episodes, returning sampled `TimeWindow` evidence for HTML review and Rerun (and Foxglove for MCAP logs); clean episodes become versioned splits loaded into PyTorch or exported to LeRobot v3 with normalization stats recomputed for what you kept.
 
 Working with RL rollouts or agent trajectories? See [rldbg](https://github.com/datachain-ai/rldbg).
 
@@ -36,7 +36,7 @@ train = train.save("train_episodes", to="manifests/train").order_by("uid")
 dataset = train.settings(cache=True).to_pytorch_lerobot(compute_stats=True)
 ```
 
-`review.html` is a self-contained review table of intervals, streams, reasons and measurements; pass
+`review.html` is a self-contained page of review cards showing intervals, streams, reasons and measurements; pass
 `keyframes=` for embedded thumbnails, or call `dc.to_rerun(windows, "review.rrd")` (needs `rerun-sdk`) to scrub them in Rerun.
 
 - **Evidence, not scores:** each episode gets a `RoboticsCheck` — frozen, black or blurred cameras, idle head/tail,
@@ -47,8 +47,9 @@ dataset = train.settings(cache=True).to_pytorch_lerobot(compute_stats=True)
 - **Saved, versioned selections:** `episode_qa` stays queryable in the local Dataset DB; `train_episodes` is a named,
   versioned Parquet manifest under `manifests/train/`.
 - **Stats for what you kept:** `compute_stats=True` computes `dataset.meta.stats` from the retained frames (numeric
-  features; image/video pixels excluded). Without it, the exporter merges usable per-episode summaries (or a verified
-  full-campaign summary) and returns `{}` rather than silently reusing a stale pre-filter `meta/stats.json`.
+  features; image/video pixels excluded). Without it, the loader merges usable per-episode JSONL summaries (or a
+  verified full-campaign summary) and returns `{}` rather than silently reusing a stale pre-filter `meta/stats.json`
+  — pass `compute_stats=True` for filtered LeRobot v3 datasets.
 
 ## ROS 2 / MCAP — zero-ROS decoding and Foxglove handoff
 
@@ -91,8 +92,8 @@ dc.read_dataset("droid_qa").filter(
 
 `update=True` re-lists the bucket so new uploads are seen. The first run is the baseline; after that,
 `read_dataset(..., delta=True, delta_on="uid")` checks only new or changed episodes.
-Changing the selection policy — tolerating a rule, excluding a camera or a campaign — is a SQL query over saved `droid_qa`,
-with no video re-decoding. A looser detection threshold is different: only threshold crossings are saved, so re-run the checks.
+Changing the selection policy — tolerating a rule or excluding a campaign — is a SQL query over saved `droid_qa`
+(and per-camera window filtering is a fast Python `.map` over saved `qa.windows`), with no video re-decoding. A looser detection threshold is different: only threshold crossings are saved, so re-run the checks.
 The saved results, schema and producing code stay inspectable from a new shell or agent session:
 
 ```bash
@@ -104,7 +105,7 @@ datachain show droid_relaxed --limit 3
 
 | Format | Read with | Notes |
 |---|---|---|
-| **LeRobot (v2.0, v2.1, v3)** | `dc.read_lerobot` | One row per episode; `to_pytorch_lerobot()` for training |
+| **LeRobot (v2.0, v2.1, v3)** | `dc.read_lerobot` | One row per episode; `to_pytorch_lerobot()` for training, `to_lerobot()` for v3 export |
 | **ROS 2 / MCAP** | `dc.read_mcap` | Footer-indexed; typed `RosJointState` / `RosImu` / `RosImage` / `RosDiagnosticArray` |
 | **HDF5** | `dc.read_hdf5` | `profile="aloha"`, `"robomimic"`, `"isaac_lab"` or generic; fork-safe lazy reads (`datachain[hdf5]`) |
 | **RLDS / TFRecord** | `dc.read_rlds` | No TensorFlow needed: DROID, OXE, Bridge, TFDS shards |
@@ -112,7 +113,7 @@ datachain show droid_relaxed --limit 3
 
 ## Why DataChain: built for revision #2
 
-- **Selective reads:** LeRobot metadata, finalized MCAP footers and HDF5 metadata are indexed first; RLDS scans each TFRecord payload once to index episode offsets. Frames, video and step columns decode only when needed — no repacking terabytes of video.
+- **Selective reads:** LeRobot metadata, finalized MCAP footers and HDF5 metadata are indexed first; RLDS scans each TFRecord payload once to index episode offsets and summary counts. Frames, video and requested step columns decode only on demand — no repacking terabytes of video.
 - **Crash-safe resume:** checkpoints let an interrupted run continue instead of starting over.
 - **Incremental revisions:** `delta_on="uid"` processes only new or changed episodes; reselection is SQL over saved results, not re-decoding video.
 - **Accurate normalization:** training stats describe the episodes you kept, never a stale pre-filter `meta/stats.json`.
