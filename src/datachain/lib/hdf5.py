@@ -344,10 +344,6 @@ def _has_datasets(group: Any, h5py: Any) -> bool:
     return any(isinstance(_safe_get(group, n), h5py.Dataset) for n in group)
 
 
-def _has_key(group: Any, key: str) -> bool:
-    return _safe_get(group, key) is not None
-
-
 def _mentions_isaac(attrs: dict[str, Any]) -> bool:
     for key in ("env_args", "sim_args"):
         if key in attrs and "isaac" in json.dumps(attrs[key]).lower():
@@ -367,14 +363,15 @@ def _detect_profile(h5f: Any, h5py: Any) -> str:
             # Check every episode (short-circuiting on the first decisive one):
             # a layout indicator may appear only in a later episode.
             if mentions_isaac or any(
-                _has_key(data[n], k) for n in demos for k in _ISAAC_KEYS
+                _safe_get(data[n], k) is not None for n in demos for k in _ISAAC_KEYS
             ):
                 return "isaac_lab"
             if (
                 any(n.startswith("demo_") for n in demos)
                 or "env_args" in data_attrs
                 or any(
-                    _has_key(data[n], "actions") or _has_key(data[n], "obs")
+                    _safe_get(data[n], "actions") is not None
+                    or _safe_get(data[n], "obs") is not None
                     for n in demos
                 )
             ):
@@ -468,10 +465,15 @@ def read_episodes(
                 resolved = (
                     "generic" if group is not None else _detect_profile(h5f, h5py)
                 )
-            if resolved in ("robomimic", "isaac_lab"):
-                return _container_episodes(file, h5f, _CONTAINER_GROUP, resolved, h5py)
-            if resolved == "generic" and group is not None:
-                return _container_episodes(file, h5f, group, resolved, h5py)
+            container = (
+                _CONTAINER_GROUP
+                if resolved in ("robomimic", "isaac_lab")
+                else group
+                if resolved == "generic"
+                else None
+            )
+            if container is not None:
+                return _container_episodes(file, h5f, container, resolved, h5py)
             return [_episode(file, h5f, "/", resolved, {}, h5py)]
         except (RuntimeError, KeyError) as exc:
             raise FileError(
