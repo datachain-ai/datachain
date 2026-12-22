@@ -423,7 +423,9 @@ pick_eps = episodes.filter(
 ```python
 def mean_reward(episode: dc.RldsEpisode) -> float:
     steps = episode.read_steps(columns=["reward", "is_reward_valid"])
-    vals = [s["reward"] for s in steps if s["is_reward_valid"] and s["reward"] is not None]
+    vals = [
+        s["reward"] for s in steps if s["is_reward_valid"] and s["reward"] is not None
+    ]
     return float(sum(vals) / len(vals)) if vals else 0.0
 
 

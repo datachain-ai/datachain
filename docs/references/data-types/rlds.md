@@ -12,7 +12,9 @@ requested step features on demand.
 import datachain as dc
 
 episodes = dc.read_rlds("s3://bucket/droid_100/", anon=True)
-for (ep,) in episodes.filter(dc.C("episode.num_steps") > 50).limit(1).to_iter("episode"):
+for (ep,) in (
+    episodes.filter(dc.C("episode.num_steps") > 50).limit(1).to_iter("episode")
+):
     steps = ep.read_steps(columns=["action", "reward", "observation/state"])
 ```
 
