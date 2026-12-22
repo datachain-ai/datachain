@@ -261,19 +261,6 @@ def _load_campaign(uri: str, listing: "DataChain") -> _LoadedCampaign:
             tasks = _load_tasks(stream.read(), tasks_file.path)
 
     video_keys = tuple(k for k, f in info["features"].items() if f["dtype"] == "video")
-    p = C("file.path")
-    episode_pattern = "meta/episodes.jsonl" if v2 else "meta/episodes/*.parquet"
-    globs = [p.glob(glob.escape(prefix) + episode_pattern)]
-    if data_path := info.get("data_path"):
-        dpfx = prefix + data_path.split("{", 1)[0]
-        globs.append(p.glob(glob.escape(dpfx) + "*"))
-    if video_keys and (video_path := info.get("video_path")):
-        vpfx = prefix + video_path.split("{", 1)[0]
-        globs.append(p.glob(glob.escape(vpfx) + "*"))
-    discovered = cast(
-        "list[File]",
-        listing.filter(reduce(lambda a, b: a | b, globs)).to_values("file"),
-    )
     if v2:
         if "episodes.jsonl" not in markers:
             raise ValueError(f"Missing meta/episodes.jsonl under '{uri}'")
@@ -284,6 +271,13 @@ def _load_campaign(uri: str, listing: "DataChain") -> _LoadedCampaign:
         row_offsets: dict[tuple[str, str], int] = {}
     else:
         shard_prefix = prefix + "meta/episodes/"
+        p = C("file.path")
+        discovered = cast(
+            "list[File]",
+            listing.filter(p.glob(glob.escape(shard_prefix) + "*.parquet")).to_values(
+                "file"
+            ),
+        )
         shards = sorted(
             (
                 f
@@ -298,7 +292,17 @@ def _load_campaign(uri: str, listing: "DataChain") -> _LoadedCampaign:
     meta_schema = pa.schema(
         [f for f in unified if not f.name.startswith(("videos/", "stats/"))]
     ).remove_metadata()
-    files = {f.path: f for f in discovered}
+
+    step = listing._query.starting_step
+    assert step is not None
+    warehouse = listing.session.catalog.warehouse
+    listing_table = warehouse.dataset_table_name(step.dataset, step.dataset_version)
+    stored_schema = step.dataset.get_schema(step.dataset_version)
+    listing_columns = tuple(
+        c.name
+        for c in warehouse.dataset_row_cls.listing_columns()
+        if c.name in stored_schema
+    )
 
     declared = info.get("total_episodes")
     total = count if type(declared) is int and declared == count else None
@@ -322,7 +326,9 @@ def _load_campaign(uri: str, listing: "DataChain") -> _LoadedCampaign:
         video_path=info.get("video_path"),
         tasks=tasks,
         video_keys=video_keys,
-        files=files,
+        listing_table=listing_table,
+        listing_source=marker.source,
+        listing_columns=listing_columns,
         is_v2=v2,
         chunks_size=info.get("chunks_size", 1000) if v2 else 1000,
     )

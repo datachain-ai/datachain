@@ -177,3 +177,90 @@ def test_tasks_jsonl_line_numbers():
     assert _load_tasks(raw, "meta/tasks.jsonl") == {3: "fold"}
     with pytest.raises(ValueError, match=r"meta/tasks\.jsonl at line 4"):
         _load_tasks(raw + b"bad", "meta/tasks.jsonl")
+
+
+def test_read_lerobot_does_not_eagerly_materialize_data_or_video_files(
+    tmp_dir, test_session, mocker
+):
+    from datachain.lib.lerobot import LeRobotGenerator
+
+    camp = _make_minimal_lerobot_campaign(tmp_dir / "camp_lazy")
+    # Add a camera video to verify videos/ are also not eagerly materialized.
+    info_path = camp / "meta" / "info.json"
+    info = json.loads(info_path.read_text())
+    info["features"]["observation.images.top"] = {
+        "dtype": "video",
+        "shape": [16, 16, 3],
+    }
+    info["video_path"] = (
+        "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4"
+    )
+    info_path.write_text(json.dumps(info))
+    ep_path = camp / "meta" / "episodes" / "chunk-000" / "file-000.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "episode_index": [0],
+                "tasks": [["pick"]],
+                "length": [2],
+                "data/chunk_index": [0],
+                "data/file_index": [0],
+                "dataset_from_index": [0],
+                "dataset_to_index": [2],
+                "videos/observation.images.top/chunk_index": [0],
+                "videos/observation.images.top/file_index": [0],
+                "videos/observation.images.top/from_timestamp": [0.0],
+                "videos/observation.images.top/to_timestamp": [0.2],
+            }
+        ),
+        ep_path,
+    )
+    vid = camp / "videos" / "observation.images.top" / "chunk-000" / "file-000.mp4"
+    vid.parent.mkdir(parents=True, exist_ok=True)
+    vid.write_bytes(b"video bytes")
+
+    seen_files: list[str] = []
+    orig_to_values = dc.DataChain.to_values
+
+    def spy_to_values(self, col, *args, **kwargs):
+        vals = orig_to_values(self, col, *args, **kwargs)
+        if col == "file":
+            seen_files.extend(f.path for f in vals)
+        return vals
+
+    mocker.patch.object(dc.DataChain, "to_values", spy_to_values)
+    lookup_spy = mocker.spy(LeRobotGenerator, "_lookup_listing_files")
+
+    chain = dc.read_lerobot(camp, session=test_session)
+    assert seen_files
+    assert all("meta/" in p for p in seen_files)
+    assert not any(
+        p.startswith(("data/", "videos/")) or "/data/" in p or "/videos/" in p
+        for p in seen_files
+    )
+    gen = chain._query.steps[-1].udf.inner
+    for spec in gen.campaigns.values():
+        assert not hasattr(spec, "files")
+    assert lookup_spy.call_count == 0
+
+    # Execution resolves data and video File handles lazily from the pinned listing.
+    [(frames, videos)] = chain.to_list("frames", "videos")
+    assert lookup_spy.call_count == 1
+    assert frames.file.path.endswith("data/chunk-000/file-000.parquet")
+    assert frames.file.size > 0
+    assert frames.file.etag
+    top = getattr(videos, next(iter(type(videos).model_fields)))
+    assert top.video.path.endswith(
+        "videos/observation.images.top/chunk-000/file-000.mp4"
+    )
+    assert top.video.size == len(b"video bytes")
+
+    # Column pushdown with missing='keep' skips listing lookups entirely.
+    lookup_spy.reset_mock()
+    kept = dc.read_lerobot(camp, session=test_session, missing="keep")
+    assert kept.to_values("episode_index") == [0]
+    assert lookup_spy.call_count == 0
+
+    # Works with in_memory=True as well.
+    mem_chain = dc.read_lerobot(camp, in_memory=True)
+    assert mem_chain.count() == 1

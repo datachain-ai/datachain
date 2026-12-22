@@ -317,3 +317,81 @@ def test_matching_snapshots_with_unknown_total(tmp_dir, test_session):
         )
         stats = chain.to_pytorch_lerobot().meta.stats
         np.testing.assert_array_equal(stats["action"]["mean"], [1.5, 2.5])
+
+
+def test_to_pytorch_lerobot_compute_stats_is_lazy_and_cached(
+    tmp_dir, test_session, mocker
+):
+    import dataclasses
+    import pickle
+    from concurrent.futures import ThreadPoolExecutor
+
+    from datachain.lib import lerobot_dataset
+    from datachain.lib.lerobot import LeRobotFrames
+    from datachain.lib.lerobot_dataset import LeRobotMetadata
+
+    root = _make_campaign(tmp_dir / "lazy_stats")
+    chain = dc.read_lerobot(root, session=test_session)
+
+    compute_spy = mocker.spy(lerobot_dataset, "_compute_numeric_stats")
+    read_spy = mocker.spy(LeRobotFrames, "_read_arrow")
+
+    ds = chain.to_pytorch_lerobot(compute_stats=True, transform=lambda x: x)
+    # Zero episode frame reads in __init__ or repr(ds.meta).
+    assert compute_spy.call_count == 0
+    assert read_spy.call_count == 0
+    assert "<lazy>" in repr(ds.meta)
+    assert compute_spy.call_count == 0
+
+    # Pickling ds.meta before stats access does not capture ds.transform lambda
+    # and does not trigger stats computation.
+    unpickled_meta = pickle.loads(pickle.dumps(ds.meta))  # noqa: S301
+    assert compute_spy.call_count == 0
+    assert read_spy.call_count == 0
+
+    # Concurrent first access computes stats exactly once and returns same dict.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: ds.meta.stats, range(4)))
+    assert compute_spy.call_count == 1
+    assert read_spy.call_count == 2
+    stats1 = results[0]
+    assert all(r is stats1 for r in results)
+    np.testing.assert_array_equal(stats1["action"]["mean"], [2.0, 3.0])
+    np.testing.assert_array_equal(stats1["action"]["count"], [4])
+
+    # Second access returns cached dict without recomputing.
+    assert ds.meta.stats is stats1
+    assert compute_spy.call_count == 1
+
+    # Unpickled meta also lazily computes identical stats on first access.
+    unpickled_stats = unpickled_meta.stats
+    assert compute_spy.call_count == 2
+    np.testing.assert_array_equal(unpickled_stats["action"]["mean"], [2.0, 3.0])
+
+    # Dataclass contract (fields, replace, asdict) and legacy unpickle compatibility.
+    assert [f.name for f in dataclasses.fields(LeRobotMetadata)] == [
+        "features",
+        "fps",
+        "tasks",
+        "stats",
+    ]
+    replaced = dataclasses.replace(ds.meta, fps=20.0)
+    assert replaced.fps == 20.0
+    assert "stats" in dataclasses.asdict(ds.meta)
+    legacy = LeRobotMetadata.__new__(LeRobotMetadata)
+    legacy.__setstate__(
+        {
+            "features": ds.meta.features,
+            "fps": ds.meta.fps,
+            "tasks": ds.meta.tasks,
+            "stats": stats1,
+        }
+    )
+    assert legacy.stats is stats1
+
+    # Explicit stats setter overrides lazy loader without computing.
+    ds_override = chain.to_pytorch_lerobot(compute_stats=True)
+    custom = {"action": {"mean": np.array([9.0, 9.0])}}
+    ds_override.meta.stats = custom
+    assert ds_override.meta.stats is custom
+    assert compute_spy.call_count == 2

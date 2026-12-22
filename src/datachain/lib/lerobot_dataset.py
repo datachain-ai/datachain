@@ -3,6 +3,7 @@
 import io
 import json
 import logging
+import threading
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -52,11 +53,69 @@ _STATS_ADVICE = (
     "(excluding image/video pixels)."
 )
 _EPISODE_CACHE_SIZE = 8
+_LAZY_STATS = object()
 logger = logging.getLogger("datachain")
 
 
 def _warn_stats(msg: str, *args: Any) -> None:
     logger.warning("%s %s", msg % args, _STATS_ADVICE)
+
+
+class _LazyStatsLoader:
+    """Picklable lazy stats computer holding only frame/feature/catalog refs."""
+
+    def __init__(
+        self,
+        episodes: list[_Episode],
+        features: Features,
+        fps: float,
+        required_cols: set[str],
+        file_catalog: Any,
+    ) -> None:
+        self.episodes = episodes
+        self.features = features
+        self.fps = fps
+        self.required_cols = required_cols
+        self.file_catalog = file_catalog
+
+    def __call__(self) -> Stats:
+        return _compute_numeric_stats(
+            self.episodes,
+            self.features,
+            self.fps,
+            self.required_cols,
+            self.file_catalog,
+        )
+
+
+def _compute_numeric_stats(
+    episodes: list[_Episode],
+    features: Features,
+    fps: float,
+    required_cols: set[str],
+    file_catalog: Any,
+) -> Stats:
+    numeric = _numeric_keys(features)
+    total: Stats = {}
+    if not numeric:
+        return total
+    columns = sorted(numeric)
+    for ep in episodes:
+        file = ep.frames.file
+        if file._catalog is not file_catalog:
+            file._set_stream(file_catalog, file._caching_enabled)
+        table = ep.frames._read_arrow(
+            columns=columns,
+            missing_ok=True,
+            required=required_cols,
+        )
+        values = _columns(table, features)
+        for key in (numeric & {"frame_index", "timestamp"}) - values.keys():
+            values[key] = _default_meta(
+                key, np.arange(len(table), dtype=np.int64), features, fps
+            )
+        _accumulate_numeric_stats(total, values)
+    return total
 
 
 @dataclass
@@ -67,6 +126,67 @@ class LeRobotMetadata:
     fps: float
     tasks: dict[int, str]
     stats: Stats = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "_stats_lock", threading.Lock())
+        object.__setattr__(self, "_stats_loader", None)
+
+    def _set_lazy_stats(self, loader: "Callable[[], Stats]") -> None:
+        with object.__getattribute__(self, "_stats_lock"):
+            object.__setattr__(self, "_stats_loader", loader)
+            object.__setattr__(self, "stats", _LAZY_STATS)
+
+    def __getattribute__(self, name: str) -> Any:
+        if name == "stats":
+            val = object.__getattribute__(self, "stats")
+            if val is _LAZY_STATS:
+                lock = object.__getattribute__(self, "_stats_lock")
+                with lock:
+                    val = object.__getattribute__(self, "stats")
+                    if val is _LAZY_STATS:
+                        loader = object.__getattribute__(self, "_stats_loader")
+                        val = loader() if loader is not None else {}
+                        object.__setattr__(self, "stats", val)
+                        object.__setattr__(self, "_stats_loader", None)
+            return val
+        return object.__getattribute__(self, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "stats" and value is not _LAZY_STATS:
+            d = object.__getattribute__(self, "__dict__")
+            lock = d.get("_stats_lock")
+            if lock is not None:
+                with lock:
+                    object.__setattr__(self, "stats", value)
+                    object.__setattr__(self, "_stats_loader", None)
+                return
+        object.__setattr__(self, name, value)
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(object.__getattribute__(self, "__dict__"))
+        state.pop("_stats_lock", None)
+        if state.get("stats") is _LAZY_STATS:
+            state["stats"] = None
+            state["_lazy_stats"] = True
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        is_lazy = state.pop("_lazy_stats", False)
+        if is_lazy:
+            state["stats"] = _LAZY_STATS
+        elif "stats" not in state and "_stats" in state:
+            state["stats"] = state.pop("_stats")
+        state.setdefault("_stats_loader", None)
+        object.__getattribute__(self, "__dict__").update(state)
+        object.__setattr__(self, "_stats_lock", threading.Lock())
+
+    def __repr__(self) -> str:
+        raw_stats = object.__getattribute__(self, "stats")
+        stats_repr = "<lazy>" if raw_stats is _LAZY_STATS else repr(raw_stats)
+        return (
+            f"LeRobotMetadata(features={self.features!r}, fps={self.fps!r}, "
+            f"tasks={self.tasks!r}, stats={stats_repr})"
+        )
 
     @property
     def camera_keys(self) -> list[str]:
@@ -306,16 +426,27 @@ class LeRobotDataset(Dataset):
         self._file_catalog.client_config = {}
         self._file_catalog.lance_storage_options = {}
 
-        self.meta = LeRobotMetadata(features, fps, tasks)
-        self._wanted_cols = sorted(self.meta.stored_keys | _OPTIONAL_META_COLS)
         self._required_cols = _required_frame_cols(features)
         self._cache: dict[int, dict[str, np.ndarray]] = {}
-
-        self.meta.stats = (
-            self._compute_stats()
-            if compute_stats
-            else _campaign_stats(sources, self.episodes, features)
-        )
+        if compute_stats:
+            self.meta = LeRobotMetadata(features, fps, tasks)
+            self.meta._set_lazy_stats(
+                _LazyStatsLoader(
+                    self.episodes,
+                    features,
+                    fps,
+                    self._required_cols,
+                    self._file_catalog,
+                )
+            )
+        else:
+            self.meta = LeRobotMetadata(
+                features,
+                fps,
+                tasks,
+                stats=_campaign_stats(sources, self.episodes, features),
+            )
+        self._wanted_cols = sorted(self.meta.stored_keys | _OPTIONAL_META_COLS)
 
     def _default_meta(self, key: str, n: int) -> np.ndarray:
         return _default_meta(
@@ -323,18 +454,13 @@ class LeRobotDataset(Dataset):
         )
 
     def _compute_stats(self) -> Stats:
-        numeric = _numeric_keys(self.meta.features)
-        total: Stats = {}
-        if not numeric:
-            return total
-        columns = sorted(numeric)
-        for ep in self.episodes:
-            table = self._read_episode_table(ep.frames, columns)
-            values = _columns(table, self.meta.features)
-            for key in (numeric & {"frame_index", "timestamp"}) - values.keys():
-                values[key] = self._default_meta(key, len(table))
-            _accumulate_numeric_stats(total, values)
-        return total
+        return _compute_numeric_stats(
+            self.episodes,
+            self.meta.features,
+            self.meta.fps,
+            self._required_cols,
+            self._file_catalog,
+        )
 
     def __getstate__(self) -> dict[str, Any]:
         return {**vars(self), "_cache": {}}
