@@ -1,4 +1,3 @@
-import hashlib
 import logging
 import math
 import os
@@ -15,7 +14,6 @@ from uuid import uuid4
 import sqlalchemy
 from sqlalchemy import (
     Column,
-    Index,
     Integer,
     MetaData,
     Table,
@@ -1024,19 +1022,6 @@ class SQLiteWarehouse(AbstractWarehouse):
 
     def get_table(self, name: str) -> sqlalchemy.Table:
         return self.db.reflect_table(name)
-
-    def _ensure_listing_lookup_index(self, table: Table) -> None:
-        """Create a lookup index on `(file__source, file__path)` if missing."""
-        idx_name = (
-            "ix_dc_listing_"
-            + hashlib.sha256(table.name.encode()).hexdigest()[:16]
-            + "_src_path"
-        )
-        idx = Index(idx_name, table.c.file__source, table.c.file__path)
-        try:
-            self.db.execute(CreateIndex(idx, if_not_exists=True))
-        except (sqlite3.OperationalError, sqlalchemy.exc.OperationalError) as e:
-            logger.debug("Could not create listing lookup index %s: %s", idx_name, e)
 
     def type_codec(self, sql_type: Any) -> TypeCodec:
         """Datetimes are stored as UTC text, arrays as JSON text."""
