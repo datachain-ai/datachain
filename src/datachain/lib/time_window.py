@@ -109,11 +109,15 @@ def _validate_local_output_path(output_path: str | os.PathLike[str]) -> Path:
             f"output_path must be a str or os.PathLike[str], "
             f"got {type(output_path).__name__}"
         )
-    parsed = urlsplit(raw)
+    normalized = raw.replace("\\", "/")
+    parsed = urlsplit(normalized)
     if (
         parsed.scheme
         and len(parsed.scheme) > 1
-        and ("://" in raw or raw.lower().startswith(f"{parsed.scheme.lower()}:/"))
+        and (
+            "://" in normalized
+            or normalized.lower().startswith(f"{parsed.scheme.lower()}:/")
+        )
     ):
         raise ValueError(
             f"Remote or URI output_path is not supported ({raw!r}); "
@@ -237,8 +241,8 @@ def _normalize_array_to_uint8(array: np.ndarray) -> np.ndarray:
         arr = np.rint((arr.astype(np.float64) / max_dtype) * 255.0).astype(np.uint8)
     elif np.issubdtype(arr.dtype, np.signedinteger):
         u64 = arr.astype(np.int64).view(np.uint64) ^ np.uint64(1 << 63)
-        u_min = u64.min()
-        span = int(u64.max()) - int(u_min)
+        u_min = np.min(u64)
+        span = int(np.max(u64)) - int(u_min)
         if span > 0:
             arr = np.rint(((u64 - u_min).astype(np.float64) / span) * 255.0).astype(
                 np.uint8
@@ -341,10 +345,19 @@ def _log_rerun_scalar(rr: Any, rec: Any, entity_path: str, value: float) -> None
         rec.log(entity_path, rr.Scalar(value))
 
 
+_RERUN_ENCODED_IMAGE_MIMES: frozenset[str] = frozenset({"image/png", "image/jpeg"})
+
+
 def _prepare_rerun_image(image: Any) -> tuple[str, Any]:
     kind, payload = _prepare_image(image)
     if kind == "bytes":
-        return ("bytes", payload[1])
+        mime, raw = payload
+        if mime in _RERUN_ENCODED_IMAGE_MIMES:
+            return ("bytes", (mime, raw))
+        from PIL import Image as PilImage
+
+        with PilImage.open(io.BytesIO(raw)) as img:
+            return ("array", np.asarray(_normalize_pil_image(img)))
     if kind == "pil":
         return ("array", np.asarray(payload))
     return ("array", payload)
@@ -358,12 +371,13 @@ def _log_prepared_rerun_image(
 ) -> None:
     kind, payload = prepared
     if kind == "bytes":
+        mime, raw = payload
         if hasattr(rr, "EncodedImage"):
-            rec.log(entity_path, rr.EncodedImage(contents=payload))
+            rec.log(entity_path, rr.EncodedImage(contents=raw, media_type=mime))
         else:
             from PIL import Image as PilImage
 
-            with PilImage.open(io.BytesIO(payload)) as img:
+            with PilImage.open(io.BytesIO(raw)) as img:
                 norm = _normalize_pil_image(img)
                 rec.log(entity_path, rr.Image(np.asarray(norm)))
         return

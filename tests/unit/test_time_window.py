@@ -109,7 +109,7 @@ def test_time_window_zero_duration_and_pre_epoch_utc():
         {
             "start_s": 0.0,
             "end_s": 1.0,
-            "measurements_json": '{"a":' * 10000 + "1" + "}" * 10000,
+            "measurements_json": '{"a":' * 100_000 + "1" + "}" * 100_000,
         },
     ],
 )
@@ -387,11 +387,22 @@ def _install_modern_fake_rerun(monkeypatch):
         def disconnect(self):
             events.append(("disconnect",))
 
+    def fake_encoded_image(
+        contents: bytes | None = None, *, media_type: str | None = None
+    ):
+        if contents is not None and media_type is None:
+            raise ValueError("Must provide 'media_type' when 'contents' is provided")
+        return (
+            "EncodedImage",
+            len(contents) if contents is not None else 0,
+            media_type,
+        )
+
     fake_rr = types.SimpleNamespace(
         RecordingStream=FakeRecordingStream,
         TextLog=lambda text, level=None: ("TextLog", text, level),
         Scalars=lambda val: ("Scalars", val),
-        EncodedImage=lambda contents: ("EncodedImage", len(contents)),
+        EncodedImage=fake_encoded_image,
         Image=lambda arr: ("Image", arr.shape),
     )
     monkeypatch.setitem(sys.modules, "rerun", fake_rr)
@@ -424,6 +435,9 @@ def test_to_rerun_modern_sdk_mock_and_reversible_entity_paths(monkeypatch, tmp_p
     )
     out = tmp_path / "nested" / "review.rrd"
     png = _make_image_bytes("PNG")
+    jpeg = _make_image_bytes("JPEG")
+    gif = _make_image_bytes("GIF")
+    webp = _make_image_bytes("WEBP")
     pil_img = PilImage.new("CMYK", (2, 3))
     arr = np.full((2, 2, 3), 0.5, dtype=np.float32)
 
@@ -431,7 +445,10 @@ def test_to_rerun_modern_sdk_mock_and_reversible_entity_paths(monkeypatch, tmp_p
         out,
         recording_id="rec-1",
         frames={
-            "cam/bytes": [(10.5, png)],
+            "cam/png": [(10.5, png)],
+            "cam/jpeg": [(10.6, jpeg)],
+            "cam/gif": [(10.7, gif)],
+            "cam/webp": [(10.8, webp)],
             "cam/pil": [(11.0, pil_img)],
             "cam/np": [(11.5, arr)],
         },
@@ -448,7 +465,10 @@ def test_to_rerun_modern_sdk_mock_and_reversible_entity_paths(monkeypatch, tmp_p
     ]
     assert len(scalar_paths) == 4
     assert len(set(scalar_paths)) == 4
-    assert ("log", "cam/bytes", ("EncodedImage", len(png))) in events
+    assert ("log", "cam/png", ("EncodedImage", len(png), "image/png")) in events
+    assert ("log", "cam/jpeg", ("EncodedImage", len(jpeg), "image/jpeg")) in events
+    assert ("log", "cam/gif", ("Image", (4, 4, 3))) in events
+    assert ("log", "cam/webp", ("Image", (4, 4, 3))) in events
     assert ("log", "cam/pil", ("Image", (3, 2, 3))) in events
     assert ("log", "cam/np", ("Image", (2, 2, 3))) in events
     assert ("log", "metrics/jerk", ("Scalars", 9.2)) in events
@@ -652,7 +672,15 @@ def test_to_rerun_disconnects_before_cleanup_on_mid_export_failure(
 def test_to_rerun_real_sdk_smoke(tmp_path):
     pytest.importorskip("rerun")
     w = TimeWindow(uid="ep_real", source="s3://b/a.mcap", start_s=0.0, end_s=1.0)
-    out = to_rerun([w], tmp_path / "real.rrd")
+    out = to_rerun(
+        [w],
+        tmp_path / "real.rrd",
+        frames={
+            "cam/png": [(0.25, _make_image_bytes("PNG"))],
+            "cam/jpeg": [(0.5, _make_image_bytes("JPEG"))],
+            "cam/gif": [(0.75, _make_image_bytes("GIF"))],
+        },
+    )
     assert out.is_file()
     assert out.stat().st_size > 0
 
@@ -670,19 +698,21 @@ def test_from_mcap_slice_rejects_header_stamp_clock():
         TimeWindow.from_mcap_slice(sl, clock="header_stamp")
 
 
-def test_from_file_preserves_uri_scheme_and_presigned_foxglove_url():
+def test_from_file_preserves_uri_scheme_and_presigned_foxglove_url(tmp_path):
     t0 = 1_700_000_000_000_000_000
-    local_mcap = McapFile(source="file:///tmp/runs", path="ep_01.mcap")
+    runs_dir = tmp_path / "runs"
+    local_mcap = McapFile(source=runs_dir.as_uri(), path="ep_01.mcap")
     w_local = TimeWindow.from_mcap_slice(
         McapSlice(mcap=local_mcap, start=t0, end=t0 + 1)
     )
-    assert w_local.source == "file:///tmp/runs/ep_01.mcap"
+    assert w_local.source == (runs_dir / "ep_01.mcap").as_uri()
 
-    local_video = VideoFile(source="file:///tmp/videos", path="clip.mp4")
+    videos_dir = tmp_path / "videos"
+    local_video = VideoFile(source=videos_dir.as_uri(), path="clip.mp4")
     w_vid = TimeWindow.from_video_fragment(
         VideoFragment(video=local_video, start=0.0, end=2.0)
     )
-    assert w_vid.source == "file:///tmp/videos/clip.mp4"
+    assert w_vid.source == (videos_dir / "clip.mp4").as_uri()
 
     # Catalog-backed cloud file resolves presigned URL for foxglove_url()
     calls: list[tuple[str, int, str | None]] = []
@@ -725,6 +755,7 @@ def test_from_file_preserves_uri_scheme_and_presigned_foxglove_url():
     [
         "s3://bucket/out.rrd",
         Path("s3://bucket/out.rrd"),
+        r"s3:\bucket\out.rrd",
         "gs://bucket/out.html",
         "az://container/out.rrd",
         "https://example.com/out.html",
