@@ -550,8 +550,10 @@ def test_real_mcap_ros2_fallback_keys_schemas_by_definition(tmp_dir, test_sessio
     )
     (msg_a,) = a.messages(decoder_factories=[factory])
     (msg_b,) = b.messages(decoder_factories=[factory])
-    assert msg_a.decoded == {"x": 7}
-    assert msg_b.decoded == {"x": 1.0}
+    assert msg_a.decoded.x == 7
+    assert msg_b.decoded.x == 1.0
+    assert json.loads(msg_a.decoded_json) == {"x": 7}
+    assert json.loads(msg_b.decoded_json) == {"x": 1.0}
 
 
 @pytest.fixture
@@ -753,3 +755,84 @@ def test_image_dataset_reloads_with_an_empty_model_store(
         )
         assert image.data_len == len(bgr_padded_data())
         assert image.data == b""
+
+
+class _CompressedImageObj:
+    def __init__(self, frame_id: str, fmt: str, data: bytes):
+        self.header = types.SimpleNamespace(
+            stamp=types.SimpleNamespace(sec=7, nanosec=8), frame_id=frame_id
+        )
+        self.format = fmt
+        self.data = data
+
+
+class _Float32ArrayObj:
+    def __init__(self, values: list[float]):
+        self.data = values
+
+
+class _NonBundledRosDecoderFactory:
+    def decoder_for(self, message_encoding, schema):
+        if message_encoding != "cdr" or schema is None:
+            return None
+        if schema.name == "sensor_msgs/msg/CompressedImage":
+            return lambda raw: _CompressedImageObj("cam0", "jpeg", raw)
+        if schema.name == "std_msgs/msg/Float32MultiArray":
+            return lambda raw: _Float32ArrayObj(list(struct.unpack("<3f", raw)))
+        return None
+
+
+def test_non_bundled_decoder_preserves_live_decoded_object_and_falls_back_on_reload(
+    tmp_dir, test_session
+):
+    jpeg_bytes = b"\xff\xd8\xff\xe0" + b"\x12\x34" * 64
+    float_bytes = struct.pack("<3f", 1.0, float("inf"), float("nan"))
+    topics = [
+        (
+            "/cam/compressed",
+            "sensor_msgs/msg/CompressedImage",
+            "ros2msg",
+            "cdr",
+            jpeg_bytes,
+            0,
+        ),
+        (
+            "/floats",
+            "std_msgs/msg/Float32MultiArray",
+            "ros2msg",
+            "cdr",
+            float_bytes,
+            1,
+        ),
+    ]
+    bag = read_bag(tmp_dir, test_session, ros2_bag_bytes(topics, repeats=1))
+    msgs = by_topic(bag.messages(decoder_factories=[_NonBundledRosDecoderFactory()]))
+
+    comp = msgs["/cam/compressed"]
+    assert isinstance(comp.decoded, _CompressedImageObj)
+    assert comp.decoded.format == "jpeg"
+    assert comp.decoded.data == jpeg_bytes
+    assert comp.decoded.header.frame_id == "cam0"
+    assert comp.decode_ros2() is comp.decoded
+    assert (comp.header_stamp_ns, comp.frame_id) == (7 * SEC + 8, "cam0")
+    assert json.loads(comp.decoded_json) == {
+        "header": {"stamp": {"sec": 7, "nanosec": 8}, "frame_id": "cam0"},
+        "format": "jpeg",
+    }
+
+    floats = msgs["/floats"]
+    assert isinstance(floats.decoded, _Float32ArrayObj)
+    assert floats.decoded.data[0] == 1.0
+    assert math.isinf(floats.decoded.data[1])
+    assert math.isnan(floats.decoded.data[2])
+    assert floats.decode_ros2() is floats.decoded
+    assert json.loads(floats.decoded_json) == {"data": [1.0, None, None]}
+
+    # After SQL save/reload, private _decoded is gone and .decoded falls back to JSON.
+    reloaded_comp = McapMessage.model_validate(comp.model_dump())
+    assert reloaded_comp.decoded == {
+        "header": {"stamp": {"sec": 7, "nanosec": 8}, "frame_id": "cam0"},
+        "format": "jpeg",
+    }
+    reloaded_floats = McapMessage.model_validate(floats.model_dump())
+    assert reloaded_floats.decoded == {"data": [1.0, None, None]}

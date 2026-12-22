@@ -350,10 +350,101 @@ def _attr_names(obj: Any) -> list[str]:
     return [n for n in dict.fromkeys(names) if not n.startswith("_")]
 
 
+def _is_repeated_proto_field(field: Any) -> bool:
+    if (is_repeated := getattr(field, "is_repeated", None)) is not None:
+        return bool(is_repeated)
+    return bool(field.label == field.LABEL_REPEATED)
+
+
+def _is_proto_map_field(field: Any, type_message: int) -> bool:
+    return bool(
+        field.type == type_message and field.message_type.GetOptions().map_entry
+    )
+
+
+def _is_proto_bytes_field(field: Any, type_bytes: int, type_message: int) -> bool:
+    return bool(
+        field.type == type_bytes
+        or (
+            field.type == type_message
+            and field.message_type.full_name == "google.protobuf.BytesValue"
+        )
+    )
+
+
+def _has_protobuf_bytes(message: Any, type_bytes: int, type_message: int) -> bool:
+    for field, val in message.ListFields():
+        if _is_proto_bytes_field(field, type_bytes, type_message):
+            return True
+        if field.type != type_message:
+            continue
+        if _is_proto_map_field(field, type_message):
+            val_field = field.message_type.fields_by_name["value"]
+            if _is_proto_bytes_field(val_field, type_bytes, type_message) or (
+                val_field.type == type_message
+                and any(
+                    _has_protobuf_bytes(v, type_bytes, type_message)
+                    for v in val.values()
+                )
+            ):
+                return True
+        elif _is_repeated_proto_field(field):
+            if any(_has_protobuf_bytes(v, type_bytes, type_message) for v in val):
+                return True
+        elif _has_protobuf_bytes(val, type_bytes, type_message):
+            return True
+    return False
+
+
+def _strip_protobuf_bytes(message: Any, type_bytes: int, type_message: int) -> Any:
+    if not _has_protobuf_bytes(message, type_bytes, type_message):
+        return message
+    dst = type(message)()
+    for field, val in message.ListFields():
+        if _is_proto_bytes_field(field, type_bytes, type_message) or getattr(
+            field, "is_extension", False
+        ):
+            continue
+        if field.type == type_message:
+            if _is_proto_map_field(field, type_message):
+                val_field = field.message_type.fields_by_name["value"]
+                if _is_proto_bytes_field(val_field, type_bytes, type_message):
+                    continue
+                dst_map = getattr(dst, field.name)
+                if val_field.type == type_message:
+                    for k, v in val.items():
+                        dst_map[k].CopyFrom(
+                            _strip_protobuf_bytes(v, type_bytes, type_message)
+                        )
+                else:
+                    dst_map.update(val)
+            elif _is_repeated_proto_field(field):
+                dst_list = getattr(dst, field.name)
+                for item in val:
+                    dst_list.add().CopyFrom(
+                        _strip_protobuf_bytes(item, type_bytes, type_message)
+                    )
+            else:
+                getattr(dst, field.name).CopyFrom(
+                    _strip_protobuf_bytes(val, type_bytes, type_message)
+                )
+        elif _is_repeated_proto_field(field):
+            getattr(dst, field.name).extend(val)
+        else:
+            setattr(dst, field.name, val)
+    return dst
+
+
 def _protobuf_to_json_value(message: Any) -> Any:
+    from google.protobuf.descriptor import FieldDescriptor
     from google.protobuf.json_format import MessageToDict
 
-    return MessageToDict(message, preserving_proto_field_name=True)
+    if message.DESCRIPTOR.full_name == "google.protobuf.BytesValue":
+        return _OMIT
+    stripped = _strip_protobuf_bytes(
+        message, FieldDescriptor.TYPE_BYTES, FieldDescriptor.TYPE_MESSAGE
+    )
+    return MessageToDict(stripped, preserving_proto_field_name=True)
 
 
 def _null_if_omitted(value: Any) -> Any:
@@ -396,7 +487,8 @@ def _to_json_value(value: Any) -> Any:  # noqa: PLR0911
     if isinstance(value, (bytes, bytearray, memoryview)):
         return _OMIT
     if _is_protobuf(value):
-        return _to_json_value(_protobuf_to_json_value(value))
+        converted = _protobuf_to_json_value(value)
+        return _OMIT if converted is _OMIT else _to_json_value(converted)
     if isinstance(value, Mapping):
         return _json_object(value)
     if isinstance(value, (list, tuple)):
@@ -425,6 +517,8 @@ def serialize_decoded_json(decoded: Any) -> str:
         return ""
     try:
         value = _to_json_value(decoded)
+        if value is _OMIT:
+            return ""
         if not _is_protobuf(decoded) and not isinstance(value, (dict, list, tuple)):
             return ""
         return json.dumps(value, separators=(",", ":"), allow_nan=False)

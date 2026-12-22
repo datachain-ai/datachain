@@ -1007,9 +1007,177 @@ def test_message_with_protobuf_decoded_saves_decoded_json():
         value,
     )
     (msg,) = McapFile._yield_messages([row], None)
-    assert msg.decoded == {"robot": "r1", "speed": 2.5}
+    assert msg.decoded is value
     assert json.loads(msg.decoded_json) == {"robot": "r1", "speed": 2.5}
-    assert reloaded(msg).decoded == msg.decoded
+    assert reloaded(msg).decoded == {"robot": "r1", "speed": 2.5}
+
+
+def test_serialize_decoded_json_of_protobuf_strips_bytes_fields():
+    pytest.importorskip("google.protobuf")
+    from google.protobuf import (
+        descriptor_pb2,
+        descriptor_pool,
+        message_factory,
+        wrappers_pb2,
+    )
+    from google.protobuf.descriptor import FieldDescriptor
+
+    fdp = descriptor_pb2.FileDescriptorProto(
+        name="frame_bytes.proto", package="test_pb", syntax="proto3"
+    )
+    sub = fdp.message_type.add(name="Sub")
+    sub.field.add(
+        name="tag",
+        number=1,
+        type=FieldDescriptor.TYPE_STRING,
+        label=FieldDescriptor.LABEL_OPTIONAL,
+    )
+    sub.field.add(
+        name="blob",
+        number=2,
+        type=FieldDescriptor.TYPE_BYTES,
+        label=FieldDescriptor.LABEL_OPTIONAL,
+    )
+    sub.field.add(
+        name="chunks",
+        number=3,
+        type=FieldDescriptor.TYPE_BYTES,
+        label=FieldDescriptor.LABEL_REPEATED,
+    )
+
+    frame_desc = fdp.message_type.add(name="Frame")
+    frame_desc.field.add(
+        name="width",
+        number=1,
+        type=FieldDescriptor.TYPE_INT32,
+        label=FieldDescriptor.LABEL_OPTIONAL,
+    )
+    frame_desc.field.add(
+        name="encoding",
+        number=2,
+        type=FieldDescriptor.TYPE_STRING,
+        label=FieldDescriptor.LABEL_OPTIONAL,
+    )
+    frame_desc.field.add(
+        name="data",
+        number=3,
+        type=FieldDescriptor.TYPE_BYTES,
+        label=FieldDescriptor.LABEL_OPTIONAL,
+    )
+    frame_desc.field.add(
+        name="slices",
+        number=4,
+        type=FieldDescriptor.TYPE_BYTES,
+        label=FieldDescriptor.LABEL_REPEATED,
+    )
+    frame_desc.field.add(
+        name="sub",
+        number=5,
+        type=FieldDescriptor.TYPE_MESSAGE,
+        type_name=".test_pb.Sub",
+        label=FieldDescriptor.LABEL_OPTIONAL,
+    )
+    frame_desc.field.add(
+        name="subs",
+        number=6,
+        type=FieldDescriptor.TYPE_MESSAGE,
+        type_name=".test_pb.Sub",
+        label=FieldDescriptor.LABEL_REPEATED,
+    )
+
+    raw_map = frame_desc.nested_type.add(name="RawMapEntry")
+    raw_map.options.map_entry = True
+    raw_map.field.add(
+        name="key",
+        number=1,
+        type=FieldDescriptor.TYPE_STRING,
+        label=FieldDescriptor.LABEL_OPTIONAL,
+    )
+    raw_map.field.add(
+        name="value",
+        number=2,
+        type=FieldDescriptor.TYPE_BYTES,
+        label=FieldDescriptor.LABEL_OPTIONAL,
+    )
+    frame_desc.field.add(
+        name="raw_map",
+        number=7,
+        type=FieldDescriptor.TYPE_MESSAGE,
+        type_name=".test_pb.Frame.RawMapEntry",
+        label=FieldDescriptor.LABEL_REPEATED,
+    )
+
+    sub_map = frame_desc.nested_type.add(name="SubMapEntry")
+    sub_map.options.map_entry = True
+    sub_map.field.add(
+        name="key",
+        number=1,
+        type=FieldDescriptor.TYPE_STRING,
+        label=FieldDescriptor.LABEL_OPTIONAL,
+    )
+    sub_map.field.add(
+        name="value",
+        number=2,
+        type=FieldDescriptor.TYPE_MESSAGE,
+        type_name=".test_pb.Sub",
+        label=FieldDescriptor.LABEL_OPTIONAL,
+    )
+    frame_desc.field.add(
+        name="sub_map",
+        number=8,
+        type=FieldDescriptor.TYPE_MESSAGE,
+        type_name=".test_pb.Frame.SubMapEntry",
+        label=FieldDescriptor.LABEL_REPEATED,
+    )
+
+    pool = descriptor_pool.DescriptorPool()
+    pool.Add(fdp)
+    frame_cls = message_factory.GetMessageClass(
+        pool.FindMessageTypeByName("test_pb.Frame")
+    )
+
+    pixel_buf = b"\xab" * 100_000
+    sub_buf = b"\x11" * 10_000
+    frame = frame_cls(
+        width=640,
+        encoding="rgb8",
+        data=pixel_buf,
+        slices=[b"\xcd" * 10_000, b"\xef" * 10_000],
+    )
+    frame.sub.tag = "cam0"
+    frame.sub.blob = sub_buf
+    frame.sub.chunks.extend([b"\x22" * 5_000])
+    frame.subs.add(tag="cam1", blob=b"\x33" * 10_000)
+    frame.raw_map["k"] = b"\x44" * 10_000
+    frame.sub_map["m"].tag = "mapped"
+    frame.sub_map["m"].blob = b"\x55" * 10_000
+
+    row = (
+        schema("test_pb.Frame", "protobuf"),
+        SimpleNamespace(topic="/cam", message_encoding="protobuf"),
+        SimpleNamespace(log_time=1, publish_time=1, data=b""),
+        frame,
+    )
+    (msg,) = McapFile._yield_messages([row], None)
+
+    assert len(msg.decoded_json) < 500
+    assert json.loads(msg.decoded_json) == {
+        "width": 640,
+        "encoding": "rgb8",
+        "sub": {"tag": "cam0"},
+        "subs": [{"tag": "cam1"}],
+        "sub_map": {"m": {"tag": "mapped"}},
+    }
+    # Live Protobuf object is preserved without mutating its byte buffers.
+    assert msg.decoded is frame
+    assert msg.decoded.data == pixel_buf
+    assert msg.decoded.sub.blob == sub_buf
+    assert len(msg.decoded.slices) == 2
+    assert msg.decoded.raw_map["k"] == b"\x44" * 10_000
+    # After reload, decoded falls back to decoded_json without byte buffers.
+    assert reloaded(msg).decoded == json.loads(msg.decoded_json)
+    # Top-level BytesValue serializes to "".
+    assert serialize_decoded_json(wrappers_pb2.BytesValue(value=b"secret")) == ""
 
 
 def test_serialize_decoded_json_reuses_json_ready_values():

@@ -128,21 +128,27 @@ class McapMessage(DataModel):
     def decoded(self) -> Any:
         """The decoded message, or `None` if it wasn't decoded.
 
-        Returns the parsed `decoded_json` object whenever `decoded_json` is
-        populated, giving identical results before and after `.save()` /
-        `read_dataset()`. Falls back to transient in-memory decoder output
-        only for custom `decoder_factories` that return non-JSON values (e.g.
-        raw `bytes`). Byte buffers (such as `Image.data`) and non-finite
-        floats are omitted/nulled in `decoded`; call `decode_ros2()` or
-        `to_image()` / `to_joint_state()` for full binary/float values.
+        For non-bundled decoders (e.g. user-supplied `decoder_factories=[...]`
+        or the `mcap-ros2-support` fallback), returns the decoder's live object
+        as-is, preserving attribute access, byte buffers, and non-finite
+        floats; after `.save()` / `read_dataset()`, falls back to the parsed
+        `decoded_json` dict (without byte buffers and with non-finite floats as
+        `None`).
+
+        For the bundled ROS 2 CDR decoders (used by `decoder_factories=None`),
+        returns the parsed `decoded_json` dict so results are identical before
+        and after reload; call `decode_ros2()` or `to_image()` /
+        `to_joint_state()` for full binary/float values.
         """
+        if self._decoded is not None:
+            return self._decoded
         if self.decoded_json:
             cache = self._decoded_json_cache
             if cache is None or cache[0] != self.decoded_json:
                 cache = (self.decoded_json, json.loads(self.decoded_json))
                 self._decoded_json_cache = cache
             return cache[1]
-        return self._decoded
+        return None
 
     def _bundled_ros2_decode(self, decoder: Callable[[bytes], Any], what: str) -> Any:
         """Decode `data` with a bundled decoder, reusing a cached full decode."""
@@ -1016,7 +1022,7 @@ class McapFile(File):
             )
             if bundled:
                 message._ros2_decoded = decoded
-            elif decoded is not None and not decoded_json:
+            elif decoded is not None:
                 message._decoded = decoded
             yield message
 
