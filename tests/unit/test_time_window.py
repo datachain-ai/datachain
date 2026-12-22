@@ -29,8 +29,11 @@ def _make_image_bytes(
 
 def test_top_level_exports():
     assert dc.TimeWindow is TimeWindow
-    assert dc.to_rerun is to_rerun
-    assert dc.contact_sheet_html is contact_sheet_html
+    assert not hasattr(dc, "to_rerun")
+    assert not hasattr(dc, "contact_sheet_html")
+    assert "TimeWindow" in dc.__all__
+    assert "to_rerun" not in dc.__all__
+    assert "contact_sheet_html" not in dc.__all__
 
 
 def test_time_window_defaults_and_properties():
@@ -772,3 +775,79 @@ def test_from_mcap_slice_rejects_header_stamp_clock():
     )
     with pytest.raises(ValueError, match="header_stamp"):
         TimeWindow.from_mcap_slice(sl, clock="header_stamp")
+
+
+def test_from_file_preserves_uri_scheme_and_presigned_foxglove_url():
+    t0 = 1_700_000_000_000_000_000
+    local_mcap = McapFile(source="file:///tmp/runs", path="ep_01.mcap")
+    w_local = TimeWindow.from_mcap_slice(
+        McapSlice(mcap=local_mcap, start=t0, end=t0 + 1)
+    )
+    assert w_local.source == "file:///tmp/runs/ep_01.mcap"
+
+    local_video = VideoFile(source="file:///tmp/videos", path="clip.mp4")
+    w_vid = TimeWindow.from_video_fragment(
+        VideoFragment(video=local_video, start=0.0, end=2.0)
+    )
+    assert w_vid.source == "file:///tmp/videos/clip.mp4"
+
+    # Catalog-backed cloud file resolves presigned URL for foxglove_url()
+    calls: list[tuple[str, int, str | None]] = []
+
+    class FakeClient:
+        def get_uri(self, rel_path: str) -> str:
+            return f"s3://robotics-bucket/{rel_path}"
+
+        def url(
+            self,
+            path: str,
+            expires: int = 3600,
+            version_id: str | None = None,
+        ) -> str:
+            calls.append((path, expires, version_id))
+            return f"https://signed.example.com/{path}?v={version_id}&exp={expires}"
+
+    class FakeCatalog:
+        def get_client(self, source: str) -> FakeClient:
+            assert source == "s3://robotics-bucket"
+            return FakeClient()
+
+    cloud_mcap = McapFile(
+        source="s3://robotics-bucket", path="runs/ep_99.mcap", version="v42"
+    )
+    cloud_mcap._set_stream(FakeCatalog())  # type: ignore[arg-type]
+    w_cloud = TimeWindow.from_mcap_slice(
+        McapSlice(mcap=cloud_mcap, start=t0, end=t0 + 1_000_000_000)
+    )
+    assert w_cloud.source == "s3://robotics-bucket/runs/ep_99.mcap"
+    fg_url = w_cloud.foxglove_url(expires=600)
+    qs = parse_qs(urlsplit(fg_url).query)
+    assert qs["ds.url"] == ["https://signed.example.com/runs/ep_99.mcap?v=v42&exp=600"]
+    assert qs["time"] == ["2023-11-14T22:13:20Z"]
+    assert calls == [("runs/ep_99.mcap", 600, "v42")]
+
+
+@pytest.mark.parametrize(
+    "remote_path",
+    [
+        "s3://bucket/out.rrd",
+        Path("s3://bucket/out.rrd"),
+        "gs://bucket/out.html",
+        "az://container/out.rrd",
+        "https://example.com/out.html",
+        "http://example.com/out.rrd",
+        "file:///tmp/out.html",
+    ],
+)
+def test_remote_output_uri_rejected_explicitly(tmp_path, monkeypatch, remote_path):
+    monkeypatch.chdir(tmp_path)
+    w = TimeWindow(uid="ep1", source="s3://b/a.mcap", start_s=0.0, end_s=1.0)
+
+    with pytest.raises(ValueError, match="Remote or URI output_path is not supported"):
+        to_rerun([w], remote_path)
+
+    with pytest.raises(ValueError, match="Remote or URI output_path is not supported"):
+        contact_sheet_html([w], output_path=remote_path)
+
+    # Must not create stray local directories like ./s3:/...
+    assert list(tmp_path.iterdir()) == []

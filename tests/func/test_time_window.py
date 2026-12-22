@@ -10,8 +10,9 @@ import pytest
 from mcap.writer import Writer as McapWriter
 
 import datachain as dc
-from datachain import C, TimeWindow, contact_sheet_html
+from datachain import C, TimeWindow
 from datachain.lib.mcap import McapSlice
+from datachain.lib.time_window import contact_sheet_html
 
 
 def _build_mcap(t0: int) -> bytes:
@@ -119,6 +120,8 @@ def test_time_window_from_mcap_one_ns_roundtrip_and_contact_sheet(
 
     assert isinstance(loaded, TimeWindow)
     assert loaded.uid == "ep_01"
+    assert loaded.source.startswith("file://")
+    assert loaded.source.endswith("/ep_01.mcap")
     assert loaded.clock == "log_ns"
     assert loaded.start_ns == t0
     assert loaded.end_ns == t0 + 1
