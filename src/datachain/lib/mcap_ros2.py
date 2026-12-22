@@ -685,7 +685,7 @@ class RosImage(DataModel):  # noqa: PLW1641
 
     @property
     def data(self) -> bytes:
-        """In-memory raw pixel rows (`step` bytes each); not persisted to SQL."""
+        """In-memory raw pixel rows (`step` bytes each); not stored in the dataset."""
         return b"" if self._data is None else self._data
 
     def _load_data(self) -> bytes:

@@ -281,7 +281,7 @@ inventory = (
 )
 ```
 
-**Questions about message content run your Python code on the messages.** With `duration=`, `read_mcap` gives a row per time window, an [`McapSlice`](../references/data-types/mcapfile.md). `messages()` reads only the chunks of that window and topic without eager decoding (`decoder_factories=()`); call `to_joint_state()`, `to_imu()`, `to_image()`, `to_diagnostics()`, or `decode_ros2()` on demand (standard sensor types need no extra packages; other ROS 2 types decode with `decoder_factories=None` when `mcap-ros2-support` is installed). Pass `decoder_factories` for other encodings (e.g. `DecoderFactory` from `mcap_protobuf.decoder`, package `mcap-protobuf-support`). The windows are processed in parallel, and the results become columns you can filter with SQL again:
+**Questions about message content run your Python code on the messages.** With `duration=`, `read_mcap` gives a row per time window, an [`McapSlice`](../references/data-types/mcapfile.md). `messages()` reads only the chunks of that window and topic without eager decoding (`decoder_factories=()`); call `to_joint_state()`, `to_imu()`, `to_image()`, `to_diagnostics()`, or `decode_ros2()` on demand (standard sensor types need no extra packages; other ROS 2 types decode with `decoder_factories=None` when `mcap-ros2-support` is installed). Pass `decoder_factories` for other encodings (e.g. `DecoderFactory` from `mcap_protobuf.decoder`, package `mcap-protobuf-support`). The windows are processed in parallel, and the results become columns you can filter with `.filter()` again:
 
 ```python
 def max_joint_speed(mcap: dc.McapSlice) -> float:
@@ -297,7 +297,7 @@ fast = speeds.filter(dc.C("speed") > 2.0)
 
 Times are nanoseconds.
 
-Messages and typed sensor readings save like any other signal: emit `dc.McapMessage` rows or typed models from `datachain.lib.mcap_ros2` via `to_joint_state()`, `to_imu()`, `to_image()`, and `to_diagnostics()`. `RosImage` stores lightweight image metadata and a pointer back to the source `McapFile` in SQL (never raw pixel blobs), so `frame.to_rgb()` works both in memory and lazily after chained `.map()` operations or `.save()` / `dc.read_dataset()`:
+Messages and typed sensor readings save like any other signal: emit `dc.McapMessage` rows or typed models from `datachain.lib.mcap_ros2` via `to_joint_state()`, `to_imu()`, `to_image()`, and `to_diagnostics()`. `RosImage` stores lightweight image metadata and a pointer back to the source `McapFile` in the dataset (never raw pixel blobs), so `frame.to_rgb()` works both in memory and lazily after chained `.map()` operations or `.save()` / `dc.read_dataset()`:
 
 ```python
 from datachain.lib.mcap_ros2 import RosImage
@@ -311,7 +311,7 @@ def camera_frames(mcap: dc.McapFile):
 frames = dc.read_mcap("s3://bucket/logs/").gen(
     frame=camera_frames, output={"frame": RosImage}
 )
-# Lazily decodes pixels from the source MCAP on demand (no pixel BLOBs in SQL):
+# Lazily decodes pixels from the source MCAP on demand (pixels are not stored in the dataset):
 means = frames.map(
     mean_rgb=lambda frame: float(frame.to_rgb().mean()),
     output={"mean_rgb": float},
