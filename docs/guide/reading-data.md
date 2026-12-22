@@ -297,7 +297,7 @@ fast = speeds.filter(dc.C("speed") > 2.0)
 
 Times are nanoseconds.
 
-Messages and typed sensor readings save like any other signal: a generator can emit `dc.McapMessage` rows (keeping `decoded_json`, `header_stamp_ns` and `frame_id`) or typed ROS 2 models from `datachain.lib.mcap_ros2` (`RosJointState`, `RosImu`, `RosImage`, `RosDiagnosticArray`, `RosDiagnosticStatus`) via `msg.to_joint_state()`, `to_imu()`, `to_image()` and `to_diagnostics()`. `RosImage` stores lightweight image metadata (`height`, `width`, `encoding`, `step`, `data_len`, etc.) in SQL without persisting raw multi-megabyte pixel blobs; call `msg.to_image().to_rgb()` in memory to get a NumPy RGB array for `rgb8`, `bgr8`, `rgba8`, `bgra8`, `mono8` and `8UC1` images (`8UC3` is rejected, since its channel order is unspecified):
+Messages and typed sensor readings save like any other signal: emit `dc.McapMessage` rows or typed models from `datachain.lib.mcap_ros2` via `to_joint_state()`, `to_imu()`, `to_image()`, and `to_diagnostics()`. `RosImage` stores only lightweight image metadata in SQL (never raw pixel blobs); call `msg.to_image().to_rgb()` in memory for a NumPy RGB array:
 
 ```python
 from datachain.lib.mcap_ros2 import RosImage

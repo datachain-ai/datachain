@@ -6,13 +6,12 @@ import sys
 import types
 
 import pytest
-import sqlalchemy
 from mcap.exceptions import DecoderNotFoundError
 from mcap.writer import Writer as McapWriter
 
 import datachain as dc
 from datachain.lib import mcap as mcap_module
-from datachain.lib.mcap import McapFile, McapMessage, _McapMessageV1
+from datachain.lib.mcap import McapFile, McapMessage
 from datachain.lib.mcap_ros2 import (
     Ros2CdrDecoderFactory,
     RosDiagnosticArray,
@@ -23,7 +22,6 @@ from datachain.lib.mcap_ros2 import (
 )
 from tests import ros2_cdr
 from tests.ros2_cdr import BGR_PADDED_PIXELS, CDR_BE, PL_CDR_LE, bgr_padded_data
-from tests.utils import skip_if_not_sqlite
 
 T0 = 1_700_000_000_000_000_000
 SEC = 1_000_000_000
@@ -379,65 +377,6 @@ def test_diagnostic_statuses_round_trip(bag_dir, test_session):
     ]
     errors = reloaded.filter(dc.C("status.level") >= 2).count()
     assert errors == 2
-
-
-@skip_if_not_sqlite
-def test_reload_messages_saved_without_decoded_fields(
-    bag_dir, test_session, empty_model_store
-):
-    def raw_messages(mcap: McapFile):
-        yield from mcap.messages(decoder_factories=())
-
-    dc.read_mcap(bag_dir.as_uri(), session=test_session).gen(
-        msg=raw_messages, params=["mcap"], output={"msg": McapMessage}
-    ).save("legacy_mcap_msgs")
-
-    new_fields = ("decoded_json", "header_stamp_ns", "frame_id")
-    ds = test_session.catalog.get_dataset("legacy_mcap_msgs", versions=None)
-    ver = ds.get_version(ds.latest_version)
-    wh = test_session.catalog.warehouse
-    table_name = wh.dataset_table_name(ds, ver.version)
-    with wh.db.transaction():
-        for field in new_fields:
-            wh.db.execute(
-                sqlalchemy.text(f'ALTER TABLE "{table_name}" DROP COLUMN msg__{field}')
-            )
-    if table_name in wh.db.metadata.tables:
-        wh.db.metadata.remove(wh.db.metadata.tables[table_name])
-
-    schema = dict(ver.feature_schema)
-    assert schema["msg"] == "McapMessage@v2"
-    schema["msg"] = "McapMessage@v1"
-    cts = dict(schema["_custom_types"])
-    ct = dict(cts.pop("McapMessage@v2"))
-    cts["McapMessage@v1"] = {
-        **ct,
-        "name": "McapMessage@v1",
-        "fields": {k: v for k, v in ct["fields"].items() if k not in new_fields},
-        "bases": [
-            ["McapMessage@v1" if x == "McapMessage@v2" else x for x in b]
-            for b in ct.get("bases", [])
-        ],
-    }
-    schema["_custom_types"] = cts
-    new_ver_schema = {
-        k: (v() if isinstance(v, type) else v).to_dict()
-        for k, v in ver.schema.items()
-        if k not in {f"msg__{f}" for f in new_fields}
-    }
-    test_session.catalog.metastore.update_dataset_version(
-        ds, ds.latest_version, feature_schema=schema, schema=new_ver_schema
-    )
-
-    reloaded = dc.read_dataset("legacy_mcap_msgs", session=test_session)
-    msgs = reloaded.order_by("msg.log_time").to_values("msg")
-    assert len(msgs) == 12
-    assert reloaded.schema["msg"] is _McapMessageV1
-    joint = msgs[0]
-    assert type(joint) is McapMessage
-    assert (joint.decoded_json, joint.header_stamp_ns, joint.frame_id) == ("", 0, "")
-    assert joint.decoded is None
-    assert joint.to_joint_state().frame_id == "base"
 
 
 def read_bag(tmp_dir, test_session, data: bytes, name: str = "b.mcap", **kwargs):

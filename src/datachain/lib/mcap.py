@@ -5,7 +5,7 @@ import math
 import numbers
 import struct
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from typing import Any, ClassVar, Literal, TypeVar, overload
+from typing import Any, Literal, TypeVar, overload
 
 from pydantic import Field, PrivateAttr
 
@@ -106,9 +106,6 @@ class McapMessage(DataModel):
         header_stamp_ns: ROS 2 header stamp of the decoded message.
         frame_id: ROS 2 header frame of the decoded message.
     """
-
-    _version: ClassVar[int] = 2
-    _compat_versions: ClassVar[tuple[type[DataModel], ...]] = ()
 
     topic: str
     log_time: int
@@ -237,28 +234,6 @@ class McapMessage(DataModel):
         for other schemas or encodings, or malformed data.
         """
         return self._decode_as(RosDiagnosticArray)
-
-
-class _McapMessageV1(DataModel):
-    """Legacy `McapMessage@v1` without the decoded fields."""
-
-    _version: ClassVar[int] = 1
-    _modelstore_base_name: ClassVar[str] = "McapMessage"
-    _compat_target: ClassVar[type[DataModel]] = McapMessage
-
-    topic: str
-    log_time: int
-    publish_time: int
-    data: bytes
-    message_encoding: str
-    schema_name: str
-    schema_encoding: str
-
-    def _to_compat(self) -> McapMessage:
-        return McapMessage(**self.model_dump())
-
-
-McapMessage._compat_versions = (_McapMessageV1,)
 
 
 def _topic_list(topics: str | Sequence[str] | None) -> list[str] | None:
