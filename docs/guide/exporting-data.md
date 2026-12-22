@@ -153,9 +153,7 @@ for lazy map-style temporal window loading (`delta_timestamps`, `compute_stats=T
 ```python
 import datachain as dc
 
-episodes = dc.read_lerobot(
-    "hf://datasets/lerobot/pusht", missing="keep", anon=True
-)
+episodes = dc.read_lerobot("hf://datasets/lerobot/pusht", missing="keep", anon=True)
 clean = episodes.filter(dc.func.array.length("issues") == 0)
 bad = episodes.filter(dc.func.array.length("issues") > 0)
 
