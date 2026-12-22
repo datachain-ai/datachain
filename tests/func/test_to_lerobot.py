@@ -1384,8 +1384,8 @@ def test_video_only_id_only_parquet_preserves_episode_lengths(
     video_path.parent.mkdir(parents=True)
     with av.open(str(video_path), "w") as container:
         stream = container.add_stream("libx264", rate=FPS)
-        stream.width = stream.height = 16
-        stream.pix_fmt = "yuv420p"
+        stream.codec_context.width = stream.codec_context.height = 16
+        stream.codec_context.pix_fmt = "yuv420p"
         for i in range(5):
             arr = np.full((16, 16, 3), 20 + i * 10, dtype=np.uint8)
             container.mux(stream.encode(av.VideoFrame.from_ndarray(arr, "rgb24")))

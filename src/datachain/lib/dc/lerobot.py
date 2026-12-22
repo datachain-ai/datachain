@@ -206,7 +206,11 @@ def _validate_info(uri: str, info: dict[str, Any]) -> str:
                 f"Invalid chunks_size in '{uri}': expected a positive integer"
             )
         fps = info.get("fps")
-        if type(fps) not in (int, float) or not 0 < fps < math.inf:
+        if (
+            not isinstance(fps, (int, float))
+            or isinstance(fps, bool)
+            or not 0 < fps < math.inf
+        ):
             raise ValueError(
                 f"Invalid fps in '{uri}': expected a positive finite number"
             )

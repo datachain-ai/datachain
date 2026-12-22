@@ -395,3 +395,36 @@ def test_to_pytorch_lerobot_compute_stats_is_lazy_and_cached(
     ds_override.meta.stats = custom
     assert ds_override.meta.stats is custom
     assert compute_spy.call_count == 2
+
+
+@pytest.mark.parametrize("compute_stats", [False, True])
+def test_declared_task_feature_not_required_in_frame_parquet(
+    tmp_dir, test_session, compute_stats
+):
+    root = _make_campaign(tmp_dir / f"declared_task_{compute_stats}")
+    _patch_json(
+        root / "meta" / "info.json",
+        lambda info: info["features"].update(
+            {"task": {"dtype": "string", "shape": [1]}}
+        ),
+    )
+    ep_path = root / "meta" / "episodes" / "chunk-000" / "file-000.parquet"
+    ep_table = pq.read_table(ep_path)
+    ep_table = ep_table.set_column(
+        ep_table.schema.get_field_index("tasks"),
+        "tasks",
+        pa.array([["pick"]] * ep_table.num_rows, pa.list_(pa.string())),
+    )
+    pq.write_table(ep_table, ep_path)
+
+    ds = dc.read_lerobot(root, session=test_session).to_pytorch_lerobot(
+        compute_stats=compute_stats
+    )
+    assert "task" in ds.meta.features
+    assert "task" not in ds.meta.stored_keys
+    assert len(ds) == 4
+    sample = ds[0]
+    assert sample["task"] == "pick"
+    np.testing.assert_array_equal(sample["action"].numpy(), [1.0, 2.0])
+    if compute_stats:
+        np.testing.assert_array_equal(ds.meta.stats["action"]["mean"], [2.0, 3.0])
