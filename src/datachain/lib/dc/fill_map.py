@@ -164,6 +164,7 @@ def _bind_context(
     output_name: str | None = None,
     siblings: Mapping[str, Any] | None = None,
     shared: dict[str, Any] | None = None,
+    schema: Mapping[str, Any] | None = None,
 ) -> BindContext:
     supported = inspect.signature(BindContext).parameters
     extra: dict[str, Any] = {
@@ -172,6 +173,7 @@ def _bind_context(
             ("output_name", output_name),
             ("siblings", siblings),
             ("shared", shared),
+            ("schema", schema),
         )
         if k in supported
     }
@@ -211,6 +213,7 @@ def _bind_signal_map(
                 output_name=k if is_multi else None,
                 siblings=siblings,
                 shared=shared,
+                schema=chain.schema,
             )
             bound[k] = v.bind(ctx)
             bind_cols_fn = getattr(v, "bind_columns", None)

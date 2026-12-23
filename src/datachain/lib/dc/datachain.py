@@ -1634,6 +1634,7 @@ class DataChain:
                     output_name=k,
                     siblings=signal_map,
                     shared=shared,
+                    schema=self.schema,
                 )
                 bound_signal_map[k] = v.bind(ctx)
                 bound_columns[k] = v.bind_columns(ctx)
@@ -1965,16 +1966,21 @@ class DataChain:
         bound_specs: list[BoundSpec] = [
             s for s in (func, *signal_map.values()) if isinstance(s, BoundSpec)
         ]
+        ctx: BindContext | None = None
         if bound_specs:
             if params is not None:
                 raise DataChainParamsError(
                     "params= cannot be used with a BoundSpec (e.g. datachain.llm); "
                     "pass input columns to the spec directly"
                 )
-            params = self._bound_udf_params(func, signal_map)
-        bound_func = self._bind_udf_settings(func, target_class)
+            ctx = BindContext(
+                settings=self._settings, target=target_class, schema=self.schema
+            )
+            params = bound_specs[0].bind_columns(ctx)
+        bound_func = self._bind_udf_settings(func, target_class, ctx)
         bound_signal_map = {
-            k: self._bind_udf_settings(v, target_class) for k, v in signal_map.items()
+            k: self._bind_udf_settings(v, target_class, ctx)
+            for k, v in signal_map.items()
         }
 
         sign = UdfSignature.parse(
@@ -1997,28 +2003,23 @@ class DataChain:
 
         return target_class._create(sign, params_schema)
 
-    def _bind_udf_settings(self, func, target_class):
+    def _bind_udf_settings(self, func, target_class, ctx: BindContext | None = None):
         """Resolve a `BoundSpec` (e.g. a `datachain.llm` operation) into a concrete
         callable, handing it the chain settings and target verb via a `BindContext`
         so it can pick up `settings(llm=...)` and choose its shape from the verb.
         A UDF instance is copied, so each chain configures its own instance.
         """
         if isinstance(func, BoundSpec):
-            return func.bind(BindContext(settings=self._settings, target=target_class))
+            return func.bind(
+                ctx
+                if ctx is not None
+                else BindContext(
+                    settings=self._settings, target=target_class, schema=self.schema
+                )
+            )
         if isinstance(func, UDFBase):
             return copy.copy(func)
         return func
-
-    @staticmethod
-    def _bound_udf_params(func, signal_map) -> "Sequence[str] | None":
-        """Input columns declared by a BoundSpec (e.g. `datachain.llm`), used when
-        the verb is called without an explicit ``params=``. Lets a spec consume
-        nested/dotted columns that can't be expressed as signature names.
-        """
-        for spec in (func, *signal_map.values()):
-            if isinstance(spec, BoundSpec):
-                return spec.input_columns()
-        return None
 
     def _extend_to_data_model(self, method_name, *args, **kwargs):
         query_func = getattr(self._query, method_name)

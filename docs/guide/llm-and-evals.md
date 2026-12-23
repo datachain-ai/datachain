@@ -6,7 +6,7 @@ title: LLM, Checks, and Evals
 
 DataChain provides three built-in namespaces for AI data pipelines, accessed through `import datachain as dc`:
 
-- **`dc.checks`** — deterministic, zero-token checks for secrets, PII, canaries, regexes, Pydantic schemas, and media files.
+- **`dc.checks`** — deterministic, zero-token checks for secrets, PII, canaries, regexes, Pydantic schemas, media files, and robotics episodes.
 - **`dc.llm`** — parallel, cached, typed LLM inference (`complete`, `classify`, `score`, `embed`) with structured Pydantic extraction, multimodal inputs, and token/cost tracking (`dc.llm.usage()`).
 - **`dc.evals`** — LLM-as-a-judge grading (`judge`), preference pairing (`pair_by`), multi-arm comparisons (`compare`), key-by-key diffs (`diff`), judge validation (`validate`), and `pass@k` / `pass^k`.
 
@@ -79,7 +79,9 @@ See the [LLM API Reference](../references/llm.md) for all input modalities, cach
 
 ## Deterministic Checks (`dc.checks`)
 
-Run zero-token checks in parallel inside `.map()` before spending tokens on LLMs: `secrets`, `pii`, `patterns` (`mode="forbid" | "require"`), `schema` (Pydantic validation), `media` (`mode="header" | "decode"` — pair `mode="header"` with `.settings(prefetch=0)`), and `canary`. Every check returns `dc.checks.Check(status, rules, details, error)` where `status` is `"pass"`, `"fail"`, or `"error"`, and matched sensitive values are never stored.
+Run zero-token checks in parallel inside `.map()` before spending tokens on LLMs: `secrets`, `pii`, `patterns` (`mode="forbid" | "require"`), `schema` (Pydantic validation), `media` (`mode="header" | "decode"` — pair `mode="header"` with `.settings(prefetch=0)`), `canary`, and `robotics` (episode-level robotics QA). Standard checks return `dc.checks.Check(status, rules, details, error)` where `status` is `"pass"`, `"fail"`, or `"error"`, and matched sensitive values are never stored.
+
+For robotics episodes, `dc.checks.robotics()` (inside `.map()`) and `dc.checks.check_episode()` (for a single episode) run up to 9 camera and kinematics checks—such as `frozen_camera`, `black_camera`, `blur_camera`, `idle_head`, `idle_tail`, `gripper_noop`, `timestamp_drift`, `joint_spikes`, and `action_chunk_boundary`—returning `dc.checks.RoboticsCheck` with `windows: list[TimeWindow]` evidence and explicit `abstained` coverage gaps.
 
 ```python
 from pydantic import BaseModel
