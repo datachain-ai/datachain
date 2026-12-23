@@ -32,6 +32,7 @@ if TYPE_CHECKING:
         read_csv,
         read_database,
         read_dataset,
+        read_hdf5,
         read_hf,
         read_json,
         read_lance,
@@ -71,8 +72,9 @@ if TYPE_CHECKING:
         VideoFrame,
         ZipVFile,
     )
+    from datachain.lib.hdf5 import Hdf5Group
     from datachain.lib.lerobot import LeRobotFrames, LeRobotSource
-    from datachain.lib.mcap import McapFile, McapSlice
+    from datachain.lib.mcap import McapFile, McapMessage, McapSlice
     from datachain.lib.model_store import ModelStore
     from datachain.lib.namespaces import delete_namespace
     from datachain.lib.projects import create as create_project
@@ -113,6 +115,7 @@ _LAZY = {
     "FileError": "datachain.lib.file:FileError",
     "FileRow": "datachain.lib.file:FileRow",
     "Generator": "datachain.lib.udf:Generator",
+    "Hdf5Group": "datachain.lib.hdf5:Hdf5Group",
     "Image": "datachain.lib.file:Image",
     "ImageFile": "datachain.lib.file:ImageFile",
     "LeRobotFrames": "datachain.lib.lerobot:LeRobotFrames",
@@ -120,6 +123,7 @@ _LAZY = {
     "Listing": "datachain.lib.dc:Listing",
     "Mapper": "datachain.lib.udf:Mapper",
     "McapFile": "datachain.lib.mcap:McapFile",
+    "McapMessage": "datachain.lib.mcap:McapMessage",
     "McapSlice": "datachain.lib.mcap:McapSlice",
     "ModelStore": "datachain.lib.model_store:ModelStore",
     "RldsEpisode": "datachain.lib.rlds:RldsEpisode",
@@ -157,6 +161,7 @@ _LAZY = {
     "read_csv": "datachain.lib.dc:read_csv",
     "read_database": "datachain.lib.dc:read_database",
     "read_dataset": "datachain.lib.dc:read_dataset",
+    "read_hdf5": "datachain.lib.dc:read_hdf5",
     "read_hf": "datachain.lib.dc:read_hf",
     "read_json": "datachain.lib.dc:read_json",
     "read_lance": "datachain.lib.dc:read_lance",
@@ -199,6 +204,7 @@ __all__ = [
     "FileError",
     "FileRow",
     "Generator",
+    "Hdf5Group",
     "Image",
     "ImageFile",
     "LeRobotFrames",
@@ -206,6 +212,7 @@ __all__ = [
     "Listing",
     "Mapper",
     "McapFile",
+    "McapMessage",
     "McapSlice",
     "ModelStore",
     "RldsEpisode",
@@ -243,6 +250,7 @@ __all__ = [
     "read_csv",
     "read_database",
     "read_dataset",
+    "read_hdf5",
     "read_hf",
     "read_json",
     "read_lance",

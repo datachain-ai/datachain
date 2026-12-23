@@ -105,8 +105,11 @@ zarr = [
 lance = [
   "pylance>=14.0.0"
 ]
+hdf5 = [
+  "h5py>=3.10.0"
+]
 tests = [
-  "datachain[torch,audio,remote,vector,hf,video,postgres,zarr,lance]",
+  "datachain[torch,audio,remote,vector,hf,video,postgres,zarr,lance,hdf5]",
   "psycopg[binary]>=3",
   "pytest>=8,<9.3",
   "pytest-asyncio",
