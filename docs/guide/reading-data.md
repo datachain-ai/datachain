@@ -281,15 +281,12 @@ inventory = (
 )
 ```
 
-**Questions about message content run your Python code on the messages.** With `duration=`, `read_mcap` gives a row per time window, an [`McapSlice`](../references/data-types/mcapfile.md). `messages()` reads only the chunks of that window and topic, and `decoder_factories` decodes them into ROS 2 or Protobuf objects (with `DecoderFactory` from `mcap_ros2.decoder` or `mcap_protobuf.decoder`, packages `mcap-ros2-support` and `mcap-protobuf-support`). The windows are processed in parallel, and the results become columns you can filter with SQL again:
+**Questions about message content run your Python code on the messages.** With `duration=`, `read_mcap` gives a row per time window, an [`McapSlice`](../references/data-types/mcapfile.md). `messages()` reads only the chunks of that window and topic without eager decoding (`decoder_factories=()`); call `to_joint_state()`, `to_imu()`, `to_image()`, `to_diagnostics()`, or `decode_ros2()` on demand (standard sensor types need no extra packages; other ROS 2 types decode with `decoder_factories=None` when `mcap-ros2-support` is installed). Pass `decoder_factories` for other encodings (e.g. `DecoderFactory` from `mcap_protobuf.decoder`, package `mcap-protobuf-support`). The windows are processed in parallel, and the results become columns you can filter with `.filter()` again:
 
 ```python
-from mcap_ros2.decoder import DecoderFactory
-
-
 def max_joint_speed(mcap: dc.McapSlice) -> float:
-    messages = mcap.messages(decoder_factories=[DecoderFactory()])
-    return max((abs(v) for m in messages for v in m.decoded.velocity), default=0.0)
+    states = (m.to_joint_state() for m in mcap.messages("/joint_states"))
+    return max((abs(v) for s in states for v in s.velocity), default=0.0)
 ```
 
 ```python
@@ -299,6 +296,27 @@ fast = speeds.filter(dc.C("speed") > 2.0)
 ```
 
 Times are nanoseconds.
+
+Messages and typed sensor readings save like any other signal: emit `dc.McapMessage` rows or typed models from `datachain.lib.mcap_ros2` via `to_joint_state()`, `to_imu()`, `to_image()`, and `to_diagnostics()`. `RosImage` stores lightweight image metadata and a pointer back to the source `McapFile` in the dataset (never raw pixel blobs), so `frame.to_rgb()` works both in memory and lazily after chained `.map()` operations or `.save()` / `dc.read_dataset()`:
+
+```python
+from datachain.lib.mcap_ros2 import RosImage
+
+
+def camera_frames(mcap: dc.McapFile):
+    for msg in mcap.messages("/camera/image_raw"):
+        yield msg.to_image()
+
+
+frames = dc.read_mcap("s3://bucket/logs/").gen(
+    frame=camera_frames, output={"frame": RosImage}
+)
+# Lazily decodes pixels from the source MCAP on demand (pixels are not stored in the dataset):
+means = frames.map(
+    mean_rgb=lambda frame: float(frame.to_rgb().mean()),
+    output={"mean_rgb": float},
+)
+```
 
 By default (`missing="raise"`), `read_mcap()` raises `FileError` on recordings without a complete summary (e.g. crashed before finalizing or written without statistics). Pass `allow_full_scan=True` to `dc.read_mcap()` — and to `mcap.messages(allow_full_scan=True)` or `mcap.metadata(allow_full_scan=True)` — to scan those files from the start (slower, since the whole file is read), `missing="skip"` to drop them with a warning, or `missing="keep"` (when `duration` is not set) to keep them in the chain with `summary=None`.
 
@@ -407,6 +425,44 @@ loader = DataLoader(ds, batch_size=32, shuffle=True, num_workers=4)
 ```
 
 By default (`compute_stats=False`), `ds.meta.stats` reuses existing stats only when valid for the selection (otherwise `{}`); pass `compute_stats=True` to compute numeric stats lazily on first access.
+
+## HDF5 Files (`dc.read_hdf5`)
+
+`dc.read_hdf5()` indexes HDF5 files (`*.h5`, `*.hdf5`) into a `DataChain` with one row per HDF5 group in an `hdf5` ([`Hdf5Group`](../references/data-types/hdf5.md)) column. Requires `pip install 'datachain[hdf5]'`.
+
+HDF5 is a hierarchical container (like a filesystem inside a single file): **groups** act like folders, and **datasets** inside them hold the actual n-dimensional arrays. `read_hdf5()` only indexes group and dataset metadata (`shape`, `dtype`, `attrs`) upfront — **the array bytes stay inside the `.h5` file** and are not loaded until you explicitly read a slice.
+
+```python
+import datachain as dc
+
+groups = dc.read_hdf5("s3://bucket/experiments/", group="/runs")
+groups.show(2)
+```
+
+```text
+    hdf5.file.path          hdf5.group_path  hdf5.num_steps  hdf5.datasets                                         hdf5.attrs
+0   experiments/exp_01.h5   /runs/run_0      1200            [{name: "measurements", shape: [1200, 14], ...}, ...]  {"sensor": "imu"}
+1   experiments/exp_01.h5   /runs/run_1      850             [{name: "measurements", shape: [850, 14], ...}, ...]   {"sensor": "imu"}
+```
+
+Layout profiles are auto-detected per file (`profile="auto"`): `generic` (root `/` or subgroups of `group=`), plus built-in robotics layouts `aloha` (root `/`), `robomimic`, and `isaac_lab` (subgroups under `/data/<demo>`).
+
+**Filter on metadata first, then read array slices lazily with `Hdf5Group.read_dataset()`.** Each call opens the `.h5` file read-only, reads only the requested slice along axis 0, and closes it — no `h5py.File` handle is kept on models or inherited across forked worker processes:
+
+```python
+def mean_signal_norm(group: dc.Hdf5Group) -> float:
+    values = group.read_dataset("measurements", start=0, stop=64)
+    return float((values**2).sum(axis=-1).mean() ** 0.5)
+
+
+valid = groups.filter(
+    (dc.C("hdf5.num_steps") >= 100) & (dc.func.array.length("hdf5.issues") == 0)
+)
+scored = valid.settings(parallel=8).map(norm=mean_signal_norm, params=["hdf5"])
+```
+
+- **Error handling:** By default (`missing="raise"`), corrupt files or missing groups raise `FileError`. Pass `missing="keep"` to retain rows with details in `hdf5.issues`, or `missing="skip"` to drop them with a warning.
+- **External links:** HDF5 `ExternalLink` targets and virtual datasets referencing external files (including nested or same-file virtual datasets targeting external links) cannot be resolved when streaming from remote storage or reading a relocated cache copy; accessing them with `read_dataset()` raises `FileError`. Dataset-level external links are recorded in `hdf5.issues`, while externally linked subgroups follow the `missing` policy (`"raise"`, `"keep"`, or `"skip"`).
 
 ## SQL Databases
 

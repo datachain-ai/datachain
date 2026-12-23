@@ -30,6 +30,8 @@ for examples of how to create a chain.
 
 ::: datachain.lib.dc.mcap.read_mcap
 
+::: datachain.lib.dc.hdf5.read_hdf5
+
 ::: datachain.lib.dc.pandas.read_pandas
 
 ::: datachain.lib.dc.parquet.read_parquet
