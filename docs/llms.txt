@@ -29,7 +29,7 @@ Never use: `from datachain import File, C, func`
 - `dc.list_storage("s3://bucket/path/")` -- list storage files without a chain or saved dataset ([guide](https://docs.datachain.ai/guide/listing-storage/))
 - `dc.read_storage("s3://bucket/path/", type="image")` -- files from cloud storage
 - `dc.read_csv()`, `dc.read_json()`, `dc.read_parquet()`, `dc.read_lance()` -- structured formats
-- `dc.read_mcap("s3://bucket/logs/", topics="/joint_states")` -- MCAP robotics logs, one row per file or time window (`McapFile` / `McapSlice`, `summary`)
+- `dc.read_mcap("s3://bucket/logs/", topics="/joint_states")` -- MCAP robotics logs, one row per file or time window (`McapFile` / `McapSlice`, `summary`), with zero-ROS ROS 2 CDR decoding on `McapMessage` (`decode_ros2()`, `to_joint_state()`, `to_imu()`, `to_image()`, `to_diagnostics()`)
 - `dc.read_lerobot("hf://datasets/lerobot/pusht")` -- LeRobot v2.0+ robotics dataset, one row per episode with lazy `frames` and camera `VideoFragment`s
 - `dc.read_storage("s3://bucket/*.zip").settings(prefetch=0).gen(file=process_zip)` -- partial byte-range ZIP reading via `ZipVFile` (`from datachain.lib.zip import process_zip`) without downloading full archives
 - `dc.read_database(query, connection_string)` -- relational databases
