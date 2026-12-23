@@ -135,6 +135,7 @@ nav:
               - McapFile: references/data-types/mcapfile.md
               - LeRobot: references/data-types/lerobot.md
               - Hdf5Group: references/data-types/hdf5.md
+              - RldsEpisode: references/data-types/rlds.md
               - BBox: references/data-types/bbox.md
               - Pose: references/data-types/pose.md
               - Segment: references/data-types/segment.md

@@ -21,6 +21,7 @@ from .pandas import read_pandas
 from .parquet import read_parquet
 from .records import read_records
 from .register import register_dataset
+from .rlds import read_rlds
 from .storage import Listing, list_storage, read_storage
 from .utils import (
     DatasetMergeError,
@@ -64,6 +65,7 @@ __all__ = [
     "read_pandas",
     "read_parquet",
     "read_records",
+    "read_rlds",
     "read_storage",
     "read_values",
     "read_webdataset",
