@@ -32,6 +32,7 @@ if TYPE_CHECKING:
         read_csv,
         read_database,
         read_dataset,
+        read_hdf5,
         read_hf,
         read_json,
         read_lance,
@@ -70,11 +71,13 @@ if TYPE_CHECKING:
         VideoFrame,
         ZipVFile,
     )
+    from datachain.lib.hdf5 import Hdf5Group
     from datachain.lib.lerobot import LeRobotFrames, LeRobotSource
-    from datachain.lib.mcap import McapFile, McapSlice
+    from datachain.lib.mcap import McapFile, McapMessage, McapSlice
     from datachain.lib.model_store import ModelStore
     from datachain.lib.namespaces import delete_namespace
     from datachain.lib.projects import create as create_project
+    from datachain.lib.time_window import TimeWindow
     from datachain.lib.tree_file import TreeFile
     from datachain.lib.udf import Aggregator, BatchMapper, Generator, Mapper
     from datachain.lib.utils import AbstractUDF
@@ -110,6 +113,7 @@ _LAZY = {
     "FileError": "datachain.lib.file:FileError",
     "FileRow": "datachain.lib.file:FileRow",
     "Generator": "datachain.lib.udf:Generator",
+    "Hdf5Group": "datachain.lib.hdf5:Hdf5Group",
     "Image": "datachain.lib.file:Image",
     "ImageFile": "datachain.lib.file:ImageFile",
     "LeRobotFrames": "datachain.lib.lerobot:LeRobotFrames",
@@ -117,6 +121,7 @@ _LAZY = {
     "Listing": "datachain.lib.dc:Listing",
     "Mapper": "datachain.lib.udf:Mapper",
     "McapFile": "datachain.lib.mcap:McapFile",
+    "McapMessage": "datachain.lib.mcap:McapMessage",
     "McapSlice": "datachain.lib.mcap:McapSlice",
     "ModelStore": "datachain.lib.model_store:ModelStore",
     "SchemaDriftError": "datachain.error:SchemaDriftError",
@@ -124,6 +129,7 @@ _LAZY = {
     "Sys": "datachain.lib.dc:Sys",
     "TarVFile": "datachain.lib.file:TarVFile",
     "TextFile": "datachain.lib.file:TextFile",
+    "TimeWindow": "datachain.lib.time_window:TimeWindow",
     "TreeFile": "datachain.lib.tree_file:TreeFile",
     "UnionSchemaMismatchError": "datachain.query.dataset:UnionSchemaMismatchError",
     "Video": "datachain.lib.file:Video",
@@ -152,6 +158,7 @@ _LAZY = {
     "read_csv": "datachain.lib.dc:read_csv",
     "read_database": "datachain.lib.dc:read_database",
     "read_dataset": "datachain.lib.dc:read_dataset",
+    "read_hdf5": "datachain.lib.dc:read_hdf5",
     "read_hf": "datachain.lib.dc:read_hf",
     "read_json": "datachain.lib.dc:read_json",
     "read_lance": "datachain.lib.dc:read_lance",
@@ -193,6 +200,7 @@ __all__ = [
     "FileError",
     "FileRow",
     "Generator",
+    "Hdf5Group",
     "Image",
     "ImageFile",
     "LeRobotFrames",
@@ -200,6 +208,7 @@ __all__ = [
     "Listing",
     "Mapper",
     "McapFile",
+    "McapMessage",
     "McapSlice",
     "ModelStore",
     "SchemaDriftError",
@@ -207,6 +216,7 @@ __all__ = [
     "Sys",
     "TarVFile",
     "TextFile",
+    "TimeWindow",
     "TreeFile",
     "UnionSchemaMismatchError",
     "Video",
@@ -235,6 +245,7 @@ __all__ = [
     "read_csv",
     "read_database",
     "read_dataset",
+    "read_hdf5",
     "read_hf",
     "read_json",
     "read_lance",
