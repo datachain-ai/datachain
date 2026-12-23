@@ -1549,6 +1549,23 @@ class DuckDBWarehouse(AbstractWarehouse):
     FULL_JOIN_VERSION = 1
     db: DuckDBDatabaseEngine
 
+    supports_native_parquet: bool = True
+    supports_local_parquet: bool = True
+
+    def insert_parquet(
+        self,
+        table: Table,
+        plan: Any,
+        batch: Any,
+        *,
+        first_id: int = 1,
+    ) -> int:
+        from datachain.data_storage.warehouse.duckdb_parquet import (
+            insert_parquet as _duckdb_insert_parquet,
+        )
+
+        return _duckdb_insert_parquet(self, table, plan, batch, first_id=first_id)
+
     @classmethod
     def normalize_init_args(cls, args: dict[str, Any]) -> dict[str, Any]:
         if "db_file" not in args:

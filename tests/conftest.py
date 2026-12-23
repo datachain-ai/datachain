@@ -1557,6 +1557,7 @@ def http_server_without_ranges(tmp_path):
 def arrow_reads(monkeypatch):
     from datachain.lib import arrow
 
+    monkeypatch.setenv("DATACHAIN_NATIVE_SCAN", "off")
     reads = []
     for name in ("read_batches", "filter_batches"):
         fn = getattr(arrow, name)

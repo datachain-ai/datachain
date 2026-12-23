@@ -369,7 +369,7 @@ class DataChain:
         self._settings = settings
         self._query = query
         self._query.checkpoints_enabled = self._checkpoints_enabled
-        self._query.ext_settings = settings.to_dict() if settings else {}
+        self._query.ext_settings = settings.to_ext_dict() if settings else {}
         self.signals_schema = signal_schema
         self._setup: dict = setup or {}
         self._sys = _sys
@@ -576,6 +576,7 @@ class DataChain:
         llm: str | None = None,
         llm_params: "LLMParams | None" = None,
         prefetch_bytes: int | None = None,
+        native_scan: Any = None,
     ) -> "Self":
         """Set chain execution parameters. Returns the chain itself, allowing method
         chaining for subsequent operations. To restore all settings to their default
@@ -619,6 +620,10 @@ class DataChain:
                 credentials, `api_base`). Either a dict, or a no-argument callable
                 returning a dict that is resolved per-worker (so secrets are never
                 serialized into the task).
+            native_scan: Control direct warehouse-native Parquet ingestion: `"auto"`
+                (default, falls back to Python when ineligible), `"off"` (always use
+                Python/PyArrow), or `"require"` (raise `NativeScanDeclined` on
+                fallback). Overrides `DATACHAIN_NATIVE_SCAN`.
 
         Example:
             ```py
@@ -646,6 +651,7 @@ class DataChain:
                 ephemeral=ephemeral,
                 llm=llm,
                 llm_params=llm_params,
+                native_scan=native_scan,
             )
         )
         return self._evolve(settings=settings, _sys=sys)
@@ -653,7 +659,7 @@ class DataChain:
     def reset_settings(self, settings: Settings | None = None) -> "Self":
         """Reset all chain settings to default values."""
         self._settings = settings or Settings()
-        self._query.ext_settings = self._settings.to_dict()
+        self._query.ext_settings = self._settings.to_ext_dict()
         return self
 
     def explode(

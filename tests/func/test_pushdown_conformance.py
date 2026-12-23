@@ -402,6 +402,7 @@ def test_partial_recovery_different_filter(tmp_dir, test_session, monkeypatch):
             raise RuntimeError("interrupted on file 2")
         return orig(dset, *a, **kw)
 
+    monkeypatch.setenv("DATACHAIN_NATIVE_SCAN", "off")
     monkeypatch.setattr(arrow, "filter_batches", fail_second)
     with pytest.raises(RuntimeError, match="interrupted on file 2"):
         c.filter(C("a") == 1).select("a").to_values("a")
@@ -436,6 +437,7 @@ def test_filter_pushdown_columns_and_output_options(tmp_dir, catalog, monkeypatc
     pq.write_table(
         pa.table({"id": [1, 2, 3, 4], "x": [0, 1, None, 2]}), p_out, row_group_size=2
     )
+    monkeypatch.setenv("DATACHAIN_NATIVE_SCAN", "off")
     calls, orig = [], arrow.filter_batches
     spy = lambda d, *a, **kw: (calls.append(a), orig(d, *a, **kw))[1]  # noqa: E731
     monkeypatch.setattr(arrow, "filter_batches", spy)
