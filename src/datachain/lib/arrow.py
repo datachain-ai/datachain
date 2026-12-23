@@ -1904,7 +1904,7 @@ def tabular_generator(
         else:
             model = output
         if not infer:
-            read, schema, file_schema, first_phys_val = _read_columns_with_phys(
+            read, schema, file_schema, first_phys_val = read_columns(
                 chain,  # type: ignore[arg-type]
                 model,
                 source and not column,
@@ -1945,19 +1945,25 @@ def tabular_generator(
     full_schema = schema or file_schema or (ordered[0] if ordered else None)
     schemas_checked = ordered is not None or uniform_schema
     uniform = ordered is None or all(s.equals(ordered[0]) for s in ordered[1:])
-    gen.native_plan, gen.native_decline_reasons = plan_native_parquet(
-        gen,
-        out,
-        full_schema,
-        first_physical_schema=first_phys[0],
-        is_dc=bool(written_by_datachain)
-        or (full_schema is not None and is_written_by_datachain(full_schema)),
-        uniform=uniform,
-        schemas_checked=schemas_checked,
-        null_free=null_free,
-        positional_output=bool(col_names),
-        column=column,
-    )
+    if chain is not None and chain.delta and not schemas_checked:
+        gen.native_plan, gen.native_decline_reasons = (
+            None,
+            ("delta with explicit output requires uniform_schema=True",),
+        )
+    else:
+        gen.native_plan, gen.native_decline_reasons = plan_native_parquet(
+            gen,
+            out,
+            full_schema,
+            first_physical_schema=first_phys[0],
+            is_dc=bool(written_by_datachain)
+            or (full_schema is not None and is_written_by_datachain(full_schema)),
+            uniform=uniform,
+            schemas_checked=schemas_checked,
+            null_free=null_free,
+            positional_output=bool(col_names),
+            column=column,
+        )
     return gen, out
 
 
@@ -2778,13 +2784,16 @@ def infer_output(
     return schema, {**sys_signal, **signals}, None
 
 
-def _read_columns_with_phys(
+def read_columns(
     chain: "DataChain",
     model: type["BaseModel"],
     replace_source: bool,
     schema: pa.Schema | None = None,
     **kwargs,
 ) -> tuple[list[str], pa.Schema | None, pa.Schema | None, pa.Schema | None]:
+    """Return the columns the output fields read, in order, and for files written
+    by DataChain, the schema to read them with (None for other files), plus the
+    first file's schema (for other files) and its physical Parquet schema."""
     fragments = None
     first_phys: pa.Schema | None = None
     if schema is None:
@@ -2818,27 +2827,6 @@ def _read_columns_with_phys(
             schema = pa.schema(list(schema)[:fields])
     _check_fields_fit(fields, len(schema))
     return schema.names, None, schema, first_phys
-
-
-def read_columns(
-    chain: "DataChain",
-    model: type["BaseModel"],
-    replace_source: bool,
-    schema: pa.Schema | None = None,
-    **kwargs,
-) -> tuple[list[str], pa.Schema | None, pa.Schema | None]:
-    """Return the columns the output fields read, in order, and for files written
-    by DataChain, the schema to read them with (None for other files), plus the
-    first file's schema for other files (None for DataChain files).
-
-    Like pyarrow, they come from the first file (by path). Each file is read by
-    these names with its own types. Partition and pandas index columns at the end
-    are left out when output has no fields for them.
-    """
-    cols, dc_schema, file_schema, _ = _read_columns_with_phys(
-        chain, model, replace_source, schema=schema, **kwargs
-    )
-    return cols, dc_schema, file_schema
 
 
 def _check_fields_fit(fields: int, read: int) -> None:
@@ -3047,6 +3035,9 @@ _MUTATING_MODEL_CONFIG = (
     "str_to_upper",
     "str_min_length",
     "str_max_length",
+    "strict",
+    "coerce_numbers_to_str",
+    "alias_generator",
 )
 
 
@@ -3064,11 +3055,18 @@ def _is_value_preserving_model(
             return False
     elif dec.field_validators or dec.model_validators:
         return False
-    if any(cfg.get(k) not in (None, False) for k in _MUTATING_MODEL_CONFIG):
+    if (
+        cfg.get("allow_inf_nan") is False
+        or any(cfg.get(k) not in (None, False) for k in _MUTATING_MODEL_CONFIG)
+    ):
         return False
     visited.add(model)
+    is_dc_model = hasattr(model, "_model_fields_by_aliases")
     return all(
-        not info.metadata and _is_value_preserving_anno(info.annotation, visited)
+        not info.metadata
+        and info.alias is None
+        and (is_dc_model or info.validation_alias is None)
+        and _is_value_preserving_anno(info.annotation, visited)
         for info in model.model_fields.values()
     )
 

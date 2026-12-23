@@ -71,30 +71,47 @@ def ensure_httpfs(warehouse: "DuckDBWarehouse") -> bool:  # noqa: PLR0911
         return False
 
 
-def _parquet_col_expr(
-    src_col: Any, sql_t: dc_types.SQLType, *, needs_cast: bool
+def _sql_error_if_null(
+    expr: Any, sql_t: dc_types.SQLType, msg: str, *, else_expr: Any = None
 ) -> Any:
+    err = sa.cast(sa.literal_column(f"error({sql_str_literal(msg)})"), sql_t)
+    return sa.case(
+        (expr.is_(None), err), else_=expr if else_expr is None else else_expr
+    )
+
+
+def _parquet_col_expr(src_col: Any, col: Any) -> Any:
+    sql_t = col.sql_type
     if isinstance(sql_t, dc_types.DateTime):
-        return sa.cast(src_col, sa.DateTime(timezone=True))
-    if needs_cast:
-        return sa.cast(src_col, sql_t)
-    return sa.type_coerce(src_col, sql_t)
+        expr: Any = sa.cast(src_col, sa.DateTime(timezone=True))
+    elif col.needs_cast:
+        expr = sa.cast(src_col, sql_t)
+    else:
+        expr = sa.type_coerce(src_col, sql_t)
+    if col.not_null:
+        return _sql_error_if_null(
+            expr, sql_t, f"NULL value in non-nullable column {col.name!r}"
+        )
+    return expr
 
 
 @contextmanager
 def _http_headers(warehouse: "DuckDBWarehouse", batch: "ParquetBatch"):
-    if not (batch.is_remote and batch.headers and batch.origin):
+    if not batch.is_remote:
         yield
         return
-    hdr_pairs = ", ".join(
-        f"{sql_str_literal(k)}: {sql_str_literal(v)}" for k, v in batch.headers
-    )
-    ddl = (
-        f"CREATE OR REPLACE TEMPORARY SECRET {_HTTP_SECRET_NAME} ("
-        f"TYPE HTTP, SCOPE {sql_str_literal(f'{batch.origin}/')}, "
-        f"EXTRA_HTTP_HEADERS MAP {{{hdr_pairs}}})"
-    )
     with warehouse.db._root.lock:
+        if not (batch.headers and batch.origin):
+            yield
+            return
+        hdr_pairs = ", ".join(
+            f"{sql_str_literal(k)}: {sql_str_literal(v)}" for k, v in batch.headers
+        )
+        ddl = (
+            f"CREATE OR REPLACE TEMPORARY SECRET {_HTTP_SECRET_NAME} ("
+            f"TYPE HTTP, SCOPE {sql_str_literal(f'{batch.origin}/')}, "
+            f"EXTRA_HTTP_HEADERS MAP {{{hdr_pairs}}})"
+        )
         warehouse.db.execute_str(ddl)
         try:
             yield
@@ -139,6 +156,11 @@ def insert_parquet(
 
     uris = [f.uri for f in batch.files]
     need_fn = len(batch.files) > 1 and bool(plan.hive)
+    fn_col = "__dc_fn"
+    if need_fn:
+        used_phys = {n.lower() for n in plan.physical_names}
+        while fn_col.lower() in used_phys:
+            fn_col += "_"
 
     read_cols: list[sa.ColumnClause[Any]] = [
         sa.column(c.physical_name, c.sql_type) for c in plan.columns
@@ -146,15 +168,15 @@ def insert_parquet(
     if plan.stored_rand:
         read_cols.append(sa.column("sys.rand", dc_types.Int64()))
     if need_fn:
-        read_cols.append(sa.column("__dc_fn", dc_types.String()))
+        read_cols.append(sa.column(fn_col, dc_types.String()))
 
-    uri_param = sa.bindparam("dc_pq_uris", uris, type_=sa.types.NullType())
-    rp_args: list[Any] = [
-        sa.cast(uri_param, dc_types.Array(dc_types.String())),
-        sa.literal_column("hive_partitioning=false"),
-    ]
+    uri_array = sa.cast(
+        sa.bindparam("dc_pq_uris", uris, type_=sa.types.NullType()),
+        dc_types.Array(dc_types.String()),
+    )
+    rp_args: list[Any] = [uri_array, sa.literal_column("hive_partitioning=false")]
     if need_fn:
-        rp_args.append(sa.literal_column("filename='__dc_fn'"))
+        rp_args.append(sa.literal_column(f"filename={sql_str_literal(fn_col)}"))
     rp_call = func.read_parquet(*rp_args)
     src_q = (
         rp_call.table_valued(*read_cols, name="__dc_pq_src")
@@ -164,22 +186,16 @@ def insert_parquet(
 
     hive_exprs: list[Any] = []
     if need_fn:
-        uri_lookup = sa.bindparam("dc_pq_uris_h", uris, type_=sa.types.NullType())
-        pos_expr = func.list_position(
-            sa.cast(uri_lookup, dc_types.Array(dc_types.String())),
-            src_q.c["__dc_fn"],
-        )
-        guard_msg = sql_str_literal("Unmatched filename in native Parquet scan")
+        pos_expr = func.list_position(uri_array, src_q.c[fn_col])
         for idx, h in enumerate(plan.hive):
             vals = [f.hive_values[h.name] for f in batch.files]
             bp = sa.bindparam(f"dc_h_{idx}", vals, type_=sa.types.NullType())
             hive_exprs.append(
-                sa.case(
-                    (
-                        pos_expr.is_(None),
-                        sa.cast(sa.literal_column(f"error({guard_msg})"), h.sql_type),
-                    ),
-                    else_=func.list_extract(
+                _sql_error_if_null(
+                    pos_expr,
+                    h.sql_type,
+                    "Unmatched filename in native Parquet scan",
+                    else_expr=func.list_extract(
                         sa.cast(bp, dc_types.Array(h.sql_type)), pos_expr
                     ),
                 ).label(h.name)
@@ -195,9 +211,7 @@ def insert_parquet(
         sa.cast(func.row_number().over(), dc_types.Int64()) + (first_id - 1)
     ).label("sys__id")
     data_exprs = [
-        _parquet_col_expr(
-            src_q.c[c.physical_name], c.sql_type, needs_cast=c.needs_cast
-        ).label(c.name)
+        _parquet_col_expr(src_q.c[c.physical_name], c).label(c.name)
         for c in plan.columns
     ]
     inner_cols: list[Any] = [sys_id_expr, *data_exprs, *hive_exprs]
@@ -205,17 +219,15 @@ def insert_parquet(
         inner_cols.append(src_q.c["sys.rand"].label("__dc_stored_rand"))
 
     inner = sa.select(*inner_cols).select_from(src_q).subquery("__dc_pq_id")
-    if plan.stored_rand:
-        null_msg = sql_str_literal("NULL sys.rand in DataChain Parquet file")
-        rand_expr: Any = sa.case(
-            (
-                inner.c["__dc_stored_rand"].is_(None),
-                sa.cast(sa.literal_column(f"error({null_msg})"), dc_types.Int64()),
-            ),
-            else_=inner.c["__dc_stored_rand"],
+    rand_expr: Any = (
+        _sql_error_if_null(
+            inner.c["__dc_stored_rand"],
+            dc_types.Int64(),
+            "NULL sys.rand in DataChain Parquet file",
         )
-    else:
-        rand_expr = DeriveSysRand(inner.c["sys__id"])
+        if plan.stored_rand
+        else DeriveSysRand(inner.c["sys__id"])
+    )
 
     out_names = [*(c.name for c in plan.columns), *(h.name for h in plan.hive)]
     select_q = sa.select(

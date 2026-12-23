@@ -43,11 +43,16 @@ class ParquetColumn:
     physical_name: str
     sql_type: dc_types.SQLType
     needs_cast: bool = False
+    not_null: bool = False
 
 
 @dataclass(frozen=True)
 class ParquetPlan:
-    """O(columns) plan for uniform-schema warehouse-native Parquet ingestion."""
+    """O(columns) plan for uniform-schema warehouse-native Parquet ingestion.
+
+    ``hive`` holds all per-file constant columns (Hive partitions and, after
+    narrowing, projected ``source.file.*`` metadata).
+    """
 
     columns: tuple[ParquetColumn, ...]
     hive: tuple[ParquetColumn, ...]
@@ -55,10 +60,16 @@ class ParquetPlan:
     source_col_name: str | None = None
     schemas_checked: bool = True
     physical_names: frozenset[str] = frozenset()
+    hive_enabled: bool = False
 
 
 def has_case_collision(names: Sequence[str]) -> bool:
     return len({n.lower() for n in names}) != len(names)
+
+
+def _is_arrow_list(pt: pa.DataType) -> bool:
+    t = pa.types
+    return t.is_list(pt) or t.is_large_list(pt) or t.is_fixed_size_list(pt)
 
 
 def scan_cast_required(pt: pa.DataType, sql_t: dc_types.SQLType) -> bool | None:  # noqa: PLR0911
@@ -66,12 +77,17 @@ def scan_cast_required(pt: pa.DataType, sql_t: dc_types.SQLType) -> bool | None:
     else whether an explicit SQL ``CAST`` is needed to preserve Arrow semantics."""
     t = pa.types
     if isinstance(sql_t, dc_types.Array):
-        if not (t.is_list(pt) or t.is_large_list(pt) or t.is_fixed_size_list(pt)):
+        if not _is_arrow_list(pt):
             return None
         inner = scan_cast_required(pt.value_type, sql_t.item_type)
         return None if inner is None else (t.is_fixed_size_list(pt) or inner)
     if isinstance(sql_t, dc_types.Boolean):
         return False if t.is_boolean(pt) else None
+    if isinstance(sql_t, dc_types.UInt32):
+        ok = t.is_uint8(pt) or t.is_uint16(pt) or t.is_uint32(pt)
+        return (not t.is_uint32(pt)) if ok else None
+    if isinstance(sql_t, dc_types.UInt64):
+        return (not t.is_uint64(pt)) if t.is_unsigned_integer(pt) else None
     if isinstance(sql_t, dc_types.Int32):
         return (
             (not t.is_int32(pt))
@@ -86,11 +102,6 @@ def scan_cast_required(pt: pa.DataType, sql_t: dc_types.SQLType) -> bool | None:
             or t.is_uint32(pt)
         )
         return (not t.is_int64(pt)) if ok else None
-    if isinstance(sql_t, dc_types.UInt32):
-        ok = t.is_uint8(pt) or t.is_uint16(pt) or t.is_uint32(pt)
-        return (not t.is_uint32(pt)) if ok else None
-    if isinstance(sql_t, dc_types.UInt64):
-        return (not t.is_uint64(pt)) if t.is_unsigned_integer(pt) else None
     if isinstance(sql_t, dc_types.Float32):
         ok = t.is_float32(pt) or t.is_float16(pt)
         return (not t.is_float32(pt)) if ok else None
@@ -117,11 +128,7 @@ def _anno_allows_nulls(anno: Any, pt: pa.DataType, *, is_null_free: bool) -> boo
         return False
     if get_origin(inner) is list:
         args = get_args(inner)
-        if args and (
-            pa.types.is_list(pt)
-            or pa.types.is_large_list(pt)
-            or pa.types.is_fixed_size_list(pt)
-        ):
+        if args and _is_arrow_list(pt):
             return _anno_allows_nulls(args[0], pt.value_type, is_null_free=False)
     return True
 
@@ -153,12 +160,12 @@ def _check_static_eligibility(
         reasons.append(f"non-parquet format {gen.kwargs.get('format')!r} is not native")
     if gen.nrows is not None:
         reasons.append("nrows limit is not supported natively")
-    if getattr(gen, "delta_key", None):
-        reasons.append("delta reads are not supported natively yet")
     if column:
         reasons.append("nested column= output is not supported natively")
     if (part := gen.kwargs.get("partitioning")) not in (None, "hive"):
         reasons.append(f"custom partitioning {part!r} is not supported natively")
+    if gen.kwargs.get("partition_base_dir") is not None:
+        reasons.append("partition_base_dir is not supported natively")
     if is_dc and gen.input_schema is not None:
         dc_meta = get_datachain_schema(gen.input_schema)
         if dc_meta and any(
@@ -181,13 +188,9 @@ def _build_columns_and_hive(  # noqa: PLR0911
     null_free: set[str],
     positional_output: bool = False,
 ) -> tuple[list[ParquetColumn], list[ParquetColumn], tuple[str, ...]]:
-    from datachain.lib.arrow import _user_names
+    from datachain.lib.arrow import _user_names, unwrap_optional
 
-    db_cols: dict[str, Any] = {
-        c.name: c.type
-        for c in SignalSchema(dict(data_out)).db_signals(as_columns=True)
-        if not isinstance(c, str)
-    }
+    db_cols = SignalSchema(dict(data_out)).to_udf_spec()
     phys_names = set(phys.names)
     hive_names = set(full_schema.names) - phys_names
     norm_to_raw = normalize_col_names(full_schema.names)
@@ -216,6 +219,7 @@ def _build_columns_and_hive(  # noqa: PLR0911
         )
         if not raw_name:
             return [], [], ("empty physical Parquet column name",)
+        needs_cast = False
         if raw_name in hive_names:
             hive_pt = full_schema.field(raw_name).type
             hive_ok = hive_type_spec(sql_t) is not None and (
@@ -226,13 +230,11 @@ def _build_columns_and_hive(  # noqa: PLR0911
             )
             if not hive_ok:
                 return [], [], (f"unsupported Hive column type {sql_t!r}",)
-            hive_cols.append(
-                ParquetColumn(name=out_key, physical_name=raw_name, sql_type=sql_t)
-            )
+            target = hive_cols
         elif raw_name in phys_names:
             pt = phys.field(raw_name).type
-            needs_cast = scan_cast_required(pt, sql_t)
-            if needs_cast is None:
+            req_cast = scan_cast_required(pt, sql_t)
+            if req_cast is None:
                 return (
                     [],
                     [],
@@ -246,18 +248,23 @@ def _build_columns_and_hive(  # noqa: PLR0911
                     [],
                     (f"non-nullable output {out_key!r} requires Python validation",),
                 )
-            columns.append(
-                ParquetColumn(
-                    name=out_key,
-                    physical_name=raw_name,
-                    sql_type=sql_t,
-                    needs_cast=needs_cast,
-                )
-            )
+            needs_cast = req_cast
+            target = columns
         else:
             return [], [], (f"column {raw_name!r} not in physical or Hive schema",)
 
-    if has_case_collision([c.name for c in columns] + [h.name for h in hive_cols]):
+        _, is_opt = unwrap_optional(data_out[out_key])
+        target.append(
+            ParquetColumn(
+                name=out_key,
+                physical_name=raw_name,
+                sql_type=sql_t,
+                needs_cast=needs_cast,
+                not_null=not is_opt,
+            )
+        )
+
+    if has_case_collision(out_keys):
         return [], [], ("case-insensitive output column collision",)
     return columns, hive_cols, ()
 
@@ -294,20 +301,21 @@ def plan_native_parquet(  # noqa: PLR0911
         return None, ("case-insensitive physical column collision",)
 
     first_k = next(iter(out), None)
-    source_col = (
-        first_k
-        if gen.source and first_k is not None and out[first_k] is ArrowRow
-        else None
-    )
+    source_col = first_k if gen.source and out.get(first_k or "") is ArrowRow else None
     data_out = {k: v for k, v in out.items() if k != source_col and v is not SysRand}
     if not data_out:
         return None, ("no data columns to scan",)
 
+    read_names = [
+        n
+        for n in (gen.columns or ())
+        if not (is_dc and n in ("sys", "sys.rand", "sys.id"))
+    ]
     columns, hive_cols, err = _build_columns_and_hive(
         data_out,
         full_schema,
         phys,
-        list(gen.columns or ()),
+        read_names,
         null_free=null_free or set(),
         positional_output=positional_output,
     )
@@ -315,8 +323,6 @@ def plan_native_parquet(  # noqa: PLR0911
         return None, err
 
     phys_names = frozenset(phys.names)
-    if hive_cols and any(n.lower() == "__dc_fn" for n in phys_names):
-        return None, ("physical column '__dc_fn' conflicts with Hive scan",)
 
     stored_rand = False
     if is_dc and any(v is SysRand for v in out.values()):
@@ -334,6 +340,7 @@ def plan_native_parquet(  # noqa: PLR0911
             source_col_name=source_col,
             schemas_checked=schemas_checked,
             physical_names=phys_names,
+            hive_enabled=gen.kwargs.get("partitioning") == "hive",
         ),
         (),
     )

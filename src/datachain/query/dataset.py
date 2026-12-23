@@ -3372,23 +3372,24 @@ class DatasetQuery:
                 from datachain.query.parquet import try_native_parquet
 
                 native_res = try_native_parquet(
-                    step, result, later_steps, query=self, temp_tables=temp_tables
+                    step,
+                    result,
+                    later_steps,
+                    query=self,
+                    temp_tables=temp_tables,
+                    sys_observable=uses_sys or resolved,
                 )
 
-            result = (
-                native_res
-                if native_res is not None
-                else step.apply(
-                    result.query_generator,
-                    temp_tables,
-                    state,
-                    hash_input=hash_input,
-                    hash_output=hash_output,
-                    checkpoints_enabled=step_checkpoints,
-                )
+            result = native_res or step.apply(
+                result.query_generator,
+                temp_tables,
+                state,
+                hash_input=hash_input,
+                hash_output=hash_output,
+                checkpoints_enabled=step_checkpoints,
             )
             self.dependencies.update(result.dependencies)
-            if native_res is not None or step.resets_query_state_after_apply:
+            if step.resets_query_state_after_apply:
                 state.reset()
 
         return result.query_generator

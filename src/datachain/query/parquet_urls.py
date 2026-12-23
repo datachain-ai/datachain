@@ -9,6 +9,7 @@ Azure uses SAS/public URLs or Entra ID Bearer headers (``az login``).
 import inspect
 import os
 import re
+import time
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -19,6 +20,7 @@ from datachain.lib.file import File
 
 DEFAULT_URL_EXPIRES_SEC = 3600
 _MIN_TOKEN_TTL_SEC = 1800.0
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _SECRET_QUERY_RE = re.compile(r"(\?)[^\s'\"#]+")
 _BEARER_RE = re.compile(r"(Bearer\s+)[^\s'\"\\,;]+", re.IGNORECASE)
 _USERINFO_RE = re.compile(r"(://)[^/@\s]+@")
@@ -50,6 +52,12 @@ def _make_access(
     if any(ch in p.path for ch in _AMBIGUOUS_KEY_CHARS):
         return None, "ambiguous glob/control characters in resolved URL path"
     scheme, netloc = p.scheme.lower(), p.netloc.lower()
+    if (
+        headers
+        and scheme != "https"
+        and (p.hostname or "").lower() not in _LOOPBACK_HOSTS
+    ):
+        return None, "refusing to send HTTP auth headers over non-HTTPS endpoint"
     norm = urlunsplit((scheme, netloc, p.path, p.query, p.fragment))
     return HttpAccess(url=norm, origin=f"{scheme}://{netloc}", headers=headers), None
 
@@ -85,8 +93,41 @@ def _gcs_bearer_token(client: Any) -> str | None:
     return str(token) if token else None
 
 
+def _try_signed_or_cached_token(
+    client: Any,
+    file: File,
+    *,
+    ver: str | None,
+    expires: int,
+    allow_sign: bool,
+    prefix: str,
+    token_fn: Any,
+    cache: dict[str, Any] | None,
+) -> tuple[str | None, str | None]:
+    """Return ``(signed_url, None)`` or ``(None, bearer_token)`` with per-source
+    memoization of failed signing and 10-minute Bearer token caching."""
+    sign_key = f"{prefix}_nosign:{file.source}"
+    if allow_sign and not (cache and cache.get(sign_key)):
+        with suppress(Exception):
+            return str(client.url(file.path, expires=expires, version_id=ver)), None
+        if cache is not None:
+            cache[sign_key] = True
+    tok_key = f"{prefix}_tok:{file.source}"
+    cached = cache.get(tok_key) if cache is not None else None
+    if cached and cached[1] > time.monotonic():
+        return None, cached[0]
+    token = token_fn(client)
+    if token and cache is not None:
+        cache[tok_key] = (token, time.monotonic() + 600.0)
+    return None, token
+
+
 def _resolve_gcs(
-    client: Any, file: File, ver: str | None, expires: int
+    client: Any,
+    file: File,
+    ver: str | None,
+    expires: int,
+    cache: dict[str, Any] | None = None,
 ) -> tuple[HttpAccess | None, str | None]:
     fs = client.fs
     if getattr(fs, "requester_pays", False):
@@ -100,11 +141,18 @@ def _resolve_gcs(
         or os.environ.get("STORAGE_EMULATOR_HOST")
     )
     endpoint = str(ep).rstrip("/") if ep else "https://storage.googleapis.com"
-    if endpoint == "https://storage.googleapis.com":
-        with suppress(Exception):
-            return _make_access(client.url(file.path, expires=expires, version_id=ver))
-
-    token = _gcs_bearer_token(client)
+    signed, token = _try_signed_or_cached_token(
+        client,
+        file,
+        ver=ver,
+        expires=expires,
+        allow_sign=endpoint == "https://storage.googleapis.com",
+        prefix="gcs",
+        token_fn=_gcs_bearer_token,
+        cache=cache,
+    )
+    if signed is not None:
+        return _make_access(signed)
     bucket = getattr(client, "name", "") or ""
     if not token or not bucket:
         return None, "GCS neither signed URL nor Bearer token available"
@@ -151,8 +199,20 @@ def _azure_bearer_token(client: Any) -> str | None:
     return None
 
 
+def _append_query(url: str, *parts: str) -> str:
+    extra = [p.lstrip("?&") for p in parts if p]
+    if not extra:
+        return url
+    sep = "&" if urlsplit(url).query else "?"
+    return f"{url}{sep}{'&'.join(extra)}"
+
+
 def _resolve_azure(
-    client: Any, file: File, ver: str | None, expires: int
+    client: Any,
+    file: File,
+    ver: str | None,
+    expires: int,
+    cache: dict[str, Any] | None = None,
 ) -> tuple[HttpAccess | None, str | None]:
     fs = client.fs
     blob_url = _azure_blob_url(client, file.path)
@@ -160,20 +220,30 @@ def _resolve_azure(
 
     if blob_url:
         if getattr(fs, "anon", False):
-            return _make_access(f"{blob_url}?{ver_q}" if ver_q else blob_url)
+            hdrs = (("x-ms-version", "2020-10-02"),) if ver_q else ()
+            return _make_access(_append_query(blob_url, ver_q), headers=hdrs)
         if sas := getattr(fs, "sas_token", None):
-            sas_clean = str(sas).lstrip("?")
-            suffix = f"{sas_clean}&{ver_q}" if ver_q else sas_clean
-            return _make_access(f"{blob_url}?{suffix}")
+            has_sas = "sig=" in urlsplit(blob_url).query
+            return _make_access(
+                _append_query(blob_url, "" if has_sas else str(sas), ver_q)
+            )
 
-    with suppress(Exception):
-        return _make_access(client.url(file.path, expires=expires, version_id=ver))
-
-    token = _azure_bearer_token(client)
+    signed, token = _try_signed_or_cached_token(
+        client,
+        file,
+        ver=ver,
+        expires=expires,
+        allow_sign=True,
+        prefix="az",
+        token_fn=_azure_bearer_token,
+        cache=cache,
+    )
+    if signed is not None:
+        return _make_access(signed)
     if not token or not blob_url:
         return None, "Azure neither SAS URL nor Bearer token available"
     return _make_access(
-        f"{blob_url}?{ver_q}" if ver_q else blob_url,
+        _append_query(blob_url, ver_q),
         headers=(
             ("Authorization", f"Bearer {token}"),
             ("x-ms-version", "2020-10-02"),
@@ -182,14 +252,18 @@ def _resolve_azure(
 
 
 def resolve_http_access(  # noqa: PLR0911
-    file: File, *, expires: int = DEFAULT_URL_EXPIRES_SEC
+    file: File,
+    *,
+    expires: int = DEFAULT_URL_EXPIRES_SEC,
+    allow_generic_http: bool = True,
+    cache: dict[str, Any] | None = None,
 ) -> tuple[HttpAccess | None, str | None]:
     """Resolve a remote ``File`` to an ``HttpAccess(url, origin, headers)``."""
     client = file._catalog.get_client(file.source) if file._catalog else None
     if client is None:
         return None, "missing storage client"
     if any(ch in file.path for ch in _AMBIGUOUS_KEY_CHARS):
-        return None, f"ambiguous key characters in {file.path!r}"
+        return None, f"ambiguous key characters in {redact_url_secrets(file.path)!r}"
 
     ver = file.version if file.version and file.version != "null" else None
     prefix = getattr(client, "PREFIX", "")
@@ -204,10 +278,12 @@ def resolve_http_access(  # noqa: PLR0911
         except Exception as exc:  # noqa: BLE001
             return None, f"S3 URL signing failed: {redact_url_secrets(str(exc))}"
     if prefix == "gs://":
-        return _resolve_gcs(client, file, ver, expires)
+        return _resolve_gcs(client, file, ver, expires, cache=cache)
     if prefix in ("az://", "abfs://", "abfss://"):
-        return _resolve_azure(client, file, ver, expires)
+        return _resolve_azure(client, file, ver, expires, cache=cache)
     if prefix in ("http://", "https://"):
+        if not allow_generic_http:
+            return None, "generic HTTP(S) native scan disabled on this warehouse"
         if (
             getattr(client, "client_config", None)
             or getattr(client.fs, "client_kwargs", None)

@@ -98,14 +98,14 @@ def test_native_parquet_local_parity_and_bypass(tmp_path, test_session, monkeypa
     assert res == [(1, "a"), (2, "b"), (3, None), (4, "d"), (5, "e")]
     assert not called
 
-    # source=True without projecting out source declines cleanly under require
+    # source=True with live source.index declines cleanly under require
     with pytest.raises(NativeScanDeclined, match="source=False"):
         dc.read_parquet(
             d.as_uri(),
             source=True,
             session=test_session,
             settings={"native_scan": "require"},
-        ).to_list("id", "source.file.path")
+        ).to_list("id", "source.index")
 
 
 def test_native_parquet_hive_pruning_and_multi_batch(
@@ -345,3 +345,71 @@ def test_native_parquet_astra_regressions(tmp_path, test_session):
         session=test_session,
         settings={"native_scan": "require"},
     ).to_values("x") == [99]
+
+
+def test_native_parquet_v2_qc_regressions(tmp_path, test_session):
+    from pydantic import BaseModel, ConfigDict, Field
+
+    from datachain.lib.file import File
+    from datachain.query.parquet_urls import resolve_http_access
+
+    # 1. Filtered self-join on sys.id preserves row identity (auto == off)
+    p = tmp_path / "self_join.parquet"
+    pq.write_table(pa.table({"x": [0, 1], "a": [1, 2]}), p)
+    for mode in ("off", "auto"):
+        c = dc.read_parquet(
+            p.as_uri(),
+            session=test_session,
+            settings={"native_scan": mode, "prefetch": 0},
+        ).filter(dc.C("x") >= 1)
+        assert c.select("x").merge(c, on="sys.id", inner=True).to_list(
+            "x", "right_x"
+        ) == [(1, 1)]
+
+    # 2. Pydantic Field(alias=...) and allow_inf_nan=False fall back safely
+    class Swapped(BaseModel):
+        x: int | None = Field(alias="a")
+        a: int | None = Field(alias="x")
+
+    assert dc.read_parquet(
+        p.as_uri(),
+        source=False,
+        output=Swapped,
+        session=test_session,
+        settings={"native_scan": "auto"},
+    ).to_list("x", "a") == [(1, 0), (2, 1)]
+
+    p_inf = tmp_path / "inf.parquet"
+    pq.write_table(pa.table({"f": [1.0, float("inf")]}), p_inf)
+
+    class Finite(BaseModel):
+        model_config = ConfigDict(allow_inf_nan=False)
+        f: float | None
+
+    with pytest.raises(Exception, match=r"(?i)finite|validation"):
+        dc.read_parquet(
+            p_inf.as_uri(),
+            source=False,
+            output=Finite,
+            session=test_session,
+            settings={"native_scan": "auto"},
+        ).to_list("f")
+
+    # 3. partition_base_dir falls back to PyArrow Hive extraction
+    nested = tmp_path / "p=1" / "base" / "p=2"
+    nested.mkdir(parents=True)
+    pq.write_table(pa.table({"x": [2]}), nested / "a.parquet")
+    assert dc.read_storage(
+        str(nested), session=test_session, settings={"native_scan": "auto"}
+    ).parse_tabular(
+        format="parquet",
+        partitioning="hive",
+        partition_base_dir=str(tmp_path / "p=1" / "base"),
+        source=False,
+    ).to_list("x", "p") == [(2, 2)]
+
+    # 4. Ambiguous-key rejection redacts query secrets
+    f = File(source="https://example.com", path="a.parquet?sig=SECRET_TOK")
+    f._set_stream(test_session.catalog, caching_enabled=False)
+    _, err = resolve_http_access(f)
+    assert err is not None and "SECRET_TOK" not in err and "<REDACTED>" in err

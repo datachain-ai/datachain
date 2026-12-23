@@ -1551,6 +1551,7 @@ class DuckDBWarehouse(AbstractWarehouse):
 
     supports_native_parquet: bool = True
     supports_local_parquet: bool = True
+    supports_generic_http_parquet: bool = True
 
     def supports_remote_parquet(self) -> bool:
         from datachain.data_storage.warehouse.duckdb_parquet import ensure_httpfs

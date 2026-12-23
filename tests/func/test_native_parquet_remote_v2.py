@@ -1,4 +1,4 @@
-"""Tests for E3v2-PR 2: unified HTTPS URL + Bearer header Parquet transport."""
+"""Tests for unified HTTPS URL + Bearer header Parquet transport."""
 
 import http.server
 import io
