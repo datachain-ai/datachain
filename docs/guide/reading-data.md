@@ -464,6 +464,39 @@ scored = valid.settings(parallel=8).map(norm=mean_signal_norm, params=["hdf5"])
 - **Error handling:** By default (`missing="raise"`), corrupt files or missing groups raise `FileError`. Pass `missing="keep"` to retain rows with details in `hdf5.issues`, or `missing="skip"` to drop them with a warning.
 - **External links:** HDF5 `ExternalLink` targets and virtual datasets referencing external files (including nested or same-file virtual datasets targeting external links) cannot be resolved when streaming from remote storage or reading a relocated cache copy; accessing them with `read_dataset()` raises `FileError`. Dataset-level external links are recorded in `hdf5.issues`, while externally linked subgroups follow the `missing` policy (`"raise"`, `"keep"`, or `"skip"`).
 
+## RLDS / TFRecord Episodes
+
+`dc.read_rlds()` reads RLDS / Open X-Embodiment (DROID, OXE, Bridge, TFDS) TFRecord shards as one [`RldsEpisode`](../references/data-types/rlds.md) row per episode using a pure-Python TFRecord reader (no TensorFlow required) with CRC32C verification (install `google-crc32c` for native speed). It handles uncompressed and gzip-compressed shards (`compression="auto"|"none"|"gzip"`), indexing episode metadata (`num_steps`, `language_instruction`, `has_terminal`, `step_keys`, `metadata`, `issues`) in a single pass.
+
+**Filter episodes on metadata without decoding step payloads:**
+
+```python
+import datachain as dc
+
+episodes = dc.read_rlds("s3://bucket/droid_100/", anon=True)
+pick_eps = episodes.filter(
+    (dc.C("episode.num_steps") > 50)
+    & (dc.func.array.length("episode.issues") == 0)
+    & dc.C("episode.language_instruction").glob("*pick*")
+)
+```
+
+**Read only the step features you need lazily with `ep.read_steps(...)`.** Uncompressed shards seek directly to each episode and decode only the requested columns:
+
+```python
+def mean_reward(episode: dc.RldsEpisode) -> float:
+    steps = episode.read_steps(columns=["reward", "is_reward_valid"])
+    vals = [
+        s["reward"] for s in steps if s["is_reward_valid"] and s["reward"] is not None
+    ]
+    return float(sum(vals) / len(vals)) if vals else 0.0
+
+
+scored = pick_eps.settings(parallel=8).map(mean_reward=mean_reward, params=["episode"])
+```
+
+By default (`missing="raise"`), corrupt or truncated TFRecords raise `FileError`; pass `missing="keep"` to keep a row with diagnostics in `issues` (`num_steps=0`), or `missing="skip"` to drop corrupt records with a warning.
+
 ## SQL Databases
 
 `read_database()` connects to any SQLAlchemy-compatible database:

@@ -20,6 +20,7 @@ DataChain's API is organized into several modules:
     - [McapFile](./data-types/mcapfile.md) - MCAP robotics recording file and slice models
     - [LeRobot](./data-types/lerobot.md) - LeRobot robotics episode source and frame models
     - [Hdf5Group](./data-types/hdf5.md) - HDF5 group and dataset metadata models
+    - [RldsEpisode](./data-types/rlds.md) - RLDS / TFRecord robotics episode metadata and lazy step accessor
     - [ArrowRow](./data-types/arrowrow.md) - Working with Arrow-supported file
     - [BBox](./data-types/bbox.md) - Bounding box data type
     - [Pose](./data-types/pose.md) - Pose data type
