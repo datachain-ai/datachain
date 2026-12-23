@@ -39,6 +39,7 @@ BUILTIN_MODELS = {
     "Sys": "datachain.lib.dc.utils",
     "SysRand": "datachain.lib.dc.utils",
     "TextFile": "datachain.lib.file",
+    "TimeWindow": "datachain.lib.time_window",
     "TreeFile": "datachain.lib.tree_file",
     "Usage": "datachain.llm.types",
     "Video": "datachain.lib.file",
