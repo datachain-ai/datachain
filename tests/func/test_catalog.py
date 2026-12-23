@@ -644,6 +644,20 @@ def test_dataset_stats(test_session):
     assert dataset_version2.size == 18
 
 
+def test_dataset_stats_with_missing_optional_file(test_session):
+    ds = dc.read_values(
+        file1=[dc.File(path="a", size=2), dc.File(path="b", size=3)],
+        file2=[dc.File(path="c", size=5), None],
+        output={"file1": dc.File, "file2": dc.File | None},
+        session=test_session,
+    ).persist()
+    version = test_session.catalog.get_dataset(ds.name, versions=["1.0.0"]).get_version(
+        "1.0.0"
+    )
+    assert version.num_objects == 2
+    assert version.size == 10
+
+
 def test_ls_datasets_ordered(test_session, ignore_checkpoints):
     ids = [1, 2, 3]
     values = tuple(zip(["a", "b", "c"], ids, strict=False))
