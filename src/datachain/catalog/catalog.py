@@ -1575,7 +1575,7 @@ class Catalog:
         - REMOVING: finish the interrupted keep-metadata remove (retries
           rows-table drop, flips status to REMOVED).
         - REMOVED: finalized tombstone, nothing to do.
-        - Anything else: wipe (incomplete/failed/stale versions to clean).
+        - Anything else: wipe (incomplete/failed versions to clean).
 
         When given explicitly, honors the caller's intent per version, with
         a downgrade to wipe for cases that can't keep metadata (internal

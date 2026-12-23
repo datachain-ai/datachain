@@ -482,8 +482,6 @@ def test_is_internal(dataset_record, name, expected):
         (DatasetStatus.COMPLETE, False),
         (DatasetStatus.CREATED, False),
         (DatasetStatus.FAILED, False),
-        (DatasetStatus.STALE, False),
-        (DatasetStatus.PENDING, False),
     ],
 )
 def test_is_removed(dataset_record, status, expected):

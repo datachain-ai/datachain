@@ -351,7 +351,7 @@ def test_remove_keep_metadata_refused_when_status_not_removable(
     test_session, dataset_failed
 ):
     """keep_metadata=True is only defined for COMPLETE/REMOVING/REMOVED
-    versions - anything else (FAILED, PENDING, CREATED, STALE) must be
+    versions - anything else (FAILED, CREATED) must be
     refused with a clear message instead of tombstoning garbage state."""
     catalog = test_session.catalog
     version = dataset_failed.latest_version
