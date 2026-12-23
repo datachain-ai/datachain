@@ -46,6 +46,7 @@ See [Scaling and Performance](scaling.md) for how processes, workers and tasks w
 
 - `DATACHAIN_DUCKDB_MEMORY_LIMIT` – Overrides the in-memory DuckDB memory limit (e.g., `4GB`, `512MB`). Defaults to auto-detection respecting container cgroup limits.
 - `DATACHAIN_NATIVE_SCAN` – Controls direct database-native Parquet ingestion: `auto` (default, falls back to Python on unsupported shapes), `off` (always use Python/PyArrow), or `require` (raise `NativeScanDeclined` instead of falling back). Overridden per chain by `.settings(native_scan=...)`.
+- `DATACHAIN_DUCKDB_HTTPFS` – Controls DuckDB's `httpfs` extension for remote S3/GCS/HTTPS direct Parquet reads (requires `DuckDB >= 1.5.6`): `auto` (default, loads if installed without downloading), `install` (installs and loads), or `off` (disables remote native reads).
 
 ### Checkpoints
 

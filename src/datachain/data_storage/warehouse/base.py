@@ -1364,6 +1364,10 @@ class AbstractWarehouse(ABC, Serializable):
     supports_native_parquet: bool = False
     supports_local_parquet: bool = False
 
+    def supports_remote_parquet(self) -> bool:
+        """Return True if this warehouse can read HTTPS Parquet URLs right now."""
+        return False
+
     def insert_parquet(
         self,
         table: "sa.Table",
