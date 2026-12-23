@@ -333,15 +333,12 @@ def test_save_to_lance_uses_latest_table_commit_across_dataset_versions(
 
 
 @skip_if_not_sqlite
-@pytest.mark.parametrize("status", [DatasetStatus.PENDING, DatasetStatus.STALE])
-def test_incomplete_dataset_versions_do_not_own_lance_tables(
-    tmp_dir, test_session, status
-):
+def test_incomplete_dataset_versions_do_not_own_lance_tables(tmp_dir, test_session):
     path = tmp_dir / "cats.lance"
     chain = rv(x=[1], session=test_session)
     saved = chain.save("cats", to=path)
     test_session.catalog.metastore.update_dataset_status(
-        saved.dataset, status, version=saved.version
+        saved.dataset, DatasetStatus.REMOVING, version=saved.version
     )
     with pytest.raises(FileExistsError, match="own dataset"):
         chain.save("cats", to=path, version="2.0.0")
