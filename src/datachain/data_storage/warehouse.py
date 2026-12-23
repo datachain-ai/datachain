@@ -464,7 +464,9 @@ class AbstractWarehouse(ABC, Serializable):
         size_columns = [c for c in table.columns if c.name in size_column_names]
 
         if size_columns:
-            expressions = (*expressions, sa.func.sum(sum(size_columns)))
+            # A missing optional file must not null out other sizes in the row.
+            row_size = sum(sa.func.coalesce(column, 0) for column in size_columns)
+            expressions = (*expressions, sa.func.sum(row_size))
         query = sa.select(*expressions)
         ((nrows, *rest),) = self.db.execute(query)
         return nrows, rest[0] if rest else 0
