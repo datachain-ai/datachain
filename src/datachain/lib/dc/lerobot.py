@@ -1,6 +1,7 @@
 import glob
 import hashlib
 import json
+import math
 import os
 import re
 from collections.abc import Sequence
@@ -26,11 +27,15 @@ if TYPE_CHECKING:
 
     from .datachain import DataChain
 
-# data_path and video_path come from the dataset, so format() gets only these
-# fields, padded to 99 digits at most.
-DATA_PATH_FIELD = re.compile(r"\{(?:chunk_index|file_index)(?::0?\d{0,2}d?)?\}")
-VIDEO_PATH_FIELD = re.compile(
-    r"\{(?:video_key|chunk_index|file_index)(?::0?\d{0,2}d?)?\}"
+_PATH_FIELD = re.compile(r"\{([a-z_]+)(?::(0?[0-9]{0,2}d?))?\}")
+_MARKERS = (
+    "info.json",
+    "episodes.jsonl",
+    "tasks.parquet",
+    "tasks.jsonl",
+    "stats.json",
+    "episodes_stats.jsonl",
+    "modality.json",
 )
 _BRACE_RANGE = re.compile(r"(?:[0-9]+\.\.[0-9]+|[A-Za-z]\.\.[A-Za-z])")
 _ALLOWED_STORAGE_KWARGS = frozenset(
@@ -163,7 +168,7 @@ def _resolve_markers(uri: str, listing: "DataChain"):
     from .datachain import C
 
     p = C("file.path")
-    globs = (p.glob(f"*meta/{n}") for n in ("info.json", "tasks.parquet", "stats.json"))
+    globs = (p.glob(f"*meta/{n}") for n in _MARKERS)
     markers = cast(
         "list[File]",
         listing.filter(reduce(lambda a, b: a | b, globs)).to_values("file"),
@@ -182,34 +187,54 @@ def _resolve_markers(uri: str, listing: "DataChain"):
             )
         uri = roots[0]
         base = uri.rstrip("/")
-    return (
-        uri,
-        found[f"{base}/meta/info.json"],
-        found.get(f"{base}/meta/tasks.parquet"),
-        found.get(f"{base}/meta/stats.json"),
-    )
+    return uri, {
+        name: found[f"{base}/meta/{name}"]
+        for name in _MARKERS
+        if f"{base}/meta/{name}" in found
+    }
 
 
 def _validate_info(uri: str, info: dict[str, Any]) -> str:
-    version = info.get("codebase_version")
-    if not str(version).startswith("v3."):
-        raise ValueError(f"'{uri}' is LeRobot {version}, only v3 is supported")
-    for field_name, pattern, allowed in (
-        ("data_path", DATA_PATH_FIELD, "{chunk_index} and {file_index}"),
-        (
-            "video_path",
-            VIDEO_PATH_FIELD,
-            "{video_key}, {chunk_index} and {file_index}",
-        ),
-    ):
-        tmpl = info.get(field_name) or ""
-        rest = pattern.sub("", tmpl)
-        if "{" in rest or "}" in rest:
+    version = str(info.get("codebase_version"))
+    if version.startswith("v3."):
+        indices = ("chunk_index", "file_index")
+    elif re.fullmatch(r"v2\.[01](?:\.\d+)?", version):
+        indices = ("episode_chunk", "episode_index")
+        size = info.get("chunks_size", 1000)
+        if type(size) is not int or size <= 0:
             raise ValueError(
-                f"'{uri}' has an unsupported {field_name} '{tmpl}': only {allowed} "
-                "can be used, padded like {chunk_index:03d}"
+                f"Invalid chunks_size in '{uri}': expected a positive integer"
             )
-    return str(version)
+        fps = info.get("fps")
+        if (
+            not isinstance(fps, (int, float))
+            or isinstance(fps, bool)
+            or not 0 < fps < math.inf
+        ):
+            raise ValueError(
+                f"Invalid fps in '{uri}': expected a positive finite number"
+            )
+    else:
+        raise ValueError(
+            f"Unsupported LeRobot {version} in '{uri}': expected v2.0, v2.1 or v3.x"
+        )
+    for name in ("data_path", "video_path"):
+        tmpl = info.get(name)
+        if tmpl in (None, ""):
+            continue
+        if not isinstance(tmpl, str):
+            raise ValueError(f"'{uri}' has an unsupported {name} {tmpl!r}")  # noqa: TRY004
+        expected = {*indices, *(["video_key"] if name == "video_path" else [])}
+        fields = _PATH_FIELD.findall(tmpl)
+        keys = {key for key, _ in fields}
+        if (
+            not keys <= expected
+            or (version.startswith("v2.") and keys != expected)
+            or any(spec for key, spec in fields if key == "video_key")
+            or re.search(r"[{}]", _PATH_FIELD.sub("", tmpl))
+        ):
+            raise ValueError(f"'{uri}' has an unsupported {name} {tmpl!r}")
+    return version
 
 
 def _load_campaign(uri: str, listing: "DataChain") -> _LoadedCampaign:
@@ -220,52 +245,65 @@ def _load_campaign(uri: str, listing: "DataChain") -> _LoadedCampaign:
         LeRobotSource,
         _load_tasks,
         open_uncached,
+        read_episode_jsonl,
         read_shard_schemas,
     )
 
     from .datachain import C
 
-    uri, marker, tasks_file, stats_file = _resolve_markers(uri, listing)
+    uri, markers = _resolve_markers(uri, listing)
+    marker = markers["info.json"]
     prefix = marker.path.removesuffix("meta/info.json")
     with open_uncached(marker) as stream:
         info = json.load(stream)
     version = _validate_info(uri, info)
+    v2 = version.startswith("v2.")
+    tasks_file = markers.get("tasks.jsonl" if v2 else "tasks.parquet")
     tasks: dict[int, str] = {}
     if tasks_file is not None:
         with open_uncached(tasks_file) as stream:
-            tasks = _load_tasks(stream.read())
+            tasks = _load_tasks(stream.read(), tasks_file.path)
 
     video_keys = tuple(k for k, f in info["features"].items() if f["dtype"] == "video")
-    p = C("file.path")
-    globs = [p.glob(glob.escape(prefix) + "meta/episodes/*.parquet")]
-    if data_path := info.get("data_path"):
-        dpfx = prefix + data_path.split("{", 1)[0]
-        globs.append(p.glob(glob.escape(dpfx) + "*"))
-    if video_keys and (video_path := info.get("video_path")):
-        vpfx = prefix + video_path.split("{", 1)[0]
-        globs.append(p.glob(glob.escape(vpfx) + "*"))
-    discovered = cast(
-        "list[File]",
-        listing.filter(reduce(lambda a, b: a | b, globs)).to_values("file"),
-    )
-    shard_prefix = prefix + "meta/episodes/"
-    shards = sorted(
-        (
-            f
-            for f in discovered
-            if f.path.startswith(shard_prefix) and f.path.endswith(".parquet")
-        ),
-        key=lambda f: f.path,
-    )
-    if not shards:
-        raise ValueError(f"No meta/episodes/ parquet files under '{uri}'")
-
-    unified, shard_meta, row_offsets = read_shard_schemas(shards)
+    if v2:
+        if "episodes.jsonl" not in markers:
+            raise ValueError(f"Missing meta/episodes.jsonl under '{uri}'")
+        shards = [markers["episodes.jsonl"]]
+        episodes = read_episode_jsonl(shards[0])
+        unified, count = episodes.schema, len(episodes)
+        shard_meta: dict[tuple[Any, ...], bytes] = {}
+        row_offsets: dict[tuple[str, str], int] = {}
+    else:
+        shard_prefix = prefix + "meta/episodes/"
+        p = C("file.path")
+        discovered = cast(
+            "list[File]",
+            listing.filter(p.glob(glob.escape(shard_prefix) + "*.parquet")).to_values(
+                "file"
+            ),
+        )
+        shards = sorted(
+            (
+                f
+                for f in discovered
+                if f.path.startswith(shard_prefix) and f.path.endswith(".parquet")
+            ),
+            key=lambda f: f.path,
+        )
+        if not shards:
+            raise ValueError(f"No meta/episodes/ parquet files under '{uri}'")
+        unified, shard_meta, row_offsets, count = read_shard_schemas(shards)
     meta_schema = pa.schema(
-        [f for f in unified if not f.name.startswith("videos/")]
+        [f for f in unified if not f.name.startswith(("videos/", "stats/"))]
     ).remove_metadata()
-    files = {f.path: f for f in discovered}
 
+    step = listing._query.starting_step
+    assert step is not None
+    listing_name = step.dataset.name
+    listing_version = step.dataset_version
+
+    declared = info.get("total_episodes")
+    total = count if type(declared) is int and declared == count else None
     source = LeRobotSource(
         uri=uri,
         name=uri.rstrip("/").rsplit("/", 1)[-1],
@@ -274,7 +312,10 @@ def _load_campaign(uri: str, listing: "DataChain") -> _LoadedCampaign:
         codebase_version=version,
         features_json=json.dumps(info["features"], sort_keys=True),
         tasks_file=tasks_file,
-        stats_file=stats_file,
+        stats_file=markers.get("stats.json"),
+        episodes_stats_file=markers.get("episodes_stats.jsonl"),
+        modality_file=markers.get("modality.json"),
+        total_episodes=total,
     )
     spec = CampaignSpec(
         source=source,
@@ -283,7 +324,11 @@ def _load_campaign(uri: str, listing: "DataChain") -> _LoadedCampaign:
         video_path=info.get("video_path"),
         tasks=tasks,
         video_keys=video_keys,
-        files=files,
+        listing_name=listing_name,
+        listing_version=listing_version,
+        listing_source=marker.source,
+        is_v2=v2,
+        chunks_size=info.get("chunks_size", 1000) if v2 else 1000,
     )
     return _LoadedCampaign(
         listing=listing,
@@ -343,21 +388,18 @@ def read_lerobot(
     missing: Literal["raise", "keep", "skip"] = "raise",
     **kwargs: Any,
 ) -> "DataChain":
-    """Generate a chain with one row per episode of a LeRobot v3 dataset.
+    """Generate a chain with one row per episode of a LeRobot v2.0+ dataset.
 
     Each row holds a unique `uid`, campaign metadata (`source`: `LeRobotSource`),
     resolved `task` (first entry of `tasks`, else `task`, else `task_index` from
-    `meta/tasks.parquet`), lazy per-frame data (`frames`: `LeRobotFrames`),
+    the task metadata), lazy per-frame data (`frames`: `LeRobotFrames`),
     per-camera `VideoFragment` signals under `videos` (omitted when the dataset has
     no cameras; `source.video_fields_json` maps camera keys to field names), any
-    missing-asset diagnostics in `issues`, and episode metadata from
-    `meta/episodes/` (excluding `stats/*` and `videos/*`).
+    missing-asset diagnostics in `issues`, and episode metadata columns
+    (excluding `stats/*` and `videos/*`).
 
-    Only `meta/info.json`, `meta/tasks.parquet`, and `meta/episodes/*.parquet`
-    footers are read at call time; episode shards read lazily on execution so
-    metadata filters and column selection push down into Parquet, and video and
-    per-frame data parquet files are opened lazily when accessed. Row-level
-    errors and missing-asset warnings surface on execution.
+    Reads only dataset and episode metadata upfront; frame data and video files
+    open lazily on access. Missing-asset diagnostics surface on execution.
 
     Parameters:
         path: Dataset path(s), e.g. `"s3://bucket/campaign_a/"` or
