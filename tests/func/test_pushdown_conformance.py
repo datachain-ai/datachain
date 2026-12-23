@@ -883,3 +883,245 @@ def test_database_between_in_pushes_range(tmp_dir, test_session):
         k in where
         for k in ("id BETWEEN", "NOT BETWEEN", "NOT IN", "id IN (", "IS NOT NULL")
     )
+
+
+def _write_deferred_conflict_shards(tmp_dir):
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([1, 2], type=pa.int32()),
+                "score": pa.array([0.25, 0.75], type=pa.float32()),
+                "bad": pa.array([10, 20], type=pa.int64()),
+            }
+        ),
+        tmp_dir / "1.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([2**40, 2**40 + 1], type=pa.int64()),
+                "score": pa.array([1.1250000001, 2.5], type=pa.float64()),
+                "bad": pa.array(["x", "y"], type=pa.string()),
+            }
+        ),
+        tmp_dir / "2.parquet",
+    )
+
+    def _read(session, **kwargs):
+        return dc.read_parquet(
+            tmp_dir.as_uri(),
+            session=session,
+            settings={"ephemeral": True, **kwargs},
+        )
+
+    return _read
+
+
+def test_parquet_deferred_schema_conflict_pushdown(tmp_dir, catalog, monkeypatch):
+    from datachain.lib import arrow as arrow_mod
+    from datachain.lib.dc.utils import DatasetPrepareError
+
+    _read = _write_deferred_conflict_shards(tmp_dir)
+
+    scans: list[dict] = []
+    orig_read = arrow_mod.read_batches
+    orig_filter = arrow_mod.filter_batches
+
+    def _record(method, ds, expr, kw):
+        scans.append(
+            {
+                "method": method,
+                "columns": list(kw.get("columns", ds.schema.names)),
+                "filter": expr,
+                "schema": ds.schema,
+            }
+        )
+
+    def _spy_read(ds, nrows=None, **kw):
+        _record("read_batches", ds, None, kw)
+        return orig_read(ds, nrows, **kw)
+
+    def _spy_filter(ds, expr, keys, nested=None, **kw):
+        _record("filter_batches", ds, expr, kw)
+        return orig_filter(ds, expr, keys, nested, **kw)
+
+    monkeypatch.setattr(arrow_mod, "read_batches", _spy_read)
+    monkeypatch.setattr(arrow_mod, "filter_batches", _spy_filter)
+
+    # Projected read omits "bad" from the physical Arrow scan.
+    scans.clear()
+    with Session("sc1", catalog=catalog) as s:
+        ids = _read(s).select("id").order_by("id").to_values("id")
+    assert ids == [1, 2, 2**40, 2**40 + 1]
+    assert scans
+    assert all(sc["method"] == "read_batches" for sc in scans)
+    assert all(sc["columns"] == ["id"] for sc in scans)
+    assert all("bad" not in sc["schema"].names for sc in scans)
+
+    # Promoted integer filter with a literal exceeding int32 range MUST push down
+    # via filter_batches with a non-None predicate.
+    scans.clear()
+    with Session("sc2", catalog=catalog) as s:
+        high = (
+            _read(s)
+            .filter(C("id") >= 2**40)
+            .select("id")
+            .order_by("id")
+            .to_values("id")
+        )
+    assert high == [2**40, 2**40 + 1]
+    assert scans
+    assert all(sc["method"] == "filter_batches" for sc in scans)
+    assert all(sc["filter"] is not None for sc in scans)
+    assert all(sc["columns"] == ["id"] for sc in scans)
+    assert all("bad" not in sc["schema"].names for sc in scans)
+
+    # SQL-only float predicate on widened float32/float64 column MUST NOT push
+    # a filter into filter_batches.
+    scans.clear()
+    with Session("sc3", catalog=catalog) as s:
+        vals = (
+            _read(s)
+            .filter(C("score") > 0.5)
+            .select("id", "score")
+            .order_by("id")
+            .to_list("id", "score")
+        )
+    assert vals == [(2, 0.75), (2**40, 1.1250000001), (2**40 + 1, 2.5)]
+    assert scans
+    assert all(sc["method"] == "read_batches" for sc in scans)
+    assert all(sc["filter"] is None for sc in scans)
+    assert all(set(sc["columns"]) == {"id", "score"} for sc in scans)
+    assert all("bad" not in sc["schema"].names for sc in scans)
+
+    # Source-only read and count scan ZERO data columns.
+    scans.clear()
+    with Session("sc4", catalog=catalog) as s:
+        c = _read(s)
+        assert c.count() == 4
+        assert len(c.select("source").to_list()) == 4
+    assert scans
+    assert all(sc["columns"] == [] for sc in scans)
+
+    # Validation still raises when narrowing is disabled.
+    with Session("sc5", catalog=catalog) as s, unnarrowed():
+        with pytest.raises(DatasetPrepareError, match="Unable to merge"):
+            _read(s).select("id").to_list()
+
+
+def test_parquet_deferred_schema_conflict_parallel_and_serialization(
+    tmp_dir, catalog, test_session_tmpfile
+):
+    import cloudpickle
+
+    from datachain.lib.dc.utils import DatasetPrepareError
+    from datachain.query.pushdown import ReadRequest
+    from datachain.utils import filtered_cloudpickle_dumps
+
+    _read = _write_deferred_conflict_shards(tmp_dir)
+
+    # Worker serialization preserves schema_conflicts, _row_count_only, and hash().
+    with Session("sc6", catalog=catalog) as s:
+        base_gen = _read(s)._query.steps[-1].udf.inner
+        narrowed_count = base_gen.narrow(ReadRequest(columns=frozenset()))
+        assert narrowed_count is not None
+        orig_gen = narrowed_count.source
+        restored = cloudpickle.loads(filtered_cloudpickle_dumps(orig_gen))
+        assert restored.schema_conflicts == orig_gen.schema_conflicts
+        assert restored._row_count_only == orig_gen._row_count_only is True
+        assert restored.hash() == orig_gen.hash()
+
+    # Parallel execution preserves projection, deferred validation, and
+    # all-conflicting synthetic row counts in both source modes.
+    ids_par = (
+        _read(test_session_tmpfile, parallel=2)
+        .select("id")
+        .order_by("id")
+        .to_values("id")
+    )
+    assert ids_par == [1, 2, 2**40, 2**40 + 1]
+    with pytest.raises(DatasetPrepareError, match="Unable to merge"):
+        _read(test_session_tmpfile, parallel=2).to_values("bad")
+
+    all_bad_dir = tmp_dir / "all_bad"
+    all_bad_dir.mkdir()
+    pq.write_table(pa.table({"bad": [1, 2]}), all_bad_dir / "1.parquet")
+    pq.write_table(pa.table({"bad": ["x", "y"]}), all_bad_dir / "2.parquet")
+    for src in (True, False):
+        c_bad = dc.read_parquet(
+            all_bad_dir.as_uri(),
+            source=src,
+            update=True,
+            session=test_session_tmpfile,
+            settings={"ephemeral": True, "parallel": 2},
+        )
+        assert c_bad.count() == 4
+
+
+def test_csv_narrowed_checkpoints_respect_parse_options(tmp_dir, catalog):
+    import pyarrow.csv as pa_csv
+    import pyarrow.dataset as pa_ds
+
+    from datachain.query.pushdown import ReadRequest
+
+    csv_path = tmp_dir / "mixed_delim.csv"
+    csv_path.write_text("a,id,x;b;id;y\n0,10,2;3;20;5\n")
+
+    for idx, order in enumerate(([",", ";"], [";", ","])):
+        expected = {",": [10], ";": [20]}
+        with Session(f"csvcp{idx}", catalog=catalog) as s:
+            files = dc.read_storage(csv_path.as_uri(), session=s)
+            generators = []
+            for delim in order:
+                fmt = pa_ds.CsvFileFormat(
+                    parse_options=pa_csv.ParseOptions(delimiter=delim)
+                )
+                chain = files.parse_tabular(format=fmt)
+                gen = chain._query.steps[-1].udf.inner
+                narrowed = gen.narrow(ReadRequest(columns=frozenset({"id"})))
+                assert narrowed is not None
+                generators.append(narrowed.source)
+                assert chain.to_values("id") == expected[delim]
+            # Narrowed generators with different CSV delimiters must have
+            # distinct full AND partial checkpoint hashes.
+            assert generators[0].hash(include_body=True) != generators[1].hash(
+                include_body=True
+            )
+            assert generators[0].hash(include_body=False) != generators[1].hash(
+                include_body=False
+            )
+
+    # Same original and effective schemas with different parse options must
+    # still produce distinct checkpoint hashes and distinct parsed values.
+    same_schema_csv = tmp_dir / "quoted.csv"
+    same_schema_csv.write_text('id,name\n1,"alice"\n')
+    with Session("csvcpSameSchema", catalog=catalog) as s:
+        files = dc.read_storage(same_schema_csv.as_uri(), session=s)
+        fmt_quoted = pa_ds.CsvFileFormat(
+            parse_options=pa_csv.ParseOptions(quote_char='"')
+        )
+        fmt_unquoted = pa_ds.CsvFileFormat(
+            parse_options=pa_csv.ParseOptions(quote_char=False)
+        )
+        c_quoted = files.parse_tabular(format=fmt_quoted)
+        c_unquoted = files.parse_tabular(format=fmt_unquoted)
+        g_quoted = c_quoted._query.steps[-1].udf.inner.narrow(
+            ReadRequest(columns=frozenset({"name"}))
+        )
+        g_unquoted = c_unquoted._query.steps[-1].udf.inner.narrow(
+            ReadRequest(columns=frozenset({"name"}))
+        )
+        assert g_quoted is not None and g_unquoted is not None
+        assert (
+            g_quoted.source._orig_schema_fingerprint
+            == g_unquoted.source._orig_schema_fingerprint
+        )
+        assert g_quoted.source.input_schema == g_unquoted.source.input_schema
+        assert g_quoted.source.hash(include_body=True) != g_unquoted.source.hash(
+            include_body=True
+        )
+        assert g_quoted.source.hash(include_body=False) != g_unquoted.source.hash(
+            include_body=False
+        )
+        assert c_quoted.to_values("name") == ["alice"]
+        assert c_unquoted.to_values("name") == ['"alice"']

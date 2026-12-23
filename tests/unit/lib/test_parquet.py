@@ -72,7 +72,7 @@ def test_read_parquet_select_reads_only_selected_columns(
     assert spy.call_count == 1
     assert prefetch.call_count == 0
     assert chain.count() == 2
-    assert arrow_reads == [["length", "stats/x/max"], ["stats/x/max"]]
+    assert arrow_reads == [["length", "stats/x/max"], []]
 
     full = dc.read_parquet(
         path.as_uri(),
@@ -124,7 +124,7 @@ def test_read_parquet_select_keeps_source_only_when_selected(
         (1, "rows.parquet"),
     ]
     assert chain.to_values("source.index") == [0, 1, 2, 3]
-    assert arrow_reads == [["a"]]
+    assert arrow_reads == [["a"], []]
     full = dc.read_parquet(
         rows_parquet,
         output={"a": int, "b": int, "c": int},
@@ -463,21 +463,24 @@ def test_read_parquet_projects_columns_across_steps(
 
 
 @pytest.mark.parametrize(
-    "run,expected",
+    "run,expected,columns",
     [
         pytest.param(
             lambda c: c.save("saved").to_list("a", "b", "c"),
             [(3, 30, 100), (2, 20, 200), (1, 10, 300), (1, 10, 400)],
+            ["a", "b", "c"],
             id="save",
         ),
         pytest.param(
             lambda c: c.merge(c, on="c").to_values("a"),
             [3, 2, 1, 1],
+            ["a", "c"],
             id="merge",
         ),
         pytest.param(
             lambda c: c.union(c).to_values("a"),
             [3, 2, 1, 1, 3, 2, 1, 1],
+            ["a"],
             id="union",
         ),
         pytest.param(
@@ -485,12 +488,13 @@ def test_read_parquet_projects_columns_across_steps(
                 sqlalchemy.literal_column('"b" > 10', type_=sqlalchemy.Boolean())
             ).to_values("a"),
             [3, 2],
+            ["a", "b", "c"],
             id="filter_literal_column",
         ),
     ],
 )
-def test_read_parquet_fallback_reads_all_columns(
-    rows_parquet, test_session, arrow_reads, run, expected
+def test_read_parquet_projection_across_operations(
+    rows_parquet, test_session, arrow_reads, run, expected, columns
 ):
     chain = dc.read_parquet(rows_parquet, session=test_session)
     full = dc.read_parquet(
@@ -499,7 +503,7 @@ def test_read_parquet_fallback_reads_all_columns(
         session=test_session,
     )
     assert run(chain) == run(full) == expected
-    assert arrow_reads[0] == ["a", "b", "c"]
+    assert arrow_reads[0] == columns
 
 
 def test_map_after_read_parquet_runs_once_for_two_selections(

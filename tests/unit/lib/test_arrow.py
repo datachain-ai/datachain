@@ -1492,3 +1492,190 @@ def test_non_seekable_parquet_over_budget_and_unknown_length_spools_to_tempfile(
         .filter(dc.C("a") >= 0)
         .to_values("a")
     ) == [1, 2, 3]
+
+
+def test_reconcile_schemas_lossless_widening_and_order_independence():
+    import itertools
+
+    from datachain.lib.arrow import _reconcile_schemas
+
+    cases = [
+        (pa.float32(), pa.float64(), pa.float64()),
+        (pa.int32(), pa.int64(), pa.int64()),
+        (pa.uint8(), pa.uint32(), pa.uint32()),
+        (pa.uint16(), pa.int32(), pa.int32()),
+        (pa.int32(), pa.float64(), pa.float64()),
+        (pa.null(), pa.float64(), pa.float64()),
+        (pa.list_(pa.float32()), pa.list_(pa.float64()), pa.list_(pa.float64())),
+        (
+            pa.list_(pa.float32(), 2),
+            pa.list_(pa.float64(), 2),
+            pa.list_(pa.float64(), 2),
+        ),
+        (
+            pa.struct([("x", pa.float32()), ("n", pa.int32())]),
+            pa.struct([("x", pa.float64()), ("n", pa.int64())]),
+            pa.struct([("x", pa.float64()), ("n", pa.int64())]),
+        ),
+        (
+            pa.map_(pa.string(), pa.int32()),
+            pa.map_(pa.string(), pa.int64()),
+            pa.map_(pa.string(), pa.int64()),
+        ),
+    ]
+    for t1, t2, expected in cases:
+        s1 = pa.schema(
+            [pa.field("v", t1, metadata={"k": "1"})], metadata={"m": "1", "shared": "a"}
+        )
+        s2 = pa.schema(
+            [pa.field("v", t2, metadata={"k": "2"})],
+            metadata={"m2": "2", "shared": "b"},
+        )
+        # Follow Arrow's first-schema and first-field metadata semantics.
+        for pair, field_meta, schema_meta in (
+            ([s1, s2], {"k": "1"}, {"m": "1", "shared": "a"}),
+            ([s2, s1], {"k": "2"}, {"m2": "2", "shared": "b"}),
+        ):
+            reconciled_pair, pair_conflicts = _reconcile_schemas(pair)
+            assert pair_conflicts == ()
+            expected_schema = pa.schema(
+                [pa.field("v", expected, metadata=field_meta)],
+                metadata=schema_meta,
+            )
+            assert reconciled_pair.equals(expected_schema, check_metadata=True)
+
+    # Later DataChain or Hugging Face schema metadata must never leak into an
+    # ordinary first schema.
+    ordinary = pa.schema([pa.field("id", pa.int32()), pa.field("extra", pa.int64())])
+    later_dc = pa.schema(
+        [pa.field("id", pa.int64())],
+        metadata={b"datachain.signal_schema": b"{}", b"huggingface": b"{}"},
+    )
+    reconciled, conflicts = _reconcile_schemas([ordinary, later_dc])
+    assert conflicts == ()
+    assert reconciled.metadata is None
+    assert reconciled.names == ["id", "extra"]
+
+    # Three-way numeric promotions must be identical across all 6 permutations,
+    # both at top level and nested inside structs/lists.
+    three_way = [
+        ((pa.int8(), pa.uint8(), pa.float16()), pa.float16()),
+        ((pa.int16(), pa.uint16(), pa.float32()), pa.float32()),
+        ((pa.int32(), pa.uint32(), pa.float32()), pa.float64()),
+        ((pa.int8(), pa.uint16(), pa.int32()), pa.int32()),
+    ]
+    for triple, expected in three_way:
+        for perm in itertools.permutations(triple):
+            top, c_top = _reconcile_schemas([pa.schema([("v", t)]) for t in perm])
+            assert c_top == ()
+            assert top.field("v").type == expected
+
+            nested, c_nested = _reconcile_schemas(
+                [pa.schema([("s", pa.struct([("v", t)]))]) for t in perm]
+            )
+            assert c_nested == ()
+            assert nested.field("s").type == pa.struct([("v", expected)])
+
+
+def test_reconcile_schemas_defers_unsafe_and_incompatible_conflicts():
+    from datachain.lib.arrow import _reconcile_schemas, schema_to_output
+
+    incompatible_pairs = [
+        (pa.int64(), pa.string()),
+        (pa.string(), pa.binary()),
+        (pa.int64(), pa.uint64()),
+        (pa.int64(), pa.float64()),
+        (pa.int64(), pa.struct([("x", pa.int64())])),
+        (pa.struct([("x", pa.int32())]), pa.struct([("x", pa.string())])),
+        (pa.list_(pa.int64()), pa.list_(pa.string())),
+        (pa.duration("ns"), pa.duration("us")),
+        (pa.decimal256(76, 0), pa.decimal256(76, 76)),
+    ]
+    for t1, t2 in incompatible_pairs:
+        s1 = pa.schema([pa.field("ok", pa.int32()), pa.field("bad", t1)])
+        s2 = pa.schema([pa.field("ok", pa.int64()), pa.field("bad", t2)])
+        schema, conflicts = _reconcile_schemas([s1, s2])
+        assert schema.field("ok").type == pa.int64()
+        assert len(conflicts) == 1
+        assert conflicts[0].column == "bad"
+        assert conflicts[0].types == (str(t1), str(t2))
+        # Provisional schema must remain representable by schema_to_output.
+        out, _ = schema_to_output(schema)
+        assert "ok" in out and "bad" in out
+
+    # Homogeneous unsupported decimal type is also deferred so projection works.
+    dec_schema = pa.schema([("ok", pa.int64()), ("dec", pa.decimal256(76, 0))])
+    schema, conflicts = _reconcile_schemas([dec_schema])
+    assert len(conflicts) == 1
+    assert conflicts[0].column == "dec"
+    out, _ = schema_to_output(schema)
+    assert "ok" in out and "dec" in out
+
+
+def test_reconcile_schemas_missing_field_nullability_and_duplicate_error():
+    from datachain.lib.arrow import _reconcile_schemas
+
+    # Top-level missing non-nullable field without any type widening.
+    s_a = pa.schema([pa.field("a", pa.int32(), nullable=False)])
+    s_b = pa.schema([pa.field("b", pa.int32(), nullable=False)])
+    reconciled_ab, conflicts_ab = _reconcile_schemas([s_a, s_b])
+    assert conflicts_ab == ()
+    assert reconciled_ab.field("a").nullable is True
+    assert reconciled_ab.field("b").nullable is True
+
+    # Top-level missing non-nullable field with sibling widening.
+    s1 = pa.schema(
+        [
+            pa.field("only_first", pa.int32(), nullable=False),
+            pa.field("widen", pa.float32(), nullable=False),
+        ]
+    )
+    s2 = pa.schema([pa.field("widen", pa.float64(), nullable=False)])
+    schema, conflicts = _reconcile_schemas([s1, s2])
+    assert conflicts == ()
+    assert schema.field("only_first").nullable is True
+    assert schema.field("widen").type == pa.float64()
+
+    # Nested missing non-nullable struct child must also become nullable.
+    st1 = pa.schema(
+        [pa.field("v", pa.struct([pa.field("x", pa.int32(), nullable=False)]))]
+    )
+    st2 = pa.schema(
+        [
+            pa.field(
+                "v",
+                pa.struct(
+                    [
+                        pa.field("x", pa.int64(), nullable=False),
+                        pa.field("y", pa.int32(), nullable=False),
+                    ]
+                ),
+            )
+        ]
+    )
+    st_rec, st_conflicts = _reconcile_schemas([st1, st2])
+    assert st_conflicts == ()
+    assert st_rec.field("v").type.field("x").type == pa.int64()
+    assert st_rec.field("v").type.field("x").nullable is False
+    assert st_rec.field("v").type.field("y").nullable is True
+
+    # Duplicate top-level and nested fields must be rejected in any order.
+    dup = pa.schema([pa.field("a", pa.int64()), pa.field("a", pa.int64())])
+    with pytest.raises(pa.ArrowInvalid, match="duplicate"):
+        _reconcile_schemas([dup, pa.schema([pa.field("a", pa.string())])])
+
+    dup_struct = pa.struct([("x", pa.int64()), ("x", pa.int64())])
+    single_struct = pa.struct([("x", pa.int32())])
+    for bad_type, expected_path in [
+        (dup_struct, "v.x"),
+        (pa.list_(dup_struct), r"v\[\]\.x"),
+        (pa.large_list(dup_struct), r"v\[\]\.x"),
+        (pa.list_(dup_struct, 2), r"v\[\]\.x"),
+        (pa.map_(pa.string(), dup_struct), r"v\.value\.x"),
+    ]:
+        s_bad = pa.schema([pa.field("v", bad_type)])
+        s_ok = pa.schema([pa.field("v", single_struct)])
+        with pytest.raises(pa.ArrowInvalid, match=expected_path):
+            _reconcile_schemas([s_ok, s_bad])
+        with pytest.raises(pa.ArrowInvalid, match=expected_path):
+            _reconcile_schemas([s_bad, s_ok])

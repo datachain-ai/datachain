@@ -3361,6 +3361,8 @@ class DatasetQuery:
             step_checkpoints = self.checkpoints_enabled and not is_external_reader
             hash_input = _hash
             step = narrow_step(step, query.steps[i + 1 :], table=self.table)
+            if isinstance(step, RowGenerator):
+                step.udf.inner.validate_read()
             if is_external_reader:
                 assert isinstance(step, RowGenerator)
                 scan_hash: str = cast("Any", step.udf.inner).external_scan_hash()

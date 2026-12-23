@@ -2768,8 +2768,219 @@ def test_read_parquet_column_missing_in_some_files(tmp_dir, test_session, missin
 def test_read_parquet_with_incompatible_types(tmp_dir, test_session):
     pq.write_table(pa.table({"a": [1]}), tmp_dir / "1.parquet")
     pq.write_table(pa.table({"a": ["x"]}), tmp_dir / "2.parquet")
+    chain = dc.read_parquet(tmp_dir.as_uri(), session=test_session)
     with pytest.raises(DatasetPrepareError, match="Unable to merge"):
-        dc.read_parquet(tmp_dir.as_uri(), session=test_session)
+        chain.to_list()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_read_parquet_numeric_schema_drift(tmp_dir, test_session, reverse):
+    raw = "observation.state.gripper_position"
+    specs = [
+        (0, pa.float32(), 0.125),
+        (1, pa.float64(), 1.1250000001),
+    ]
+    if reverse:
+        specs.reverse()
+
+    for pos, (idx, typ, val) in enumerate(specs):
+        pq.write_table(
+            pa.table(
+                {
+                    "index": [idx],
+                    "episode_index": [idx],
+                    "frame_index": [0],
+                    "building": ["A"],
+                    "is_episode_successful": [True],
+                    raw: pa.array([val], type=typ),
+                }
+            ),
+            tmp_dir / f"{pos}.parquet",
+        )
+
+    chain = dc.read_parquet(tmp_dir.as_uri(), source=True, session=test_session)
+    selected = chain.select(
+        "source",
+        "index",
+        "episode_index",
+        "frame_index",
+        "building",
+        "is_episode_successful",
+    )
+    assert sorted(selected.to_values("index")) == [0, 1]
+    assert sorted(chain.to_values("observation_state_gripper_position")) == [
+        0.125,
+        1.1250000001,
+    ]
+
+
+def test_read_parquet_schema_widening_matrix(tmp_dir, test_session):
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([1], type=pa.int32()),
+                "vec": pa.array([[0.125, 0.25]], type=pa.list_(pa.float32())),
+                "nested": pa.array(
+                    [{"x": 0.5, "n": 1}],
+                    type=pa.struct([("x", pa.float32()), ("n", pa.int32())]),
+                ),
+                "maybe": pa.array([None], type=pa.null()),
+            }
+        ),
+        tmp_dir / "1.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "maybe": pa.array([3.5], type=pa.float64()),
+                "nested": pa.array(
+                    [{"x": 1.1250000001, "n": 2**40}],
+                    type=pa.struct([("x", pa.float64()), ("n", pa.int64())]),
+                ),
+                "vec": pa.array([[1.1250000001]], type=pa.list_(pa.float64())),
+                "id": pa.array([2**40], type=pa.int64()),
+                "only_second": pa.array([7], type=pa.int32()),
+            }
+        ),
+        tmp_dir / "2.parquet",
+    )
+    # Empty shard with narrow types
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([], type=pa.int32()),
+                "vec": pa.array([], type=pa.list_(pa.float32())),
+                "nested": pa.array(
+                    [], type=pa.struct([("x", pa.float32()), ("n", pa.int32())])
+                ),
+                "maybe": pa.array([], type=pa.float32()),
+            }
+        ),
+        tmp_dir / "3.parquet",
+    )
+
+    chain = dc.read_parquet(tmp_dir.as_uri(), session=test_session).order_by("id")
+    assert chain.to_values("id") == [1, 2**40]
+    assert chain.to_values("vec") == [[0.125, 0.25], [1.1250000001]]
+    assert chain.to_list("nested.x", "nested.n") == [
+        (0.5, 1),
+        (1.1250000001, 2**40),
+    ]
+    assert chain.to_values("maybe") == [None, 3.5]
+    assert chain.to_values("only_second") == [None, 7]
+
+
+def test_read_parquet_deferred_schema_conflict(tmp_dir, test_session):
+    pq.write_table(
+        pa.table(
+            {
+                "id": [1],
+                "bad.col": [123],
+                "other_bad": [1],
+            }
+        ),
+        tmp_dir / "1.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "id": [2],
+                "bad.col": ["abc"],
+                "other_bad": [{"x": 1}],
+            }
+        ),
+        tmp_dir / "2.parquet",
+    )
+
+    chain = dc.read_parquet(tmp_dir.as_uri(), session=test_session)
+
+    # Selecting or filtering compatible columns works.
+    assert sorted(chain.to_values("id")) == [1, 2]
+    assert sorted(chain.select_except("bad_col", "other_bad").to_values("id")) == [1, 2]
+    assert chain.filter(C("id") == 2).select("id").to_values("id") == [2]
+    assert chain.count() == 2
+    assert len(chain.select("source").to_list()) == 2
+
+    # Selecting one conflicting column reports only that column and its signal name.
+    with pytest.raises(DatasetPrepareError, match="Unable to merge") as exc_info:
+        chain.to_values("bad_col")
+    assert "bad.col" in str(exc_info.value)
+    assert "bad_col" in str(exc_info.value)
+    assert "other_bad" not in str(exc_info.value)
+
+    # Filtering or ordering on a conflicting column raises even when not selected.
+    with pytest.raises(DatasetPrepareError, match=r"bad\.col"):
+        chain.filter(C("bad_col") == 123).select("id").to_list()
+    with pytest.raises(DatasetPrepareError, match=r"bad\.col"):
+        chain.order_by("bad_col").select("id").to_list()
+
+    # Unprojected read raises.
+    with pytest.raises(DatasetPrepareError, match="Unable to merge"):
+        chain.to_list()
+    with pytest.raises(DatasetPrepareError, match="Unable to merge"):
+        chain.filter(C("id") == 1).to_list()
+
+    # Failed executions must not corrupt the original chain.
+    assert sorted(chain.to_values("id")) == [1, 2]
+
+    # Non-projectable list output= and column= raise on execution; list output=
+    # must not recommend select()/select_except().
+    with pytest.raises(DatasetPrepareError, match="Unable to merge") as exc_info:
+        dc.read_parquet(
+            tmp_dir.as_uri(), output=["a", "b", "c"], session=test_session
+        ).select("a").to_list()
+    assert "select()" not in str(exc_info.value)
+    assert "Normalize the input files" in str(exc_info.value)
+    with pytest.raises(DatasetPrepareError, match="Unable to merge"):
+        dc.read_parquet(tmp_dir.as_uri(), column="rec", session=test_session).to_list()
+
+
+@pytest.mark.parametrize("source", [True, False])
+def test_read_parquet_count_when_all_columns_conflict(tmp_dir, test_session, source):
+    pq.write_table(pa.table({"bad": [1, 2]}), tmp_dir / "1.parquet")
+    pq.write_table(pa.table({"bad": ["a", "b", "c"]}), tmp_dir / "2.parquet")
+
+    chain = dc.read_parquet(tmp_dir.as_uri(), source=source, session=test_session)
+    assert chain.count() == 5
+    if source:
+        assert len(chain.select("source").to_list()) == 5
+    with pytest.raises(DatasetPrepareError, match="bad"):
+        chain.to_list()
+
+
+def test_read_csv_and_parse_tabular_schema_drift(tmp_dir, test_session):
+    csv_dir = tmp_dir / "csv"
+    csv_dir.mkdir()
+    (csv_dir / "1.csv").write_text("id,bad\n1,123\n2,456\n")
+    (csv_dir / "2.csv").write_text("id,bad\n3,abc\n")
+
+    bad_dir = tmp_dir / "all_bad_csv"
+    bad_dir.mkdir()
+    (bad_dir / "1.csv").write_text("bad\n1\n2\n")
+    (bad_dir / "2.csv").write_text("bad\na\nb\nc\n")
+
+    pq_dir = tmp_dir / "pt"
+    pq_dir.mkdir()
+    pq.write_table(pa.table({"id": [1], "bad": [10]}), pq_dir / "1.parquet")
+    pq.write_table(pa.table({"id": [2], "bad": ["x"]}), pq_dir / "2.parquet")
+
+    chain = dc.read_csv(csv_dir.as_uri(), session=test_session)
+    assert sorted(chain.to_values("id")) == [1, 2, 3]
+    assert chain.count() == 3
+    with pytest.raises(DatasetPrepareError, match="bad"):
+        chain.to_list()
+
+    # All-conflicting CSV with source=False supports count().
+    bad_csv = dc.read_csv(bad_dir.as_uri(), source=False, session=test_session)
+    assert bad_csv.count() == 5
+
+    # Direct parse_tabular() also defers conflicts until read planning.
+    pt_chain = dc.read_storage(pq_dir.as_uri(), session=test_session).parse_tabular(
+        format="parquet"
+    )
+    assert sorted(pt_chain.to_values("id")) == [1, 2]
+    with pytest.raises(DatasetPrepareError, match="bad"):
+        pt_chain.to_list()
 
 
 def test_read_parquet_output_with_mixed_integer_widths(tmp_dir, test_session):
@@ -8753,3 +8964,163 @@ def test_save_refuses_colliding_dict_keys_inside_a_collection(
 def test_skip_execution_raises_with_its_reason():
     with pytest.raises(dc.DataChainSkipException, match="No new data"):
         dc.skip_execution("No new data")
+
+
+def test_read_parquet_promoted_struct_missing_non_nullable_child(tmp_dir, test_session):
+    a = pa.struct([pa.field("x", pa.int32(), nullable=False)])
+    b = pa.struct(
+        [
+            pa.field("x", pa.int64(), nullable=False),
+            pa.field("y", pa.int32(), nullable=False),
+        ]
+    )
+    pq.write_table(
+        pa.table({"v": pa.array([{"x": 1}], type=a)}),
+        tmp_dir / "1.parquet",
+    )
+    pq.write_table(
+        pa.table({"v": pa.array([{"x": 2**40, "y": 3}], type=b)}),
+        tmp_dir / "2.parquet",
+    )
+
+    chain = dc.read_parquet(tmp_dir.as_uri(), source=False, session=test_session)
+    assert chain.count() == 2
+    vals = sorted(chain.to_values("v"), key=lambda m: m.x)
+    assert [(m.x, m.y) for m in vals] == [(1, None), (2**40, 3)]
+
+
+@pytest.mark.parametrize("source", [True, False])
+def test_read_parquet_nullable_struct_hydration_and_count(
+    tmp_dir, test_session, source
+):
+    pq.write_table(
+        pa.table(
+            {
+                "v": pa.array([None], pa.struct([("x", pa.int32())])),
+                "bad": [1],
+            }
+        ),
+        tmp_dir / "1.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "v": pa.array([{"x": 2}], pa.struct([("x", pa.int64())])),
+                "bad": ["oops"],
+            }
+        ),
+        tmp_dir / "2.parquet",
+    )
+
+    chain = dc.read_parquet(tmp_dir.as_uri(), source=source, session=test_session)
+    assert chain.count() == 2
+    vals = chain.to_values("v")
+    assert len(vals) == 2
+    assert None in vals
+    assert any(v is not None and v.x == 2 for v in vals)
+
+
+@skip_if_not_sqlite
+def test_read_parquet_uint64_widening_count_and_column_specific_overflow(
+    tmp_dir, test_session
+):
+    pq.write_table(
+        pa.table({"v": pa.array([1], pa.uint32()), "bad": [1]}),
+        tmp_dir / "1.parquet",
+    )
+    pq.write_table(
+        pa.table({"v": pa.array([2**63], pa.uint64()), "bad": ["x"]}),
+        tmp_dir / "2.parquet",
+    )
+
+    chain = dc.read_parquet(tmp_dir.as_uri(), source=False, session=test_session)
+    # Pure count must not touch the uint64 column.
+    assert chain.count() == 2
+    # Materializing the overflowing uint64 column raises a column-specific error.
+    with pytest.raises(OverflowError, match=r"Column 'v'"):
+        chain.to_values("v")
+
+
+def test_read_parquet_decimal_overflow_and_homogeneous_decimal_deferred(
+    tmp_dir, test_session
+):
+    from decimal import Decimal
+
+    d_conflict = tmp_dir / "dec_conflict"
+    d_conflict.mkdir()
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([1], pa.int64()),
+                "bad": pa.array([Decimal(0)], pa.decimal256(76, 0)),
+            }
+        ),
+        d_conflict / "1.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([2], pa.int64()),
+                "bad": pa.array([Decimal(0)], pa.decimal256(76, 76)),
+            }
+        ),
+        d_conflict / "2.parquet",
+    )
+
+    chain = dc.read_parquet(d_conflict.as_uri(), source=False, session=test_session)
+    assert sorted(chain.select("id").to_values("id")) == [1, 2]
+    assert chain.count() == 2
+    with pytest.raises(DatasetPrepareError, match="Unable to merge"):
+        chain.to_values("bad")
+
+    d_homo = tmp_dir / "dec_homo"
+    d_homo.mkdir()
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([10], pa.int64()),
+                "dec": pa.array([Decimal(0)], pa.decimal256(76, 0)),
+            }
+        ),
+        d_homo / "1.parquet",
+    )
+    chain_h = dc.read_parquet(d_homo.as_uri(), source=False, session=test_session)
+    assert chain_h.select("id").to_values("id") == [10]
+    with pytest.raises(DatasetPrepareError, match="Unable to read field 'dec'"):
+        chain_h.to_values("dec")
+
+
+def test_read_parquet_mutate_overwrite_merge_and_union_eliminate_conflicts(
+    tmp_dir, test_session
+):
+    pq.write_table(
+        pa.table({"id": [1], "other": [100], "bad": [10]}), tmp_dir / "1.parquet"
+    )
+    pq.write_table(
+        pa.table({"id": [2], "other": [200], "bad": ["oops"]}), tmp_dir / "2.parquet"
+    )
+
+    chain = dc.read_parquet(tmp_dir.as_uri(), source=False, session=test_session)
+
+    # Overwriting a conflicting column with a constant or another column succeeds.
+    assert chain.mutate(bad=0).to_values("bad") == [0, 0]
+    assert sorted(chain.mutate(bad=C("id") + 1).to_values("bad")) == [2, 3]
+    # Unused mutation expressions still retain their input dependencies in SQL.
+    assert sorted(chain.mutate(d=C("other") + 1).select("id").to_values("id")) == [
+        1,
+        2,
+    ]
+    # Referencing the original conflicting column still raises.
+    with pytest.raises(DatasetPrepareError, match="Unable to merge"):
+        chain.mutate(bad=C("bad") + 1).to_values("bad")
+
+    # Projection after merge or union eliminates the unused conflict, including
+    # mixed file-backed + database-backed unions.
+    right = dc.read_values(id=[1, 2], tag=["a", "b"], session=test_session)
+    assert sorted(chain.merge(right, on="id").to_list("id", "tag")) == [
+        (1, "a"),
+        (2, "b"),
+    ]
+    assert sorted(chain.union(chain).to_values("id")) == [1, 1, 2, 2]
+    db_side = dc.read_values(id=[3], other=[300], bad=[30], session=test_session)
+    assert sorted(chain.union(db_side).to_values("id")) == [1, 2, 3]
