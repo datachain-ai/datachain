@@ -35,6 +35,7 @@ BUILTIN_MODELS = {
     "Pose": "datachain.model.pose",
     "Pose3D": "datachain.model.pose",
     "RldsEpisode": "datachain.lib.rlds",
+    "RoboticsCheck": "datachain.checks.robotics_checks",
     "RosDiagnosticArray": "datachain.lib.mcap_ros2",
     "RosDiagnosticStatus": "datachain.lib.mcap_ros2",
     "RosImage": "datachain.lib.mcap_ros2",
