@@ -18,7 +18,7 @@ the saved results and producing code, then continue the work in a new session.
 
 DataChain handles parallel workers, download overlap and checkpoints; your Python defines the processing.
 `File` gives readers streaming access or a reusable local cache; delta updates process changed files and reuse saved results.
-LeRobot (v2.0+) episodes, ROS 2 / MCAP time windows, HDF5 groups, RLDS shards, and WebDataset samples use the same Python API — with built-in robotics QA checks (`dc.checks.robotics()`) and Foxglove / Rerun handoff (`dc.TimeWindow`).
+LeRobot (v2.0+) episodes, ROS 2 / MCAP time windows, HDF5 groups, RLDS shards, and WebDataset samples use the same Python API.
 
 [Quickstart](#quickstart) · [Python API](#the-python-pipeline) · [Examples](#python-and-more-examples)
 
