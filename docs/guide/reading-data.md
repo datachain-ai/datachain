@@ -333,7 +333,7 @@ windows = (
 
 ## LeRobot Datasets
 
-`dc.read_lerobot()` reads [LeRobot](https://github.com/huggingface/lerobot) v3 datasets as one row per episode: episode metadata (`episode_index`, `length`, `task`, ...), campaign metadata (`source`: [`LeRobotSource`](../references/data-types/lerobot.md)), lazy per-frame data (`frames`: [`LeRobotFrames`](../references/data-types/lerobot.md)), a `VideoFragment` per camera under `videos`, and any missing-file diagnostics in `issues`. Only `meta/info.json`, `meta/tasks.parquet`, and `meta/episodes/*.parquet` footers are read upfront; `meta/episodes/*.parquet` shards are read lazily on execution so `.filter()` and `.select()` push down and skip untouched shards, and videos and frame data are loaded lazily on access. Names are normalized like `read_parquet` columns (e.g. `observation.image` → `videos.observation_image`).
+`dc.read_lerobot()` reads [LeRobot](https://github.com/huggingface/lerobot) v2.0+ datasets as one row per episode: episode metadata (`episode_index`, `length`, `task`, ...), campaign metadata (`source`: [`LeRobotSource`](../references/data-types/lerobot.md)), lazy per-frame data (`frames`: [`LeRobotFrames`](../references/data-types/lerobot.md)), a `VideoFragment` per camera under `videos`, and any missing-file diagnostics in `issues`. Only dataset and episode metadata are read upfront; frame data and videos load lazily on access (`.filter()` and `.select()` push down when reading Parquet episode shards). Names are normalized like `read_parquet` columns (e.g. `observation.image` → `videos.observation_image`).
 
 **Filter episodes and combine campaigns without touching videos or frame data:**
 
@@ -342,6 +342,7 @@ import datachain as dc
 
 episodes = dc.read_lerobot(
     ["s3://bucket/campaign_a/", "s3://bucket/campaign_b/"],
+    missing="keep",
     anon=True,
 )
 long_ones = episodes.filter(dc.C("length") > 20 * dc.C("source.fps")).count()
@@ -364,27 +365,30 @@ good = (
 )
 ```
 
-**Process episode video in parallel.** Each `VideoFragment` seeks to its episode's span in the shared mp4 (with `settings(cache=True)`, each mp4 downloads once and is reused across episodes):
+**Process episode video in parallel.** Each `VideoFragment` seeks to its episode's span in the shared mp4 (with `settings(cache=True)`, each mp4 downloads once and is reused across episodes). Use `video_frames_at` to sample by presentation timestamp rather than `round(t * fps)`:
 
 ```python
-def motion(cam: dc.VideoFragment | None, source: dc.LeRobotSource) -> float:
-    if cam is None:
+import numpy as np
+from datachain.lib.video import video_frames_at
+
+
+def motion(cam: dc.VideoFragment | None) -> float:
+    if cam is None or cam.end <= cam.start:
         return 0.0
-    fps = round(source.fps)
-    sampled = cam.video.get_frames(round(cam.start * fps), round(cam.end * fps), fps)
-    frames = [f.get_np().astype("float32") for f in sampled]
+    stamps = np.linspace(cam.start, cam.end, 8, endpoint=False).tolist()
+    frames = [img.astype("float32") for _, img in video_frames_at(cam.video, stamps)]
     diffs = [abs(a - b).mean() for a, b in zip(frames, frames[1:])]
     return float(sum(diffs) / len(diffs)) if diffs else 0.0
 
 
 stuck = (
     good.settings(parallel=8)
-    .map(motion=motion, params=["videos.observation_image", "source"])
+    .map(motion=motion, params=["videos.observation_image"])
     .filter(dc.C("motion") < 1.0)
 )
 ```
 
-By default (`missing="raise"`), missing data or video files raise `FileNotFoundError` (or `ValueError` for corrupt bounds); pass `missing="keep"` to keep the row with `None` in the missing field and details in `issues`, or `missing="skip"` to drop it with a warning. `stats/` columns are skipped—use `dc.read_parquet("<root>/meta/episodes/")` if you need them.
+By default (`missing="raise"`), missing data or video files raise `FileNotFoundError` (or `ValueError` for corrupt bounds); pass `missing="keep"` to keep the row with `None` in the missing field and details in `issues`, or `missing="skip"` to drop it with a warning. Per-episode `stats/` columns are skipped—access stored statistics via `source.stats_file` or `source.episodes_stats_file` (v2.1) or `dc.read_parquet("<root>/meta/episodes/")` (v3).
 
 **Train in PyTorch with `.to_pytorch_lerobot()`** (requires `datachain[torch]`, plus `datachain[video]` for video cameras):
 
@@ -394,10 +398,15 @@ from torch.utils.data import DataLoader
 ds = (
     healthy.order_by("uid")
     .settings(cache=True)
-    .to_pytorch_lerobot(delta_timestamps={"action": [0.0, 0.1]})  # 10 FPS
+    .to_pytorch_lerobot(
+        delta_timestamps={"action": [0.0, 0.1]},  # 10 FPS
+        compute_stats=True,
+    )
 )
 loader = DataLoader(ds, batch_size=32, shuffle=True, num_workers=4)
 ```
+
+By default (`compute_stats=False`), `ds.meta.stats` reuses existing stats only when valid for the selection (otherwise `{}`); pass `compute_stats=True` to compute numeric stats lazily on first access.
 
 ## RLDS / TFRecord Episodes
 
