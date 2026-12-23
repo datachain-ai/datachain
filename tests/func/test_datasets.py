@@ -1,3 +1,4 @@
+import copy
 import posixpath
 import uuid
 from collections import Counter
@@ -1265,16 +1266,16 @@ def test_save_does_not_take_back_version_owned_by_another_job(
     other_job = metastore.create_job(
         "other", "print(1)", query_type=JobQueryType.PYTHON, status=JobStatus.RUNNING
     )
-    link = metastore.link_dataset_version_to_job
+    publish = metastore.publish_dataset_version
 
-    def take_over_then_link(dataset_version_id, job_id, is_creator=False):
-        reserved = catalog.get_dataset(
-            "taken", versions=["1.0.0"], include_incomplete=True
-        )
-        metastore.update_dataset_version(reserved, "1.0.0", job_id=other_job)
-        return link(dataset_version_id, job_id, is_creator=is_creator)
+    def take_over_then_publish(dataset, version, **kwargs):
+        if dataset.name == "taken":
+            metastore.update_dataset_version(
+                copy.deepcopy(dataset), version, job_id=other_job
+            )
+        return publish(dataset, version, **kwargs)
 
-    monkeypatch.setattr(metastore, "link_dataset_version_to_job", take_over_then_link)
+    monkeypatch.setattr(metastore, "publish_dataset_version", take_over_then_publish)
 
     with pytest.raises(ConcurrentDatasetModificationError):
         dc.read_values(x=[1, 2], session=test_session).save("taken", version="1.0.0")

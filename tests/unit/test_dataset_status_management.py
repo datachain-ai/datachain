@@ -1444,7 +1444,7 @@ def test_complete_dataset_version_raises_friendly_when_removed_concurrently(
         catalog.complete_dataset_version(ds, version)
 
     assert isinstance(exc_info.value.__cause__, ConcurrentDatasetModificationError)
-    assert "Could not update status" in str(exc_info.value.__cause__)
+    assert "Could not publish" in str(exc_info.value.__cause__)
 
 
 def test_save_reserves_version_after_steps_run(test_session, job, monkeypatch):

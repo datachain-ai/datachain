@@ -445,7 +445,7 @@ def _predict_next_version(
         )
     except DatasetNotFoundError:
         return "1.0.0"
-    return catalog.metastore._next_auto_version(ds, update_version)
+    return ds.next_version(update_version)
 
 
 def _check_lance_available(

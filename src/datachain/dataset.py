@@ -816,6 +816,14 @@ class DatasetRecord:
         major, minor, patch = semver.parse(self._max_version)
         return semver.create(major, minor, patch + 1)
 
+    def next_version(self, update_version: str | None) -> str:
+        """Return the next auto-incremented version for the part to bump."""
+        if update_version == "major":
+            return self.next_version_major
+        if update_version == "minor":
+            return self.next_version_minor
+        return self.next_version_patch
+
     @property
     def _max_version(self) -> str:
         """Highest semver across all versions including REMOVED ones. Used for

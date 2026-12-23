@@ -2,6 +2,7 @@ import base64
 import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -775,34 +776,146 @@ def test_parse_returns_a_uuid_job_id_as_a_string(parse):
     assert parse(job_id).job_id == str(job_id)
 
 
-def test_link_as_creator_refuses_version_owned_by_another_job(metastore):
-    owner = metastore.create_job(
+PUBLISH_STORAGE = {
+    "format": "parquet",
+    "files": [{"uri": "s3://bucket/a.parquet", "etag": "e1", "size": 10}],
+}
+
+
+@pytest.fixture
+def reserved_with_source(metastore, request):
+    job_id = metastore.create_job(
         "owner", "q", query_type=JobQueryType.PYTHON, status=JobStatus.RUNNING
     )
-    other = metastore.create_job(
+    source = metastore.create_dataset("publish-source")
+    source, _ = metastore.create_dataset_version(
+        source, "1.0.0", DatasetStatus.COMPLETE
+    )
+    ds = metastore.create_dataset("publish-output")
+    ds, _ = metastore.create_dataset_version(
+        ds,
+        "1.0.0",
+        DatasetStatus.CREATED,
+        job_id=job_id,
+        **({"storage": {"format": "parquet", "files": []}} if request.param else {}),
+    )
+    values = {"storage": PUBLISH_STORAGE} if request.param else {}
+    return ds, source, job_id, values
+
+
+def _linked_jobs(metastore, version_id):
+    links = metastore._dataset_version_jobs
+    return [
+        str(job_id)
+        for (job_id,) in metastore.db.execute(
+            sa.select(links.c.job_id).where(links.c.dataset_version_id == version_id)
+        )
+    ]
+
+
+def _assert_not_published(metastore, name):
+    ds = metastore.get_dataset(
+        name, versions=["1.0.0"], include_incomplete=True, include_removed=True
+    )
+    version = ds.get_version("1.0.0")
+    assert version.status != DatasetStatus.COMPLETE
+    assert _linked_jobs(metastore, version.id) == []
+    assert metastore.get_direct_dataset_dependencies(ds, "1.0.0") == []
+
+
+@pytest.mark.parametrize(
+    "reserved_with_source", [False, True], ids=["warehouse", "external"], indirect=True
+)
+@pytest.mark.parametrize("change", ["removal", "owner"])
+def test_publish_after_concurrent_change_writes_nothing(
+    metastore, reserved_with_source, change
+):
+    ds, source, job_id, values = reserved_with_source
+    other_job = metastore.create_job(
         "other", "q", query_type=JobQueryType.PYTHON, status=JobStatus.RUNNING
     )
-    ds = metastore.create_dataset("link-owner")
-    ds, _ = metastore.create_dataset_version(
-        ds, "1.0.0", DatasetStatus.CREATED, job_id=owner
-    )
-    version_id = ds.get_version("1.0.0").id
+    changes = {
+        "removal": {"status": DatasetStatus.REMOVING},
+        "owner": {"job_id": other_job},
+    }
+    current = metastore.get_dataset(ds.name, versions=["1.0.0"])
+    metastore.update_dataset_version(current, "1.0.0", **changes[change])
 
     with pytest.raises(ConcurrentDatasetModificationError):
-        metastore.link_dataset_version_to_job(version_id, other, is_creator=True)
-    metastore.link_dataset_version_to_job(version_id, other)
-    metastore.link_dataset_version_to_job(version_id, owner, is_creator=True)
-
-    reloaded = metastore.get_dataset(
-        "link-owner", versions=["1.0.0"], include_incomplete=True
-    )
-    assert reloaded.get_version("1.0.0").job_id == owner
-    links = metastore._dataset_version_jobs
-    rows = metastore.db.execute(
-        sa.select(links.c.job_id, links.c.is_creator).where(
-            links.c.dataset_version_id == version_id
+        metastore.publish_dataset_version(
+            ds, "1.0.0", job_id=job_id, dependencies=[(source, "1.0.0")], **values
         )
+
+    _assert_not_published(metastore, ds.name)
+
+
+@pytest.mark.parametrize(
+    "reserved_with_source", [False, True], ids=["warehouse", "external"], indirect=True
+)
+def test_publish_rolls_back_when_its_last_write_fails(
+    metastore, monkeypatch, reserved_with_source
+):
+    ds, source, job_id, values = reserved_with_source
+    monkeypatch.setattr(
+        metastore, "update_dataset", Mock(side_effect=RuntimeError("boom"))
     )
-    assert sorted((str(job), creator) for job, creator in rows) == sorted(
-        [(other, False), (owner, True)]
+
+    with pytest.raises(RuntimeError, match="boom"):
+        metastore.publish_dataset_version(
+            ds, "1.0.0", job_id=job_id, dependencies=[(source, "1.0.0")], **values
+        )
+
+    _assert_not_published(metastore, ds.name)
+
+
+@pytest.mark.parametrize(
+    "reserved_with_source", [True], ids=["external"], indirect=True
+)
+def test_repeated_publish_records_dependencies_once(metastore, reserved_with_source):
+    ds, source, job_id, values = reserved_with_source
+
+    values["preview"] = [{"id": 1}]
+
+    for _ in range(2):
+        published = metastore.publish_dataset_version(
+            ds, "1.0.0", job_id=job_id, dependencies=[(source, "1.0.0")], **values
+        )
+
+    assert published.get_version("1.0.0").preview == [{"id": 1}]
+
+    dependencies = metastore.get_direct_dataset_dependencies(ds, "1.0.0")
+    assert [(d.name, d.version) for d in dependencies] == [("publish-source", "1.0.0")]
+    assert _linked_jobs(metastore, ds.get_version("1.0.0").id) == [job_id]
+
+
+@pytest.mark.parametrize(
+    "reserved_with_source", [False, True], ids=["warehouse", "external"], indirect=True
+)
+def test_publish_of_deleted_version_raises_concurrent_modification(
+    metastore, reserved_with_source
+):
+    ds, source, job_id, values = reserved_with_source
+    metastore.remove_dataset_version(
+        metastore.get_dataset(ds.name, versions=["1.0.0"]), "1.0.0"
     )
+
+    with pytest.raises(ConcurrentDatasetModificationError):
+        metastore.publish_dataset_version(
+            ds, "1.0.0", job_id=job_id, dependencies=[(source, "1.0.0")], **values
+        )
+
+
+@pytest.mark.parametrize(
+    "reserved_with_source", [True], ids=["external"], indirect=True
+)
+def test_repeated_publish_of_removed_version_fails(metastore, reserved_with_source):
+    ds, _, job_id, values = reserved_with_source
+    published = metastore.publish_dataset_version(ds, "1.0.0", job_id=job_id, **values)
+    metastore.update_dataset_version(
+        metastore.get_dataset(ds.name, versions=["1.0.0"]),
+        "1.0.0",
+        status=DatasetStatus.REMOVING,
+    )
+
+    with pytest.raises(ConcurrentDatasetModificationError):
+        metastore.publish_dataset_version(published, "1.0.0", job_id=job_id, **values)

@@ -7,7 +7,7 @@ import socket
 import sys
 import time
 from collections.abc import Iterable, Iterator, Sequence
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import contextmanager, suppress
 from copy import copy
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -1059,64 +1059,22 @@ class Catalog:
         dataset: DatasetRecord,
         version: str,
         *,
-        error_message: str = "",
-        error_stack: str = "",
         script_output: str = "",
         expected_job_id: str | None = None,
         dependencies: Sequence[tuple[DatasetRecord, str]] = (),
         **kwargs,
     ) -> DatasetRecord:
-        """Finalize a dataset version after its rows table has been populated.
+        """Finalize a dataset version after its data has been written.
 
-        This refreshes warehouse-derived metadata, links the version to
-        ``expected_job_id`` and adds ``dependencies``, then marks the version
-        as COMPLETE.
+        A warehouse version gets its stats and preview from its rows table, an
+        external one from ``kwargs``. The version is then published with
+        ``expected_job_id`` as its creator and ``dependencies``.
         """
         dataset_version = dataset.get_version(version)
         if dataset_version.is_external:
-            storage = kwargs.get("storage", dataset_version.storage)
-            self._validate_storage(storage, complete=True)
-            if expected_job_id:
-                self.metastore.link_dataset_version_to_job(
-                    dataset_version.id, expected_job_id, is_creator=True
-                )
-            for dep_dataset, dep_version in self.metastore._dependency_records(
-                dependencies
-            ):
-                self.metastore.add_dataset_dependency(
-                    dataset, version, dep_dataset, dep_version
-                )
-
-            status_fields: dict[str, Any] = {
-                "status": DatasetStatus.COMPLETE,
-                "finished_at": datetime.now(UTC),
-            }
-            if script_output:
-                status_fields["script_output"] = script_output
-            db = getattr(self.metastore, "db", None)
-            txn = db.transaction() if db is not None else nullcontext()
-            with txn:
-                updated = self.metastore.update_dataset_version(
-                    dataset,
-                    version,
-                    expected_status=DatasetStatus.CREATED,
-                    expected_job_id=expected_job_id,
-                    **{**kwargs, "storage": storage, **status_fields},
-                )
-                if updated is None:
-                    raise ConcurrentDatasetModificationError(
-                        f"Could not save {dataset.name}@{version}: "
-                        "the version was removed or modified before save completed. "
-                        "This usually means it was deleted concurrently - please retry."
-                    )
-                if updated.storage != storage:
-                    raise DataChainError(
-                        f"Could not save {dataset.name}@{version}: "
-                        "metastore did not persist external storage metadata"
-                    )
-                return self.metastore.update_dataset(dataset, **status_fields)
-
-        if "storage" in kwargs:
+            kwargs.setdefault("storage", dataset_version.storage)
+            self._validate_storage(kwargs["storage"], complete=True)
+        elif "storage" in kwargs:
             raise ValueError("Cannot set storage on a warehouse dataset version")
 
         # Guard against a concurrent remove_dataset_version (usually GC, but
@@ -1125,16 +1083,15 @@ class Catalog:
         # finalize) and ConcurrentDatasetModificationError (expected_status
         # guard lost to a concurrent state change). Anything else propagates.
         try:
-            values = {**kwargs, **self.dataset_version_warehouse_info(dataset, version)}
+            if not dataset_version.is_external:
+                kwargs |= self.dataset_version_warehouse_info(dataset, version)
             return self.metastore.publish_dataset_version(
                 dataset,
                 version,
                 job_id=expected_job_id,
                 dependencies=dependencies,
-                error_message=error_message,
-                error_stack=error_stack,
                 script_output=script_output,
-                **values,
+                **kwargs,
             )
         except (TableMissingError, ConcurrentDatasetModificationError) as e:
             raise ConcurrentDatasetModificationError(
@@ -2245,8 +2202,6 @@ class Catalog:
                 self.complete_dataset_version(
                     local_ds,
                     local_ds_version,
-                    error_message=remote_ds_version.error_message,
-                    error_stack=remote_ds_version.error_stack,
                     script_output=remote_ds_version.script_output,
                     num_objects=remote_ds_version.num_objects,
                     size=remote_ds_version.size,
@@ -2332,8 +2287,6 @@ class Catalog:
                     self.complete_dataset_version(
                         local_ds,
                         local_ds_version,
-                        error_message=remote_ds_version.error_message,
-                        error_stack=remote_ds_version.error_stack,
                         script_output=remote_ds_version.script_output,
                     )
                 except Exception:

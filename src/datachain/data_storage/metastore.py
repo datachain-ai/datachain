@@ -45,7 +45,6 @@ from datachain.checkpoint_event import (
 from datachain.data_storage import JobQueryType, JobStatus
 from datachain.data_storage.serializer import Serializable
 from datachain.dataset import (
-    DEFAULT_DATASET_VERSION,
     SESSION_DATASET_PREFIX,
     DatasetDependency,
     DatasetListRecord,
@@ -579,17 +578,6 @@ class AbstractMetastore(ABC, Serializable):
             attrs=dataset.attrs,
         )
 
-    @staticmethod
-    def _next_auto_version(dataset: DatasetRecord, update_version: str | None) -> str:
-        """Compute the next version for a dataset based on the update strategy."""
-        if not dataset.all_versions:
-            return DEFAULT_DATASET_VERSION
-        if update_version == "major":
-            return dataset.next_version_major
-        if update_version == "minor":
-            return dataset.next_version_minor
-        return dataset.next_version_patch
-
     def _claim_dataset_version(
         self,
         dataset: DatasetRecord,
@@ -617,7 +605,7 @@ class AbstractMetastore(ABC, Serializable):
         """
         max_retries = _MAX_VERSION_CLAIM_RETRIES
         extra: dict[str, Any] = {"storage": storage} if storage is not None else {}
-        target_version = version or self._next_auto_version(dataset, update_version)
+        target_version = version or dataset.next_version(update_version)
 
         for attempt in range(1 + max_retries):
             if dataset.has_version(target_version):
@@ -659,9 +647,7 @@ class AbstractMetastore(ABC, Serializable):
                 dataset = self._recreate_dataset(
                     dataset, name, project, schema, feature_schema, query_script
                 )
-                target_version = version or self._next_auto_version(
-                    dataset, update_version
-                )
+                target_version = version or dataset.next_version(update_version)
                 continue
 
             if version_created:
@@ -692,7 +678,7 @@ class AbstractMetastore(ABC, Serializable):
                 dataset = self._recreate_dataset(
                     dataset, name, project, schema, feature_schema, query_script
                 )
-            target_version = self._next_auto_version(dataset, update_version)
+            target_version = dataset.next_version(update_version)
 
         if version:
             raise DatasetInvalidVersionError(
@@ -711,8 +697,6 @@ class AbstractMetastore(ABC, Serializable):
         *,
         job_id: str | None = None,
         dependencies: Sequence[tuple[DatasetRecord, str]] = (),
-        error_message: str = "",
-        error_stack: str = "",
         script_output: str = "",
         **values,
     ) -> DatasetRecord:
@@ -720,40 +704,49 @@ class AbstractMetastore(ABC, Serializable):
 
         Links the version to ``job_id`` as its creator, adds ``dependencies``
         (a session dataset is replaced by its own direct dependencies) and
-        writes ``values`` such as stats and preview. Writes only apply while the
-        version is CREATED and, with ``job_id``, still owned by that job.
+        writes ``values`` such as stats, preview and storage together with the
+        status. That write only applies while the version is CREATED and, with
+        ``job_id``, owned by that job.
         """
-        # Guarded write first: linking sets the version owner to job_id.
-        if values and (
-            self.update_dataset_version(
-                dataset,
-                version,
-                expected_status=DatasetStatus.CREATED,
-                expected_job_id=job_id,
-                **values,
-            )
-            is None
-        ):
-            raise ConcurrentDatasetModificationError(
-                f"Could not update status of {dataset.name}@{version}: "
-                f"current owner is not {job_id}"
-            )
-        if job_id:
-            self.link_dataset_version_to_job(
-                dataset.get_version(version).id, job_id, is_creator=True
-            )
-        for dep_dataset, dep_version in self._dependency_records(dependencies):
-            self.add_dataset_dependency(dataset, version, dep_dataset, dep_version)
-        return self.update_dataset_status(
+        dataset_version = dataset.get_version(version)
+        # An external version can be published again with the same storage. Its
+        # job and dependencies are already recorded then.
+        if dataset_version.status != DatasetStatus.COMPLETE:
+            if job_id:
+                self.link_dataset_version_to_job(
+                    dataset_version.id, job_id, is_creator=True
+                )
+            for dep_dataset, dep_version in self._dependency_records(dependencies):
+                self.add_dataset_dependency(dataset, version, dep_dataset, dep_version)
+
+        completion: dict[str, Any] = {
+            "status": DatasetStatus.COMPLETE,
+            "finished_at": datetime.now(UTC),
+        }
+        if script_output:
+            completion["script_output"] = script_output
+
+        # Last, so that a COMPLETE version always has its job and dependencies,
+        # also in a metastore that runs these writes one by one.
+        updated = self.update_dataset_version(
             dataset,
-            DatasetStatus.COMPLETE,
-            version=version,
-            error_message=error_message,
-            error_stack=error_stack,
-            script_output=script_output,
+            version,
             expected_status=DatasetStatus.CREATED,
             expected_job_id=job_id,
+            **values,
+            **completion,
         )
+        if updated is None:
+            raise ConcurrentDatasetModificationError(
+                f"Could not publish {dataset.name}@{version}: "
+                f"it is not in CREATED or not owned by job {job_id}"
+            )
+        if "storage" in values and updated.storage != values["storage"]:
+            raise DataChainError(
+                f"Could not save {dataset.name}@{version}: "
+                "metastore did not persist external storage metadata"
+            )
+        return self.update_dataset(dataset, **completion)
 
     def _dependency_records(
         self, dependencies: Sequence[tuple[DatasetRecord, str]]
@@ -1050,11 +1043,7 @@ class AbstractMetastore(ABC, Serializable):
         job_id: str,
         is_creator: bool = False,
     ) -> None:
-        """Link dataset version to job. Must be atomic.
-
-        As creator, also make the job the version's owner, raising
-        :class:`ConcurrentDatasetModificationError` if another job owns it.
-        """
+        """Link dataset version to the job that created it or reused it."""
 
     @abstractmethod
     def get_dataset_version_for_job_ancestry(
@@ -1730,6 +1719,23 @@ class AbstractDBMetastore(AbstractMetastore):
         version_created = dataset_version.uuid == my_uuid
 
         return dataset, version_created
+
+    def publish_dataset_version(
+        self, dataset: DatasetRecord, version: str, **kwargs
+    ) -> DatasetRecord:
+        with self.db.transaction():
+            # The caller's record can be older than a removal or another publish.
+            try:
+                current = self.get_dataset_by_version_uuid(
+                    dataset.get_version(version).uuid,
+                    include_incomplete=True,
+                    include_preview=True,
+                )
+            except DatasetNotFoundError as exc:
+                raise ConcurrentDatasetModificationError(
+                    f"Could not publish {dataset.name}@{version}: it was removed"
+                ) from exc
+            return super().publish_dataset_version(current, version, **kwargs)
 
     def remove_dataset(self, dataset: DatasetRecord) -> None:
         """Removes dataset."""
@@ -3390,34 +3396,16 @@ class AbstractDBMetastore(AbstractMetastore):
         job_id: str,
         is_creator: bool = False,
     ) -> None:
-        with self.db.transaction():
-            if is_creator:
-                dv = self._datasets_versions
-                update_query = (
-                    self._datasets_versions_update()
-                    .where(
-                        dv.c.id == dataset_version_id,
-                        or_(dv.c.job_id.is_(None), dv.c.job_id == job_id),
-                    )
-                    .values(job_id=job_id)
-                )
-                if self.db.execute(update_query).rowcount == 0:  # type: ignore[attr-defined]
-                    raise ConcurrentDatasetModificationError(
-                        f"Dataset version {dataset_version_id} is missing or "
-                        f"owned by a job other than {job_id}"
-                    )
-
-            # Insert into junction table
-            query = self._dataset_version_jobs_insert().values(
-                dataset_version_id=dataset_version_id,
-                job_id=job_id,
-                is_creator=is_creator,
-                created_at=datetime.now(UTC),
-            )
-            query = query.on_conflict_do_nothing(  # type: ignore[attr-defined]
-                index_elements=["dataset_version_id", "job_id"]
-            )
-            self.db.execute(query)
+        query = self._dataset_version_jobs_insert().values(
+            dataset_version_id=dataset_version_id,
+            job_id=job_id,
+            is_creator=is_creator,
+            created_at=datetime.now(UTC),
+        )
+        query = query.on_conflict_do_nothing(  # type: ignore[attr-defined]
+            index_elements=["dataset_version_id", "job_id"]
+        )
+        self.db.execute(query)
 
     def get_ancestor_job_ids(self, job_id: str) -> list[str]:
         """Get all ancestor job IDs using recursive CTE."""
