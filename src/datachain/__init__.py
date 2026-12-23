@@ -75,6 +75,7 @@ if TYPE_CHECKING:
     from datachain.lib.model_store import ModelStore
     from datachain.lib.namespaces import delete_namespace
     from datachain.lib.projects import create as create_project
+    from datachain.lib.time_window import TimeWindow
     from datachain.lib.tree_file import TreeFile
     from datachain.lib.udf import Aggregator, BatchMapper, Generator, Mapper
     from datachain.lib.utils import AbstractUDF
@@ -124,6 +125,7 @@ _LAZY = {
     "Sys": "datachain.lib.dc:Sys",
     "TarVFile": "datachain.lib.file:TarVFile",
     "TextFile": "datachain.lib.file:TextFile",
+    "TimeWindow": "datachain.lib.time_window:TimeWindow",
     "TreeFile": "datachain.lib.tree_file:TreeFile",
     "UnionSchemaMismatchError": "datachain.query.dataset:UnionSchemaMismatchError",
     "Video": "datachain.lib.file:Video",
@@ -207,6 +209,7 @@ __all__ = [
     "Sys",
     "TarVFile",
     "TextFile",
+    "TimeWindow",
     "TreeFile",
     "UnionSchemaMismatchError",
     "Video",
