@@ -426,6 +426,44 @@ loader = DataLoader(ds, batch_size=32, shuffle=True, num_workers=4)
 
 By default (`compute_stats=False`), `ds.meta.stats` reuses existing stats only when valid for the selection (otherwise `{}`); pass `compute_stats=True` to compute numeric stats lazily on first access.
 
+## HDF5 Files (`dc.read_hdf5`)
+
+`dc.read_hdf5()` indexes HDF5 files (`*.h5`, `*.hdf5`) into a `DataChain` with one row per HDF5 group in an `hdf5` ([`Hdf5Group`](../references/data-types/hdf5.md)) column. Requires `pip install 'datachain[hdf5]'`.
+
+HDF5 is a hierarchical container (like a filesystem inside a single file): **groups** act like folders, and **datasets** inside them hold the actual n-dimensional arrays. `read_hdf5()` only indexes group and dataset metadata (`shape`, `dtype`, `attrs`) upfront — **the array bytes stay inside the `.h5` file** and are not loaded until you explicitly read a slice.
+
+```python
+import datachain as dc
+
+groups = dc.read_hdf5("s3://bucket/experiments/", group="/runs")
+groups.show(2)
+```
+
+```text
+    hdf5.file.path          hdf5.group_path  hdf5.num_steps  hdf5.datasets                                         hdf5.attrs
+0   experiments/exp_01.h5   /runs/run_0      1200            [{name: "measurements", shape: [1200, 14], ...}, ...]  {"sensor": "imu"}
+1   experiments/exp_01.h5   /runs/run_1      850             [{name: "measurements", shape: [850, 14], ...}, ...]   {"sensor": "imu"}
+```
+
+Layout profiles are auto-detected per file (`profile="auto"`): `generic` (root `/` or subgroups of `group=`), plus built-in robotics layouts `aloha` (root `/`), `robomimic`, and `isaac_lab` (subgroups under `/data/<demo>`).
+
+**Filter on metadata first, then read array slices lazily with `Hdf5Group.read_dataset()`.** Each call opens the `.h5` file read-only, reads only the requested slice along axis 0, and closes it — no `h5py.File` handle is kept on models or inherited across forked worker processes:
+
+```python
+def mean_signal_norm(group: dc.Hdf5Group) -> float:
+    values = group.read_dataset("measurements", start=0, stop=64)
+    return float((values**2).sum(axis=-1).mean() ** 0.5)
+
+
+valid = groups.filter(
+    (dc.C("hdf5.num_steps") >= 100) & (dc.func.array.length("hdf5.issues") == 0)
+)
+scored = valid.settings(parallel=8).map(norm=mean_signal_norm, params=["hdf5"])
+```
+
+- **Error handling:** By default (`missing="raise"`), corrupt files or missing groups raise `FileError`. Pass `missing="keep"` to retain rows with details in `hdf5.issues`, or `missing="skip"` to drop them with a warning.
+- **External links:** HDF5 `ExternalLink` targets and virtual datasets referencing external files (including nested or same-file virtual datasets targeting external links) cannot be resolved when streaming from remote storage or reading a relocated cache copy; accessing them with `read_dataset()` raises `FileError`. Dataset-level external links are recorded in `hdf5.issues`, while externally linked subgroups follow the `missing` policy (`"raise"`, `"keep"`, or `"skip"`).
+
 ## SQL Databases
 
 `read_database()` connects to any SQLAlchemy-compatible database:

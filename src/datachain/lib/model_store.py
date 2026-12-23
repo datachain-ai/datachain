@@ -17,6 +17,8 @@ BUILTIN_MODELS = {
     "HFAudio": "datachain.lib.hf",
     "HFClassLabel": "datachain.lib.hf",
     "HFImage": "datachain.lib.hf",
+    "Hdf5DatasetMeta": "datachain.lib.hdf5",
+    "Hdf5Group": "datachain.lib.hdf5",
     "Image": "datachain.lib.file",
     "ImageFile": "datachain.lib.file",
     "Laion": "datachain.lib.webdataset_laion",
