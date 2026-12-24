@@ -2634,3 +2634,12 @@ def test_sample_chunk(catalog_tmpfile):
     assert set(l0).isdisjoint(set(l1))
     assert set(l0) | set(l1) == expected_lim
     assert all(i < 20 for i in expected_lim)
+
+
+def test_filter_products_by_original_code_after_renaming(test_session):
+    products = dc.read_values(
+        prefix=["UK", "JP"], code=["101", "102"], session=test_session
+    ).save("products")
+    catalog = products.select(region=dc.C.prefix, sku=dc.C.code)
+    match = catalog.filter(dc.C.prefix + dc.C.code == "UK101")
+    assert match.to_list("region", "sku") == [("UK", "101")]

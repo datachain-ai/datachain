@@ -278,13 +278,13 @@ def test_trailing_underscore_selection_grouping_order_mutate_and_merge(
         "my__file"
     ) == [Item(name="f1", val=5), Item(name="f1", val=6)]
 
-    for total_expr, part_expr in (
-        (func.sum("file_.val"), "file_.name"),
-        (func.sum(C("file_.val")), C("file_.name")),
+    # Named paths retain the model, while a scalar expression receives gr_N.
+    for total_expr, part_expr, output in (
+        (func.sum("file_.val"), "file_.name", "file_.name"),
+        (func.sum(C("file_.val")), C("file_.name"), "gr_0"),
     ):
-        assert rows.group_by(total=total_expr, partition_by=part_expr).to_list(
-            "file_.name", "total"
-        ) == [("x", 30)]
+        grouped = rows.group_by(total=total_expr, partition_by=part_expr)
+        assert grouped.to_list(output, "total") == [("x", 30)]
 
     assert rows.order_by("file_.val", descending=True).to_values("id") == [2, 1]
     assert rows.mutate(name_len=func.string.length("file_.name")).order_by(
@@ -828,3 +828,43 @@ def test_diff_status_col_rejects_case_insensitive_collision(test_session):
     c2 = dc.read_values(a=[1, 2], v=[10, 99], session=test_session)
     with pytest.raises(DataChainColumnError):
         c1.diff(c2, on="a", status_col="A", same=True)
+
+
+def _make_inner(id: int) -> Inner:
+    return Inner(x=id * 100)
+
+
+def test_fill_map_rejects_a_duplicate_nested_field(test_session):
+    rows = dc.read_values(id=[1, 2], box__x=[7, 8], session=test_session)
+    with pytest.raises((ValueError, DataChainColumnError), match="box__x"):
+        rows.fill_map(where=C.id == 1, box=_make_inner).to_list()
+
+
+def test_fill_map_keeps_a_distinct_flat_field(test_session):
+    def make_box(id: int) -> Other:
+        return Other(y=id * 100)
+
+    rows = dc.read_values(id=[1, 2], box__x=[7, 8], session=test_session)
+    result = rows.fill_map(where=C.id == 1, box=make_box)
+    assert result.order_by("id").to_list("id", "box__x", "box") == [
+        (1, 7, Other(y=100)),
+        (2, 8, None),
+    ]
+
+
+def test_fill_map_keeps_a_similarly_named_model(test_session):
+    rows = dc.read_values(id=[1, 2], a_=[Inner(x=1), Inner(x=2)], session=test_session)
+    result = rows.fill_map(where=C.id == 1, a=_make_inner)
+    assert result.order_by("id").to_list("id", "a_", "a") == [
+        (1, Inner(x=1), Inner(x=100)),
+        (2, Inner(x=2), None),
+    ]
+
+
+def test_fill_map_replaces_an_existing_model_on_matching_rows(test_session):
+    rows = dc.read_values(id=[1, 2], box=[Inner(x=1), Inner(x=2)], session=test_session)
+    result = rows.fill_map(where=C.id == 1, box=_make_inner)
+    assert result.order_by("id").to_list("id", "box") == [
+        (1, Inner(x=100)),
+        (2, Inner(x=2)),
+    ]

@@ -783,3 +783,26 @@ def test_aggregate_where_composition_window_group_runs_and_ds_c(test_session):
         ("a", 1, 1, 20),
         ("b", 1, 0, None),
     ]
+
+
+def test_any_value_with_no_matching_sales(test_session):
+    sales = dc.read_values(price=[2, 3], session=test_session)
+    expensive = sales.filter(dc.C.price > 10)
+    result = expensive.group_by(example=func.any_value("price"))
+    assert result.to_values("example") == [None]
+    assert result.schema["example"] == int | None
+
+
+def test_mutate_keeps_each_sale_with_the_total(test_session):
+    sales = dc.read_values(price=[2, 3], session=test_session)
+    result = sales.mutate(total=func.sum("price")).order_by("price")
+    assert result.to_list("price", "total") == [(2, 5), (3, 5)]
+
+
+def test_sum_with_model_column(test_session):
+    downloads = dc.read_values(
+        file=[dc.File(path="a.txt"), dc.File(path="b.txt")],
+        size=[20, 30],
+        session=test_session,
+    )
+    assert downloads.sum("size") == 50
