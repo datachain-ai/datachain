@@ -19,10 +19,13 @@ from typing import Literal, Union
 import pytest
 
 import datachain as dc
-from datachain import C, func
+from datachain import C, File, TextFile, func
 from datachain.lib.data_model import DataModel
-from datachain.lib.signal_schema import SignalResolvingError
-from datachain.lib.utils import DataChainColumnError, DataChainParamsError
+from datachain.lib.utils import (
+    DataChainColumnError,
+    DataChainError,
+    DataChainParamsError,
+)
 
 
 class _Foo(DataModel):
@@ -564,8 +567,12 @@ def test_merge_widens_union_on_the_padded_side(test_session):
     assert merged.signals_schema.values["value"] == int | str | None
 
 
-def test_to_storage_takes_a_type_qualified_signal(tmp_path, test_session):
-    from datachain.lib.file import ImageFile, TextFile
+@pytest.mark.parametrize("signal", ["f", "f.TextFile"])
+def test_to_storage_takes_union_root_or_type_qualified_signal(
+    tmp_path, test_session, signal
+):
+    """Exporting a file union works via either root signal or type-qualified arm."""
+    from datachain import ImageFile
 
     src = tmp_path / "a.txt"
     src.write_text("hi")
@@ -575,10 +582,7 @@ def test_to_storage_takes_a_type_qualified_signal(tmp_path, test_session):
         session=test_session,
     )
     out = tmp_path / "out"
-    with pytest.raises(SignalResolvingError, match=r"ambiguous|not found"):
-        chain.to_storage(out.as_posix(), signal="f", placement="filename")
-
-    chain.to_storage(out.as_posix(), signal="f.TextFile", placement="filename")
+    chain.to_storage(out.as_posix(), signal=signal, placement="filename")
     assert (out / "a.txt").read_text() == "hi"
 
 
@@ -936,6 +940,7 @@ def test_column_optional_model_message(test_session):
 
 
 def test_window_over_readable_arm_path(test_session):
+    """Window ``partition_by`` accepts readable arm paths and rejects ``__``."""
     chain = dc.read_values(
         id=[1, 2, 3, 4, 5],
         value=[5, "x", 5, "y", 2],
@@ -943,12 +948,17 @@ def test_window_over_readable_arm_path(test_session):
         session=test_session,
     )
 
-    def row_numbers(arm_path):
-        w = func.window(partition_by=arm_path, order_by="id")
-        return chain.mutate(rn=func.row_number().over(w)).order_by("id").to_values("rn")
+    w = func.window(partition_by="value.int", order_by="id")
+    assert chain.mutate(rn=func.row_number().over(w)).order_by("id").to_values(
+        "rn"
+    ) == [1, 1, 2, 2, 1]
 
-    # readable arm path and its DB-name form resolve to the same slot
-    assert row_numbers("value.int") == row_numbers("value__int")
+    with pytest.raises(DataChainError, match="not found"):
+        chain.mutate(
+            rn=func.row_number().over(
+                func.window(partition_by="value__int", order_by="id")
+            )
+        )
 
 
 def test_union_arm_name_collision_errors(test_session):
@@ -976,3 +986,131 @@ def test_union_udf_parent_and_child_overlap(test_session):
         chain.map(result=describe, params=["value.int", "value"], output=str),
         "result",
     ) == [(1, "1:1"), (2, "None:a")]
+
+
+def test_read_records_model_type_validation_and_subclass_flattening(test_session):
+    class _M(DataModel):
+        x: int
+
+    class _M2(DataModel):
+        x: int
+        z: int
+
+    class _N(DataModel):
+        y: int
+
+    with pytest.raises(DataChainParamsError, match="Expected model value"):
+        dc.read_records([{"k": 5}], schema={"k": _M}, session=test_session)
+    with pytest.raises(DataChainParamsError, match="Expected"):
+        dc.read_records([{"k": _N(y=1)}], schema={"k": _M}, session=test_session)
+    with pytest.raises(DataChainParamsError, match="Expected"):
+        dc.read_records([{"k": _N(y=1)}], schema={"k": _M2}, session=test_session)
+
+    class _ExtraFile(File):
+        extra: str = "x"
+
+    # Extra-field subclass flattens consistently for both required and Optional models.
+    req_f = dc.read_records(
+        [{"f": _ExtraFile(path="a.txt", extra="hi")}],
+        schema={"f": File},
+        session=test_session,
+    ).to_values("f")
+    opt_f = dc.read_records(
+        [{"f": _ExtraFile(path="a.txt", extra="hi")}],
+        schema={"f": File | None},
+        session=test_session,
+    ).to_values("f")
+    assert [f.path for f in req_f] == ["a.txt"]
+    assert [f.path for f in opt_f] == ["a.txt"]
+
+    # Base File -> Optional[TextFile] is rejected consistently with read_values().
+    with pytest.raises(DataChainParamsError):
+        dc.read_records(
+            [{"f": File(path="a.txt")}],
+            schema={"f": TextFile | None},
+            session=test_session,
+        )
+
+
+def test_multi_output_subclass_flattening_does_not_corrupt_neighbors(test_session):
+    class _Base(DataModel):
+        val: int
+
+    class _Plus(_Base):
+        extra: int
+
+    p = _Plus(val=1, extra=42)
+    expected = [(_Base(val=1), 3)]
+
+    rv = dc.read_values(
+        m=[p], n=[3], output={"m": _Base, "n": int}, session=test_session
+    )
+    assert rv.to_list("m", "n") == expected
+    assert rv.save("subclass_flat_rv").to_list("m", "n") == expected
+
+    rr = dc.read_records(
+        [{"m": p, "n": 3}], schema={"m": _Base, "n": int}, session=test_session
+    )
+    assert rr.to_list("m", "n") == expected
+
+    mapped = dc.read_values(i=[1], session=test_session).map(
+        lambda i: (_Plus(val=i, extra=42), 3),
+        output={"m": _Base, "n": int},
+    )
+    assert mapped.to_list("m", "n") == expected
+
+    generated = dc.read_values(i=[1], session=test_session).gen(
+        lambda i: [(_Plus(val=i, extra=42), 3)],
+        output={"m": _Base, "n": int},
+    )
+    assert generated.to_list("m", "n") == expected
+
+    # Wrapped model holding a subclass + adjacent output must not shift/corrupt columns.
+    class _Row(DataModel):
+        m: _Plus
+        n: int
+
+    class _BadRow(DataModel):
+        a: int
+        b: int
+        c: int
+
+    class _Pair(DataModel):
+        a: int
+        b: int
+
+    class _ScalarInModelRow(DataModel):
+        m: int
+        n: int
+
+    base_i = dc.read_values(i=[1], session=test_session)
+    for op in ("map", "gen", "flat_map"):
+        fn = (
+            (lambda i: _Row(m=_Plus(val=i, extra=42), n=3))
+            if op == "map"
+            else (lambda i: [_Row(m=_Plus(val=i, extra=42), n=3)])
+        )
+        out = getattr(base_i, op)(fn, output={"m": _Base, "n": int})
+        assert out.save(f"wrap_subclass_{op}").to_list("m", "n") == expected
+
+        bad_tuple_fn = (lambda i: (1, 3)) if op == "map" else (lambda i: [(1, 3)])
+        with pytest.raises((ValueError, DataChainParamsError)):
+            getattr(base_i, op)(bad_tuple_fn, output={"m": _Pair, "n": int}).to_list(
+                "m", "n"
+            )
+
+        bad_wrap_fn = (
+            (lambda i: _ScalarInModelRow(m=1, n=3))
+            if op == "map"
+            else (lambda i: [_ScalarInModelRow(m=1, n=3)])
+        )
+        with pytest.raises((ValueError, DataChainParamsError)):
+            getattr(base_i, op)(bad_wrap_fn, output={"m": _Pair, "n": int}).to_list(
+                "m", "n"
+            )
+
+    with pytest.raises((ValueError, DataChainParamsError)):
+        base_i.map(
+            lambda i: _BadRow(a=i, b=2, c=3),
+            output={"m": _Base, "n": int},
+        ).to_list("m", "n")

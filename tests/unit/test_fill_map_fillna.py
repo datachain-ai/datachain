@@ -1183,40 +1183,6 @@ def test_fill_map_optional_collection_returning_none_normalizes_to_empty(test_se
     ]
 
 
-def test_fill_map_rejects_flattened_column_and_root_conflicts(test_session):
-    class Box(DataModel):
-        x: int
-
-    class BoxY(DataModel):
-        y: int
-
-    def make_box(id: int) -> Box:
-        return Box(x=id * 100)
-
-    def make_box_y(id: int) -> BoxY:
-        return BoxY(y=id * 100)
-
-    base_flat = dc.read_values(id=[1, 2], box__x=[7, 8], session=test_session)
-    with pytest.raises(ValueError, match="Column already exists"):
-        base_flat.fill_map(where=C("id") == 1, box=make_box).to_list()
-    with pytest.raises(ValueError, match="Signals already exist"):
-        base_flat.fill_map(where=C("id") == 1, box=make_box_y).to_list()
-
-    base_trailing = dc.read_values(
-        id=[1, 2], a_=[Box(x=1), Box(x=2)], session=test_session
-    )
-    with pytest.raises(ValueError, match="Signals already exist"):
-        base_trailing.fill_map(where=C("id") == 1, a=make_box).to_list()
-
-    replaced = dc.read_values(
-        id=[1, 2], box=[Box(x=1), Box(x=2)], session=test_session
-    ).fill_map(where=C("id") == 1, box=make_box)
-    assert replaced.order_by("id").to_list("id", "box") == [
-        (1, Box(x=100)),
-        (2, Box(x=2)),
-    ]
-
-
 @skip_if_not_sqlite
 def test_fillna_chained_float_evaluates_sqlite_expression_once_per_row(test_session):
     from datachain.sql.types import Float

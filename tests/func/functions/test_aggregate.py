@@ -783,3 +783,12 @@ def test_aggregate_where_composition_window_group_runs_and_ds_c(test_session):
         ("a", 1, 1, 20),
         ("b", 1, 0, None),
     ]
+
+
+def test_sum_with_model_column(test_session):
+    downloads = dc.read_values(
+        file=[dc.File(path="a.txt"), dc.File(path="b.txt")],
+        size=[20, 30],
+        session=test_session,
+    )
+    assert downloads.sum("size") == 50
