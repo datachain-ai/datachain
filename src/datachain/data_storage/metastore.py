@@ -1724,6 +1724,7 @@ class AbstractDBMetastore(AbstractMetastore):
         self, dataset: DatasetRecord, version: str, **kwargs
     ) -> DatasetRecord:
         with self.db.transaction():
+            self._lock_dataset(dataset)
             # The caller's record can be older than a removal or another publish.
             try:
                 current = self.get_dataset_by_version_uuid(
@@ -1736,6 +1737,16 @@ class AbstractDBMetastore(AbstractMetastore):
                     f"Could not publish {dataset.name}@{version}: it was removed"
                 ) from exc
             return super().publish_dataset_version(current, version, **kwargs)
+
+    def _lock_dataset(self, dataset: DatasetRecord) -> None:
+        # Removal locks the dataset row before the version row. A transaction that
+        # writes both has to start with the same one, or the two can deadlock.
+        d = self._datasets
+        self.db.execute(
+            self._datasets_select(d.c.id)
+            .where(d.c.id == dataset.id)
+            .with_for_update(key_share=True)
+        )
 
     def remove_dataset(self, dataset: DatasetRecord) -> None:
         """Removes dataset."""
@@ -2522,6 +2533,7 @@ class AbstractDBMetastore(AbstractMetastore):
             update_data["error_stack"] = error_stack
 
         with self.db.transaction():
+            self._lock_dataset(dataset)
             if version:
                 # Two-step write: first the version row (with the optional
                 # status/owner guard), then the parent dataset row below. If
