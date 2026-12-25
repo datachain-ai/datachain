@@ -837,3 +837,53 @@ def test_between_zero_offset_window_and_optional_datetime_cast(test_session):
     vals = casted.order_by("id").to_values("dt_str")
     assert vals[0] is not None and "2026-01-01" in vals[0]
     assert vals[1:] == [None, None, None]
+
+
+@pytest.mark.parametrize(
+    "score",
+    [
+        func.ifelse(C.points >= 0, C.points, func.array.contains("weights", 0.2)),
+        C.points + func.string.length("name") * 2,
+        C.points + func.cast(func.string.length("name") * 0.1, int),
+        func.case((C.points > 0.5, C.points), else_=0),
+    ],
+    ids=["fallback", "bonus", "rounded-bonus", "threshold"],
+)
+def test_pair_by_preserves_one_point_lead_for_large_scores(test_session, score):
+    # Converting these adjacent scores to floats would turn the lead into a tie.
+    entries = dc.read_values(
+        batch=["a", "a"],
+        points=[2**53, 2**53 + 1],
+        weights=[[0.1], [0.2]],
+        name=["lo", "hi"],
+        session=test_session,
+    )
+    pairs = pair_by(entries, "batch", score=score, value="name")
+    assert pairs.to_list("high", "low", "margin") == [("hi", "lo", 1.0)]
+
+
+@pytest.mark.parametrize(
+    ("score", "margin"),
+    [
+        (C.votes, 2),
+        (func.cast("rating", float), 1.5),
+        (func.case((C.votes > 2, C.rating_value), else_=0), 2.5),
+        (func.least(func.cast("votes", float), 2.5), 1.5),
+        (func.least("votes", 1.5), 0.5),
+    ],
+    ids=["column", "cast", "conditional", "capped-float", "capped-integer"],
+)
+def test_pair_by_keeps_exact_score_margin(test_session, score, margin):
+    entries = dc.read_values(
+        batch=["a", "a"],
+        votes=[1, 3],
+        rating=["1.5", "3.0"],
+        rating_value=[2.5, 2.5],
+        name=["hi", "hello"],
+        session=test_session,
+    )
+    kept = pair_by(entries, "batch", score=score, value="name", min_margin=margin)
+    assert kept.to_list("high", "low", "margin") == [("hello", "hi", margin)]
+    assert pair_by(
+        entries, "batch", score=score, value="name", min_margin=margin + 0.25
+    ).empty

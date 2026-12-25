@@ -936,3 +936,18 @@ def test_merge_validate_rejects_func_wrapping_opposite_side_column(test_session)
                 inner=True,
                 validate="1:1",
             ).to_list()
+
+
+def test_merge_validate_snapshot_preserves_sampled_union(test_session):
+    left = dc.read_values(k=[1, 2], session=test_session)
+    right = (
+        dc.read_values(k=[1], session=test_session)
+        .union(dc.read_values(k=[2], session=test_session))
+        .sample(2)
+    )
+    assert left.merge(right, on="k", inner=True, validate="m:1").order_by(
+        "k"
+    ).to_list() == [(1, 1), (2, 2)]
+    repeated = left.union(left).sample(4)
+    with pytest.raises(DatasetMergeError, match="duplicate key"):
+        left.merge(repeated, on="k", validate="m:1").to_list()

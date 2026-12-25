@@ -225,12 +225,17 @@ def test_mutate_chained_parent_then_field_succeeds(test_session):
 
 
 @pytest.mark.parametrize(
-    "copy_path",
-    ["v._Foo", "o.inner", "h.payload", "w.leaf"],
+    ("copy_path", "expected"),
+    [
+        ("v._Foo", [_Foo(a=1), None]),
+        ("o.inner", [_Foo(a=3), None]),
+        ("h.payload", [10, None]),
+        ("w.leaf", [_Foo(a=5), None]),
+    ],
     ids=["union_arm", "opt_model", "opt_union_field", "opt_nested_union"],
 )
-def test_mutate_rejects_copying_model_or_union_out_of_tagged_parent(
-    test_session, copy_path
+def test_mutate_hoists_model_or_union_out_of_tagged_parent(
+    test_session, copy_path, expected
 ):
     class _Outer(DataModel):
         inner: _Foo = Field(default_factory=_Foo)
@@ -253,10 +258,10 @@ def test_mutate_rejects_copying_model_or_union_out_of_tagged_parent(
         },
         session=test_session,
     )
-    with pytest.raises(DataChainColumnError) as exc:
-        chain.mutate(res=C(copy_path))
-    msg = str(exc.value)
-    assert copy_path in msg or copy_path.replace(".", "__") in msg
+    hoisted = chain.mutate(res=C(copy_path)).order_by("id")
+    assert hoisted.to_values("res") == expected
+    reloaded = hoisted.save(f"hoisted_{copy_path.replace('.', '_')}").order_by("id")
+    assert reloaded.to_values("res") == expected
 
 
 def test_mutate_allows_copying_nested_model_out_of_plain_parent(test_session):
@@ -474,3 +479,24 @@ def test_mutate_rejects_unwindowed_aggregate_and_nullable_div_mod_into_required_
             chain.mutate(r__x=(C("r.x") + 1) // 2).order_by("id").to_values("r.x")[0]
             == 1
         )
+
+
+def test_mutate_nested_leaf_from_top_level_preserves_source_and_allows_reuse(
+    test_session,
+):
+    class _Pair(DataModel):
+        a: str
+        b: str | None = None
+
+    chain = dc.read_values(
+        id=[1, 2],
+        p=[_Pair(a="old1"), _Pair(a="old2")],
+        src=["x", "y"],
+        session=test_session,
+    )
+    updated = chain.mutate(p__a=C("src"), p__b=C("src")).order_by("id")
+    assert "src" in updated.schema
+    assert updated.to_list("id", "src", "p") == [
+        (1, "x", _Pair(a="x", b="x")),
+        (2, "y", _Pair(a="y", b="y")),
+    ]

@@ -182,3 +182,10 @@ def test_shared_dag_pair_by_and_group_runs_remain_linear(test_session):
         cond_dag = cond_dag - cond_dag
     runs = chain.group_runs(cond_dag == 0, order_by="id")
     assert runs.schema["count"] is int
+
+    # Shared DAG expression inside group_by() must also stay linear in inspect_expr.
+    sum_dag = func.sum("x")
+    for _ in range(22):
+        sum_dag = sum_dag + sum_dag
+    grouped = chain.group_by(partition_by="g", total=sum_dag)
+    assert grouped.schema["total"] is int
