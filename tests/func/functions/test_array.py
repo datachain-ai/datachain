@@ -2,7 +2,6 @@ import math
 
 import datachain as dc
 from datachain import func
-from datachain.sql.types import Float, Int, String
 
 
 def values_almost_equal(a, b):
@@ -196,8 +195,6 @@ def test_array_join(test_session):
 
 
 def test_array_get_element(test_session):
-    db_dialect = test_session.catalog.warehouse.db.dialect
-
     class Arr(dc.DataModel):
         i: list[int]
         f: list[float]
@@ -272,7 +269,7 @@ def test_array_get_element(test_session):
             (
                 10,
                 20,
-                Int.default_value(db_dialect),
+                None,
                 1.0,
                 2.0,
                 10,
@@ -280,8 +277,8 @@ def test_array_get_element(test_session):
                 9.0,
                 "a",
                 "b",
-                String.default_value(db_dialect),
-                String.default_value(db_dialect),
+                None,
+                None,
                 # Negative indexing: arr.i=[10,20,30], arr.f=[1,2,3], ii=[10]
                 30,
                 20,
@@ -293,16 +290,16 @@ def test_array_get_element(test_session):
             (
                 40,
                 50,
-                Int.default_value(db_dialect),
+                None,
                 4.0,
                 5.0,
                 50,
-                Float.default_value(db_dialect),
+                None,
                 9.0,
                 "a",
                 "b",
-                String.default_value(db_dialect),
-                String.default_value(db_dialect),
+                None,
+                None,
                 # Negative indexing: arr.i=[40,50,60], arr.f=[4,5,6], ii=[50,60,70,80]
                 60,
                 50,
@@ -313,22 +310,22 @@ def test_array_get_element(test_session):
             ),
             (
                 50,
-                Int.default_value(db_dialect),
-                Int.default_value(db_dialect),
+                None,
+                None,
                 5.0,
-                Float.default_value(db_dialect),
-                Int.default_value(db_dialect),
-                Float.default_value(db_dialect),
+                None,
+                None,
+                None,
                 9.0,
                 "a",
                 "b",
-                String.default_value(db_dialect),
-                String.default_value(db_dialect),
+                None,
+                None,
                 # Negative indexing: arr.i=[50], arr.f=[5.0], ii=[]
                 50,
-                Int.default_value(db_dialect),
+                None,
                 5.0,
-                Int.default_value(db_dialect),
+                None,
                 "d",
                 "c",
             ),

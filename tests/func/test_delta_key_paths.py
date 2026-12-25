@@ -343,3 +343,22 @@ def test_delta_surviving_alias_after_select_allows_reestablishing_result_key(
             lambda c: c.mutate(c=C("m.a")).select("m").mutate(c=C("m.a")),
         )
         assert res.order_by("c").to_list("m.a", "c") == expected
+
+
+def test_delta_rejects_case_insensitive_key_mutation_and_names_flat_map(test_session):
+    dc.read_values(id=[1, 2], v=[10, 20], session=test_session).save("delta_ci_src")
+    chain = dc.read_dataset(
+        "delta_ci_src", delta=True, delta_on="id", session=test_session
+    )
+    with pytest.raises(DataChainParamsError, match="delta key"):
+        chain.mutate(ID=999)
+
+    fm_src = dc.read_dataset(
+        "delta_ci_src",
+        delta=True,
+        delta_on="id",
+        delta_result_on="rid",
+        session=test_session,
+    )
+    with pytest.raises(DataChainParamsError, match=r"flat_map\(\) can't change"):
+        fm_src.flat_map(lambda id: [id + 100], output={"rid": int}).save("delta_ci_fm")

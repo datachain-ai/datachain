@@ -1,5 +1,8 @@
 """User-scenario tests for ``to_storage()`` over unions and optional files."""
 
+import hashlib
+import tarfile
+
 import pytest
 
 import datachain as dc
@@ -14,6 +17,7 @@ from datachain import (
     VideoFile,
     VideoFragment,
 )
+from datachain.lib.tar import process_tar
 from datachain.lib.utils import DataChainParamsError
 
 
@@ -149,20 +153,24 @@ def test_to_storage_exports_union_arms_with_filename_placement(
     assert {p.name: p.read_bytes() for p in output.iterdir()} == exported
 
 
-def test_to_storage_union_duplicate_filename_raises(test_session, tmp_path):
-    for path, data in (("left/a.bin", b"image"), ("right/a.bin", b"video")):
+@pytest.mark.parametrize("name", ["a.bin", "A.bin"])
+def test_to_storage_union_duplicate_filename_raises(test_session, tmp_path, name):
+    for path, data in (("left/a.bin", b"image"), (f"right/{name}", b"video")):
         (tmp_path / path).parent.mkdir()
         (tmp_path / path).write_bytes(data)
+    if not (tmp_path / "left" / name).exists():
+        pytest.skip("Different filenames on a case-sensitive volume")
     chain = dc.read_values(
         value=[
             ImageFile(source=tmp_path.as_uri(), path="left/a.bin"),
-            VideoFile(source=tmp_path.as_uri(), path="right/a.bin"),
+            VideoFile(source=tmp_path.as_uri(), path=f"right/{name}"),
         ],
         output={"value": ImageFile | VideoFile},
         session=test_session,
     )
     with pytest.raises(ValueError, match="Files with the same name found"):
         chain.to_storage(tmp_path / "out", signal="value", placement="filename")
+    assert not (tmp_path / "out").exists()
 
 
 def test_to_storage_zero_active_file_rows_is_noop(test_session, tmp_path, media_files):
@@ -427,3 +435,77 @@ def test_to_storage_rejects_cached_files_differing_only_by_inherited_md5(
     with pytest.raises(ValueError, match="same destination path"):
         chain.to_storage(out, signal="value", placement=placement)
     assert not out.exists()
+
+
+def test_export_rejects_conflicting_checksums_before_writing(test_session, tmp_path):
+    report = tmp_path / "report.txt"
+    report.write_text("final")
+    file = File(source=tmp_path.as_uri(), path=report.name)
+    first = file.model_copy(update={"md5": "a" * 32})
+    second = file.model_copy(update={"md5": "b" * 32})
+    files = dc.read_values(file=[first, file, second], session=test_session)
+
+    output = tmp_path / "out"
+    with pytest.raises(ValueError, match="same destination path"):
+        files.to_storage(output, placement="filepath")
+    assert not (output / "report.txt").exists()
+
+
+@pytest.mark.parametrize("placement", ["filepath", "fullpath"])
+def test_export_same_file_before_and_after_checksum(test_session, tmp_path, placement):
+    source = tmp_path / "documents"
+    source.mkdir()
+    (source / "sample.txt").write_bytes(b"test")
+    (listed,) = dc.read_storage(source, session=test_session).to_values("file")
+    checked = listed.model_copy(update={"md5": "098f6bcd4621d373cade4e832627b4f6"})
+    files = dc.read_values(file=[listed, checked], session=test_session)
+
+    output = tmp_path / "out"
+    files.to_storage(output, placement=placement)
+    assert [p.read_bytes() for p in output.rglob("*.txt")] == [b"test"]
+
+
+def test_export_members_of_repeated_archive(test_session, tmp_path):
+    document = tmp_path / "sample.txt"
+    document.write_bytes(b"test")
+    archive = tmp_path / "bundle.tar"
+    with tarfile.open(archive, "w") as tar:
+        tar.add(document, arcname=document.name)
+    (listed,) = dc.read_storage(archive, session=test_session).to_values("file")
+    digest = hashlib.md5(archive.read_bytes(), usedforsecurity=False).hexdigest()
+    checked = listed.model_copy(update={"md5": digest})
+    archives = dc.read_values(file=[listed, checked], session=test_session)
+
+    output = tmp_path / "out"
+    archives.gen(file=process_tar).to_storage(output, placement="filepath")
+    assert [p.read_bytes() for p in output.rglob("*.txt")] == [b"test"]
+
+
+def test_export_new_documents_from_audit(test_session, tmp_path):
+    (tmp_path / "new.txt").write_text("new")
+
+    def documents(*names):
+        return dc.read_values(
+            name=list(names),
+            file=[dc.File(source=tmp_path.as_uri(), path=name) for name in names],
+            session=test_session,
+        )
+
+    old = documents("draft.txt", "copy.txt")
+    changes = documents("new.txt").diff(old, on="name", status_col="change")
+    output = tmp_path / "published"
+    changes.to_storage(output, placement="filename")
+    assert [p.name for p in output.iterdir()] == ["new.txt"]
+
+
+def test_export_unversioned_file_before_and_after_checksum(test_session, tmp_path):
+    document = tmp_path / "report.txt"
+    document.write_bytes(b"test")
+    file = dc.File(source=tmp_path.as_uri(), path=document.name)
+    digest = hashlib.md5(document.read_bytes(), usedforsecurity=False).hexdigest()
+    checked = file.model_copy(update={"md5": digest})
+    files = dc.read_values(file=[file, checked], session=test_session)
+
+    output = tmp_path / "out"
+    files.to_storage(output, placement="filepath")
+    assert (output / "report.txt").read_bytes() == b"test"
