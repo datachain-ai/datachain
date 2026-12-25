@@ -1,3 +1,4 @@
+import copy
 import errno
 import os
 import shutil
@@ -10,9 +11,14 @@ import datachain as dc
 from datachain.catalog import Catalog
 from datachain.client.local import FileClient
 from datachain.client.s3 import ClientS3
+from datachain.data_storage import JobQueryType, JobStatus
 from datachain.data_storage.sqlite import SQLiteMetastore, SQLiteWarehouse
 from datachain.dataset import DatasetStatus
-from datachain.error import DataChainError, DatasetNotFoundError
+from datachain.error import (
+    ConcurrentDatasetModificationError,
+    DataChainError,
+    DatasetNotFoundError,
+)
 from datachain.fs.utils import path_to_fsspec_uri
 from datachain.lib import arrow_write
 from datachain.lib.dc import C
@@ -971,6 +977,52 @@ def test_save_to_udf_failure_does_not_leave_created_version(tmp_dir, test_sessio
         test_session.catalog.get_dataset(
             "udf_fail_ext", versions=None, include_incomplete=True
         )
+
+
+@skip_if_not_sqlite
+def test_save_to_does_not_take_back_version_owned_by_another_job(
+    tmp_dir, test_session, monkeypatch
+):
+    catalog = test_session.catalog
+    metastore = catalog.metastore
+    other_job = metastore.create_job(
+        "other", "print(1)", query_type=JobQueryType.PYTHON, status=JobStatus.RUNNING
+    )
+    publish = metastore.publish_dataset_version
+
+    def take_over_then_publish(dataset, version, **kwargs):
+        if dataset.name == "taken_ext":
+            metastore.update_dataset_version(
+                copy.deepcopy(dataset), version, job_id=other_job
+            )
+        return publish(dataset, version, **kwargs)
+
+    monkeypatch.setattr(metastore, "publish_dataset_version", take_over_then_publish)
+
+    with pytest.raises(ConcurrentDatasetModificationError):
+        rv(x=[1, 2], session=test_session).save(
+            "taken_ext", version="1.0.0", to=tmp_dir / "out.parquet"
+        )
+    taken = catalog.get_dataset(
+        "taken_ext", versions=["1.0.0"], include_incomplete=True
+    )
+    assert taken.get_version("1.0.0").job_id == other_job
+    assert taken.get_version("1.0.0").status == DatasetStatus.CREATED
+
+
+@skip_if_not_sqlite
+def test_save_to_links_version_to_its_job(tmp_dir, test_session):
+    metastore = test_session.catalog.metastore
+    job_id = test_session.get_or_create_job().id
+
+    rv(x=[1, 2], session=test_session).save("linked_ext", to=tmp_dir / "out.parquet")
+
+    project = metastore.default_project
+    version = metastore.get_dataset_version_for_job_ancestry(
+        "linked_ext", project.namespace.name, project.name, job_id
+    )
+    assert version is not None
+    assert version.job_id == job_id
 
 
 @skip_if_not_sqlite
