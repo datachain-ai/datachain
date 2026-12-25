@@ -83,6 +83,10 @@ def read_storage(
     Listings are cached for 4 hours and narrowed automatically by URI globs and
     `file.*` filters. Use `dc.list_storage()` to list without saving.
 
+    In a Studio job, a local path is listed again on each call into a
+    temporary dataset that the session drops, since the job's files live only
+    in its own worker; `delta=True` raises there for a directory.
+
     Parameters:
         uri: Storage path(s) or URI(s). Can be a local path or start with a
             storage prefix like `s3://`, `gs://`, `az://`, `hf://` or "file:///".
@@ -299,7 +303,7 @@ def _read_storage(
     cache = session.catalog.cache
     chains = []
     object_uris = []
-    prepared_listings: set[str] = set()
+    prepared_listings: dict[str, str] = {}
 
     for list_uri_to_use, patterns in storage_sources(uris, recursive):
         dc, list_uri, list_path = _prepare_listing(
@@ -777,7 +781,7 @@ def _prepare_listing(
     uri: str | os.PathLike[str],
     session: Session,
     client_config: dict,
-    prepared: set[str],
+    prepared: dict[str, str],
     *,
     file_type: type[File] = File,
     update: bool = False,
@@ -795,23 +799,44 @@ def _prepare_listing(
 
     A single file has no snapshot. Return the URI of the snapshot, or of the file,
     and the path used to filter rows.
+    In Studio, a local directory gets a session-only snapshot, listed again each call.
     """
     from .datasets import read_dataset
 
-    name, list_uri, list_path, _ = listing_lib.get_listing(
-        uri, session, update=update, versions=bool(versions)
+    name, list_uri, list_path, session_only = listing_lib.select_listing(
+        uri,
+        session,
+        client_config,
+        prepared,
+        update=update,
+        versions=bool(versions),
+        delta=bool(delta),
     )
     if name is None:
         return None, list_uri, list_path
 
     catalog = session.catalog
+    if session_only:
+        chain = read_dataset(
+            name,
+            namespace=catalog.metastore.system_namespace_name,
+            project=catalog.metastore.listing_project_name,
+            session=session,
+            settings=settings,
+        )
+        # Detached, as after a filter: the temp dataset is not read back by name.
+        chain._query.name = chain._query.version = None
+        chain.signals_schema = chain.signals_schema.mutate({"file": file_type})
+        return chain, list_uri, list_path
+
+    snapshot_uri = listing_lib.listing_uri_from_name(name)
     chain = read_dataset(
         name,
         namespace=catalog.metastore.system_namespace_name,
         project=catalog.metastore.listing_project_name,
         session=session,
         settings=settings,
-        update=update and name not in prepared,
+        update=update and snapshot_uri not in prepared,
         delta=delta,
         delta_on=delta_on,
         delta_result_on=delta_result_on,
@@ -822,10 +847,9 @@ def _prepare_listing(
     # A snapshot shared by several URIs is prepared once per operation.
     if compare_md5 and chain._query.delta_spec is not None:
         chain._query.delta_spec = evolve(chain._query.delta_spec, compare_md5=True)
-    prepared.add(name)
+    prepared[snapshot_uri] = name
     chain.signals_schema = chain.signals_schema.mutate({"file": file_type})
     # A reused snapshot can cover a parent: always refresh its whole prefix.
-    snapshot_uri = listing_lib.listing_uri_from_name(name)
     chain._query.set_listing_fn(
         listing_lib.ListingWrite(snapshot_uri, name, session, client_config)
     )

@@ -156,3 +156,11 @@ def test_hf_to_pytorch(catalog, fake_image_dir):
     img, label = next(iter(pt_ds))
     assert isinstance(img, Tensor)
     assert label == 0
+
+
+@pytest.mark.parametrize("is_studio", [True])
+def test_to_pytorch_reads_all_versions_of_a_local_directory_in_studio(
+    test_session, local_tree, studio_job
+):
+    chain = dc.read_storage(local_tree.as_uri(), versions="all", session=test_session)
+    assert len(list(chain.to_pytorch())) == 3

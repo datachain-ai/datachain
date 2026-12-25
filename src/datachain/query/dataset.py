@@ -554,7 +554,12 @@ class QueryStep:
                 sql_schema,
             ]
             anchor = json.dumps(items, sort_keys=True)
-        elif v.content_hash is not None and not is_listing_dataset(self.dataset.name):
+        elif v.content_hash is not None and not (
+            is_listing_dataset(self.dataset.name)
+            or self.catalog.metastore.is_listing_project(
+                self.dataset.project.name, self.dataset.project.namespace.name
+            )
+        ):
             anchor = v.content_hash
         else:
             anchor = v.uuid

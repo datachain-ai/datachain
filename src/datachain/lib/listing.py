@@ -807,6 +807,52 @@ def get_listing(
     return ds_name, list_uri, list_path, bool(listing)
 
 
+def select_listing(
+    uri: str | os.PathLike[str],
+    session: "Session",
+    client_config: dict,
+    prepared: dict[str, str],
+    *,
+    update: bool = False,
+    versions: bool = True,
+    delta: bool = False,
+) -> tuple[str | None, str, str, bool]:
+    """Return the dataset that lists ``uri``, its listing URI and listing path, as
+    `get_listing` does, and whether that dataset lives only in this session.
+
+    In Studio a local directory is listed here into a session temp dataset, since
+    the job's files exist only in its own worker. ``prepared`` maps a listing URI
+    to the dataset that lists it in this operation, so the directory is listed once.
+    A ``delta`` read needs a saved listing and raises for such a directory.
+    """
+    from datachain.client.local import FileClient
+    from datachain.lib.dc.utils import is_studio
+
+    if not is_studio() or not issubclass(Client.get_implementation(uri), FileClient):
+        name, list_uri, list_path, _ = get_listing(
+            uri, session, update=update, versions=versions
+        )
+        return name, list_uri, list_path, False
+
+    uri = os.fspath(uri)
+    client = Client.get_client(uri, session.catalog.cache, **client_config)
+    described = describe_listing(client, uri, versions)
+    if described is None:
+        return None, uri, Client.parse_url(uri)[1], False
+
+    if delta:
+        raise ValueError(
+            "delta needs a saved listing, and Studio keeps none for local paths"
+        )
+
+    _, list_uri, list_path = described
+    if list_uri not in prepared:
+        name = session.generate_temp_dataset_name()
+        write_listing(list_uri, name, session, client_config)
+        prepared[list_uri] = name
+    return prepared[list_uri], list_uri, list_path, True
+
+
 def ensure_listing(
     name: str,
     catalog: "Catalog",
