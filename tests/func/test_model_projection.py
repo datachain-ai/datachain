@@ -1,0 +1,194 @@
+"""Saving and selecting records produced by map, gen and unnest."""
+
+from collections import Counter
+from typing import Literal
+
+import pytest
+from pydantic import BaseModel
+
+import datachain as dc
+from datachain import C, DataModel
+from datachain.lib.udf import UdfError
+from tests.utils import skip_if_not_sqlite
+
+
+class Point(DataModel):
+    x: int
+    y: int
+
+
+class Score(DataModel):
+    confidence: int
+
+
+class ScoredPoint(Point):
+    score: int
+
+
+class FlatPrediction(DataModel):
+    x: int
+    y: int
+    score: int
+
+
+def test_generate_word_counts_as_named_rows(test_session):
+    class WordCount(DataModel):
+        word: str
+        count: int
+
+    def counts(text):
+        for word, count in Counter(text.split()).items():
+            yield WordCount(word=word, count=count)
+
+    docs = dc.read_values(text=["red fox red"], session=test_session)
+    result = docs.gen(counts, output={"word": str, "count": int}).save("word_counts")
+    assert result.order_by("word").to_list("word", "count") == [("fox", 1), ("red", 2)]
+
+
+def test_update_saved_pydantic_record(test_session):
+    class Person(BaseModel):
+        name: str
+        age: int
+
+    def birthday(person) -> Person:
+        return person.model_copy(update={"age": person.age + 1})
+
+    dc.read_values(person=[Person(name="Ana", age=37)], session=test_session).save(
+        "people"
+    )
+    people = dc.read_dataset("people", session=test_session)
+    updated = people.map(updated=birthday)
+    assert updated.to_list("updated.name", "updated.age") == [("Ana", 38)]
+
+
+def test_select_position_from_optional_fix(test_session):
+    class Fix(DataModel):
+        position: Point
+
+    point = Point(x=4, y=5)
+    samples = dc.read_values(
+        id=[1, 2], fix=[Fix(position=point), None], session=test_session
+    )
+    positions = samples.select("id", position=C.fix.position).persist()
+    assert positions.order_by("id").to_values("position") == [point, None]
+    unique = samples.distinct(position=C.fix.position)
+    assert set(unique.to_values("position.x")) == {4, None}
+
+
+@skip_if_not_sqlite
+def test_save_stops_with_missing_destinations(test_session):
+    class Destination(DataModel):
+        city: str
+
+    class Stop(DataModel):
+        destination: Destination | None
+
+    stops = [Stop(destination=Destination(city="Seattle")), Stop(destination=None)]
+    trips = dc.read_values(trip=[1, 2], stops=[stops, []], session=test_session)
+    routes = trips.unnest("stops", output="stop", index="position", keep_empty=True)
+    saved = routes.save("routes").order_by("trip", "position")
+    assert saved.select("trip", city=C.stop.destination.city).to_list(
+        "trip", "city"
+    ) == [
+        (1, "Seattle"),
+        (1, None),
+        (2, None),
+    ]
+
+
+Success = Literal["ok", "cached"]
+Failure = Literal["error", "timeout"]
+
+
+class Event(DataModel):
+    status: Success | Failure | None = None
+
+
+@skip_if_not_sqlite
+def test_save_event_statuses(test_session):
+    batches = dc.read_values(
+        events=[[Event(status="ok"), Event(status="timeout"), Event()]],
+        session=test_session,
+    )
+    events = batches.unnest("events", output="event", index="position").save("events")
+    assert events.order_by("position").to_values("event.status") == [
+        "ok",
+        "timeout",
+        None,
+    ]
+
+
+def test_udf_output_rejects_cross_slot_flattening_and_missing_required_slots(
+    test_session,
+):
+    class Prediction(DataModel):
+        point: Point
+        score: int
+
+    labels = dc.read_values(label=[1], session=test_session)
+
+    # Subclass returned in base slot must not spill extra fields OR pad required output.
+    with pytest.raises(UdfError, match="output column 'score'"):
+        labels.gen(
+            lambda label: [("left.jpg", ScoredPoint(x=label, y=2, score=99))],
+            output={"image": str, "point": Point, "score": int},
+        ).to_list()
+
+    # Short tuple omitting a required scalar output must raise, not store None.
+    with pytest.raises(UdfError, match="output column 'b'"):
+        labels.map(
+            lambda label: (label,),
+            output={"a": int, "b": int},
+        ).to_list()
+
+    # Cross-slot nested-model unpacking into flat scalars is rejected.
+    with pytest.raises(ValueError, match="expected 3 values declared in output"):
+        labels.gen(
+            lambda label: [Prediction(point=Point(x=label, y=2), score=99)],
+            output={"x": int, "y": int, "score": int},
+        ).to_list()
+
+    # Cross-slot regrouping of flat model fields into a nested model is rejected.
+    with pytest.raises(ValueError, match="expected 2 values declared in output"):
+        labels.gen(
+            lambda label: [FlatPrediction(x=label, y=2, score=99)],
+            output={"point": Point, "score": int},
+        ).to_list()
+
+    # Raw scalar where a DataModel output is declared is rejected.
+    with pytest.raises((ValueError, UdfError)):
+        labels.gen(lambda label: [85], output={"score": Score}).to_list()
+    with pytest.raises(ValueError, match="expected Score"):
+        labels.gen(
+            lambda label: [(Point(x=label, y=2), 99)],
+            output={"point": Point, "score": Score},
+        ).to_list()
+
+
+def test_udf_output_allows_short_tuples_for_trailing_optional_slots(test_session):
+    labels = dc.read_values(label=[1, 2], session=test_session)
+
+    opt_scalar = labels.map(
+        lambda label: (label,) if label == 1 else (label, 10),
+        output={"a": int, "b": int | None},
+    )
+    assert opt_scalar.order_by("a").to_list("a", "b") == [(1, None), (2, 10)]
+
+    opt_model = labels.map(
+        lambda label: (label,) if label == 1 else (label, Point(x=label, y=3)),
+        output={"a": int, "pt": Point | None},
+    )
+    assert opt_model.order_by("a").to_list("a", "pt") == [
+        (1, None),
+        (2, Point(x=2, y=3)),
+    ]
+
+    # When all declared slots are provided, subclass projects cleanly onto base slot.
+    projected = labels.gen(
+        lambda label: [("img.jpg", ScoredPoint(x=label, y=2, score=99), 7)],
+        output={"image": str, "point": Point, "score": int},
+    )
+    assert projected.order_by("point.x").to_list("image", "point", "score") == [
+        ("img.jpg", Point(x=1, y=2), 7),
+        ("img.jpg", Point(x=2, y=2), 7),
+    ]
