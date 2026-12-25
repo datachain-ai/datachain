@@ -450,10 +450,6 @@ def register_dataset(
         preview = arrow._external_preview(
             dataset.get_version(ver), active_session, registration.input_schema
         )
-        if job_id:
-            catalog.metastore.link_dataset_version_to_job(
-                dataset.versions[0].id, job_id, is_creator=True
-            )
         complete_external_dataset(
             catalog,
             dataset,

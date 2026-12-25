@@ -18,7 +18,7 @@ the saved results and producing code, then continue the work in a new session.
 
 DataChain handles parallel workers, download overlap and checkpoints; your Python defines the processing.
 `File` gives readers streaming access or a reusable local cache; delta updates process changed files and reuse saved results.
-LeRobot episodes, MCAP time windows and WebDataset samples use the same Python API.
+LeRobot (v2.0+) episodes, ROS 2 / MCAP time windows, HDF5 groups, RLDS shards, and WebDataset samples use the same Python API.
 
 [Quickstart](#quickstart) · [Python API](#the-python-pipeline) · [Examples](#python-and-more-examples)
 
@@ -115,7 +115,7 @@ training = scored.filter(dc.C("motion") >= 10).save(
 
 This [DROID](https://droid-dataset.github.io/) sample records at 15 fps. Each episode keeps the
 camera files and time windows as references; no video repacking, model download or GPU is needed.
-`robot_episodes` stays in the local Dataset DB so follow-up queries run in SQL without re-reading
+`robot_episodes` stays in the local Dataset DB so follow-up queries run directly on saved metadata without re-reading
 files, while `training_episodes` writes a versioned Parquet file (`training_manifest/1.0.0.parquet`)
 you own directly — readable by DataChain, DuckDB, Polars, or PyTorch with full provenance attached.
 A reference run produced:
@@ -133,6 +133,18 @@ windows.save("joint_state_windows")
 ```
 
 The [standalone MCAP example](https://www.datachain.ai/docs/guide/file-pipelines/#catalog-mcap-recordings) includes local recordings to try.
+
+### Supported robotics and multimodal formats
+
+| Format | Python API | Highlights |
+|---|---|---|
+| **LeRobot (v2.0+)** | `dc.read_lerobot()` | Episode rows, `dc.checks.robotics()` QA, and `to_pytorch_lerobot(compute_stats=True)` |
+| **ROS 2 / MCAP** | `dc.read_mcap()` | Footer-indexed; zero-ROS CDR decoding (`to_joint_state()`, `to_imu()`, `to_image()`) and `TimeWindow.foxglove_url()` |
+| **HDF5** | `dc.read_hdf5()` | Lazy fork-safe `Hdf5Group` rows for ALOHA, robomimic, Isaac Lab, or arbitrary groups (`datachain[hdf5]`) |
+| **RLDS / TFRecord** | `dc.read_rlds()` | Pure-Python reader (no TensorFlow): DROID, OXE, Bridge, TFDS shards |
+| **Multimodal & tables** | `dc.read_storage()`, `dc.read_parquet()`, ... | Video, image, audio, WebDataset, Zarr, Parquet, Lance, CSV |
+
+Flagged intervals from `dc.checks.robotics()` or MCAP queries return [`dc.TimeWindow`](https://www.datachain.ai/docs/references/data-types/timewindow/) evidence ready for Rerun (`to_rerun()`) and Foxglove (`foxglove_url()`).
 
 ### Continue in a new session
 
@@ -170,7 +182,7 @@ See the [walkthrough](https://www.datachain.ai/docs/guide/file-pipelines/) for v
 DataChain separates the **dataset registry** (names, versions, schemas, lineage) from **where rows live**:
 
 - **Your own files (`save(..., to=...)` / `register_dataset()`):** store dataset versions as open Parquet, Lance, or CSV/TSV files in your bucket or project with zero vendor lock-in.
-- **Dataset DB (`save(...)`):** store rows in `.datachain/db` (SQLite locally, ClickHouse in Studio) for faster repeated SQL queries, zero storage-path setup, and centralized team collaboration.
+- **Dataset DB (`save(...)`):** store rows in `.datachain/db` (SQLite locally, ClickHouse in Studio) for faster repeated queries, zero storage-path setup, and centralized team collaboration.
 
 Locally, the registry and DB-backed datasets live in `.datachain/db` and downloaded files use `.datachain/cache`.
 Keep that project state for later sessions. Local use needs no DataChain account or server.

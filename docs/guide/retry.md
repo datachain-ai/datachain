@@ -49,7 +49,6 @@ chain = (
 
 ```python
 import datachain as dc
-from datachain import C
 
 
 def process_file(file) -> tuple[str, str, str]:
@@ -78,7 +77,7 @@ chain = (
 )
 
 # Show records with errors that will be retried next time
-error_records = chain.filter(C("error") != "")
+error_records = chain.filter(dc.C("error") != "")
 if not error_records.empty:
     print("Records with errors that will be retried:")
     error_records.show()
@@ -98,3 +97,33 @@ When both are enabled, DataChain will:
 3. Process only the resulting records, avoiding unnecessary reprocessing of unchanged data
 
 This provides the most efficient way to maintain a dataset that is always up-to-date and free of processing errors.
+
+!!! tip "Lightweight in-place backfill with `fill_map(where=...)`"
+    If you already have a saved dataset and want to selectively recompute failed rows in place without setting up a full `delta=True` pipeline, use [`fill_map(where=...)`](../references/datachain.md#datachain.lib.dc.DataChain.fill_map). Match the error predicate from your pipeline (here `error != ""`) and update both the result columns and `error` together so resolved rows are not reprocessed on later runs:
+
+    ```python
+    def retry_content(file: dc.File) -> str:
+        return file.read_text()
+
+
+    def retry_result(content: str) -> str:
+        return analyze_content(content)
+
+
+    def clear_error(result: str) -> str:
+        return ""
+
+
+    retried = (
+        dc.read_dataset("processed_files")
+        .fill_map(
+            where=dc.C("error") != "",
+            content=retry_content,
+            result=retry_result,
+            error=clear_error,
+        )
+        .save("processed_files")
+    )
+    ```
+
+    `fill_map()` runs only on rows matching `where` and leaves all other rows untouched (for nullable columns where failures stored `None`, omit `where=` or use `where=dc.C("result").is_(None)`).

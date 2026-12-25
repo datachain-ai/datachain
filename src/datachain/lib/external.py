@@ -47,7 +47,6 @@ def external_dataset_write(
                 catalog.release_reservation(dataset, version, job_id)
             raise
         with suppress(Exception):
-            dataset.get_version(version).status = DatasetStatus.CREATED
             catalog.metastore.update_dataset_status(
                 dataset,
                 DatasetStatus.FAILED,

@@ -80,10 +80,14 @@ def test_exports_and_builtin_models(test_session):
     assert sorted(checks.__all__) == [
         "Check",
         "CheckSpec",
+        "RoboticsCheck",
+        "RoboticsCheckSpec",
         "canary",
+        "check_episode",
         "media",
         "patterns",
         "pii",
+        "robotics",
         "schema",
         "secrets",
     ]

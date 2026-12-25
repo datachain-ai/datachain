@@ -41,12 +41,13 @@ import datachain as dc
 meta = dc.read_json("gs://datachain-demo/dogs-and-cats/*json", column="meta", anon=True)
 images = dc.read_storage("gs://datachain-demo/dogs-and-cats/*jpg", anon=True)
 
-images_id = images.map(id=lambda file: file.path.split(".")[-2])
+# Derive join key in SQL ("cat.1009.jpg" -> "1009") without downloading image files
+images_id = images.mutate(id=dc.func.path.file_ext(dc.func.path.file_stem("file.path")))
 annotated = images_id.merge(meta, on="id", right_on="meta.id")
 
 likely_cats = annotated.filter(
-    (dc.Column("meta.inference.confidence") > 0.93)
-    & (dc.Column("meta.inference.class_") == "cat")
+    (dc.C("meta.inference.confidence") > 0.93)
+    & (dc.C("meta.inference.class_") == "cat")
 )
 likely_cats.to_storage("high-confidence-cats/", signal="file")
 ```
@@ -62,34 +63,35 @@ pip install transformers
 
 Note, `transformers` works only if `torch`, `tensorflow` >= 2.0, or `flax` are installed.
 
-The code below downloads files from the cloud, and applies a
-user-defined function to each one of them. All files with a positive
-sentiment detected are then copied to the local directory.
+The code below downloads files from the cloud, initializes the model once per worker process with `.setup()`, and runs batched inference with `.batch_map()`. All files with a positive sentiment detected are then copied to the local directory.
 
 ``` py
 from transformers import pipeline
 import datachain as dc
 
-classifier = pipeline(
-    "sentiment-analysis",
-    device="cpu",
-    model="distilbert/distilbert-base-uncased-finetuned-sst-2-english",
-)
+
+def load_classifier():
+    return pipeline(
+        "sentiment-analysis",
+        device="cpu",
+        model="distilbert/distilbert-base-uncased-finetuned-sst-2-english",
+    )
 
 
-def is_positive_dialogue_ending(file) -> bool:
-    dialogue_ending = file.read()[-512:]
-    return classifier(dialogue_ending)[0]["label"] == "POSITIVE"
+def is_positive_dialogue_ending(file: list[dc.TextFile], classifier) -> list[bool]:
+    endings = [f.read()[-512:] for f in file]
+    return [res["label"] == "POSITIVE" for res in classifier(endings)]
 
 
 chain = (
     dc.read_storage("gs://datachain-demo/chatbot-KiT/", type="text", anon=True)
-    .settings(parallel=8, cache=True)
-    .map(is_positive=is_positive_dialogue_ending)
+    .settings(parallel=4, cache=True)
+    .setup(classifier=load_classifier)
+    .batch_map(is_positive=is_positive_dialogue_ending, batch=16)
     .save("file_response")
 )
 
-positive_chain = chain.filter(dc.Column("is_positive") == True)
+positive_chain = chain.filter(dc.C("is_positive") == True)
 positive_chain.to_storage("./output")
 
 print(f"{positive_chain.count()} files were exported")
@@ -104,187 +106,96 @@ $ ls output/datachain-demo/chatbot-KiT/ | wc -l
 13
 ```
 
-## LLM judging chatbots
+## LLM judging and structured extraction
 
-LLMs can work as universal classifiers. In the example below, we employ
-a free API from Mistral to judge the [publicly
-available](https://radar.kit.edu/radar/en/dataset/FdJmclKpjHzLfExE.ExpBot%2B-%2BA%2Bdataset%2Bof%2B79%2Bdialogs%2Bwith%2Ban%2Bexperimental%2Bcustomer%2Bservice%2Bchatbot)
-chatbot dialogs. Please get a free Mistral API key at
-<https://console.mistral.ai>
+DataChain ships built-in [`dc.llm`](../guide/llm-and-evals.md#llm-operations-dcllm) and [`dc.evals`](../guide/llm-and-evals.md#evaluations-dcevals) operations routed via LiteLLM, so you can judge dialogs, extract typed Pydantic models, and track token usage without writing raw provider boilerplate.
+
+Set credentials for any LiteLLM-supported provider (for example `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `GEMINI_API_KEY`):
 
 ``` shell
-$ pip install mistralai (Requires version >=1.0.0)
-$ export MISTRAL_API_KEY=_your_key_
+export OPENAI_API_KEY=your_key
 ```
 
-DataChain can parallelize API calls; the free Mistral tier supports up
-to 4 requests at the same time.
+In the example below, we evaluate the [publicly available](https://radar.kit.edu/radar/en/dataset/FdJmclKpjHzLfExE.ExpBot%2B-%2BA%2Bdataset%2Bof%2B79%2Bdialogs%2Bwith%2Ban%2Bexperimental%2Bcustomer%2Bservice%2Bchatbot) chatbot dialogs with `dc.evals.judge()` and extract a structured Pydantic summary with `dc.llm.complete()`, capturing token counts and USD spend automatically via `dc.llm.usage()`:
 
 ``` py
-import os
-from mistralai import Mistral
+from pydantic import BaseModel
 import datachain as dc
 
-PROMPT = "Was this dialog successful? Answer in a single word: Success or Failure."
 
-
-def eval_dialogue(file: dc.File) -> bool:
-    client = Mistral(api_key=os.environ["MISTRAL_API_KEY"])
-    response = client.chat.complete(
-        model="open-mixtral-8x22b",
-        messages=[
-            {"role": "system", "content": PROMPT},
-            {"role": "user", "content": file.read()},
-        ],
-    )
-    result = response.choices[0].message.content
-    return result.lower().startswith("success")
+class DialogSummary(BaseModel):
+    topic: str
+    resolved: bool
+    summary: str
 
 
 chain = (
-    dc.read_storage("gs://datachain-demo/chatbot-KiT/", anon=True)
-    .map(is_success=eval_dialogue)
-    .save("mistral_files")
-)
-
-successful_chain = chain.filter(dc.Column("is_success") == True)
-successful_chain.to_storage("./output_mistral")
-
-print(f"{successful_chain.count()} files were exported")
-```
-
-With the instruction above, the Mistral model considers 31/50 files to
-hold the successful dialogues:
-
-``` shell
-$ ls output_mistral/datachain-demo/chatbot-KiT/
-1.txt  15.txt 18.txt 2.txt  22.txt 25.txt 28.txt 33.txt 37.txt 4.txt  41.txt ...
-$ ls output_mistral/datachain-demo/chatbot-KiT/ | wc -l
-31
-```
-
-## Serializing Python objects
-
-LLM responses may contain valuable information for analytics, such as
-the number of tokens used or the model performance parameters.
-
-Instead of extracting this information from the Mistral response data
-structure (class `ChatCompletionResponse`), DataChain can
-serialize the entire LLM response to the internal DB:
-
-``` py
-import os
-from mistralai import Mistral
-from mistralai.models import ChatCompletionResponse
-import datachain as dc
-
-PROMPT = "Was this dialog successful? Answer in a single word: Success or Failure."
-
-
-def eval_dialog(file: dc.File) -> ChatCompletionResponse:
-    client = Mistral(api_key=os.environ["MISTRAL_API_KEY"])
-    return client.chat.complete(
-        model="open-mixtral-8x22b",
-        messages=[
-            {"role": "system", "content": PROMPT},
-            {"role": "user", "content": file.read()},
-        ],
+    dc.read_storage("gs://datachain-demo/chatbot-KiT/", type="text", anon=True)
+    .settings(llm="openai/gpt-4o-mini", parallel=4, cache=True)
+    .map(
+        grade=dc.evals.judge("file", "Was this customer support dialog successful?"),
+        summary=dc.llm.complete("file", "Summarize this dialog.", schema=DialogSummary),
+        usage=dc.llm.usage(),
     )
-
-
-chain = (
-    dc.read_storage("gs://datachain-demo/chatbot-KiT/", anon=True)
-    .settings(parallel=4, cache=True)
-    .map(response=eval_dialog)
-    .map(status=lambda response: response.choices[0].message.content.lower()[:7])
-    .save("response")
+    .save("dialog_evals")
 )
 
-chain.select("file.path", "status", "response.usage").show(5)
+chain.select("file.path", "grade.value", "summary.topic", "usage.cost_usd").show(5)
 
-success_rate = chain.filter(dc.Column("status") == "success").count() / chain.count()
-print(f"{100 * success_rate:.1f}% dialogs were successful")
+successful = chain.filter((dc.C("grade.status") == "ok") & (dc.C("grade.value") == 1.0))
+successful.to_storage("./output_successful", signal="file")
+print(f"{successful.count()} / {chain.count()} dialogs were successful")
 ```
 
-Output:
-
-``` shell
-file   status      response     response          response
-path                  usage        usage             usage
-              prompt_tokens total_tokens completion_tokens
-0   1.txt  success           547          548                 1
-1  10.txt  failure          3576         3578                 2
-2  11.txt  failure           626          628                 2
-3  12.txt  failure          1144         1182                38
-4  13.txt  success          1100         1101                 1
-
-[Limited by 5 rows]
-64.0% dialogs were successful
-```
-
-## Iterating over Python data structures
+## Iterating over saved Python objects
 
 In the previous examples, datasets were saved in SQLite in the project's `.datachain` folder (see [how DataChain finds it](../guide/env.md#project-files)), which keeps repeated SQL queries fast and makes datasets centrally shareable across a team in Studio. These datasets were automatically versioned and can be accessed using `dc.read_dataset("dataset_name")`.
 
 When you want to keep a versioned dataset directly in your own open Parquet, Lance, or CSV files instead (with zero vendor lock-in), pass `to=`:
 
 ``` py
-# Writes runs/response/1.0.0.parquet (or use an s3://bucket/... URI)
-chain.save("response_export", to="runs/response")
+# Writes runs/dialog_evals/1.0.0.parquet (or use an s3://bucket/... URI)
+chain.save("dialog_evals_export", to="runs/dialog_evals")
 ```
 
 See [Datasets in your files](../guide/datasets.md#datasets-in-your-files) for target rules and `dc.register_dataset()`.
 
-Here is how to retrieve a saved dataset and iterate over the objects:
+Here is how to retrieve a saved dataset and iterate over the typed Pydantic objects out of memory:
 
 ``` py
 import datachain as dc
 
-chain = dc.read_dataset("response")
+chain = dc.read_dataset("dialog_evals")
 
-# Iterating one-by-one: support out-of-memory workflow
-for file, response in chain.limit(5).to_iter("file", "response"):
-    # verify the collected Python objects
-    assert isinstance(response, ChatCompletionResponse)
-
-    status = response.choices[0].message.content[:7]
-    tokens = response.usage.total_tokens
-    print(f"{file.get_fs_path()}: {status}, file size: {file.size}, tokens: {tokens}")
+for file, grade, summary, usage in chain.limit(5).to_iter(
+    "file", "grade", "summary", "usage"
+):
+    print(
+        f"{file.get_fs_path()}: score={grade.value} ({grade.status}), "
+        f"topic={summary.topic}, tokens={usage.input_tokens + usage.output_tokens}"
+    )
 ```
 
-Output:
+## Vectorized analytics over saved objects
 
-``` shell
-gs://datachain-demo/chatbot-KiT/1.txt: Success, file size: 1776, tokens: 548
-gs://datachain-demo/chatbot-KiT/10.txt: Failure, file size: 11576, tokens: 3578
-gs://datachain-demo/chatbot-KiT/11.txt: Failure, file size: 2045, tokens: 628
-gs://datachain-demo/chatbot-KiT/12.txt: Failure, file size: 3833, tokens: 1207
-gs://datachain-demo/chatbot-KiT/13.txt: Success, file size: 3657, tokens: 1101
-```
-
-## Vectorized analytics over Python objects
-
-Some operations can run inside the DB without deserialization. For
-instance, let's calculate the total cost of using the LLM APIs,
-assuming the Mixtral call costs $2 per 1M input tokens and $6 per 1M
-output tokens:
+Queries on nested fields of saved Pydantic models (`Score`, `DialogSummary`, `Usage`) run inside the Query Engine without deserializing Python objects. For example, sum total token usage and API spend recorded by `dc.llm.usage()`:
 
 ``` py
 import datachain as dc
 
-chain = dc.read_dataset("response")
+chain = dc.read_dataset("dialog_evals")
 
-cost = (
-    chain.sum("response.usage.prompt_tokens") * 0.000002
-    + chain.sum("response.usage.completion_tokens") * 0.000006
+((rows, known_usd, total_in, total_out),) = chain.group_by(
+    rows=dc.func.count(),
+    known_usd=dc.func.sum("usage.cost_usd"),
+    total_in=dc.func.sum("usage.input_tokens"),
+    total_out=dc.func.sum("usage.output_tokens"),
+).to_list("rows", "known_usd", "total_in", "total_out")
+print(
+    f"Known spend: ${known_usd or 0.0:.4f} "
+    f"({total_in or 0:,} in / {total_out or 0:,} out tokens) "
+    f"across {rows} dialogs"
 )
-print(f"Spent ${cost:.2f} on {chain.count()} calls")
-```
-
-Output:
-
-``` shell
-Spent $0.08 on 50 calls
 ```
 
 ## PyTorch data loader
@@ -316,6 +227,7 @@ loader = DataLoader(chain, batch_size=1)
 
 ## Next Steps
 
+- [LLM, Checks, and Evals](../guide/llm-and-evals.md): structured LLM extraction, zero-token checks, judges, and arm comparisons
 - [Concepts](../concepts/index.md): understand the Dataset DB, Datasets, and the dual engine
 - [Examples](../examples.md): more code examples and notebooks
 - [Guides](../guide/index.md): in-depth coverage of every capability

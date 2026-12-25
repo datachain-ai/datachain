@@ -701,7 +701,7 @@ def test_pull_failure_after_saving_leaves_incomplete_version_and_retry_succeeds(
     requests_mock.get(remote_dataset_chunk_url, content=mock_parquet_data)
 
     mock_status = mocker.patch(
-        "datachain.catalog.catalog.Catalog.update_dataset_version_with_warehouse_info",
+        "datachain.catalog.catalog.Catalog.dataset_version_warehouse_info",
         side_effect=RuntimeError("Post-save update failed"),
     )
 

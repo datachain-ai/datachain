@@ -959,7 +959,13 @@ def test_read_parquet_columns_fetches_ranges_in_process_when_prefetch_budget_ful
         [end - start for url, start, end in http_requests if url.endswith(name)]
         for name in ("part0.parquet", "part1.parquet")
     ]
-    assert sorted(sizes) == [[65536, 77, 77], [65536, 65536, 77, 77]]
+    chunk = (
+        pq.read_metadata(tmp_path / "part0.parquet")
+        .row_group(0)
+        .column(0)
+        .total_compressed_size
+    )
+    assert sorted(sizes) == [[65536, chunk, chunk], [65536, 65536, chunk, chunk]]
 
 
 def test_read_parquet_columns_releases_budget_on_failed_range_fetch(
@@ -1339,8 +1345,8 @@ def test_save_after_failed_save_does_not_parse_file_again(
     chain = dc.read_parquet(path.as_uri(), session=test_session)
     process = mocker.spy(ArrowGenerator, "process")
 
-    # Failure in create_dataset or _add_dependencies (before rename) preserves
-    # the UDF checkpoint table.
+    # Failure in create_dataset or _dependency_records preserves the UDF
+    # checkpoint table.
     fail = mocker.patch.object(
         chain.session.catalog, "create_dataset", side_effect=RuntimeError("boom")
     )
@@ -1350,7 +1356,7 @@ def test_save_after_failed_save_does_not_parse_file_again(
     mocker.stop(fail)
 
     fail_deps = mocker.patch.object(
-        chain._query, "_add_dependencies", side_effect=RuntimeError("deps boom")
+        chain._query, "_dependency_records", side_effect=RuntimeError("deps boom")
     )
     with pytest.raises(RuntimeError, match="deps boom"):
         chain.save("ds1")

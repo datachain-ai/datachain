@@ -1,6 +1,6 @@
 ---
 name: datachain
-description: Query cloud or local data files, run Python/ML UDFs, build typed versioned datasets, process MCAP/LeRobot robotics recordings, and run LLM evals and deterministic checks with DataChain. Use when writing or debugging `datachain` / `dc.` pipelines, cataloging S3/GCS/Azure/local media or parquet files, running batched ML inference UDFs, building typed versioned datasets, slicing MCAP/LeRobot robotics recordings, or running LLM evals and deterministic checks.
+description: Query cloud or local data files, run Python/ML UDFs, build typed versioned datasets, process LeRobot/MCAP/HDF5/RLDS robotics recordings, and run LLM evals and deterministic checks with DataChain. Use when writing or debugging `datachain` / `dc.` pipelines, cataloging S3/GCS/Azure/local media or parquet files, running batched ML inference UDFs, building typed versioned datasets, slicing LeRobot/MCAP/HDF5/RLDS robotics recordings, or running LLM evals and deterministic checks.
 license: Apache-2.0
 ---
 
@@ -34,7 +34,7 @@ print(long_videos.to_list("file.path", "info.duration"))
 |---|---|
 | One-off streaming file count / search | `dc.list_storage(..., versions=False)` |
 | Reusable file inventory or dataset build | `dc.read_storage(...)` |
-| Native filter, projection, join, group, window, sample | `filter`, `mutate`, `merge`, `group_by`, `sample`, `dc.func.*` |
+| Native filter, projection, join, group, window, sample | `filter`, `mutate`, `merge`, `group_by` (`where=` aggs, sibling refs, `having=`), `group_runs`, `sample`, `dc.func.*` (`ifelse`, `ifnone`, `safe_divide`, `coalesce`, ...) |
 | 1:1 Python transform per row | `.map(col=fn)` |
 | Batched model inference (load model once) | `.setup(model=load_fn).batch_map(col=fn, batch=32)` |
 | 1:N expansion keeping parent columns | `.flat_map(col=fn)` (use `.gen()` only to replace schema) |
@@ -57,6 +57,6 @@ Read only the guide needed for the current task:
 
 - [SDK.md](SDK.md) — full Python rules, `map`/`batch_map` shapes, query operators (`flat_map`, `unnest`, `group_runs`, `sample`, `fill_map`, `merge(validate=...)`, `union(widen=...)`, `read_lance`/`to_lance`, `TreeFile`, `process_zip`, `dc.func`), and standard recipes (inventory, media metadata, batched inference, reshape/backfill, similarity search, delta/diff).
 - [references/evals.md](references/evals.md) — `dc.checks.*`, `dc.llm.*` + `dc.llm.usage()`, `dc.evals.*` (`judge`, `compare`, `diff`, `validate`, `pair_by`, `pass_at_k`, `pass_hat_k`).
-- [references/robotics.md](references/robotics.md) — `dc.read_lerobot`, `DataChain.to_pytorch_lerobot`, `dc.read_mcap`, `dc.McapSlice.windows`.
+- [references/robotics.md](references/robotics.md) — `dc.read_lerobot` (v2.0+), `DataChain.to_pytorch_lerobot`, `dc.checks.robotics` / `check_episode`, `dc.read_mcap` (ROS 2 decoding), `dc.TimeWindow` viewer handoff (`datachain.lib.time_window`), `dc.read_hdf5`, `dc.read_rlds`.
 
 *Optional Studio MCP:* if connected, check shared datasets, jobs, and compute via Studio MCP before recomputing locally.

@@ -2,6 +2,7 @@ import ast
 import os
 import re
 import sys
+from pathlib import Path
 from types import ModuleType
 from unittest.mock import patch
 
@@ -12,12 +13,13 @@ import pytest
 from mcap.writer import IndexType
 from mcap.writer import Writer as McapWriter
 from PIL import Image
+from pydantic import BaseModel
 
 import datachain as dc
 from datachain.cli.commands.skill import _skills_src
 from datachain.client.fsspec import Client
 from datachain.llm import engine as llm_engine
-from tests.func.test_read_lerobot import VIDEO_PATH, WRIST, _make_dataset
+from tests.func.test_read_lerobot import TOP, VIDEO_PATH, WRIST, _make_dataset
 from tests.llm_fakes import FakeLiteLLM
 
 
@@ -294,11 +296,12 @@ def test_skill_mcap_recipe_saves_logs_with_the_topic_and_their_time_windows(
     ]
 
 
-def test_skill_lerobot_recipe_scores_episodes_and_its_episode_table_keeps_skipped_ones(
-    test_session_tmpfile, tmp_path
+def test_skill_lerobot_qa_recipe_records_evidence_and_keeps_skipped_episodes(
+    test_session_tmpfile, tmp_path, monkeypatch
 ):
     root = tmp_path / "dataset"
     _make_dataset(root)
+    monkeypatch.chdir(tmp_path)
     recipe: dict = {}
 
     lerobot_recipe = _recipe(
@@ -310,11 +313,37 @@ def test_skill_lerobot_recipe_scores_episodes_and_its_episode_table_keeps_skippe
     exec(lerobot_recipe, recipe)  # noqa: S102
 
     assert not recipe["root"].endswith("/")
-    scored = dc.read_dataset("episode_scores", session=test_session_tmpfile)
-    # Frame i has brightness 20 * i; episode 1 starts at frame 5 of the shared mp4.
-    assert scored.order_by("episode_index").to_values("brightness") == pytest.approx(
-        [0, 100, 0], abs=5
+    rows = (
+        dc.read_dataset("episode_qa", session=test_session_tmpfile)
+        .order_by("episode_index")
+        .to_list("uid", "qa")
     )
+    assert len(rows) == 3
+    camera_rules = ("frozen_camera:", "black_camera:", "blur_camera:")
+    for uid, qa in rows:
+        assert isinstance(qa, dc.checks.RoboticsCheck)
+        assert all(
+            w.uid == uid
+            and isinstance(w.file, dc.File)
+            and Path(w.file.get_fs_path()).resolve().is_relative_to(root.resolve())
+            for w in qa.windows
+        )
+        # Every camera decodes, and the fixture's spatially uniform frames are blurry.
+        assert not [a for a in qa.abstained if a.startswith(camera_rules)]
+        blur = [w for w in qa.windows if w.reason == "blur_camera"]
+        assert {s for w in blur for s in w.streams} == {TOP, WRIST}
+        # The fixture frames lack kinematic columns, so those checks abstain.
+        assert any(a.startswith("idle_tail:") for a in qa.abstained)
+        assert qa.status == "fail"
+    # Failures with abstentions are coverage gaps that status == "error" misses.
+    assert recipe["incomplete"].count() == 3
+    assert recipe["qa"].filter(dc.C("qa.status") == "error").count() == 0
+    assert recipe["clean"].count() == 0
+    assert len(recipe["windows"]) == sum(len(qa.windows) for _, qa in rows)
+    uid0 = rows[0][0]
+    uid0_windows = [w for w in recipe["windows"] if w.uid == uid0]
+    assert any(w.reason == "blur_camera" for w in uid0_windows)
+    assert {s for w in uid0_windows for s in w.streams} >= {TOP, WRIST}
 
     (root / VIDEO_PATH.format(video_key=WRIST, chunk_index=0, file_index=1)).unlink()
     (call,) = re.findall(
@@ -375,8 +404,6 @@ def test_skill_mcap_slice_episodes_recipe(test_session_tmpfile, tmp_path):
 
 
 def test_skill_search_embeddings_recipe(test_session):
-    from pydantic import BaseModel
-
     class ImgEmb(BaseModel):
         embedding: list[float]
 
@@ -557,10 +584,17 @@ def test_skill_lerobot_pytorch_recipe(test_session_tmpfile, tmp_path):
     pytest.importorskip("torch")
     from tests.func.test_to_lerobot import _campaign
 
+    class QA(BaseModel):
+        status: str
+        abstained: list[str] = []
+
+    def qa(episode_index: int) -> QA:
+        return QA(status="fail" if episode_index == 2 else "pass")
+
     root = tmp_path / "lerobot"
     _campaign(root)
-    dc.read_lerobot(root.as_uri(), session=test_session_tmpfile).save(
-        "lerobot_episodes"
+    dc.read_lerobot(root.as_uri(), session=test_session_tmpfile).map(qa=qa).save(
+        "episode_qa"
     )
 
     recipe = _recipe(
@@ -573,6 +607,6 @@ def test_skill_lerobot_pytorch_recipe(test_session_tmpfile, tmp_path):
     exec(recipe, ns)  # noqa: S102
 
     assert ns["fps"] == 10
-    assert len(ns["ds"]) == 6
+    assert len(ns["ds"]) == 4  # the failed episode's 2 frames are excluded
     batch = next(iter(ns["loader"]))
-    assert tuple(batch["observation.state"].shape) == (6, 2, 1)
+    assert tuple(batch["observation.state"].shape) == (4, 2, 1)

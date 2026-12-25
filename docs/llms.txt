@@ -16,7 +16,7 @@ Start saved-result questions with the catalog and recorded code. Refresh sources
 import datachain as dc
 ```
 
-Access everything through `dc.*`: `dc.read_storage()`, `dc.Column()`, `dc.func.*`, `dc.File`, `dc.ImageFile`, etc.
+Access everything through `dc.*`: `dc.read_storage()`, `dc.C(...)`, `dc.func.*`, `dc.File`, `dc.ImageFile`, etc.
 
 For annotation types: `from datachain import model`
 For custom types: `from pydantic import BaseModel`
@@ -29,8 +29,11 @@ Never use: `from datachain import File, C, func`
 - `dc.list_storage("s3://bucket/path/")` -- list storage files without a chain or saved dataset ([guide](https://docs.datachain.ai/guide/listing-storage/))
 - `dc.read_storage("s3://bucket/path/", type="image")` -- files from cloud storage
 - `dc.read_csv()`, `dc.read_json()`, `dc.read_parquet()`, `dc.read_lance()` -- structured formats
-- `dc.read_mcap("s3://bucket/logs/", topics="/joint_states")` -- MCAP robotics logs, one row per file or time window (`McapFile` / `McapSlice`, `summary`)
-- `dc.read_lerobot("hf://datasets/lerobot/pusht")` -- LeRobot v3 robotics dataset, one row per episode with lazy `frames` and camera `VideoFragment`s
+- `dc.read_mcap("s3://bucket/logs/", topics="/joint_states")` -- MCAP robotics logs, one row per file or time window (`McapFile` / `McapSlice`, `summary`), with zero-ROS ROS 2 CDR decoding on `McapMessage` (`decode_ros2()`, `to_joint_state()`, `to_imu()`, `to_image()`, `to_diagnostics()`)
+- `dc.read_lerobot("hf://datasets/lerobot/pusht")` -- LeRobot v2.0+ robotics dataset, one row per episode with lazy `frames` and camera `VideoFragment`s
+- `dc.read_hdf5("s3://bucket/data/")` -- lazy HDF5 reader returning `Hdf5Group` rows with lazy `read_dataset()` slicing (supports arbitrary groups via `group=` plus `aloha`/`robomimic`/`isaac_lab` profiles, requires `datachain[hdf5]`)
+- `dc.read_rlds("s3://bucket/droid_100/")` -- TensorFlow-free RLDS/OXE TFRecord reader, one `RldsEpisode` row per episode with CRC32C verification and lazy `read_steps()` random-access reads
+- `dc.read_storage("s3://bucket/*.zip").settings(prefetch=0).gen(file=process_zip)` -- partial byte-range ZIP reading via `ZipVFile` (`from datachain.lib.zip import process_zip`) without downloading full archives
 - `dc.read_database(query, connection_string)` -- relational databases
 - `dc.read_dataset("name", version="1.0.0")` -- an explicit saved version
 - `dc.register_dataset("logs", "s3://bucket/logs/*.parquet")` or `datachain dataset register logs "s3://bucket/logs/*.parquet"` -- existing files as a dataset version, without copying
@@ -39,19 +42,27 @@ Never use: `from datachain import File, C, func`
 
 ### Transform data
 - `.filter(dc.C("col") > value)` -- filter saved rows in the database
-- `.mutate(new_col=dc.func.path.file_ext("file.path"))` -- database-compiled column derivation
+- `.mutate(ext=dc.func.path.file_ext("file.path"), name=dc.func.json_extract("meta", "$.name"))` -- database-compiled column derivation, JSON extraction (`dc.func.json_extract(..., result_type=str|int|float|bool)`), and window analytics (`dc.func.window(partition_by=, order_by=, desc=, rows=, range_=)` with `row_number`, `rank`, `dense_rank`, `first`, `lag`, `lead`, and windowed aggregates)
+- `.unnest("tags", output="tag", index="idx", keep_empty=True)` -- expand list/sequence columns 1:N directly in SQL
+- `.group_runs(dc.C("speed") > 10, time="t", partition_by="id", max_gap=5, peak=dc.func.max("speed"), gap=dc.C("peak") - dc.func.avg("speed")).filter(dc.C("count") >= 2)` -- collapse contiguous matching rows into runs directly in SQL (supports aggregates and sibling derived expressions; no `having=` — filter runs with `.filter(...)`)
 - `.fillna(0, label="unknown")` -- vectorized replacement of `None` (and `NaN` for `float`) with constant scalar defaults
 - `.batch_map(result=my_batch_function, batch=32)` -- lists of inputs with one output per input; subclass `dc.BatchMapper` for model setup ([guide](https://docs.datachain.ai/guide/batch-inference/))
 - `.map(result=my_function)` -- Python operation per record (needs `settings(parallel=N)` for perf)
 - `.fill_map(where=dc.C("score") < 0.5, label=classify)` -- Python counterpart to `fillna()`; runs only on `None` or `where`-matching rows
+- `.settings(llm="openai/gpt-4o-mini", parallel=4).map(out=dc.llm.complete("file", schema=Model, on_error="null"), topic=dc.llm.classify("file", into=[...]), s=dc.llm.score("file", ...), vec=dc.llm.embed("text", llm="openai/text-embedding-3-small"), usage=dc.llm.usage())` -- built-in LLM ops with structured Pydantic extraction, multimodal/video frame sampling (`frames=`, `max_edge=`), and `Usage` token/cost tracking ([guide](https://docs.datachain.ai/guide/llm-and-evals/))
 - `.map(leak=dc.checks.secrets("col"))`, `dc.checks.canary("col")`, `dc.checks.pii("col")`, `dc.checks.patterns("col", {...})`, `dc.checks.schema("col", Model)`, `dc.checks.media("file")` -- deterministic zero-token checks returning `Check(status, rules, details, error)` where `status` is `"pass"`, `"fail"`, or `"error"` (filter with `dc.C("x.status") == "pass"`, `== "fail"`, `== "error"`, or `!= "pass"`)
+- `.map(qa=dc.checks.robotics())` / `dc.checks.check_episode(frames, videos)` -- deterministic robotics episode QA (camera freeze/black/blur, idle head/tail, gripper noop, timestamp drift, joint spikes, action-chunk boundaries) returning `RoboticsCheck(status, rules, details, windows, total_windows, abstained, error)`
+- `dc.TimeWindow.from_mcap_slice()` / `dc.TimeWindow.from_video_fragment()` (or `dc.TimeWindow(uid=..., file=..., start_s=..., end_s=..., clock=...)`) -- immutable evidence interval carrying a persisted `File` pointer, `.foxglove_url()` deep links (presigning cloud files), and `.to_rerun()` / `datachain.lib.time_window.to_rerun()` `.rrd` export
 - `.settings(llm="openai/gpt-4o-mini").map(grade=dc.evals.judge("col", prompt), usage=dc.llm.usage())` -- LLM judge returning `Score(value, status, reason)` with optional `dc.llm.usage()` token/cost tracking (supports `type="image"|"document"`, `retries=1`, `Windowed(agg="min"|"max")`)
-- `dc.evals.pass_at_k(n, c, k)`, `dc.evals.pass_hat_k(n, c, k)` (in `group_by()`/`mutate()`), `dc.evals.compare(chain, by="arm", metric="grade", baseline="v1", on="task")`, `dc.evals.diff(chain, by="arm", baseline="v1", candidate="v2", metric="grade", on="task")`, `dc.evals.validate(chain, pred="grade", gold="label")` -- multi-trial `pass@k`/`pass^k` estimators, multi-arm CIs/p-values (reporting `n_error` / `n_unscored`), key-by-key regression inspection (`pairing`, `change`, `delta`), and judge/check validation against labels
+- `dc.evals.pair_by(chain, by="task", score="grade.value", value="answer")` and `dc.evals.pass_at_k("n", "c", k)` / `dc.evals.pass_hat_k("n", "c", k)` (in `group_by()`/`mutate()`) -- preference pairing and multi-trial reliability estimators
+- `dc.evals.compare(chain, by="arm", metric="grade", baseline="v1", on="task")`, `dc.evals.diff(chain, by="arm", baseline="v1", candidate="v2", metric="grade", on="task")`, and `dc.evals.validate(chain, pred="grade", gold="label")` -- multi-arm CIs/p-values (`n_error`, `n_unscored`), key-by-key diffs (`pairing`, `change`, `delta`, per-side statuses/reasons), and judge/check calibration against gold labels
 - `.flat_map(item=split_function, index="idx", keep_empty=True)` -- expand one record to many while keeping all parent columns
 - `.gen(chunks=split_function)` -- advanced 1:N that replaces the schema with only the newly produced columns (use for self-contained sub-file units like `VideoFrame` or exploding manifests before `merge()`)
 - `.agg(summary=aggregate_fn, partition_by="group_col")` -- group and reduce
-- `.merge(other, on="key")` -- join two chains
-- `.group_by(count=dc.func.count(), partition_by="col")` -- aggregate analytics
+- `.sample(frac=0.2, by="episode_id", strata="label", seed=42, prob_col="p")` -- random, repeatable, grouped, or stratified sampling (supports `n=` or `frac=` scalar/dict quotas)
+- `.merge(other, on="key", validate="1:1")` -- join two chains (`validate="1:1"|"1:m"|"m:1"|"m:m"` checks key uniqueness and raises `DatasetMergeError` on violations)
+- `.union(other, widen=True)` -- vertical concatenation with automatic widening of compatible optional fields by default (`widen=False` enforces exact schema equality)
+- `.group_by(n=dc.func.count(), ok=dc.func.count(where=dc.C("score") >= 0.8), rate=dc.func.safe_divide("ok", "n"), best=dc.func.arg_max("path", "score"), partition_by="col", having=dc.C("n") >= 5)` -- single-pass SQL analytics with `where=` conditional aggregates, `dc.func.ifnone`/`coalesce`/`ifelse`/`safe_divide`, sibling derived expressions, and `having=` post-aggregate filtering ([functions guide](https://docs.datachain.ai/guide/functions/#conditional-aggregates-where))
 
 ### Save and export
 - `.save("dataset_name")` -- versioned dataset in the Dataset DB (fast repeated SQL queries and centralized team collaboration; also exits `delta=True` mode and returns a normal chain)
@@ -59,7 +70,7 @@ Never use: `from datachain import File, C, func`
 - `.persist()` -- anonymous cache for branching
 - `.to_pandas()`, `.to_parquet()`, `.to_lance()`, `.to_csv()`, `.to_json()` -- export formats
 - `.to_pytorch(transform=..., tokenizer=...)` -- iterable PyTorch Dataset for a DataLoader
-- `.to_pytorch_lerobot(delta_timestamps=...)` -- lazy map-style PyTorch Dataset over `read_lerobot()` episodes with temporal windows
+- `.to_pytorch_lerobot(delta_timestamps=..., compute_stats=True)` -- lazy map-style PyTorch Dataset over `read_lerobot()` episodes with temporal windows
 - `.to_storage("s3://output/")` -- write files to storage (`dc.TreeFile` preserves relative paths)
 - `.to_database("table", "connection_string")` -- write to a relational database
 
@@ -80,7 +91,8 @@ Never use: `from datachain import File, C, func`
 
 - Getting Started: /getting-started/
 - Core Concepts: /concepts/ (dataset db, datasets, chain, execution model, files and types)
-- Guides: /guide/ (reading data, operations, Python operations, exporting, datasets, functions, scaling, best practices)
+- Guides: /guide/ (reading data, operations, Python operations, LLM/checks/evals, exporting, datasets, functions, scaling, best practices)
+- LLM, Checks, and Evals: /guide/llm-and-evals/
 - API Reference: /references/ (auto-generated from docstrings)
 - CLI Reference: /commands/
 - Best Practices: /guide/best-practices/

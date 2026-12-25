@@ -8,7 +8,7 @@ DataChain reads data from many sources and formats through a family of `read_*` 
 
 ## Storage Files
 
-`read_storage()` connects to any supported storage provider and returns a chain of File objects. It is the primary entry point for unstructured data: images, video, audio, PDFs, text. Always include a trailing slash in bucket and prefix URIs.
+`read_storage()` connects to any supported storage provider and returns a chain of File objects. It is the primary entry point for unstructured data: images, video, audio, PDFs, text. Bucket and prefix URIs work with or without a trailing slash; include a trailing slash (e.g., `gs://bucket/clips/`) when you want to mark a directory prefix explicitly rather than a single object key.
 
 ```python
 import datachain as dc
@@ -86,7 +86,7 @@ All columns are read when:
 - a `map()` comes before `select()`, so the map runs once and every later step reuses its results;
 - the read is a delta update (`delta=True`, without `delta_unsafe=True`).
 
-Each narrowed chain reads the file again. If you work with one file in several chains, call `persist()` first. `train_test_split()` does this for you.
+Each narrowed chain reads the file again. If you work with one file in several chains, call `persist()` first.
 
 If your chain compares an integer, string, bool or bytes column with a constant (`==`, `!=`, `<`, `<=`, `>`, `>=`, `in_`, `between`), Parquet and Lance skip the rows that don't match while reading (except for `uint64` and categorical columns; a Lance table also reads every row when Lance can't apply the filter to a column's type). This works when the filter comes right after the read, or after other `filter()`, `select()` or `order_by()` calls (including reads with a matching `output={...}` dictionary on ordinary files). It doesn't apply when you pass `column` or a list/model `output`, or to delta reads without `delta_unsafe=True`. Each different filter reads the file again, so call `persist()` if you filter one file in many ways.
 
@@ -216,6 +216,41 @@ scored = best.settings(parallel=8).map(contrast=contrast, params=["wds.file"])
 flat = scored.filter(dc.C("contrast") < 40)  # nearly blank images
 ```
 
+## Archives (ZIP and TAR)
+
+DataChain reads members inside ZIP and uncompressed TAR archives as virtual `File` objects without extracting archives to disk.
+
+### Partial ZIP Reading (`ZipVFile`)
+
+`process_zip` reads only the ZIP footer and central directory via byte-range requests and yields virtual `File` rows backed by [`ZipVFile`](../references/data-types/zipvfile.md). Individual members are fetched on demand using byte ranges, without downloading the entire archive:
+
+```python
+import datachain as dc
+from datachain.lib.zip import process_zip
+
+entries = (
+    dc.read_storage("s3://bucket/archives/*.zip")
+    .settings(prefetch=0)  # do not prefetch whole archives before indexing
+    .gen(file=process_zip)
+)
+
+# Filter indexed members in SQL before reading any member bytes
+jpegs = entries.filter(dc.func.path.file_ext("file.path") == "jpg")
+```
+
+Pair `process_zip` with `.settings(prefetch=0)` so the input `.zip` archives are not downloaded ahead of time. Directories, symlinks, unsafe paths, encrypted entries, and unsupported compression methods are skipped automatically. If an HTTP server does not support byte ranges, reading falls back to downloading the archive (enable `.settings(cache=True)` to avoid re-downloading it per member).
+
+### Uncompressed TAR Archives (`TarVFile`)
+
+For uncompressed `.tar` archives, `process_tar` similarly indexes archive members into virtual `File` rows backed by [`TarVFile`](../references/data-types/tarvfile.md):
+
+```python
+import datachain as dc
+from datachain.lib.tar import process_tar
+
+entries = dc.read_storage("s3://bucket/archives/*.tar").gen(file=process_tar)
+```
+
 ## MCAP Robotics Logs
 
 `dc.read_mcap()` reads [MCAP](https://mcap.dev) logs (ROS 2, Foxglove). It reads only the summary section at the end of each file (about 1 MB), so a row per log, an [`McapFile`](../references/data-types/mcapfile.md) with its topics, message counts and duration, is ready in seconds even for terabytes of logs.
@@ -246,15 +281,12 @@ inventory = (
 )
 ```
 
-**Questions about message content run your Python code on the messages.** With `duration=`, `read_mcap` gives a row per time window, an [`McapSlice`](../references/data-types/mcapfile.md). `messages()` reads only the chunks of that window and topic, and `decoder_factories` decodes them into ROS 2 or Protobuf objects (with `DecoderFactory` from `mcap_ros2.decoder` or `mcap_protobuf.decoder`, packages `mcap-ros2-support` and `mcap-protobuf-support`). The windows are processed in parallel, and the results become columns you can filter with SQL again:
+**Questions about message content run your Python code on the messages.** With `duration=`, `read_mcap` gives a row per time window, an [`McapSlice`](../references/data-types/mcapfile.md). `messages()` reads only the chunks of that window and topic without eager decoding (`decoder_factories=()`); call `to_joint_state()`, `to_imu()`, `to_image()`, `to_diagnostics()`, or `decode_ros2()` on demand (standard sensor types need no extra packages; other ROS 2 types decode with `decoder_factories=None` when `mcap-ros2-support` is installed). Pass `decoder_factories` for other encodings (e.g. `DecoderFactory` from `mcap_protobuf.decoder`, package `mcap-protobuf-support`). The windows are processed in parallel, and the results become columns you can filter with `.filter()` again:
 
 ```python
-from mcap_ros2.decoder import DecoderFactory
-
-
 def max_joint_speed(mcap: dc.McapSlice) -> float:
-    messages = mcap.messages(decoder_factories=[DecoderFactory()])
-    return max((abs(v) for m in messages for v in m.decoded.velocity), default=0.0)
+    states = (m.to_joint_state() for m in mcap.messages("/joint_states"))
+    return max((abs(v) for s in states for v in s.velocity), default=0.0)
 ```
 
 ```python
@@ -264,6 +296,27 @@ fast = speeds.filter(dc.C("speed") > 2.0)
 ```
 
 Times are nanoseconds.
+
+Messages and typed sensor readings save like any other signal: emit `dc.McapMessage` rows or typed models from `datachain.lib.mcap_ros2` via `to_joint_state()`, `to_imu()`, `to_image()`, and `to_diagnostics()`. `RosImage` stores lightweight image metadata and a pointer back to the source `McapFile` in the dataset (never raw pixel blobs), so `frame.to_rgb()` works both in memory and lazily after chained `.map()` operations or `.save()` / `dc.read_dataset()`:
+
+```python
+from datachain.lib.mcap_ros2 import RosImage
+
+
+def camera_frames(mcap: dc.McapFile):
+    for msg in mcap.messages("/camera/image_raw"):
+        yield msg.to_image()
+
+
+frames = dc.read_mcap("s3://bucket/logs/").gen(
+    frame=camera_frames, output={"frame": RosImage}
+)
+# Lazily decodes pixels from the source MCAP on demand (pixels are not stored in the dataset):
+means = frames.map(
+    mean_rgb=lambda frame: float(frame.to_rgb().mean()),
+    output={"mean_rgb": float},
+)
+```
 
 By default (`missing="raise"`), `read_mcap()` raises `FileError` on recordings without a complete summary (e.g. crashed before finalizing or written without statistics). Pass `allow_full_scan=True` to `dc.read_mcap()` — and to `mcap.messages(allow_full_scan=True)` or `mcap.metadata(allow_full_scan=True)` — to scan those files from the start (slower, since the whole file is read), `missing="skip"` to drop them with a warning, or `missing="keep"` (when `duration` is not set) to keep them in the chain with `summary=None`.
 
@@ -298,7 +351,7 @@ windows = (
 
 ## LeRobot Datasets
 
-`dc.read_lerobot()` reads [LeRobot](https://github.com/huggingface/lerobot) v3 datasets as one row per episode: episode metadata (`episode_index`, `length`, `task`, ...), campaign metadata (`source`: [`LeRobotSource`](../references/data-types/lerobot.md)), lazy per-frame data (`frames`: [`LeRobotFrames`](../references/data-types/lerobot.md)), a `VideoFragment` per camera under `videos`, and any missing-file diagnostics in `issues`. Only `meta/info.json`, `meta/tasks.parquet`, and `meta/episodes/*.parquet` footers are read upfront; `meta/episodes/*.parquet` shards are read lazily on execution so `.filter()` and `.select()` push down and skip untouched shards, and videos and frame data are loaded lazily on access. Names are normalized like `read_parquet` columns (e.g. `observation.image` → `videos.observation_image`).
+`dc.read_lerobot()` reads [LeRobot](https://github.com/huggingface/lerobot) v2.0+ datasets as one row per episode: episode metadata (`episode_index`, `length`, `task`, ...), campaign metadata (`source`: [`LeRobotSource`](../references/data-types/lerobot.md)), lazy per-frame data (`frames`: [`LeRobotFrames`](../references/data-types/lerobot.md)), a `VideoFragment` per camera under `videos`, and any missing-file diagnostics in `issues`. Only dataset and episode metadata are read upfront; frame data and videos load lazily on access (`.filter()` and `.select()` push down when reading Parquet episode shards). Names are normalized like `read_parquet` columns (e.g. `observation.image` → `videos.observation_image`).
 
 **Filter episodes and combine campaigns without touching videos or frame data:**
 
@@ -307,6 +360,7 @@ import datachain as dc
 
 episodes = dc.read_lerobot(
     ["s3://bucket/campaign_a/", "s3://bucket/campaign_b/"],
+    missing="keep",
     anon=True,
 )
 long_ones = episodes.filter(dc.C("length") > 20 * dc.C("source.fps")).count()
@@ -329,27 +383,30 @@ good = (
 )
 ```
 
-**Process episode video in parallel.** Each `VideoFragment` seeks to its episode's span in the shared mp4 (with `settings(cache=True)`, each mp4 downloads once and is reused across episodes):
+**Process episode video in parallel.** Each `VideoFragment` seeks to its episode's span in the shared mp4 (with `settings(cache=True)`, each mp4 downloads once and is reused across episodes). Use `video_frames_at` to sample by presentation timestamp rather than `round(t * fps)`:
 
 ```python
-def motion(cam: dc.VideoFragment | None, source: dc.LeRobotSource) -> float:
-    if cam is None:
+import numpy as np
+from datachain.lib.video import video_frames_at
+
+
+def motion(cam: dc.VideoFragment | None) -> float:
+    if cam is None or cam.end <= cam.start:
         return 0.0
-    fps = round(source.fps)
-    sampled = cam.video.get_frames(round(cam.start * fps), round(cam.end * fps), fps)
-    frames = [f.get_np().astype("float32") for f in sampled]
+    stamps = np.linspace(cam.start, cam.end, 8, endpoint=False).tolist()
+    frames = [img.astype("float32") for _, img in video_frames_at(cam.video, stamps)]
     diffs = [abs(a - b).mean() for a, b in zip(frames, frames[1:])]
     return float(sum(diffs) / len(diffs)) if diffs else 0.0
 
 
 stuck = (
     good.settings(parallel=8)
-    .map(motion=motion, params=["videos.observation_image", "source"])
+    .map(motion=motion, params=["videos.observation_image"])
     .filter(dc.C("motion") < 1.0)
 )
 ```
 
-By default (`missing="raise"`), missing data or video files raise `FileNotFoundError` (or `ValueError` for corrupt bounds); pass `missing="keep"` to keep the row with `None` in the missing field and details in `issues`, or `missing="skip"` to drop it with a warning. `stats/` columns are skipped—use `dc.read_parquet("<root>/meta/episodes/")` if you need them.
+By default (`missing="raise"`), missing data or video files raise `FileNotFoundError` (or `ValueError` for corrupt bounds); pass `missing="keep"` to keep the row with `None` in the missing field and details in `issues`, or `missing="skip"` to drop it with a warning. Per-episode `stats/` columns are skipped—access stored statistics via `source.stats_file` or `source.episodes_stats_file` (v2.1) or `dc.read_parquet("<root>/meta/episodes/")` (v3).
 
 **Train in PyTorch with `.to_pytorch_lerobot()`** (requires `datachain[torch]`, plus `datachain[video]` for video cameras):
 
@@ -359,10 +416,86 @@ from torch.utils.data import DataLoader
 ds = (
     healthy.order_by("uid")
     .settings(cache=True)
-    .to_pytorch_lerobot(delta_timestamps={"action": [0.0, 0.1]})  # 10 FPS
+    .to_pytorch_lerobot(
+        delta_timestamps={"action": [0.0, 0.1]},  # 10 FPS
+        compute_stats=True,
+    )
 )
 loader = DataLoader(ds, batch_size=32, shuffle=True, num_workers=4)
 ```
+
+By default (`compute_stats=False`), `ds.meta.stats` reuses existing stats only when valid for the selection (otherwise `{}`); pass `compute_stats=True` to compute numeric stats lazily on first access.
+
+## HDF5 Files (`dc.read_hdf5`)
+
+`dc.read_hdf5()` indexes HDF5 files (`*.h5`, `*.hdf5`) into a `DataChain` with one row per HDF5 group in an `hdf5` ([`Hdf5Group`](../references/data-types/hdf5.md)) column. Requires `pip install 'datachain[hdf5]'`.
+
+HDF5 is a hierarchical container (like a filesystem inside a single file): **groups** act like folders, and **datasets** inside them hold the actual n-dimensional arrays. `read_hdf5()` only indexes group and dataset metadata (`shape`, `dtype`, `attrs`) upfront — **the array bytes stay inside the `.h5` file** and are not loaded until you explicitly read a slice.
+
+```python
+import datachain as dc
+
+groups = dc.read_hdf5("s3://bucket/experiments/", group="/runs")
+groups.show(2)
+```
+
+```text
+    hdf5.file.path          hdf5.group_path  hdf5.num_steps  hdf5.datasets                                         hdf5.attrs
+0   experiments/exp_01.h5   /runs/run_0      1200            [{name: "measurements", shape: [1200, 14], ...}, ...]  {"sensor": "imu"}
+1   experiments/exp_01.h5   /runs/run_1      850             [{name: "measurements", shape: [850, 14], ...}, ...]   {"sensor": "imu"}
+```
+
+Layout profiles are auto-detected per file (`profile="auto"`): `generic` (root `/` or subgroups of `group=`), plus built-in robotics layouts `aloha` (root `/`), `robomimic`, and `isaac_lab` (subgroups under `/data/<demo>`).
+
+**Filter on metadata first, then read array slices lazily with `Hdf5Group.read_dataset()`.** Each call opens the `.h5` file read-only, reads only the requested slice along axis 0, and closes it — no `h5py.File` handle is kept on models or inherited across forked worker processes:
+
+```python
+def mean_signal_norm(group: dc.Hdf5Group) -> float:
+    values = group.read_dataset("measurements", start=0, stop=64)
+    return float((values**2).sum(axis=-1).mean() ** 0.5)
+
+
+valid = groups.filter(
+    (dc.C("hdf5.num_steps") >= 100) & (dc.func.array.length("hdf5.issues") == 0)
+)
+scored = valid.settings(parallel=8).map(norm=mean_signal_norm, params=["hdf5"])
+```
+
+- **Error handling:** By default (`missing="raise"`), corrupt files or missing groups raise `FileError`. Pass `missing="keep"` to retain rows with details in `hdf5.issues`, or `missing="skip"` to drop them with a warning.
+- **External links:** HDF5 `ExternalLink` targets and virtual datasets referencing external files (including nested or same-file virtual datasets targeting external links) cannot be resolved when streaming from remote storage or reading a relocated cache copy; accessing them with `read_dataset()` raises `FileError`. Dataset-level external links are recorded in `hdf5.issues`, while externally linked subgroups follow the `missing` policy (`"raise"`, `"keep"`, or `"skip"`).
+
+## RLDS / TFRecord Episodes
+
+`dc.read_rlds()` reads RLDS / Open X-Embodiment (DROID, OXE, Bridge, TFDS) TFRecord shards as one [`RldsEpisode`](../references/data-types/rlds.md) row per episode using a pure-Python TFRecord reader (no TensorFlow required) with CRC32C verification (install `google-crc32c` for native speed). It handles uncompressed and gzip-compressed shards (`compression="auto"|"none"|"gzip"`), indexing episode metadata (`num_steps`, `language_instruction`, `has_terminal`, `step_keys`, `metadata`, `issues`) in a single pass.
+
+**Filter episodes on metadata without decoding step payloads:**
+
+```python
+import datachain as dc
+
+episodes = dc.read_rlds("s3://bucket/droid_100/", anon=True)
+pick_eps = episodes.filter(
+    (dc.C("episode.num_steps") > 50)
+    & (dc.func.array.length("episode.issues") == 0)
+    & dc.C("episode.language_instruction").glob("*pick*")
+)
+```
+
+**Read only the step features you need lazily with `ep.read_steps(...)`.** Uncompressed shards seek directly to each episode and decode only the requested columns:
+
+```python
+def mean_reward(episode: dc.RldsEpisode) -> float:
+    steps = episode.read_steps(columns=["reward", "is_reward_valid"])
+    vals = [
+        s["reward"] for s in steps if s["is_reward_valid"] and s["reward"] is not None
+    ]
+    return float(sum(vals) / len(vals)) if vals else 0.0
+
+
+scored = pick_eps.settings(parallel=8).map(mean_reward=mean_reward, params=["episode"])
+```
+
+By default (`missing="raise"`), corrupt or truncated TFRecords raise `FileError`; pass `missing="keep"` to keep a row with diagnostics in `issues` (`num_steps=0`), or `missing="skip"` to drop corrupt records with a warning.
 
 ## SQL Databases
 
@@ -435,7 +568,8 @@ import datachain as dc
 images = dc.read_storage("gs://bucket/dogs-and-cats/*jpg", anon=True)
 meta = dc.read_json("gs://bucket/dogs-and-cats/*json", column="meta", anon=True)
 
-images_id = images.map(id=lambda file: file.path.split(".")[-2])
+# Derive join key in SQL ("cat.1009.jpg" -> "1009") without downloading files
+images_id = images.mutate(id=dc.func.path.file_ext(dc.func.path.file_stem("file.path")))
 annotated = images_id.merge(meta, on="id", right_on="meta.id")
 ```
 

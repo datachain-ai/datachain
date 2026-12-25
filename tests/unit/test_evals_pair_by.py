@@ -479,14 +479,20 @@ def test_pair_by_score_expressions_and_int_scores(test_session):
         assert _is_integer_score_type(_p(int_expr)._query.steps[-1].score_expr.type)
 
     # Mixed numeric/non-numeric CASE expressions must be rejected, not silently flip.
-    for bad_case in (
+    for bad_sa_case in (
         sa.case((C("ir") > 2, 1.0), else_="0.5"),
-        func.case((C("ir") > 2, 1.0), else_=C("a")),
-        func.case((C("ir") > 2, 1.0), else_=C("a")) + 1,
         sa.case((C("ir") > 2, 1), else_=True),
     ):
         with pytest.raises(ValueError, match="incompatible branch types"):
-            _p(bad_case)
+            _p(bad_sa_case)
+    for bad_func_case in (
+        func.case((C("ir") > 2, 1.0), else_=C("a")),
+        func.case((C("ir") > 2, 1.0), else_=C("a")) + 1,
+    ):
+        with pytest.raises(
+            DataChainParamsError, match="Statement values must be of the same type"
+        ):
+            _p(bad_func_case)
 
     # Nullable func.cast score end-to-end.
     c_cast = _read(
@@ -755,21 +761,24 @@ def test_pair_by_validation_errors(test_session):
 
 @pytest.mark.parametrize("param", ["score", "tie_break"])
 def test_pair_by_rejects_aggregates_and_windows(test_session, param):
-    class _AggFunc(Func):
-        pass
+    class _CustomAggFunc(Func):
+        is_agg = True
 
     ch = _read(test_session, g=["g1", "g1"], r=[1.0, 0.0], ir=[1, 2], u=["u1", "u2"])
     w = func.window(partition_by="g", order_by="u")
-    agg_with_flag = Func("custom_agg", inner=lambda c: c, cols=["r"])
-    agg_with_flag.is_aggregate = True  # type: ignore[attr-defined]
+    agg_with_flag = Func("custom_agg", inner=lambda c: c, cols=["r"], is_agg=True)
     agg_win_flag = Func("custom_win_agg", inner=lambda c: c, cols=["r"])
-    agg_win_flag.supports_window = True  # type: ignore[attr-defined]
+    agg_win_flag.supports_window = True
     win_callable = Func("custom_win", inner=lambda c: c, cols=["r"])
     win_callable.has_window = lambda: True  # type: ignore[attr-defined]
     bad = [
         func.sum("r"),
         func.count(),
         func.count("r"),
+        func.count(where=C("r") > 0),
+        func.count_distinct("r"),
+        func.stddev("r"),
+        func.arg_max("r", "u"),
         func.avg("r"),
         func.min("r"),
         func.max("r"),
@@ -790,7 +799,7 @@ def test_pair_by_rejects_aggregates_and_windows(test_session, param):
         sa.func.sum(C("r")),
         sa.func.row_number(),
         sa.func.row_number().over(partition_by=C("g"), order_by=C("u")),
-        _AggFunc("arg_max", inner=lambda c: c, cols=["r"]),
+        _CustomAggFunc("custom_sub_agg", inner=lambda c: c, cols=["r"]),
         agg_with_flag,
         agg_win_flag,
         win_callable,

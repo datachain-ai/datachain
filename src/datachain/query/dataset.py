@@ -554,7 +554,12 @@ class QueryStep:
                 sql_schema,
             ]
             anchor = json.dumps(items, sort_keys=True)
-        elif v.content_hash is not None and not is_listing_dataset(self.dataset.name):
+        elif v.content_hash is not None and not (
+            is_listing_dataset(self.dataset.name)
+            or self.catalog.metastore.is_listing_project(
+                self.dataset.project.name, self.dataset.project.namespace.name
+            )
+        ):
             anchor = v.content_hash
         else:
             anchor = v.uuid
@@ -3506,6 +3511,38 @@ class DatasetQuery:
         )
         return query
 
+    @detach
+    def split(
+        self,
+        *,
+        seed: int,
+        cum_weights: tuple[float, ...],
+        by_cols: tuple[str, ...] = (),
+        strata_cols: tuple[str, ...] = (),
+        exact: bool = False,
+        split_index: int | None = None,
+        split_col: str | None = None,
+        labels: tuple[int, ...] | tuple[str, ...] | None = None,
+    ) -> "Self":
+        from .sample import SQLSplit
+
+        query = self.clone()
+        materialize = bool(by_cols and set(strata_cols) - set(by_cols) and self.steps)
+        query.steps.append(
+            SQLSplit(
+                seed=seed,
+                cum_weights=cum_weights,
+                by_cols=by_cols,
+                strata_cols=strata_cols,
+                exact=exact,
+                split_index=split_index,
+                split_col=split_col,
+                labels=labels,
+                materialize=materialize,
+            )
+        )
+        return query
+
     def clone(self, new_table=True) -> "Self":
         obj = copy(self)
         obj.steps = self.steps.copy()
@@ -4013,57 +4050,26 @@ class DatasetQuery:
         )
         return query
 
-    def _link_saved_version(
-        self,
-        dataset: "DatasetRecord",
-        version: str,
-        job_id: str | None,
-        dependencies: list[DatasetDependency] | None,
-    ) -> None:
-        if dependencies:
-            self._set_dependencies(dependencies)
-        if job_id:
-            self.catalog.metastore.link_dataset_version_to_job(
-                dataset.get_version(version).id, job_id, is_creator=True
+    def _dependency_records(
+        self, dependencies: list[DatasetDependency] | None
+    ) -> list[DatasetDependencyType]:
+        """Dependencies to record for a saved version: the given ones, or the
+        versions the query reads."""
+        if not dependencies:
+            return list(self.dependencies)
+        return [
+            (
+                self.catalog.get_dataset(
+                    dep.name,
+                    namespace_name=dep.namespace,
+                    project_name=dep.project,
+                    versions=[dep.version],
+                    include_incomplete=False,
+                ),
+                dep.version,
             )
-        self._add_dependencies(dataset, version)
-
-    def _add_dependencies(self, dataset: "DatasetRecord", version: str):
-        dependencies: set[DatasetDependencyType] = set()
-        for dep_dataset, dep_dataset_version in self.dependencies:
-            if Session.is_temp_dataset(dep_dataset.name):
-                # temp dataset are created for optimization and they will be removed
-                # afterwards. Therefore, we should not put them as dependencies, but
-                # their own direct dependencies
-                for dep in (
-                    self.catalog.metastore.get_direct_dataset_dependencies(
-                        dep_dataset, dep_dataset_version
-                    )
-                    or ()
-                ):
-                    if dep:
-                        dependencies.add(
-                            (
-                                self.catalog.metastore.get_dataset(
-                                    dep.name,
-                                    namespace_name=dep.namespace,
-                                    project_name=dep.project,
-                                    versions=[dep.version],
-                                    include_incomplete=False,
-                                ),
-                                dep.version,
-                            )
-                        )
-            else:
-                dependencies.add((dep_dataset, dep_dataset_version))
-
-        for dep_dataset, dep_dataset_version in dependencies:
-            self.catalog.metastore.add_dataset_dependency(
-                dataset,
-                version,
-                dep_dataset,
-                dep_dataset_version,
-            )
+            for dep in dependencies
+        ]
 
     def exec(self) -> "Self":
         """Execute the query."""
@@ -4144,16 +4150,15 @@ class DatasetQuery:
             )
             version = dataset.versions[0].version
             try:
-                self._link_saved_version(dataset, version, job_id, dependencies)
-
                 warehouse.rename_table(
                     temp_table, warehouse.dataset_table_name(dataset, version)
                 )
                 self.temp_table_names.remove(temp_table_name)
-
-                # Mark as COMPLETE only after all operations succeed.
-                self.catalog.complete_dataset_version(
-                    dataset, version, expected_job_id=job_id
+                completed = self.catalog.complete_dataset_version(
+                    dataset,
+                    version,
+                    expected_job_id=job_id,
+                    dependencies=self._dependency_records(dependencies),
                 )
             except BaseException:
                 # Give back the reservation, as if it was never made. It is
@@ -4170,6 +4175,7 @@ class DatasetQuery:
             project_name=project.name,
             version=version,
             session=self.session,
+            dataset=completed,
         )
 
     def _check_explicit_version(
@@ -4196,22 +4202,6 @@ class DatasetQuery:
         raise DatasetInvalidVersionError(
             f"Dataset {name} already has version {version}"
         )
-
-    def _set_dependencies(self, dependencies: list[DatasetDependency]) -> None:
-        """Override the dependencies collected from the steps."""
-        self.dependencies = {
-            (
-                self.catalog.get_dataset(
-                    dep.name,
-                    namespace_name=dep.namespace,
-                    project_name=dep.project,
-                    versions=[dep.version],
-                    include_incomplete=False,
-                ),
-                dep.version,
-            )
-            for dep in dependencies
-        }
 
     @property
     def is_ordered(self) -> bool:

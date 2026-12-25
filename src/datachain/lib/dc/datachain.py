@@ -46,7 +46,6 @@ from datachain.error import (
     ProjectNotFoundError,
 )
 from datachain.func import literal
-from datachain.func.array import cosine_distance, euclidean_distance
 from datachain.func.base import Function
 from datachain.func.func import Func
 from datachain.func.window import contains_window, validate_window_placement
@@ -112,6 +111,7 @@ from datachain.utils import (
 
 from .database import DEFAULT_DATABASE_BATCH_SIZE
 from .merge import MergeColType, MergeValidateType, _prepare_merge_keys
+from .similarity import SIMILARITY_SCORE_COL_NAME  # noqa: F401
 from .utils import (
     DatasetPrepareError,
     OutputType,
@@ -128,10 +128,6 @@ _T = TypeVar("_T")
 UDFObjT = TypeVar("UDFObjT", bound=UDFBase)
 
 DEFAULT_PARQUET_CHUNK_SIZE = 100_000
-
-# Frozen name for the temp similarity-score column (must be deterministic
-# across runs so chain hashes stay stable for checkpoint reuse).
-SIMILARITY_SCORE_COL_NAME = "sim_a4f74e9a"
 
 
 if TYPE_CHECKING:
@@ -777,7 +773,7 @@ class DataChain:
         ) = None,
         max_gap: float | timedelta | None = None,
         index: str | None = None,
-        **aggregates: Func,
+        **aggregates: Func | ColumnExpr,
     ) -> "Self":
         """Collapse contiguous matching rows into one summary row per run.
 
@@ -819,7 +815,11 @@ class DataChain:
                 default.
             **aggregates: Named aggregate ``Func`` expressions (such as
                 ``func.max("speed")`` or ``func.avg("score")``) evaluated on
-                the matching rows in each run.
+                the matching rows in each run, or post-aggregate derived
+                expressions referencing ``partition_by`` keys, built-in run
+                columns (``start``, ``end``, ``duration``, ``count``, or
+                ``index``), and sibling output columns defined in the same
+                ``group_runs()`` call.
 
         Returns:
             DataChain: A new DataChain with columns
@@ -1634,6 +1634,7 @@ class DataChain:
                     output_name=k,
                     siblings=signal_map,
                     shared=shared,
+                    schema=self.schema,
                 )
                 bound_signal_map[k] = v.bind(ctx)
                 bound_columns[k] = v.bind_columns(ctx)
@@ -1965,16 +1966,21 @@ class DataChain:
         bound_specs: list[BoundSpec] = [
             s for s in (func, *signal_map.values()) if isinstance(s, BoundSpec)
         ]
+        ctx: BindContext | None = None
         if bound_specs:
             if params is not None:
                 raise DataChainParamsError(
                     "params= cannot be used with a BoundSpec (e.g. datachain.llm); "
                     "pass input columns to the spec directly"
                 )
-            params = self._bound_udf_params(func, signal_map)
-        bound_func = self._bind_udf_settings(func, target_class)
+            ctx = BindContext(
+                settings=self._settings, target=target_class, schema=self.schema
+            )
+            params = bound_specs[0].bind_columns(ctx)
+        bound_func = self._bind_udf_settings(func, target_class, ctx)
         bound_signal_map = {
-            k: self._bind_udf_settings(v, target_class) for k, v in signal_map.items()
+            k: self._bind_udf_settings(v, target_class, ctx)
+            for k, v in signal_map.items()
         }
 
         sign = UdfSignature.parse(
@@ -1997,28 +2003,23 @@ class DataChain:
 
         return target_class._create(sign, params_schema)
 
-    def _bind_udf_settings(self, func, target_class):
+    def _bind_udf_settings(self, func, target_class, ctx: BindContext | None = None):
         """Resolve a `BoundSpec` (e.g. a `datachain.llm` operation) into a concrete
         callable, handing it the chain settings and target verb via a `BindContext`
         so it can pick up `settings(llm=...)` and choose its shape from the verb.
         A UDF instance is copied, so each chain configures its own instance.
         """
         if isinstance(func, BoundSpec):
-            return func.bind(BindContext(settings=self._settings, target=target_class))
+            return func.bind(
+                ctx
+                if ctx is not None
+                else BindContext(
+                    settings=self._settings, target=target_class, schema=self.schema
+                )
+            )
         if isinstance(func, UDFBase):
             return copy.copy(func)
         return func
-
-    @staticmethod
-    def _bound_udf_params(func, signal_map) -> "Sequence[str] | None":
-        """Input columns declared by a BoundSpec (e.g. `datachain.llm`), used when
-        the verb is called without an explicit ``params=``. Lets a spec consume
-        nested/dotted columns that can't be expressed as signature names.
-        """
-        for spec in (func, *signal_map.values()):
-            if isinstance(spec, BoundSpec):
-                return spec.input_columns()
-        return None
 
     def _extend_to_data_model(self, method_name, *args, **kwargs):
         query_func = getattr(self._query, method_name)
@@ -2157,18 +2158,25 @@ class DataChain:
         )
 
     @delta_disabled  # type: ignore[arg-type]
-    def group_by(  # noqa: C901, PLR0912, PLR0915
+    def group_by(  # noqa: C901, PLR0912
         self,
         *args: Any,
         partition_by: (
             str | Func | ColumnExpr | Sequence[str | Func | ColumnExpr] | None
         ) = None,
-        **kwargs: Func,
+        having: ColumnExpr | Func | Sequence[ColumnExpr | Func] | None = None,
+        **kwargs: Func | ColumnExpr,
     ) -> "Self":
         """Group rows by specified set of signals and return new signals
         with aggregated values.
 
-        The supported functions:
+        Keyword arguments may be aggregate expressions or post-aggregate
+        derived expressions referencing `partition_by` keys and sibling output
+        columns defined in the same `group_by()` call. Optional `having=`
+        filters the grouped rows after aggregation and derived columns are
+        computed.
+
+        The supported aggregate functions:
            count(), count_distinct(), sum(), avg(), min(), max(),
            arg_max(), arg_min(), stddev(), any_value(), collect(), concat(),
            xor_agg()
@@ -2178,6 +2186,18 @@ class DataChain:
             chain = chain.group_by(
                 cnt=func.count(),
                 partition_by=("file_source", "file_ext"),
+            )
+            ```
+
+            Derived columns referencing sibling aggregates and `having=`:
+            ```py
+            chain = chain.group_by(
+                n=func.count(),
+                low=func.min("score"),
+                high=func.max("score"),
+                spread=C("high") - C("low"),
+                partition_by="task",
+                having=(C("n") >= 5) & (C("spread") > 0.1),
             )
             ```
 
@@ -2206,7 +2226,12 @@ class DataChain:
         else:
             partition_by = list(partition_by)
 
-        validate_window_placement("group_by", *partition_by, *kwargs.values())
+        from .group_by import execute_group_by, normalize_having
+
+        having_preds = normalize_having(having)
+        validate_window_placement(
+            "group_by", *partition_by, *having_preds, *kwargs.values()
+        )
 
         partition_by_columns: list[Column] = []
         seen_partition_cols: set[str] = set()
@@ -2218,9 +2243,6 @@ class DataChain:
                 partition_by_columns.append(column)
 
         signal_columns: list[Column] = []
-        schema_fields: dict[str, DataType] = {}
-        keep_columns: list[str] = []
-        partial_fields: list[str] = []  # Track specific fields for partial creation
         schema_partition_by: list[str] = []
         # Start counter past any existing gr_N columns and kwargs to avoid collisions
         partition_counter = 0
@@ -2255,45 +2277,7 @@ class DataChain:
                     sentinel = self.signals_schema.enclosing_type_tag(leaf.name)
                     if sentinel:
                         add_partition_col(Column(sentinel))
-
-                # For nested field references (e.g., "nested.level1.name"),
-                # we need to distinguish between:
-                # 1. References to fields within a complex signal (create partials)
-                # 2. Deep nested references that should be flattened
-                if "." in col:
-                    # Split the column reference to analyze it
-                    parts = col.split(".")
-                    parent_signal = parts[0]
-                    parent_type = self.signals_schema.values.get(parent_signal)
-
-                    if ModelStore.is_partial(parent_type):
-                        if parent_signal not in keep_columns:
-                            keep_columns.append(parent_signal)
-                        partial_fields.append(col)
-                        schema_partition_by.append(col)
-                    else:
-                        # BaseModel or other - add flattened columns directly
-                        for column in cast("list[Column]", columns):
-                            col_type = self.signals_schema.get_column_type(column.name)
-                            schema_fields[column.name] = col_type
-                        schema_partition_by.append(col)
-                else:
-                    # simple signal - but we need to check if it's a complex signal
-                    # complex signal - only include the columns used for partitioning
-                    col_type = self.signals_schema.get_column_type(
-                        col, with_subtree=True
-                    )
-                    if isinstance(col_type, type) and issubclass(col_type, BaseModel):
-                        # Complex signal - add only the partitioning columns
-                        for column in cast("list[Column]", columns):
-                            col_type = self.signals_schema.get_column_type(column.name)
-                            schema_fields[column.name] = col_type
-                        schema_partition_by.append(col)
-                    # Simple signal - keep the entire signal
-                    else:
-                        if col not in keep_columns:
-                            keep_columns.append(col)
-                        schema_partition_by.append(col)
+                schema_partition_by.append(col)
             elif isinstance(col, Function):
                 label = col.col_label
                 if not label:
@@ -2302,16 +2286,13 @@ class DataChain:
                 column = col.get_column(self.signals_schema, label=label)
                 add_partition_col(column)
                 signal_columns.append(column)
-                schema_fields[column.name] = column.type.python_type
             elif isinstance(col, ColumnExpr):
                 col_label = f"gr_{partition_counter}"
                 partition_counter += 1
                 enriched = self.signals_schema.enrich_expr_types(col)
                 labeled = cast("Column", enriched.label(col_label))
-                inferred = sql_to_python(enriched)
                 add_partition_col(labeled)
                 signal_columns.append(labeled)
-                schema_fields[col_label] = inferred
             else:
                 raise DataChainColumnError(
                     col,
@@ -2324,32 +2305,13 @@ class DataChain:
         if not kwargs:
             raise ValueError("At least one column should be provided for group_by")
 
-        partition_output_names = {c.name for c in signal_columns}
-        overlap = partition_output_names & set(kwargs.keys())
-        if overlap:
-            name = next(iter(overlap))
-            raise DataChainColumnError(
-                name,
-                f"partition_by name '{name}' conflicts with aggregation column name",
-            )
-
-        for col_name, func in kwargs.items():
-            if not isinstance(func, Func):
-                raise DataChainColumnError(
-                    col_name,
-                    f"Column {col_name} has type {type(func)} but expected Func object",
-                )
-            column = func.get_column(self.signals_schema, label=col_name)
-            signal_columns.append(column)
-            schema_fields[col_name] = func.get_result_type(self.signals_schema)
-
-        signal_schema = self.signals_schema.group_by(
-            schema_partition_by, signal_columns
-        )
-
-        return self._evolve(
-            query=self._query.group_by(signal_columns, partition_by_columns),
-            signal_schema=signal_schema,
+        return execute_group_by(
+            self,
+            partition_by_columns=partition_by_columns,
+            partition_signal_columns=signal_columns,
+            schema_partition_by=schema_partition_by,
+            kwargs=kwargs,
+            having_preds=having_preds,
         )
 
     def mutate(self, *args, **kwargs) -> "Self":
@@ -2725,6 +2687,7 @@ class DataChain:
         tolerance_s: float = 1e-4,
         transform: Callable | None = None,
         missing: Literal["raise", "skip"] = "raise",
+        compute_stats: bool = False,
     ) -> "LeRobotDataset":
         """Return a lazy map-style PyTorch `LeRobotDataset` for LeRobot episodes.
 
@@ -2745,6 +2708,9 @@ class DataChain:
             missing: How to handle incomplete episodes (missing/empty `frames` or
                 missing `videos.<cam>`): `"raise"` (default) raises `ValueError`;
                 `"skip"` drops them with a warning.
+            compute_stats: If True, lazily compute numeric feature stats (excluding
+                pixels) from retained episodes. Default (False) reuses existing stats
+                only when valid for the selection, otherwise returns {}.
         """
         from datachain.lib.lerobot_dataset import LeRobotDataset
 
@@ -2754,6 +2720,7 @@ class DataChain:
             tolerance_s,
             transform,
             missing=missing,
+            compute_stats=compute_stats,
         )
 
     def to_pytorch(
@@ -3968,20 +3935,38 @@ class DataChain:
         k: int | None = 10,
         metric: str = "cosine",
         score_column: str | None = None,
+        tie_break: str | Sequence[str] | None = None,
     ) -> "Self":
         """Return rows whose ``column`` embedding is closest to ``query``.
 
-        Shortcut for ``.mutate(...).order_by(...).limit(k)``.
+        Filters out rows with ``NULL``, empty, wrong-dimension, non-finite, or
+        (for ``metric="cosine"``) zero-norm embeddings before ranking by
+        ascending distance.
 
         Parameters:
             column: name of the embedding column on each row.
-            query: reference embedding (the vector to compare against).
-            k: how many closest rows to return. ``None`` skips the limit and
-                annotates/sorts every row.
+            query: reference embedding (the vector to compare against). Must be
+                a non-empty 1D sequence of finite real numbers, and have
+                non-zero norm when ``metric="cosine"``.
+            k: how many closest rows to return (must be ``>= 0``). ``None``
+                skips the limit and annotates/sorts every valid row.
             metric: ``"cosine"``, ``"euclidean"`` or ``"l2"``
                 (``"l2"`` is an alias for ``"euclidean"``).
-            score_column: name to store the distance under. If ``None``
-                (default) the score is not included in the result.
+            score_column: top-level name to store the distance under. If
+                ``None`` (default) the score is not included in the result.
+            tie_break: optional column name or sequence of column names used as
+                secondary sort keys when rows have equal distance. Defaults to
+                ``"sys.id"`` when available so ordering on a chain is
+                deterministic; pass an empty sequence (``tie_break=[]``) to
+                disable the default tie-breaker.
+
+        Raises:
+            ValueError: if ``metric`` is unsupported, ``k`` is negative or not
+                an integer, ``query`` is empty/non-finite/zero-norm (for
+                cosine), ``score_column`` is empty/nested, or ``tie_break``
+                contains an empty column name.
+            TypeError: if ``column``, ``query``, ``score_column``, or
+                ``tie_break`` has an invalid type.
 
         Example:
             ```py
@@ -3989,30 +3974,21 @@ class DataChain:
             top5 = chain.similarity_search("emb", query, k=5)
 
             with_score = chain.similarity_search(
-                "emb", query, k=5, score_column="dist"
+                "emb", query, k=5, score_column="dist", tie_break="name"
             )
             ```
         """
-        metric_funcs = {
-            "cosine": cosine_distance,
-            "euclidean": euclidean_distance,
-            "l2": euclidean_distance,
-        }
-        if metric not in metric_funcs:
-            raise ValueError(
-                f"Unsupported metric '{metric}'. Choose one of: {sorted(metric_funcs)}"
-            )
+        from .similarity import similarity_search
 
-        col_name: str = score_column or SIMILARITY_SCORE_COL_NAME
-
-        chain = self.mutate(
-            **{col_name: metric_funcs[metric](column, list(query))}
-        ).order_by(col_name)
-        if k is not None:
-            chain = chain.limit(k)
-        if score_column is None:
-            chain = chain.select_except(col_name)
-        return chain
+        return similarity_search(
+            self,
+            column,
+            query,
+            k=k,
+            metric=metric,
+            score_column=score_column,
+            tie_break=tie_break,
+        )
 
     def offset(self, offset: int) -> "Self":
         """Return the results starting with the offset row.

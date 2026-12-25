@@ -148,8 +148,6 @@ def test_mixed_warehouse_and_external_versions_complete_move_and_remove(
 def test_complete_external_dataset_version_is_atomic_and_prevents_overwrite(
     test_session, mocker
 ):
-    from uuid import uuid4
-
     import sqlalchemy as sa
 
     from datachain.dataset import DatasetStatus
@@ -159,7 +157,7 @@ def test_complete_external_dataset_version_is_atomic_and_prevents_overwrite(
     catalog = test_session.catalog
     cols = [sa.Column("val", Int64())]
     job_1 = catalog.metastore.create_job("job-1", "")
-    wrong_job = str(uuid4())
+    wrong_job = catalog.metastore.create_job("wrong-job", "")
     storage_a = {
         "format": "parquet",
         "files": [{"uri": "s3://bucket/a.parquet", "etag": "ea", "size": 100}],

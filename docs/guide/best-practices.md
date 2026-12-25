@@ -122,7 +122,7 @@ Always parallelize ML inference, LLM calls, and heavy I/O. Omit for lightweight 
 chain.settings(parallel=8).map(emb=compute_embedding)
 
 # UNNECESSARY -- simple metadata extraction
-chain.map(ext=lambda file: file.path.rsplit(".", 1)[-1])
+chain.map(ext=lambda path: path.rsplit(".", 1)[-1], params=["file.path"])
 ```
 
 ## Multiple Signals Per `map()`
@@ -163,7 +163,34 @@ df = chain.to_pandas()
 df.groupby("category")["file.size"].mean()
 ```
 
-Several aggregates go in one `group_by`; without `partition_by` it is one query that returns one row.
+Several aggregates go in one `group_by`; without `partition_by` it is one query that returns one row. Combine conditional `where=` aggregates, sibling derived expressions (with `dc.func.safe_divide()` for portable float ratios), and `having=` in one `group_by()` instead of chaining `.filter() + .group_by() + .merge()` self-joins or follow-up `.mutate()` calls (see [Conditional Aggregates](functions.md#conditional-aggregates-where); `group_runs()` supports the same sibling derived expressions and filters with `.filter(...)`):
+
+```python
+# GOOD -- single-pass GROUP BY with where=, sibling derived expression, and having=
+summary = runs.group_by(
+    n=dc.func.count(),
+    v1_avg=dc.func.avg("score", where=dc.C("arm") == "v1"),
+    v2_avg=dc.func.avg("score", where=dc.C("arm") == "v2"),
+    delta=dc.C("v2_avg") - dc.C("v1_avg"),
+    partition_by="task",
+    having=dc.C("n") >= 5,
+)
+
+# BAD -- multiple scans, self-joins, a follow-up mutate, and a late filter
+counts = runs.group_by(n=dc.func.count(), partition_by="task")
+v1 = runs.filter(dc.C("arm") == "v1").group_by(
+    v1_avg=dc.func.avg("score"), partition_by="task"
+)
+v2 = runs.filter(dc.C("arm") == "v2").group_by(
+    v2_avg=dc.func.avg("score"), partition_by="task"
+)
+summary = (
+    counts.merge(v1, on="task")
+    .merge(v2, on="task")
+    .mutate(delta=dc.C("v2_avg") - dc.C("v1_avg"))
+    .filter(dc.C("n") >= 5)
+)
+```
 
 ```python
 # GOOD -- one query
@@ -177,14 +204,12 @@ n, total = chain.count(), chain.sum("file.size")
 
 ## Trailing Slash in Storage Paths
 
-Always append `/` to bucket and prefix URIs.
+A trailing `/` is **not required** on bucket or prefix URIs — `dc.read_storage("s3://bucket/images")` and `dc.read_storage("s3://bucket/images/")` both list the directory/prefix as long as no single object exists at that exact key. Adding a trailing `/` makes prefix intent explicit, avoids ambiguity if an object and prefix share the same name, and skips the extra single-object check.
 
 ```python
-# GOOD
-dc.read_storage("s3://bucket/images/")
-
-# BAD -- may not list directory contents
+# Both list the prefix
 dc.read_storage("s3://bucket/images")
+dc.read_storage("s3://bucket/images/")  # explicit prefix (skips single-object check)
 ```
 
 ## anon for Public Buckets

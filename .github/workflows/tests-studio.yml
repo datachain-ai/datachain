@@ -1,8 +1,6 @@
 name: Studio Tests
 
 on:
-  push:
-    branches: [main]
   pull_request:
   merge_group:
   workflow_dispatch:
@@ -26,7 +24,7 @@ jobs:
     strategy:
       matrix:
         pyv: ['3.13']
-        group: [1, 2, 3, 4, 5, 6]
+        group: [1, 2, 3, 4, 5, 6, 7, 8]
     services:
       postgres:
         image: postgres:16.3
@@ -173,7 +171,7 @@ jobs:
           PYTHONPATH="$(pwd)/..:${PYTHONPATH}"
           pytest
           --config-file=pyproject.toml -rs
-          --splits=6 --group=${{ matrix.group }} --durations-path=../.github/.test_durations
+          --splits=8 --group=${{ matrix.group }} --durations-path=../.github/.test_durations
           --splitting-algorithm=least_duration
           --benchmark-skip
           tests ../datachain/tests

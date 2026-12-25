@@ -72,6 +72,7 @@ class BindContext:
     output_name: str | None = None
     siblings: Mapping[str, Any] | None = None
     shared: dict[str, Any] | None = None
+    schema: Mapping[str, Any] | None = None
 
 
 class BoundSpec(ABC):

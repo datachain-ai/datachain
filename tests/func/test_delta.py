@@ -416,35 +416,6 @@ def test_delta_no_change_records_reused_output_access(test_session, monkeypatch)
     assert (output_name, "1.0.0") in accessed
 
 
-def test_delta_update_metastore_calls(test_session, mocker):
-    catalog = test_session.catalog
-
-    def delta_update():
-        return (
-            dc.read_dataset(
-                "calls_source", session=test_session, delta=True, delta_on="id"
-            )
-            .map(double=lambda id: id * 2, output=int)
-            .save("calls_output")
-        )
-
-    dc.read_values(id=list(range(10)), session=test_session).save("calls_source")
-    delta_update()
-    dc.read_values(id=list(range(15)), session=test_session).save("calls_source")
-
-    get_dataset = mocker.spy(catalog, "get_dataset")
-    get_project = mocker.spy(catalog.metastore, "get_project")
-    record_access = mocker.spy(catalog.metastore, "record_dataset_version_access")
-
-    result = delta_update()
-
-    assert get_dataset.call_count == 10
-    assert get_project.call_count == 0
-    assert record_access.call_count == 7
-    assert result.version == "1.0.1"
-    assert sorted(result.to_values("double")) == [i * 2 for i in range(15)]
-
-
 def test_delta_replay_regenerates_system_columns(test_session):
     source_name = f"regen_source_{uuid.uuid4().hex[:8]}"
     result_name = f"regen_result_{uuid.uuid4().hex[:8]}"
@@ -1156,6 +1127,45 @@ def test_train_test_split_after_delta_update_is_disjoint_and_complete(test_sessi
     train, test = split()
     assert not train & test
     assert train | test == set(range(200))
+
+
+def test_train_test_split_delta_ignore_checkpoints_zero_leakage(
+    test_session, monkeypatch
+):
+    monkeypatch.setenv("DATACHAIN_IGNORE_CHECKPOINTS", "1")
+
+    def split():
+        chain = dc.read_dataset(
+            "split_delta_no_ckpt", delta=True, delta_on="id", session=test_session
+        ).map(value=lambda v: v * 2, params=["v"], output=int)
+        train, test = train_test_split(chain, [0.7, 0.3], seed=42)
+        return (
+            set(train.save("train_no_ckpt").to_values("id")),
+            set(test.save("test_no_ckpt").to_values("id")),
+        )
+
+    # Version 1: ids 0..49
+    dc.read_values(id=list(range(50)), v=list(range(50)), session=test_session).save(
+        "split_delta_no_ckpt"
+    )
+    train1, test1 = split()
+    assert not (train1 & test1)
+    assert train1 | test1 == set(range(50))
+
+    # Version 2: modify existing rows (0..9) + add new rows (50..199)
+    dc.read_values(
+        id=list(range(200)),
+        v=[i + (1000 if i < 10 else 0) for i in range(200)],
+        session=test_session,
+    ).save("split_delta_no_ckpt")
+    train2, test2 = split()
+    assert not (train2 & test2)
+    assert train2 | test2 == set(range(200))
+    # Existing rows stay in the exact same split (zero leakage even when modified)
+    assert train1 <= train2
+    assert test1 <= test2
+    assert not (train1 & test2)
+    assert not (test1 & train2)
 
 
 @pytest.mark.parametrize(

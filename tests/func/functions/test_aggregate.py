@@ -332,7 +332,7 @@ def test_aggregate_arg_max_min_preserves_array_type(test_session):
 # SQLite dynamic typing allows mixed int/str values in one column.
 @skip_if_not_sqlite
 def test_aggregate_arg_max_min_mixed_type_ordering(test_session):
-    ord_expr = func.ifelse(dc.C("id") == 1, dc.C("num"), dc.C("txt"))
+    ord_expr = sa.case((dc.C("id") == 1, dc.C("num")), else_=dc.C("txt"))
     ds = dc.read_values(
         id=[1, 2],
         val=["num_row", "str_row"],
@@ -539,3 +539,247 @@ def test_aggregate_stddev_extreme_magnitudes_sqlite(test_session):
         pytest.approx(math.sqrt(small_var_sum / 5.0) * 1e-150, rel=1e-4, abs=0),
         pytest.approx(math.sqrt(small_var_sum / 6.0) * 1e-150, rel=1e-4, abs=0),
     )
+
+
+def test_aggregate_where_all_ten_aggregates_and_empty_groups(test_session):
+    ok = dc.C("ok")
+    base = dc.read_values(
+        grp=["a", "a", "a", "a", "b", "b", "c"],
+        val=[2.0, 4.0, 4.0, float("inf"), 10.0, 20.0, 5.0],
+        ival=[10, 20, 30, 99, 5, 15, 7],
+        opt_ival=[10, None, 30, 99, 5, None, 7],
+        tag=["x", "y", "x", "bad", "m", "n", "solo"],
+        score=[1.0, 5.0, 5.0, 99.0, 2.0, 8.0, 3.0],
+        tb=[1, 2, 9, 100, 1, 2, 1],
+        ok=[True, True, True, False, False, False, True],
+        tags=[[1], [2, 3], [4], [99], [5], [6], [7]],
+        meta=[{"k": 1}, {"k": 2}, {"k": 3}, {"k": 9}, {"k": 5}, {"k": 6}, {"k": 7}],
+        session=test_session,
+    )
+    ds = base.group_by(
+        cnt=func.count(where=ok),
+        cnt_opt=func.count("opt_ival", where=ok),
+        cnt_tags=func.count("tags", where=ok),
+        cnt_meta=func.count("meta", where=ok),
+        total=func.sum("ival", where=ok),
+        mean=func.avg("ival", where=ok),
+        lo=func.min("tag", where=ok),
+        hi=func.max("tag", where=ok),
+        av_tag=func.any_value("tag", where=ok),
+        av_tags=func.any_value("tags", where=ok),
+        av_meta=func.any_value("meta", where=ok),
+        cd_tag=func.count_distinct("tag", where=ok),
+        sd_samp=func.stddev("val", where=ok),
+        sd_pop=func.stddev("val", pop=True, where=ok),
+        best_tag=func.arg_max("tag", "score", tie_break="tb", where=ok),
+        worst_tag=func.arg_min("tag", "score", tie_break="tb", where=ok),
+        best_tags=func.arg_max("tags", "score", tie_break="tb", where=ok),
+        best_meta=func.arg_max("meta", "score", tie_break="tb", where=ok),
+        partition_by="grp",
+    ).order_by("grp")
+
+    schema = ds.signals_schema.values
+    cnt_cols = ("cnt", "cnt_opt", "cnt_tags", "cnt_meta", "cd_tag")
+    assert all(schema[k] is int for k in cnt_cols)
+    assert schema["av_tags"] == list[int] and schema["best_tags"] == list[int]
+    assert schema["av_meta"] is dict and schema["best_meta"] is dict
+    opt_cols = {
+        "total": int,
+        "mean": float,
+        "lo": str,
+        "hi": str,
+        "av_tag": str,
+        "sd_samp": float,
+        "sd_pop": float,
+        "best_tag": str,
+        "worst_tag": str,
+    }
+    assert all(unwrap_optional(schema[k]) == (t, True) for k, t in opt_cols.items())
+
+    for view in (ds, ds.persist().order_by("grp")):
+        rows = {r["grp"]: r for r in view.to_records()}
+        a, b, c = rows["a"], rows["b"], rows["c"]
+        assert [a[k] for k in cnt_cols] == [3, 2, 3, 3, 2]
+        assert (a["total"], a["mean"], a["lo"], a["hi"]) == (60, 20.0, "x", "y")
+        assert a["av_tag"] in {"x", "y"} and a["av_tags"] in ([1], [2, 3], [4])
+        assert a["av_meta"] in ({"k": 1}, {"k": 2}, {"k": 3})
+        assert a["sd_samp"] == pytest.approx(math.sqrt(4.0 / 3.0))
+        assert a["sd_pop"] == pytest.approx(math.sqrt(8.0 / 9.0))
+        assert (a["best_tag"], a["worst_tag"]) == ("x", "x")
+        assert (a["best_tags"], a["best_meta"]) == ([4], {"k": 3})
+        assert (b["cnt"], b["cnt_opt"], b["cd_tag"]) == (0, 0, 0)
+        assert (b["av_tags"], b["av_meta"], b["best_tags"], b["best_meta"]) == (
+            [],
+            {},
+            [],
+            {},
+        )
+        assert all(b[k] is None for k in opt_cols)
+        assert (c["av_tag"], c["cd_tag"], c["sd_samp"]) == ("solo", 1, None)
+        assert (c["best_tag"], c["worst_tag"]) == ("solo", "solo")
+        assert c["sd_pop"] == pytest.approx(0.0)
+
+    with pytest.raises(DataChainParamsError, match="must evaluate to bool"):
+        base.group_by(bad=func.count(where=dc.C("ival")), partition_by="grp")
+    for fn, col in ((func.min, "tags"), (func.max, "meta")):
+        with pytest.raises(DataChainParamsError, match="requires a scalar"):
+            base.group_by(bad=fn(col, where=ok), partition_by="grp")
+
+
+def test_aggregate_where_predicates_nulls_and_nested_binds(test_session):
+    c = dc.C
+    base = dc.read_values(
+        grp=["g1", "g1", "g1", "g1", "g2", "g2"],
+        path=["train/a", "train/bb", "eval/ccc", "train/dddd", "eval/e", "test/ff"],
+        score=[1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        n=[1, 2, 9, 2, 2, 4],
+        k=[1, 2, 3, 2, 2, 9],
+        cond=[1, 0, None, 1, None, None],
+        tag=["ok", None, "ok", "bad", "ok", "bad"],
+        flag=[True, True, False, True, None, False],
+        session=test_session,
+    )
+    plen = func.string.length("path")
+    aggs = {
+        "c_and": func.count(where=(c("score") >= 2.0) & c("tag").is_not(None)),
+        "s_or": func.sum("score", where=(c("tag") == "bad") | ~c("flag")),
+        "c_in": func.count(where=c("tag").in_(["ok", "bad"])),
+        "c_pref": func.count(where=c("path").startswith("train/")),
+        "s_len": func.sum("score", where=plen > 7),
+        "c_isnone": func.count(where=func.isnone("tag")),
+        "c_ifelse": func.count(where=func.ifelse(c("score") > 3.0, True, False)),
+        "c_func_and": func.count(
+            where=func.and_(c("flag"), func.not_(func.isnone("tag")))
+        ),
+        "c_bind": func.count(where=c("score") == plen - 6),
+        "s_case": func.sum(
+            "n", where=func.case((c("n") == plen - 6, True), else_=False)
+        ),
+        "c_2lvl": func.count(where=c("n") == func.ifelse(c("k") == plen - 6, 2, 1)),
+        "c_null_eq": func.count(where=c("cond") == 1),
+        "c_null_ne": func.count(where=c("cond") != 1),
+        "c_flag": func.count(where=c("flag")),
+        "c_not_flag": func.count(where=~c("flag")),
+        "s_flag": func.sum("score", where=c("flag")),
+    }
+    ds = base.group_by(partition_by="grp", **aggs).order_by("grp")
+    assert ds.to_list("grp", *aggs) == [
+        ("g1", 2, 7.0, 3, 3, 9.0, 1, 1, 2, 3, 3, 1, 2, 1, 3, 1, 7.0),
+        ("g2", 2, 6.0, 2, 0, None, 0, 2, 0, 0, None, 0, 0, 0, 0, 1, None),
+    ]
+
+
+def test_aggregate_where_datamodel_and_tagged_unions(test_session):
+    c = dc.C
+
+    class Meta(dc.DataModel):
+        i: int
+        f: float
+        ok: bool
+
+    class ArmA(dc.DataModel):
+        x: int
+
+    class ArmB(dc.DataModel):
+        y: str
+
+    aggs = {
+        "cnt": func.count(where=c("meta.i") > 15),
+        "sum_ok": func.sum("meta.i", where=c("meta.ok")),
+        "avg_hi": func.avg("meta.f", where=(c("meta.i") > 15) & c("meta.ok")),
+        "min_ok": func.min("meta.i", where=c("meta.ok")),
+        "max_ok": func.max("meta.i", where=c("meta.ok")),
+        "opt_kept": func.count("opt", where=c("meta.ok")),
+        "union_kept": func.count("union", where=c("meta.ok")),
+        "union_not_kept": func.count("union", where=~c("meta.ok")),
+        "present_fn": func.count(where=func.not_(func.isnone("opt"))),
+    }
+    ds = (
+        dc.read_values(
+            grp=["g1", "g1", "g1", "g2", "g2"],
+            meta=[
+                Meta(i=10, f=1.0, ok=True),
+                Meta(i=20, f=2.0, ok=True),
+                Meta(i=30, f=3.0, ok=False),
+                Meta(i=5, f=0.5, ok=False),
+                Meta(i=15, f=1.5, ok=False),
+            ],
+            opt=[ArmA(x=1), None, ArmA(x=2), None, ArmA(x=3)],
+            union=[ArmA(x=1), ArmB(y="hi"), ArmA(x=2), ArmB(y="yo"), None],
+            output={
+                "grp": str,
+                "meta": Meta,
+                "opt": ArmA | None,
+                "union": ArmA | ArmB | None,
+            },
+            session=test_session,
+        )
+        .group_by(partition_by="grp", **aggs)
+        .order_by("grp")
+    )
+
+    assert ds.signals_schema.values["opt_kept"] is int
+    assert ds.signals_schema.values["union_kept"] is int
+    assert ds.to_list("grp", *aggs) == [
+        ("g1", 2, 30, 2.0, 10, 20, 1, 2, 1, 2),
+        ("g2", 0, None, None, None, None, 0, 0, 1, 1),
+    ]
+
+
+def test_aggregate_where_composition_window_group_runs_and_ds_c(test_session):
+    c = dc.C
+    base = dc.read_values(
+        grp=["a", "a", "a", "a", "b", "b"],
+        ts=[1, 2, 3, 4, 1, 2],
+        arm=["treat", "treat", "ctrl", "ctrl", "treat", "treat"],
+        ok=[1.0, 0.0, 0.0, 0.0, 1.0, 1.0],
+        x=[10, 20, 30, 40, 5, 15],
+        flag=[True, False, True, False, False, True],
+        session=test_session,
+    )
+    is_treat, is_ctrl = c("arm") == "treat", c("arm") == "ctrl"
+
+    comp = base.group_by(
+        diff=func.avg("ok", where=is_treat) - func.avg("ok", where=is_ctrl),
+        share=func.count(where=is_treat) * 1.0 / func.count(),
+        ratio=func.sum("x", where=is_treat) * 1.0 / func.count(where=is_treat),
+        c_flag=func.count(where=base.c("flag")),
+        s_flag=func.sum(base.c("x"), where=base.c("flag")),
+        partition_by="grp",
+    ).order_by("grp")
+    assert unwrap_optional(comp.signals_schema.values["diff"]) == (float, True)
+    assert comp.to_list("grp", "diff", "share", "ratio", "c_flag", "s_flag") == [
+        ("a", pytest.approx(0.5), pytest.approx(0.5), pytest.approx(15.0), 2, 40),
+        ("b", None, pytest.approx(1.0), pytest.approx(10.0), 1, 15),
+    ]
+    assert base.filter(~base.c("flag")).order_by("grp", "x").to_list("grp", "x") == [
+        ("a", 20),
+        ("a", 40),
+        ("b", 5),
+    ]
+
+    w = func.window(partition_by="grp")
+    win = base.mutate(
+        treat_n=func.count(where=is_treat).over(w),
+        ctrl_sum=func.sum("x", where=is_ctrl).over(w),
+    ).order_by("grp", "x")
+    assert win.signals_schema.values["treat_n"] is int
+    assert unwrap_optional(win.signals_schema.values["ctrl_sum"]) == (int, True)
+    assert (
+        win.to_list("grp", "treat_n", "ctrl_sum")
+        == [("a", 2, 70)] * 4 + [("b", 2, None)] * 2
+    )
+
+    runs = base.group_runs(
+        is_treat,
+        partition_by="grp",
+        time="ts",
+        hi_cnt=func.count(where=c("x") >= 20),
+        hi_sum=func.sum("x", where=c("x") >= 20),
+    ).order_by("grp", "start")
+    assert runs.signals_schema.values["hi_cnt"] is int
+    assert unwrap_optional(runs.signals_schema.values["hi_sum"]) == (int, True)
+    assert runs.to_list("grp", "start", "hi_cnt", "hi_sum") == [
+        ("a", 1, 1, 20),
+        ("b", 1, 0, None),
+    ]

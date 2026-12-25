@@ -4,11 +4,10 @@ import os
 import os.path
 import posixpath
 import socket
-import sqlite3
 import sys
 import time
 from collections.abc import Iterable, Iterator, Sequence
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import contextmanager, suppress
 from copy import copy
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -27,7 +26,6 @@ from datachain.data_storage.schema import parts_table_name
 from datachain.dataset import (
     DATASET_PREFIX,
     DATASET_PREVIEW_ROWS,
-    DEFAULT_DATASET_VERSION,
     QUERY_DATASET_PREFIX,
     DatasetDependency,
     DatasetListRecord,
@@ -99,7 +97,6 @@ PULL_DATASET_MAX_THREADS = 5
 PULL_DATASET_CHUNK_TIMEOUT = 3600
 PULL_DATASET_SLEEP_INTERVAL = 0.1  # sleep time while waiting for chunk to be available
 PULL_DATASET_CHECK_STATUS_INTERVAL = 20  # interval to check export status in Studio
-_MAX_VERSION_CLAIM_RETRIES = 20
 _ACTIVE_REMOVALS: set[str] = set()
 _REMOVAL_CLAIM_TTL_SEC = 300
 
@@ -706,7 +703,7 @@ class Catalog:
         client_config=None,
         skip_indexing=False,
         *,
-        _prepared_listings: set[str] | None = None,
+        _prepared_listings: dict[str, str] | None = None,
     ) -> tuple["SavedListing | None", Client, str]:
         from datachain.client.local import FileClient
         from datachain.lib.dc.storage_pattern import (
@@ -716,6 +713,7 @@ class Catalog:
         from datachain.lib.listing import (
             ensure_listing,
             listing_uri_from_name,
+            select_listing,
             write_listing,
         )
         from datachain.lib.storage_config import client_configs, session_for
@@ -729,23 +727,19 @@ class Catalog:
         )
         session = session_for(self.session, session_config, in_memory=False)
         source_uri, pattern = split_uri_pattern(source)
-        prepared = set() if _prepared_listings is None else _prepared_listings
-        list_ds_name, list_uri, list_path, _ = get_listing(
-            source_uri, session, update=update
+        prepared = {} if _prepared_listings is None else _prepared_listings
+        list_ds_name, list_uri, list_path, session_only = select_listing(
+            source_uri, session, config, prepared, update=update
         )
-        if list_ds_name is not None:
+        if list_ds_name is not None and not session_only:
+            snapshot_uri = listing_uri_from_name(list_ds_name)
             ensure_listing(
                 list_ds_name,
                 session.catalog,
-                lambda: write_listing(
-                    listing_uri_from_name(list_ds_name),
-                    list_ds_name,
-                    session,
-                    config,
-                ),
-                update=update and list_ds_name not in prepared,
+                lambda: write_listing(snapshot_uri, list_ds_name, session, config),
+                update=update and snapshot_uri not in prepared,
             )
-            prepared.add(list_ds_name)
+            prepared[snapshot_uri] = list_ds_name
         if pattern is not None:
             if is_local:
                 list_path = posixpath.join(list_path, pattern)
@@ -761,6 +755,7 @@ class Catalog:
                 self.warehouse.clone(),
                 client,
                 dataset_name=list_ds_name,
+                uri=list_uri if session_only else None,
             )
 
         return lst, client, list_path
@@ -774,10 +769,10 @@ class Catalog:
         client_config=None,
         only_index=False,
         *,
-        _prepared_listings: set[str] | None = None,
+        _prepared_listings: dict[str, str] | None = None,
     ) -> Iterator[list["DataSource"] | None]:
         enlisted_sources: list[tuple[SavedListing | None, Client, str]] = []
-        _prepared_listings = set() if _prepared_listings is None else _prepared_listings
+        _prepared_listings = {} if _prepared_listings is None else _prepared_listings
         try:
             for src in sources:  # Opt: parallel
                 listing, client, file_path = self.enlist_source(
@@ -829,7 +824,7 @@ class Catalog:
             return Node.from_row(d)
 
         enlisted_sources: list[tuple[bool, bool, Any]] = []
-        _prepared_listings: set[str] = set()
+        _prepared_listings: dict[str, str] = {}
         client_config = self.client_config if client_config is None else client_config
         session = session_for(self.session, client_config, in_memory=False)
         for src in sources:  # Opt: parallel
@@ -977,268 +972,40 @@ class Catalog:
             raise RuntimeError(
                 "Cannot create dataset that starts with source prefix, e.g s3://"
             )
-        try:
-            dataset = self.get_dataset(
-                name,
-                namespace_name=project.namespace.name if project else None,
-                project_name=project.name if project else None,
-                versions=None,
-            )
-
-            if (description or attrs) and (
-                dataset.description != description or dataset.attrs != attrs
-            ):
-                description = description or dataset.description
-                attrs = attrs or dataset.attrs
-
-                self.update_dataset(
-                    dataset,
-                    description=description,
-                    attrs=attrs,
-                )
-
-        except DatasetNotFoundError:
-            schema = {
-                c.name: c.type.to_dict() for c in columns if isinstance(c.type, SQLType)
-            }
-            dataset = self.metastore.create_dataset(
-                name,
-                project.id if project else None,
-                feature_schema=feature_schema,
-                query_script=query_script,
-                schema=schema,
-                ignore_if_exists=True,
-                description=description,
-                attrs=attrs,
-            )
-
-        # Claim the version (with retry for auto-versioned saves).
-        return self._try_claim_version(
-            dataset=dataset,
+        if storage is not None:
+            self._validate_storage(storage)
+        return self.metastore.reserve_dataset_version(
             name=name,
-            version=version,
             project=project,
+            version=version,
+            schema={
+                c.name: c.type.to_dict() for c in columns if isinstance(c.type, SQLType)
+            },
             feature_schema=feature_schema,
             query_script=query_script,
             sources=sources,
-            columns=columns,
-            uuid=uuid,
-            job_id=job_id,
             validate_version=validate_version,
+            uuid=uuid,
+            description=description,
+            attrs=attrs,
             update_version=update_version,
+            job_id=job_id,
             content_hash=content_hash,
             storage=storage,
         )
 
-    def _recreate_dataset(
-        self,
-        dataset: "DatasetRecord",
-        name: str,
-        project: Project | None,
-        columns: Sequence[Column],
-        feature_schema: dict | None,
-        query_script: str,
-    ) -> "DatasetRecord":
-        schema = {
-            c.name: c.type.to_dict() for c in columns if isinstance(c.type, SQLType)
-        }
-        return self.metastore.create_dataset(
-            name,
-            project.id if project else None,
-            feature_schema=feature_schema,
-            query_script=query_script,
-            schema=schema,
-            ignore_if_exists=True,
-            description=dataset.description,
-            attrs=dataset.attrs,
-        )
-
-    @staticmethod
-    def _next_auto_version(dataset: "DatasetRecord", update_version: str | None) -> str:
-        """Compute the next version for a dataset based on the update strategy."""
-        if not dataset.all_versions:
-            return DEFAULT_DATASET_VERSION
-        if update_version == "major":
-            return dataset.next_version_major
-        if update_version == "minor":
-            return dataset.next_version_minor
-        return dataset.next_version_patch
-
-    def _try_claim_version(
-        self,
-        dataset: "DatasetRecord",
-        name: str,
-        version: str | None,
-        project: Project | None,
-        feature_schema: dict | None,
-        query_script: str,
-        sources: str,
-        columns: Sequence[Column],
-        uuid: str | None,
-        job_id: str | None,
-        validate_version: bool | None,
-        update_version: str | None,
-        content_hash: str | None = None,
-        storage: dict[str, Any] | None = None,
-    ) -> "DatasetRecord":
-        """
-        Try to claim a dataset version, retrying on conflict.
-
-        When *version* is explicit (not None), a single attempt is made and
-        a conflict raises immediately.  When *version* is None the target is
-        auto-computed from the dataset and retried up to
-        ``_MAX_VERSION_CLAIM_RETRIES`` times on conflict.
-        """
-        max_retries = _MAX_VERSION_CLAIM_RETRIES
-        target_version = version or self._next_auto_version(dataset, update_version)
-
-        for attempt in range(1 + max_retries):
-            if dataset.has_version(target_version):
-                if dataset.get_version(target_version).is_removed:
-                    raise DatasetInvalidVersionError(
-                        f"Version {target_version} of dataset {name} was "
-                        "removed. Pick a different version."
-                    )
-                raise DatasetInvalidVersionError(
-                    f"Dataset {name} already has version {target_version}"
-                )
-
-            if validate_version and not dataset.is_valid_next_version(target_version):
-                raise DatasetInvalidVersionError(
-                    f"Version {target_version} must be higher than"
-                    f" the current latest one"
-                )
-
-            try:
-                dataset, version_created = self.create_dataset_version(
-                    dataset,
-                    target_version,
-                    feature_schema=feature_schema,
-                    query_script=query_script,
-                    sources=sources,
-                    columns=columns,
-                    uuid=uuid,
-                    job_id=job_id,
-                    content_hash=content_hash,
-                    storage=storage,
-                )
-            except (
-                DatasetNotFoundError,
-                sa.exc.IntegrityError,
-                sqlite3.IntegrityError,
-            ):
-                dataset = self._recreate_dataset(
-                    dataset, name, project, columns, feature_schema, query_script
-                )
-                target_version = version or self._next_auto_version(
-                    dataset, update_version
-                )
-                continue
-
-            if version_created:
-                assert len(dataset.versions) == 1
-                assert dataset.versions[0].version == target_version
-                return dataset
-
-            # Another writer claimed this version between our check and insert.
-            if version or attempt >= max_retries:
-                break
-
-            logger.debug(
-                "Version %s of dataset %s was claimed by another writer "
-                "(attempt %d/%d), retrying with next version",
-                target_version,
-                name,
-                attempt + 1,
-                1 + max_retries,
-            )
-            try:
-                dataset = self.get_dataset(
-                    name,
-                    namespace_name=project.namespace.name if project else None,
-                    project_name=project.name if project else None,
-                    versions=None,
-                )
-            except DatasetNotFoundError:
-                dataset = self._recreate_dataset(
-                    dataset, name, project, columns, feature_schema, query_script
-                )
-            target_version = self._next_auto_version(dataset, update_version)
-
-        if version:
-            raise DatasetInvalidVersionError(
-                f"Version {target_version} of dataset {name} was claimed by"
-                " another writer"
-            )
-        raise DatasetInvalidVersionError(
-            f"Failed to claim a version for dataset {name} after"
-            f" {1 + max_retries} attempts due to concurrent writers"
-        )
-
-    def create_dataset_version(
-        self,
-        dataset: DatasetRecord,
-        version: str,
-        *,
-        columns: Sequence[Column],
-        sources="",
-        feature_schema=None,
-        query_script="",
-        error_message="",
-        error_stack="",
-        script_output="",
-        job_id: str | None = None,
-        uuid: str | None = None,
-        content_hash: str | None = None,
-        storage: dict[str, Any] | None = None,
-    ) -> tuple[DatasetRecord, bool]:
-        """
-        Creates dataset version metadata (no rows table).
-
-        Returns:
-            A tuple of (dataset_record, version_created) where version_created
-            is True if this call actually created the version, False if the
-            version already existed (when ignore_if_exists applies).
-        """
-        assert [c.name for c in columns if c.name != "sys__id"], f"got {columns=}"
-        if storage is not None:
-            self._validate_storage(storage)
-        schema = {
-            c.name: c.type.to_dict() for c in columns if isinstance(c.type, SQLType)
-        }
-
-        extra: dict[str, Any] = {"storage": storage} if storage is not None else {}
-        dataset, version_created = self.metastore.create_dataset_version(
-            dataset,
-            version,
-            status=DatasetStatus.CREATED,
-            sources=sources,
-            feature_schema=feature_schema,
-            query_script=query_script,
-            error_message=error_message,
-            error_stack=error_stack,
-            script_output=script_output,
-            schema=schema,
-            job_id=job_id,
-            ignore_if_exists=True,
-            uuid=uuid,
-            content_hash=content_hash,
-            **extra,
-        )
-
-        return dataset, version_created
-
-    def update_dataset_version_with_warehouse_info(
-        self, dataset: DatasetRecord, version: str, **kwargs
-    ) -> None:
+    def dataset_version_warehouse_info(
+        self, dataset: DatasetRecord, version: str
+    ) -> dict[str, Any]:
+        """Stats and preview of a dataset version, read from its rows table."""
         dataset_version = dataset.get_version(version)
         if dataset_version._preview_loaded:
             raise RuntimeError(
-                "update_dataset_version_with_warehouse_info expects preview to be "
+                "dataset_version_warehouse_info expects preview to be "
                 "unloaded and regenerates it from warehouse rows"
             )
 
-        values = {**kwargs}
+        values: dict[str, Any] = {}
         stats_num_objects = None
         stats_size = None
         preview_rows = None
@@ -1246,8 +1013,6 @@ class Catalog:
             raise ValueError(
                 "Cannot update warehouse info on an external dataset version"
             )
-        if "storage" in values:
-            raise ValueError("Cannot set storage on a warehouse dataset version")
         if not dataset_version.num_objects:
             num_objects, size = self.warehouse.dataset_stats(dataset, version)
             stats_num_objects = num_objects
@@ -1285,71 +1050,30 @@ class Catalog:
                 preview_rows,
             )
 
-        if not values:
-            return
-
-        expected_job_id = values.pop("expected_job_id", None)
-        updated = self.metastore.update_dataset_version(
-            dataset,
-            version,
-            expected_status=DatasetStatus.CREATED,
-            expected_job_id=expected_job_id,
-            **values,
-        )
-        if updated is None:
-            raise ConcurrentDatasetModificationError(
-                f"Could not update status of {dataset.name}@{version}: "
-                f"current owner is not {expected_job_id}"
-            )
+        return values
 
     def complete_dataset_version(
         self,
         dataset: DatasetRecord,
         version: str,
         *,
-        error_message: str = "",
-        error_stack: str = "",
         script_output: str = "",
         expected_job_id: str | None = None,
+        dependencies: Sequence[tuple[DatasetRecord, str]] = (),
         **kwargs,
     ) -> DatasetRecord:
-        """Finalize a dataset version after its rows table has been populated.
+        """Finalize a dataset version after its data has been written.
 
-        This refreshes warehouse-derived metadata first, then marks the version
-        as COMPLETE.
+        A warehouse version gets its stats and preview from its rows table, an
+        external one from ``kwargs``. The version is then published with
+        ``expected_job_id`` as its creator and ``dependencies``.
         """
         dataset_version = dataset.get_version(version)
         if dataset_version.is_external:
-            storage = kwargs.get("storage", dataset_version.storage)
-            self._validate_storage(storage, complete=True)
-            status_fields: dict[str, Any] = {
-                "status": DatasetStatus.COMPLETE,
-                "finished_at": datetime.now(UTC),
-            }
-            if script_output:
-                status_fields["script_output"] = script_output
-            db = getattr(self.metastore, "db", None)
-            txn = db.transaction() if db is not None else nullcontext()
-            with txn:
-                updated = self.metastore.update_dataset_version(
-                    dataset,
-                    version,
-                    expected_status=DatasetStatus.CREATED,
-                    expected_job_id=expected_job_id,
-                    **{**kwargs, "storage": storage, **status_fields},
-                )
-                if updated is None:
-                    raise ConcurrentDatasetModificationError(
-                        f"Could not save {dataset.name}@{version}: "
-                        "the version was removed or modified before save completed. "
-                        "This usually means it was deleted concurrently - please retry."
-                    )
-                if updated.storage != storage:
-                    raise DataChainError(
-                        f"Could not save {dataset.name}@{version}: "
-                        "metastore did not persist external storage metadata"
-                    )
-                return self.metastore.update_dataset(dataset, **status_fields)
+            kwargs.setdefault("storage", dataset_version.storage)
+            self._validate_storage(kwargs["storage"], complete=True)
+        elif "storage" in kwargs:
+            raise ValueError("Cannot set storage on a warehouse dataset version")
 
         # Guard against a concurrent remove_dataset_version (usually GC, but
         # also explicit `dataset rm` or session cleanup). Two narrow signals
@@ -1357,21 +1081,15 @@ class Catalog:
         # finalize) and ConcurrentDatasetModificationError (expected_status
         # guard lost to a concurrent state change). Anything else propagates.
         try:
-            self.update_dataset_version_with_warehouse_info(
+            if not dataset_version.is_external:
+                kwargs |= self.dataset_version_warehouse_info(dataset, version)
+            return self.metastore.publish_dataset_version(
                 dataset,
                 version,
-                expected_job_id=expected_job_id,
-                **kwargs,
-            )
-            return self.metastore.update_dataset_status(
-                dataset,
-                DatasetStatus.COMPLETE,
-                version=version,
-                error_message=error_message,
-                error_stack=error_stack,
+                job_id=expected_job_id,
+                dependencies=dependencies,
                 script_output=script_output,
-                expected_status=DatasetStatus.CREATED,
-                expected_job_id=expected_job_id,
+                **kwargs,
             )
         except (TableMissingError, ConcurrentDatasetModificationError) as e:
             raise ConcurrentDatasetModificationError(
@@ -1575,7 +1293,7 @@ class Catalog:
         - REMOVING: finish the interrupted keep-metadata remove (retries
           rows-table drop, flips status to REMOVED).
         - REMOVED: finalized tombstone, nothing to do.
-        - Anything else: wipe (incomplete/failed/stale versions to clean).
+        - Anything else: wipe (incomplete/failed versions to clean).
 
         When given explicitly, honors the caller's intent per version, with
         a downgrade to wipe for cases that can't keep metadata (internal
@@ -1652,7 +1370,7 @@ class Catalog:
         Clean up dataset versions that are no longer needed.
 
         Removes dataset versions that:
-        - Have status CREATED, FAILED, or STALE and belong to a finished job
+        - Have status CREATED or FAILED and belong to a finished job
         - Have status REMOVING with ``pending_metadata_drop=True``
           (interrupted wipe: GC drops the rows table and deletes the row)
         - Have status REMOVING with ``pending_metadata_drop=False``
@@ -1680,25 +1398,49 @@ class Catalog:
             raise ValueError("Sources needs to be non empty list")
 
         from datachain import read_dataset, read_storage
+        from datachain.client.local import FileClient
         from datachain.lib.storage_config import session_for
 
         client_config = self.client_config if client_config is None else client_config
         session = session_for(self.session, client_config, in_memory=False)
         project = project or self.metastore.default_project
 
-        chains = []
+        def _storage_root(source: str) -> str | None:
+            try:
+                cls = Client.get_implementation(source)
+                if issubclass(cls, FileClient):
+                    return "file://"
+                storage_name, _ = cls.split_url(source)
+                return cls.storage_uri(storage_name)
+            except (NotImplementedError, ValueError):
+                return None
+
+        source_batches: list[str | list[str]] = []
+        storage_groups: dict[str, list[str]] = {}
         for source in sources:
             if source.startswith(DATASET_PREFIX):
-                dc = read_dataset(source[len(DATASET_PREFIX) :], session=session)
+                source_batches.append(source)
             else:
-                dc = read_storage(
-                    source,
-                    session=session,
-                    recursive=recursive,
-                    client_config=client_config,
-                )
+                root = _storage_root(source)
+                if root is not None and root in storage_groups:
+                    storage_groups[root].append(source)
+                else:
+                    group = [source]
+                    if root is not None:
+                        storage_groups[root] = group
+                    source_batches.append(group)
 
-            chains.append(dc)
+        chains = [
+            read_dataset(batch[len(DATASET_PREFIX) :], session=session)
+            if isinstance(batch, str)
+            else read_storage(
+                batch,
+                session=session,
+                recursive=recursive,
+                client_config=client_config,
+            )
+            for batch in source_batches
+        ]
 
         # create union of all dataset queries created from sources
         return (
@@ -2209,7 +1951,7 @@ class Catalog:
         skip_indexing=False,
         *,
         client_config=None,
-        _prepared_listings: set[str] | None = None,
+        _prepared_listings: dict[str, str] | None = None,
     ) -> Iterator[tuple[DataSource, Iterable[tuple]]]:
         with self.enlist_sources(
             sources,
@@ -2458,8 +2200,6 @@ class Catalog:
                 self.complete_dataset_version(
                     local_ds,
                     local_ds_version,
-                    error_message=remote_ds_version.error_message,
-                    error_stack=remote_ds_version.error_stack,
                     script_output=remote_ds_version.script_output,
                     num_objects=remote_ds_version.num_objects,
                     size=remote_ds_version.size,
@@ -2545,8 +2285,6 @@ class Catalog:
                     self.complete_dataset_version(
                         local_ds,
                         local_ds_version,
-                        error_message=remote_ds_version.error_message,
-                        error_stack=remote_ds_version.error_stack,
                         script_output=remote_ds_version.script_output,
                     )
                 except Exception:

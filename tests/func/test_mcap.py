@@ -128,6 +128,11 @@ def test_messages_in_log_time_order(mcap_file):
         "message_encoding": "json",
         "schema_name": "A",
         "schema_encoding": "jsonschema",
+        "decoded_json": "",
+        "header_stamp_ns": None,
+        "frame_id": "",
+        "mcap": mcap_file.model_dump(),
+        "log_time_index": 0,
     }
     assert (first_b.topic, first_b.data, first_b.schema_name) == ("/b", b"b0", "")
 

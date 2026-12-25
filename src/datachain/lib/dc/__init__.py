@@ -10,6 +10,7 @@ from .datasets import (
     move_dataset,
     read_dataset,
 )
+from .hdf5 import read_hdf5
 from .hf import read_hf
 from .json import read_json
 from .lance import read_lance
@@ -20,6 +21,7 @@ from .pandas import read_pandas
 from .parquet import read_parquet
 from .records import read_records
 from .register import register_dataset
+from .rlds import read_rlds
 from .storage import Listing, list_storage, read_storage
 from .utils import (
     DatasetMergeError,
@@ -54,6 +56,7 @@ __all__ = [
     "read_csv",
     "read_database",
     "read_dataset",
+    "read_hdf5",
     "read_hf",
     "read_json",
     "read_lance",
@@ -62,6 +65,7 @@ __all__ = [
     "read_pandas",
     "read_parquet",
     "read_records",
+    "read_rlds",
     "read_storage",
     "read_values",
     "read_webdataset",

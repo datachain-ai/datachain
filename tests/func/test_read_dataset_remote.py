@@ -945,7 +945,7 @@ Path("{results_file.as_posix()}").write_text(json.dumps({{
 
 @skip_if_not_sqlite
 @pytest.mark.parametrize("is_studio", (False,))
-def test_read_dataset_remote_cleanup_on_update_dataset_status_fail(
+def test_read_dataset_remote_cleanup_on_publish_fail(
     mocker,
     studio_token,
     test_session,
@@ -962,12 +962,12 @@ def test_read_dataset_remote_cleanup_on_update_dataset_status_fail(
 
     catalog = test_session.catalog
 
-    mock_status = mocker.patch(
-        "datachain.data_storage.metastore.AbstractDBMetastore.update_dataset_status",
-        side_effect=RuntimeError("Status update failed"),
+    mock_publish = mocker.patch(
+        "datachain.data_storage.metastore.AbstractDBMetastore.publish_dataset_version",
+        side_effect=RuntimeError("Publish failed"),
     )
 
-    with pytest.raises(RuntimeError, match="Status update failed"):
+    with pytest.raises(RuntimeError, match="Publish failed"):
         dc.read_dataset(
             f"{REMOTE_NAMESPACE_NAME}.{REMOTE_PROJECT_NAME}.dogs",
             version="1.0.0",
@@ -997,7 +997,7 @@ def test_read_dataset_remote_cleanup_on_update_dataset_status_fail(
     )
 
     # Now retry — should clean up the incomplete version and succeed
-    mocker.stop(mock_status)
+    mocker.stop(mock_publish)
 
     ds = dc.read_dataset(
         f"{REMOTE_NAMESPACE_NAME}.{REMOTE_PROJECT_NAME}.dogs",

@@ -142,16 +142,57 @@ ds = (
 loader = DataLoader(ds, batch_size=16)
 ```
 
-## Train/Test Split
+## Train/Test Split and Stratified Sampling
 
 ```python
 from datachain.toolkit import train_test_split
 
-train, test = train_test_split(chain, [0.7, 0.3])
-train, test, val = train_test_split(chain, [0.7, 0.2, 0.1])
+# Fast O(N) hash-bucket split
+train, test = train_test_split(chain, [0.7, 0.3], seed=42)
+train, test, val = train_test_split(chain, [0.7, 0.2, 0.1], seed=42)
+
+# Named splits with dict weights
+splits = train_test_split(
+    chain,
+    {"train": 0.7, "val": 0.15, "test": 0.15},
+    seed=42,
+)
+splits["train"].save("dataset_train")
+
+# Group-preserving (by=) and stratified (strata=) splits
+train, test = train_test_split(
+    chain,
+    [0.8, 0.2],
+    seed=42,
+    by="patient_id",
+    strata="label",
+)
+
+# Exact row counts without stratification (exact=True)
+train, test = train_test_split(chain, [0.8, 0.2], seed=42, exact=True)
+
+# Label every row in a single chain with split_col=
+labeled = train_test_split(
+    chain,
+    {"train": 0.8, "test": 0.2},
+    seed=42,
+    split_col="split",
+)
 ```
 
-Each split is a full chain that can be saved, exported, or fed to `to_pytorch()`.
+`train_test_split()` stays lazy (no eager `persist()`) and preserves Parquet/Lance column projection pushdown. Pass `by=` to keep whole groups in the same split, `strata=` for stratified splitting (implies `exact=True`), `exact=True` for exact unstratified split sizes, or `split_col=` to append an integer or string split label column instead of returning separate chains.
+
+For reproducible stratified or group-aware sampling directly on a chain, use `sample(strata=..., seed=...)`:
+
+```python
+# Stratified 20% sample per class (pass seed= for reproducibility)
+eval_subset = chain.sample(frac=0.2, strata="label", seed=42)
+
+# Or a fixed count per stratum
+balanced = chain.sample(n=100, strata="label", seed=42)
+```
+
+Each returned split or sample is a full chain that can be saved, exported, or fed to `to_pytorch()`.
 
 ## Extracting Results in Python
 
@@ -209,22 +250,26 @@ Read files, enrich with a local model, filter, and export the results:
 from transformers import pipeline
 import datachain as dc
 
-classifier = pipeline(
-    "sentiment-analysis",
-    device="cpu",
-    model="distilbert/distilbert-base-uncased-finetuned-sst-2-english",
-)
+
+def load_classifier():
+    return pipeline(
+        "sentiment-analysis",
+        device="cpu",
+        model="distilbert/distilbert-base-uncased-finetuned-sst-2-english",
+    )
 
 
-def is_positive_dialogue_ending(file) -> bool:
-    dialogue_ending = file.read()[-512:]
-    return classifier(dialogue_ending)[0]["label"] == "POSITIVE"
+def is_positive_dialogue_ending(file: list[dc.TextFile], classifier) -> list[bool]:
+    endings = [f.read()[-512:] for f in file]
+    preds = classifier(endings, truncation=True)
+    return [p["label"] == "POSITIVE" for p in preds]
 
 
 chain = (
     dc.read_storage("gs://datachain-demo/chatbot-KiT/", type="text", anon=True)
-    .settings(parallel=8, cache=True)
-    .map(is_positive=is_positive_dialogue_ending)
+    .settings(prefetch=2, cache=True)
+    .setup(classifier=load_classifier)
+    .batch_map(is_positive=is_positive_dialogue_ending, batch=32)
     .save("file_response")
 )
 

@@ -732,3 +732,83 @@ def test_to_storage_allows_repeated_identical_file_rows_and_single_to_iter_pass(
     assert spy.call_count == 1
     assert (out / "img.jpg").read_bytes() == b"img-bytes"
     assert (out / "other.jpg").read_bytes() == b"other-bytes"
+
+
+def test_to_storage_filename_collision_empty_and_nulls(test_session, tmp_path):
+    src = tmp_path / "src"
+    (src / "dir1").mkdir(parents=True)
+    (src / "dir2").mkdir(parents=True)
+    (src / "dir1" / "a.txt").write_text("a1")
+    (src / "dir2" / "b.txt").write_text("b2")
+    (src / "dir2" / "a.txt").write_text("a2")
+
+    empty_out = tmp_path / "out_empty"
+    dc.read_values(file=[], output={"file": File}, session=test_session).to_storage(
+        empty_out, placement="filename"
+    )
+    assert not empty_out.exists() or not any(empty_out.iterdir())
+
+    out_unique = tmp_path / "out_unique"
+    dc.read_values(
+        file=[
+            File(path="dir1/a.txt", source=src.as_uri()),
+            None,
+            None,
+            File(path="dir2/b.txt", source=src.as_uri()),
+        ],
+        output={"file": File | None},
+        session=test_session,
+    ).to_storage(out_unique, placement="filename")
+    assert {p.name: p.read_text() for p in out_unique.iterdir()} == {
+        "a.txt": "a1",
+        "b.txt": "b2",
+    }
+
+    out_dup = tmp_path / "out_dup"
+    dup_chain = dc.read_values(
+        file=[
+            File(path="dir1/a.txt", source=src.as_uri()),
+            None,
+            File(path="dir2/a.txt", source=src.as_uri()),
+        ],
+        output={"file": File | None},
+        session=test_session,
+    )
+    with pytest.raises(ValueError, match="Files with the same name found"):
+        dup_chain.to_storage(out_dup, placement="filename")
+    assert not out_dup.exists() or not any(out_dup.rglob("*"))
+
+
+@pytest.mark.parametrize(
+    "path_a,path_b",
+    [
+        ("dir1/Report.csv", "dir2/report.csv"),
+        ("dir1/\u00dc.txt", "dir2/\u00fc.txt"),
+        ("dir1/file_\u00e9.txt", "dir2/file_e\u0301.txt"),
+    ],
+)
+def test_to_storage_filename_case_and_unicode_collisions(
+    test_session, tmp_path, monkeypatch, path_a, path_b
+):
+    from datachain.lib.dc import to_storage as ts_mod
+
+    chain = dc.read_values(
+        file=[
+            File(path=path_a, source="s3://bucket"),
+            File(path=path_b, source="s3://bucket"),
+        ],
+        output={"file": File},
+        session=test_session,
+    ).persist()
+
+    monkeypatch.setattr(ts_mod, "_is_case_insensitive_dir", lambda _: True)
+    out = tmp_path / "out_ci"
+    with pytest.raises(ValueError, match="Files with the same name found"):
+        chain.to_storage(out, placement="filename")
+    assert not out.exists() or not any(out.rglob("*"))
+
+    # Case-sensitive object stores keep exact basename semantics.
+    ts_mod._preflight_to_storage(chain, "file", "s3://dest-bucket/out/", "filename")
+    if path_a.isascii() and path_b.isascii():
+        monkeypatch.setattr(ts_mod, "_is_case_insensitive_dir", lambda _: False)
+        ts_mod._preflight_to_storage(chain, "file", tmp_path / "out_cs", "filename")
