@@ -1,4 +1,7 @@
+from typing import Any
+
 import pytest
+from pydantic import create_model
 
 import datachain as dc
 from datachain import Column, func
@@ -7,6 +10,7 @@ from datachain.lib.data_model import DataModel
 from datachain.lib.file import File
 from datachain.lib.signal_schema import SignalResolvingError
 from datachain.query.dataset import DatasetQuery
+from tests.utils import skip_if_not_sqlite
 
 
 def _create_test_files(names_and_sizes):
@@ -291,3 +295,284 @@ def test_mutate_reject_new_nested_columns(test_session):
         dc.read_values(file=files, session=test_session).mutate(
             something__new=Column("file.source")
         ).save("test_reject_nested")
+
+
+def _read_wide_model(session):
+    fields: dict[str, Any] = {f"f{i}": (int, i) for i in range(200)}
+    wide = create_model("Wide", __base__=DataModel, **fields)
+    return dc.read_values(wide=[wide()], session=session).persist()
+
+
+def _read_sql(chain, *columns):
+    executed: list[str] = []
+    warehouse = chain.session.catalog.warehouse.db.db
+    warehouse.set_trace_callback(executed.append)
+    try:
+        chain.to_list(*columns)
+    finally:
+        warehouse.set_trace_callback(None)
+    return max(executed, key=len)
+
+
+@skip_if_not_sqlite  # reads the statements that SQLite runs
+@pytest.mark.usefixtures("empty_model_store")
+@pytest.mark.parametrize(
+    "step, columns, max_growth",
+    [
+        (
+            lambda chain, i: chain.mutate(**{f"m{i}": Column(f"wide.f{i}") + 1}),
+            [f"m{i}" for i in range(10)],
+            1.5,
+        ),
+        (
+            lambda chain, i: chain.mutate(wide__f0=Column("wide.f0") + 1),
+            ["wide.f0"],
+            12,
+        ),
+        (
+            lambda chain, i: chain.mutate(
+                **{f"m{i}": func.ifelse(func.isnone(f"wide.f{i}"), 0, i)}
+            ),
+            [f"m{i}" for i in range(10)],
+            1.5,
+        ),
+        (
+            lambda chain, i: chain.mutate(**{f"m{i}": func.greatest(f"wide.f{i}", i)}),
+            [f"m{i}" for i in range(10)],
+            12,
+        ),
+    ],
+    ids=["independent", "dependent", "ifelse", "function"],
+)
+def test_mutate_ten_times_on_wide_model_keeps_sql_small(
+    test_session, step, columns, max_growth
+):
+    chain = _read_wide_model(test_session)
+    plain_read = _read_sql(chain, "wide.f0")
+
+    for i in range(10):
+        chain = step(chain, i)
+    sql = _read_sql(chain, *columns)
+
+    assert len(sql) < max_growth * len(plain_read)
+    assert sql.count("FROM (SELECT") == plain_read.count("FROM (SELECT")
+
+
+@skip_if_not_sqlite  # reads the statements that SQLite runs
+def test_mutate_doubling_fifteen_times_keeps_sql_small(test_session):
+    chain = dc.read_values(x=[1], session=test_session).persist()
+    plain_read = _read_sql(chain, "x")
+
+    for _ in range(15):
+        chain = chain.mutate(x=Column("x") + Column("x"))
+
+    assert chain.to_values("x") == [32768]
+    assert len(_read_sql(chain, "x")) < 12 * len(plain_read)
+
+
+@pytest.mark.usefixtures("empty_model_store")
+def test_mutate_forty_times_on_wide_model_applies_each_step(test_session):
+    chain = _read_wide_model(test_session)
+
+    for i in range(40):
+        chain = chain.mutate(**{f"m{i}": Column(f"wide.f{i}") + 1})
+
+    columns = [f"m{i}" for i in range(40)]
+    assert chain.to_list(*columns) == [tuple(range(1, 41))]
+
+
+def test_mutate_same_column_eighty_times_applies_each_step(test_session):
+    chain = dc.read_values(x=[0, 1], session=test_session)
+
+    for _ in range(80):
+        chain = chain.mutate(x=Column("x") + 1)
+
+    assert chain.order_by("x").to_values("x") == [80, 81]
+
+
+def test_filter_then_mutate_ten_times_applies_each_step(test_session):
+    chain = dc.read_values(x=[-1, 0, 5], session=test_session).persist()
+
+    for i in range(10):
+        chain = chain.filter(Column("x") >= i).mutate(x=Column("x") + 1)
+
+    assert chain.order_by("x").to_values("x") == [10, 15]
+
+
+@pytest.mark.parametrize(
+    "combine, expected",
+    [
+        (lambda left, right: left.union(right), [3, 4, 5, 5, 6, 7]),
+        (lambda left, right: left.merge(right, on="x", inner=True), [5]),
+        (lambda left, right: left.subtract(right, on="x"), [3, 4]),
+    ],
+    ids=["union", "merge", "subtract"],
+)
+def test_combine_after_limit_and_filter_chains_sees_both_sides(
+    test_session, combine, expected
+):
+    left = dc.read_values(x=list(range(10)), session=test_session)
+    right = dc.read_values(x=list(range(2, 12)), session=test_session)
+
+    for i in range(3):
+        left = left.order_by("x").limit(8 - 2 * i).filter(Column("x") > i)
+        right = right.order_by("x").limit(8 - 2 * i).filter(Column("x") > i + 2)
+
+    assert combine(left, right).order_by("x").to_values("x") == expected
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        Column("x") + 1,
+        1 - -Column("x"),
+        func.ifelse(Column("x") == 10, 11, 21),
+        func.sum("y").over(func.window(partition_by="x")),
+    ],
+    ids=["column", "negation", "ifelse", "window"],
+)
+def test_mutate_overwrite_after_column_was_read_keeps_first_result(test_session, read):
+    chain = dc.read_values(x=[10, 20], y=[11, 21], session=test_session)
+
+    chain = chain.mutate(z=read).mutate(x=99)
+
+    assert chain.order_by("z").to_list("x", "z") == [(99, 11), (99, 21)]
+
+
+@pytest.mark.parametrize(
+    "step, name",
+    [
+        (lambda chain: chain.mutate(y=Column("x")).mutate(z=Column("x") + 1), "x"),
+        pytest.param(
+            lambda chain: chain.filter(Column("y") > 1).mutate(y=Column("x") + 1),
+            "y",
+            marks=skip_if_not_sqlite,  # ClickHouse reads the mutate()'s y, as on main
+        ),
+        (lambda chain: chain.mutate(z=Column("rowid") + 1), "rowid"),
+        (lambda chain: chain.mutate(z=Column("_part_offset") + 1), "_part_offset"),
+    ],
+    ids=["renamed", "filtered", "sqlite-rowid", "clickhouse-virtual"],
+)
+def test_mutate_reading_missing_column_fails(test_session, step, name):
+    chain = dc.read_values(x=[10, 20], session=test_session).persist()
+
+    with pytest.raises(Exception, match=rf"no such column: {name}\b|`{name}`"):
+        step(chain).to_list()
+
+
+def test_mutate_reading_column_named_oid_reads_its_values(test_session):
+    chain = dc.read_values(oid=[10, 20], session=test_session).persist()
+
+    assert chain.mutate(y=Column("oid") + 1).order_by("y").to_values("y") == [11, 21]
+
+
+def test_mutate_overwrite_after_order_by_keeps_order(test_session):
+    chain = dc.read_values(x=[2, 1, 3], session=test_session).persist()
+
+    chain = chain.order_by("x").mutate(x=0 - Column("x"))
+
+    assert chain.to_values("x") == [-1, -2, -3]
+
+
+@pytest.mark.parametrize("second", [1, func.count()], ids=["constant", "count"])
+def test_mutate_after_aggregate_mutate_sees_one_row(test_session, second):
+    left = dc.read_values(x=[1, 2], session=test_session)
+    right = dc.read_values(x=[3], session=test_session)
+
+    chain = left.union(right).mutate(x=func.count()).mutate(x=second)
+
+    assert chain.to_values("x") == [1]
+
+
+def test_rand_in_two_mutates_gives_different_values(test_session):
+    chain = dc.read_values(x=list(range(10)), session=test_session)
+
+    chain = chain.mutate(a=func.rand()).mutate(b=func.rand())
+
+    assert any(a != b for a, b in chain.to_list("a", "b"))
+
+
+@pytest.mark.parametrize(
+    "finish, expected",
+    [
+        (lambda chain: chain.filter(Column("g") > 1), [3]),
+        (lambda chain: chain.distinct("g"), [3, 3]),
+    ],
+    ids=["filter", "distinct"],
+)
+def test_step_after_window_mutate_keeps_window_result(test_session, finish, expected):
+    chain = dc.read_values(g=[1, 1, 2], session=test_session).persist()
+
+    chain = finish(chain.mutate(n=func.count().over(func.window())))
+
+    assert chain.to_values("n") == expected
+
+
+def test_window_mutate_after_limit_sees_limited_rows(test_session):
+    chain = dc.read_values(x=[1, 2, 3], session=test_session).persist()
+
+    chain = chain.limit(2).mutate(n=func.count().over(func.window()))
+
+    assert chain.to_values("n") == [2, 2]
+
+
+def test_order_by_and_limit_after_mutate_overwrite_compare_new_value(test_session):
+    chain = dc.read_values(x=[2, 1, 3], session=test_session).persist()
+
+    chain = chain.mutate(x=0 - Column("x")).order_by(Column("x") + 1).limit(1)
+
+    assert chain.to_values("x") == [-3]
+
+
+@pytest.mark.parametrize(
+    "keys, expected",
+    [
+        (lambda chain: chain.mutate(x=func.row_number().over(func.window())), []),
+        (lambda chain: chain.limit(0).persist().mutate(x=1), [1, 2, 3]),
+    ],
+    ids=["window", "constant-on-empty"],
+)
+def test_subtract_after_mutate_of_only_column_reads_key_rows(
+    test_session, keys, expected
+):
+    chain = dc.read_values(x=[1, 2, 3], session=test_session).persist()
+
+    assert chain.subtract(keys(chain), on="x").order_by("x").to_values("x") == expected
+
+
+def test_distinct_after_mutate_overwrite_compares_new_values(test_session):
+    chain = dc.read_values(x=[1, 2, 3], session=test_session)
+
+    assert chain.mutate(x=0).distinct("x").to_values("x") == [0]
+
+
+@pytest.mark.parametrize(
+    "columns, expected",
+    [
+        ({"x": func.count()}, [(3,)]),
+        (
+            {"n": func.row_number().over(func.window(order_by="x", desc=True))},
+            [(1, 3), (2, 2), (3, 1)],
+        ),
+    ],
+    ids=["aggregate", "window"],
+)
+def test_save_after_mutate_keeps_rows(test_session, columns, expected):
+    left = dc.read_values(x=[1, 2], session=test_session)
+    right = dc.read_values(x=[3], session=test_session)
+
+    saved = left.union(right).mutate(**columns).save("numbers")
+
+    assert saved.order_by("x").to_list() == expected
+
+
+@skip_if_not_sqlite  # ClickHouse rejects aggregates next to other columns
+def test_pair_by_after_aggregate_mutate_sees_one_row(test_session):
+    chain = dc.read_values(
+        g=["g", "g"], score=[2.0, 1.0], answer=["a", "b"], session=test_session
+    )
+
+    chain = chain.mutate(n=func.count())
+
+    pairs = dc.evals.pair_by(chain, "g", score="score", value="answer")
+    assert pairs.to_list() == []
