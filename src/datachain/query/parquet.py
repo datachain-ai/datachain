@@ -22,6 +22,7 @@ from datachain.lib.arrow_filter import to_arrow_filter
 from datachain.lib.arrow_native import ParquetColumn, ParquetPlan, hive_type_spec
 from datachain.lib.file import File
 from datachain.lib.settings import NATIVE_SCAN_MODES, NativeScanMode, SettingsError
+from datachain.query.parquet_urls import resolve_http_access
 from datachain.query.pushdown import _names_sys, build_request, kept_signals
 from datachain.sql import types as dc_types
 from datachain.utils import safe_closing
@@ -33,6 +34,7 @@ logger = logging.getLogger("datachain")
 
 NATIVE_SCAN_ENV_VAR = "DATACHAIN_NATIVE_SCAN"
 DEFAULT_BATCH_MAX_FILES = 1000
+DEFAULT_BATCH_MAX_DATA_BYTES = 50 * 1024 * 1024 * 1024  # 50 GiB per batch
 _HIVE_NULL_MARKERS = frozenset({"__HIVE_DEFAULT_PARTITION__"})
 _DUCKDB_GLOB_CHARS = frozenset("*?[]")
 
@@ -69,6 +71,8 @@ class ParquetFile:
 
     uri: str = field(repr=False)
     hive_values: Mapping[str, Any] = field(default_factory=dict)
+    file: File | None = field(default=None, repr=False)
+    is_remote: bool = False
 
 
 @dataclass(frozen=True)
@@ -77,6 +81,7 @@ class ParquetBatch:
 
     files: tuple[ParquetFile, ...]
     headers: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+    origin: str = ""
     is_remote: bool = False
 
 
@@ -163,7 +168,9 @@ def _prune_hive_files(
 
 
 def _resolve_local_path(file: File) -> tuple[str | None, str | None]:
-    """Return verified local/cached path for ``file``, or ``(None, reason)``."""
+    """Return ``(local_path, None)`` for local/cached files, ``(None, None)``
+    if the file must be read remotely over HTTPS, or ``(None, error)`` on a
+    hard decline (e.g. glob metacharacters in local path)."""
     client = file._catalog.get_client(file.source) if file._catalog else None
     if client is None:
         return None, "missing storage client"
@@ -178,16 +185,18 @@ def _resolve_local_path(file: File) -> tuple[str | None, str | None]:
         if any(ch in cached for ch in _DUCKDB_GLOB_CHARS):
             return None, f"cached path contains glob metacharacters: {cached!r}"
         return cached, None
-    return None, f"remote Parquet file {file.source}/{file.path} requires HTTPS"
+    return None, None
 
 
-def _extract_local_files(  # noqa: PLR0911
+def _extract_manifest_files(  # noqa: PLR0911
     input_sel: Select,
     plan: ParquetPlan,
     *,
     query: "DatasetQuery",
+    allow_local: bool,
 ) -> tuple[list[ParquetFile] | None, str | None]:
-    """Read file rows from ``input_sel`` (preserving order) and resolve local paths."""
+    """Read file rows from ``input_sel`` (preserving order) and resolve local paths
+    or defer remote files for on-the-fly HTTPS signing per batch."""
     cols = {c.name for c in input_sel.selected_columns}
     required = (
         "file__source",
@@ -210,7 +219,7 @@ def _extract_local_files(  # noqa: PLR0911
     if not plan.schemas_checked and len(rows) > 1:
         return None, "multi-file explicit output requires verified uniform schemas"
 
-    seen_uris: set[str] = set()
+    seen_keys: set[str] = set()
     out: list[ParquetFile] = []
     for raw_row in rows:
         row = dict(zip(select_names, raw_row, strict=True))
@@ -233,18 +242,30 @@ def _extract_local_files(  # noqa: PLR0911
         f._set_stream(
             query.catalog, caching_enabled=bool(query.ext_settings.get("cache", False))
         )
-        uri, err = _resolve_local_path(f)
-        if err is not None or uri is None:
-            return None, err
-        if uri in seen_uris:
-            return None, "duplicate file URI in input manifest"
-        seen_uris.add(uri)
         hive_vals = parse_hive_values(
             f"{source}/{path}", plan.hive, physical_names=plan.physical_names
         )
         if hive_vals is None:
             return None, f"missing or conflicting Hive values for {path!r}"
-        out.append(ParquetFile(uri=uri, hive_values=hive_vals))
+
+        local_uri: str | None = None
+        if allow_local:
+            local_uri, err = _resolve_local_path(f)
+            if err is not None:
+                return None, err
+
+        key = local_uri if local_uri is not None else f"{source}/{path}"
+        if key in seen_keys:
+            return None, "duplicate file URI in input manifest"
+        seen_keys.add(key)
+        out.append(
+            ParquetFile(
+                uri=key,
+                hive_values=hive_vals,
+                file=f,
+                is_remote=local_uri is None,
+            )
+        )
     return out, None
 
 
@@ -276,31 +297,112 @@ def _narrow_plan(
     )
 
 
+def _verify_unpinned_files(files: Sequence[ParquetFile]) -> None:
+    """Post-INSERT verification for unpinned remote files to close TOCTOU."""
+    for pf in files:
+        if not pf.is_remote or pf.file is None:
+            continue
+        client = (
+            pf.file._catalog.get_client(pf.file.source) if pf.file._catalog else None
+        )
+        if client is not None and not client._is_pinned(pf.file):
+            client.check_unchanged(pf.file)
+
+
+def _iter_batches(
+    files: Sequence[ParquetFile],
+    *,
+    max_files: int,
+    max_bytes: int,
+):
+    """Yield ``(ParquetBatch, None)`` lazily, signing remote URLs per batch and
+    enforcing count, byte, origin, and header boundaries; yield ``(None, err)``
+    on signing decline."""
+    cur_files: list[ParquetFile] = []
+    cur_key: tuple[bool, str, tuple[tuple[str, str], ...]] | None = None
+    cur_bytes = 0
+
+    for pf in files:
+        fsize = max(0, pf.file.size) if pf.file is not None else 0
+        if cur_files and (
+            len(cur_files) >= max_files
+            or (cur_bytes > 0 and cur_bytes + fsize > max_bytes)
+        ):
+            assert cur_key is not None
+            yield (
+                ParquetBatch(tuple(cur_files), cur_key[2], cur_key[1], cur_key[0]),
+                None,
+            )
+            cur_files, cur_key, cur_bytes = [], None, 0
+
+        if pf.is_remote:
+            assert pf.file is not None
+            access, err = resolve_http_access(pf.file)
+            if err is not None or access is None:
+                yield None, err or "failed to resolve HTTPS access"
+                return
+            key = (True, access.origin, access.headers)
+            resolved = replace(pf, uri=access.url)
+        else:
+            key = (False, "", ())
+            resolved = pf
+
+        if cur_files and key != cur_key:
+            assert cur_key is not None
+            yield (
+                ParquetBatch(tuple(cur_files), cur_key[2], cur_key[1], cur_key[0]),
+                None,
+            )
+            cur_files, cur_bytes = [], 0
+
+        cur_key = key
+        cur_files.append(resolved)
+        cur_bytes += fsize
+
+    if cur_files and cur_key is not None:
+        yield ParquetBatch(tuple(cur_files), cur_key[2], cur_key[1], cur_key[0]), None
+
+
 def _materialize_batches(
     warehouse: Any,
     plan: ParquetPlan,
     files: Sequence[ParquetFile],
     *,
     temp_tables: list[str],
-    batch_max_files: int,
-) -> sa.Table:
+    batch_max_files: int = DEFAULT_BATCH_MAX_FILES,
+    batch_max_bytes: int = DEFAULT_BATCH_MAX_DATA_BYTES,
+) -> tuple[sa.Table | None, str | None]:
+    """Sign remote URLs lazily right before each ``insert_parquet`` batch,
+    bounded by both ``batch_max_files`` and ``batch_max_bytes`` (50 GiB)."""
     out_cols: list[sa.Column[Any]] = [
         sa.Column(c.name, c.sql_type) for c in (*plan.columns, *plan.hive)
     ]
     table = warehouse.create_udf_table(out_cols)
     temp_tables.append(table.name)
+    next_id = 1
     try:
-        next_id = 1
-        step_size = max(1, batch_max_files)
-        for start in range(0, len(files), step_size):
-            batch = ParquetBatch(files=tuple(files[start : start + step_size]))
-            next_id += warehouse.insert_parquet(table, plan, batch, first_id=next_id)
+        for batch, err in _iter_batches(
+            files, max_files=max(1, batch_max_files), max_bytes=batch_max_bytes
+        ):
+            if err is not None or batch is None:
+                warehouse.drop_table(table)
+                if table.name in temp_tables:
+                    temp_tables.remove(table.name)
+                return None, err or "failed to resolve HTTPS access"
+            try:
+                next_id += warehouse.insert_parquet(
+                    table, plan, batch, first_id=next_id
+                )
+            except Exception:
+                _verify_unpinned_files(batch.files)
+                raise
+            _verify_unpinned_files(batch.files)
     except Exception:
         warehouse.drop_table(table)
         if table.name in temp_tables:
             temp_tables.remove(table.name)
         raise
-    return table
+    return table, None
 
 
 def try_native_parquet(  # noqa: PLR0911
@@ -310,7 +412,6 @@ def try_native_parquet(  # noqa: PLR0911
     *,
     query: "DatasetQuery",
     temp_tables: list[str],
-    batch_max_files: int | None = None,
 ) -> "StepResult | None":
     """Attempt to materialize an ``ArrowGenerator`` step via warehouse-native
     ``insert_parquet`` batches into a DataChain output table."""
@@ -366,7 +467,9 @@ def try_native_parquet(  # noqa: PLR0911
         return None
 
     input_sel = result.query_generator.select()
-    files, err = _extract_local_files(input_sel, plan, query=query)
+    files, err = _extract_manifest_files(
+        input_sel, plan, query=query, allow_local=warehouse.supports_local_parquet
+    )
     if err is not None or files is None:
         _decline((err or "failed to build file manifest",))
         return None
@@ -374,10 +477,19 @@ def try_native_parquet(  # noqa: PLR0911
     if req is not None and req.terms and plan.hive:
         files = _prune_hive_files(files, plan.hive, req.terms, table=query.table)
 
-    max_files = DEFAULT_BATCH_MAX_FILES if batch_max_files is None else batch_max_files
-    table = _materialize_batches(
-        warehouse, narrowed, files, temp_tables=temp_tables, batch_max_files=max_files
+    if any(f.is_remote for f in files) and not warehouse.supports_remote_parquet():
+        _decline(("warehouse remote HTTPS Parquet reader is unavailable",))
+        return None
+
+    table, err = _materialize_batches(
+        warehouse,
+        narrowed,
+        files,
+        temp_tables=temp_tables,
     )
+    if err is not None or table is None:
+        _decline((err or "failed to materialize Parquet batches",))
+        return None
 
     def q_scan(*columns: Any) -> Select:
         return (

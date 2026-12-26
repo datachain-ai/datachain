@@ -68,7 +68,7 @@ data = dc.read_lance("s3://bucket/shards/*.lance")
 
 When eligible, `dc.read_parquet()` ingests Parquet files directly into the SQL warehouse (in-memory DuckDB locally, ClickHouse in Studio) without streaming rows through Python. Projection, Hive partition pruning, `source=True`, and `delta=True` work on this path; unsupported shapes (such as heterogeneous schemas or HuggingFace metadata) fall back transparently to the Python reader.
 
-- **Control:** Override per chain with `.settings(native_scan="auto" | "off" | "require")` or via `DATACHAIN_NATIVE_SCAN` (see [Environment Variables](env.md#duckdb-and-parquet)).
+- **Control & remote DuckDB reads:** Override per chain with `.settings(native_scan="auto" | "off" | "require")` or via `DATACHAIN_NATIVE_SCAN`. Remote S3/GCS/HTTPS direct reads in DuckDB require `DuckDB >= 1.5.6` with `httpfs` (`DATACHAIN_DUCKDB_HTTPFS=auto|install|off`; see [Environment Variables](env.md#duckdb-and-parquet)).
 
 Timestamps are read as Python `datetime`, which holds microseconds. Digits beyond microseconds are dropped, for example in the nanosecond timestamps that pandas 2 writes to Parquet by default.
 
