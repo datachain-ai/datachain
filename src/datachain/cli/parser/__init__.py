@@ -65,7 +65,9 @@ def get_parser() -> ArgumentParser:  # noqa: PLR0915
     )
     add_sources_arg(parse_cp).complete = shtab.DIR  # type: ignore[attr-defined]
     parse_cp.add_argument(
-        "output", type=str, help="Path to a directory or file to put data to"
+        "output",
+        type=str,
+        help="Path to a local directory or file to put data to",
     )
     parse_cp.add_argument(
         "-f",

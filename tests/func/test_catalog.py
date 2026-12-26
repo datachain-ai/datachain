@@ -442,6 +442,18 @@ def test_cp_single_file(cloud_test_catalog, no_glob):
     assert tree_from_path(dest) == {"local_dog": "woof"}
 
 
+@pytest.mark.parametrize("output", ["s3://bucket", "gs://bucket/dir/", "az://c/f"])
+def test_cp_rejects_cloud_destination(catalog, tmp_path, monkeypatch, output):
+    monkeypatch.chdir(tmp_path)
+    source = tmp_path / "file.jpg"
+    source.write_text("content")
+
+    with pytest.raises(ValueError, match="destination must be a local path"):
+        catalog.cp([str(source)], output)
+
+    assert [path.name for path in tmp_path.iterdir()] == ["file.jpg"]
+
+
 @pytest.mark.parametrize("tree", [{"bar-file": "original"}], indirect=True)
 def test_cp_file_storage_mutation(cloud_test_catalog):
     working_dir = cloud_test_catalog.working_dir
