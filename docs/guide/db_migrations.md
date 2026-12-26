@@ -1,13 +1,22 @@
 # Handling Local Database Migrations (CLI)
 
-When using the DataChain CLI, dataset metadata (versions, schemas, jobs) is stored in a local SQLite metastore at `.datachain/db`, while dataset rows are stored as ZSTD Parquet files under `.datachain/datasets/` (queried by in-memory DuckDB):
+When using the DataChain CLI, dataset metadata (versions, schemas, jobs) is stored in a local SQLite metastore at `.datachain/db`, while dataset rows are stored as standard Parquet files (ZSTD-compressed for ~2–3× smaller disk footprint) under `.datachain/datasets/` (queried by in-memory DuckDB):
 
 ```
 .datachain/db
 .datachain/datasets/v_<version_id>_<uuid>.parquet
 ```
 
-Unlike the SaaS version (Studio), the CLI does **not** support automatic database migrations. This means that after upgrading the DataChain CLI, the local database schema may become incompatible with the updated codebase.
+Unlike the SaaS version (Studio), the CLI does **not** support automatic metastore schema migrations. This means that after upgrading the DataChain CLI, the local database schema may become incompatible with the updated codebase.
+
+## Upgrading from Legacy SQLite Datasets
+
+When upgrading from an older DataChain version that stored dataset rows inside `.datachain/db`:
+
+- **On-demand migration:** Legacy datasets are converted to `.datachain/datasets/v_<version_id>_<uuid>.parquet` automatically the first time each dataset is read (`.datachain/db` is opened read-only; unread datasets are untouched).
+- **Bulk migration & disk cleanup:** While unmigrated legacy datasets remain, DataChain emits a one-time warning per process. Run `datachain migrate` to convert all remaining datasets at once, or `datachain migrate --prune` to also drop migrated legacy tables from `.datachain/db` and run `VACUUM` to reclaim disk space.
+- Active legacy SQLite UDF checkpoints (`udf_*`) are marked `EXPIRED` and recomputed on rerun.
+- Datasets created after upgrading are not visible to older DataChain versions.
 
 ## Schema Mismatch Detection
 

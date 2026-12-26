@@ -1125,6 +1125,8 @@ class Catalog:
     def update_dataset(self, dataset: DatasetRecord, **kwargs) -> DatasetRecord:
         """Updates dataset fields."""
         renaming = bool(kwargs.keys() & {"name", "project_id"})
+        if renaming:
+            self.warehouse.prepare_rename_dataset_tables(dataset)
         dataset_updated = self.metastore.update_dataset(dataset, **kwargs)
         # Renaming dataset tables touches (and may wake) the warehouse, so only
         # do it when a field that feeds the table name changes. See
