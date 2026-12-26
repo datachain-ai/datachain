@@ -240,7 +240,9 @@ def test_split_stratified_exact_integer_products_and_unbiased_singletons(test_se
     assert 120 <= sum(t_tr_counts.values()) <= 160
 
 
-def test_split_by_group_preservation_and_strata_integrity(test_session):
+def test_split_by_group_preservation_and_strata_integrity(
+    test_session, with_duplicate_sys_ids
+):
     # Variable-size groups across 2 strata (10 groups in "a", 10 groups in "b")
     specs = [(f"a{i}", "a", (i % 3) + 1) for i in range(10)] + [
         (f"b{i}", "b", (i % 4) + 1) for i in range(10)
@@ -340,11 +342,11 @@ def test_split_by_group_preservation_and_strata_integrity(test_session):
         calls.append(id)
         return f"s_{grp}"
 
-    udf_chain = (
+    udf_chain = with_duplicate_sys_ids(
         dc.read_values(id=[1, 2, 3, 4], grp=["a", "a", "b", "b"], session=test_session)
         .settings(ephemeral=True)
-        .map(tag=tag_fn, params=["id", "grp"], output=str)
-        .mutate(sys__id=1)
+        .map(tag=tag_fn, params=["id", "grp"], output=str),
+        verify=False,
     )
     labeled_udf = train_test_split(
         udf_chain, [0.5, 0.5], seed=0, by="grp", strata="tag", split_col="sp"

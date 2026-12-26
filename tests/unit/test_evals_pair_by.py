@@ -895,7 +895,9 @@ def test_pair_by_output_collisions(test_session):
     assert p3.to_list("g", "pair_idx", "low", "rank") == [("a", "x", "y", 0)]
 
 
-def test_pair_by_deterministic_tie_breaker_sys_id_and_leaf_fallback(test_session):
+def test_pair_by_deterministic_tie_breaker_sys_id_and_leaf_fallback(
+    test_session, with_duplicate_sys_ids
+):
     _read(
         test_session, g=["g"] * 4, r=[1.0, 1.0, 0.0, 0.0], a=["w1", "w2", "l1", "l2"]
     ).save("pair_by_det_sys_src")
@@ -923,9 +925,14 @@ def test_pair_by_deterministic_tie_breaker_sys_id_and_leaf_fallback(test_session
     p_sys = dc.evals.pair_by(saved, "sys.rand", score="r", value="a", k=None)
     assert "sys" in p_sys.signals_schema.values and "sys" not in p_sys.schema
 
-    dup_sys = _read(
-        test_session, g=["g"] * 4, r=[1.0, 1.0, 0.0, 0.0], a=["wb", "wa", "lb", "la"]
-    ).mutate(sys__id=sa.literal(1))
+    dup_sys = with_duplicate_sys_ids(
+        _read(
+            test_session,
+            g=["g"] * 4,
+            r=[1.0, 1.0, 0.0, 0.0],
+            a=["wb", "wa", "lb", "la"],
+        )
+    )
     assert dc.evals.pair_by(
         dup_sys, "g", score="r", value="a", k=None, index="pair_idx"
     ).order_by("pair_idx").to_list("pair_idx", "high", "low") == [

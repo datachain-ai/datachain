@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, cast
 import sqlalchemy as sa
 
 from datachain.lib.convert.python_to_sql import python_to_sql
-from datachain.lib.data_model import resolve_added_columns_origin
+from datachain.lib.data_model import arm_selector, resolve_added_columns_origin
 from datachain.lib.schema.graph import (
     ArmGuard,
     KeyPresence,
@@ -21,6 +21,7 @@ from datachain.lib.schema.graph import (
     SchemaGraph,
     SchemaNode,
     SignalSchemaError,
+    tag_col,
 )
 from datachain.lib.schema.transform import KeyOverlayPlan
 from datachain.lib.signal_schema import SignalSchema
@@ -144,6 +145,35 @@ def promoted_tag_expr(ptag: PromotedTag, cols: Any) -> sa.ColumnElement:
     return _tag_case_expr(
         ptag.arm_tag, presence_predicate((ptag.source_col, ptag.match_arm), cols)
     )
+
+
+def guarded_write_expr(node: SchemaNode, value: Any) -> Any:
+    """Gate a nested/union leaf write on ``node``'s active presence predicate."""
+    if node.guards:
+        fallback = None if node.is_nullable() else node_column(node)
+        value = sa.case((node_presence_expr(node), value), else_=fallback)
+    return sa.type_coerce(value, node_sql_type(node)) if node.is_nullable() else value
+
+
+def copy_node_columns(
+    src_node: SchemaNode,
+    dest_name: str,
+    *,
+    synthesize_optional_tag: bool = False,
+) -> dict[str, Any]:
+    """Map ``src_node``'s leaves onto ``dest_name``, synthesizing an optional
+    model tag when hoisting a required model out of an optional/union parent."""
+    cols: dict[str, Any] = {}
+    if synthesize_optional_tag and src_node.kind == "model":
+        assert src_node.model_cls is not None
+        cols[tag_col(dest_name)] = _tag_case_expr(
+            arm_selector(src_node.model_cls), node_presence_expr(src_node)
+        )
+    for leaf in src_node.iter_leaves():
+        cols[dest_name + leaf.db_name.removeprefix(src_node.db_name)] = node_column(
+            leaf
+        )
+    return cols
 
 
 def coerce_type(expr: Any, sql_type: Any) -> sa.ColumnElement:

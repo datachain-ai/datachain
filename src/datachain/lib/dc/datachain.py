@@ -24,7 +24,6 @@ from typing import (
 import sqlalchemy
 from pydantic import BaseModel
 from sqlalchemy.sql.elements import UnaryExpression
-from sqlalchemy.sql.sqltypes import NullType
 
 from datachain import json, semver
 from datachain.checkpoint_event import CheckpointEventType, CheckpointStepType
@@ -48,21 +47,17 @@ from datachain.error import (
     ProjectCreateNotAllowedError,
     ProjectNotFoundError,
 )
-from datachain.func import literal
 from datachain.func.base import Function
 from datachain.func.binder import bind_expr
 from datachain.func.func import Func
 from datachain.func.window import contains_window, validate_window_placement
 from datachain.job import Job
-from datachain.lib.convert.python_to_sql import python_to_sql
-from datachain.lib.convert.sql_to_python import sql_to_python
 from datachain.lib.data_model import (
     DataModel,
     DataType,
     DataValue,
     StandardType,
     dict_to_data_model,
-    unwrap_optional,
 )
 from datachain.lib.file import (
     EXPORT_FILES_MAX_THREADS,
@@ -101,10 +96,7 @@ from datachain.lib.udf_signature import (
     _param_column_types,
     _resolve_annotation,
 )
-from datachain.lib.utils import (
-    DataChainColumnError,
-    DataChainParamsError,
-)
+from datachain.lib.utils import DataChainParamsError
 from datachain.project import Project
 from datachain.query import Session
 from datachain.query.dataset import (
@@ -114,13 +106,11 @@ from datachain.query.dataset import (
 )
 from datachain.query.merge_validate import MergeValidation
 from datachain.query.schema import (
-    DEFAULT_DELIMITER,
     ORDER_MODIFIERS,
     Column,
     ColumnExpr,
-    ColumnMeta,
 )
-from datachain.query.schema_sql import node_column, presence_predicate, schema_columns
+from datachain.query.schema_sql import node_column, presence_predicate
 from datachain.utils import (
     checkpoints_enabled,
     env2bool,
@@ -137,6 +127,7 @@ from .merge import (
     MergeValidateType,
     _prepare_merge_keys,
 )
+from .mutate import plan_mutate
 from .similarity import SIMILARITY_SCORE_COL_NAME  # noqa: F401
 from .utils import (
     DatasetPrepareError,
@@ -166,56 +157,6 @@ def _common_keys(
         extra.extend(paired.db_pairs)
         presence.extend(paired.presence_pairs)
     return [(c, c) for c in common if c not in dropped] + extra, presence
-
-
-def _mutate_schema(schema: SignalSchema, args_map: dict[str, Any]) -> SignalSchema:
-    """Compute the post-``mutate()`` ``SignalSchema`` for ``args_map``."""
-    new_values = schema.values.copy()
-    primitives = (bool, str, int, float)
-    for name, value in args_map.items():
-        current_type = None
-        assumed: frozenset[Any] = frozenset()
-        is_nested = name not in schema.values and DEFAULT_DELIMITER in name
-        if is_nested:
-            try:
-                target_node = resolve_node(
-                    schema.graph, name, allow_dunder=True, allow_subtree=True
-                )
-                current_type = target_node.typ
-                assumed = frozenset(target_node.guards)
-            except SignalResolvingError as err:
-                raise ValueError(
-                    f"Creating new nested columns directly is not allowed: {name}"
-                ) from err
-        if (
-            isinstance(value, Column)
-            and (src := extract_col_ref(value)[0]) in schema.values
-        ):
-            del new_values[src]
-            new_values[name] = schema.values[src]
-        elif isinstance(value, Column):
-            new_values[name] = resolve_node(schema.graph, value, allow_subtree=True).typ
-        elif isinstance(value, primitives):
-            val = literal(value)
-            val.type = python_to_sql(type(value))()
-            new_values[name] = sql_to_python(val)
-        elif isinstance(value, (Func, ColumnExpr)):
-            new_values[name] = bind_expr(schema, value, assumed_present=assumed).py_type
-        else:
-            new_values[name] = value
-        if is_nested:
-            cur_inner, cur_opt = unwrap_optional(current_type)
-            widened = schema.graph.multiarm_root_for(
-                lookup_node(schema.graph, name, allow_dunder=True)
-            ) is not None and (unwrap_optional(new_values[name])[0] == current_type)
-            fits_optional = cur_opt and new_values[name] == cur_inner
-            if current_type != new_values[name] and not widened and not fits_optional:
-                raise ValueError(
-                    f"Altering nested column type is not allowed: {name}, "
-                    f"current type: {current_type}, new type: {new_values[name]}"
-                )
-            del new_values[name]
-    return SignalSchema(new_values)
 
 
 logger = logging.getLogger("datachain")
@@ -2360,19 +2301,6 @@ class DataChain:
 
         return fillna_chain(self, value, **col_defaults)
 
-    def _resolve_arm_columns(self, kwargs: dict[str, Any]) -> dict[str, Any]:
-        """``kwargs`` with readable arm columns (``C("block.name")``) arm-qualified."""
-        g = self.signals_schema.graph
-        resolved_kwargs = dict(kwargs)
-        for col_name, expr in kwargs.items():
-            if (
-                isinstance(expr, Column)
-                and (resolved := lookup_node(g, expr)) is not None
-                and resolved.db_name != expr.name
-            ):
-                resolved_kwargs[col_name] = node_column(resolved)
-        return resolved_kwargs
-
     def _check_delta_window_mutation(self, method: str, kwargs: dict[str, Any]) -> None:
         if (
             self.delta
@@ -2390,62 +2318,17 @@ class DataChain:
         validate_signal_names(kwargs, allow_sys=False)
         self._check_delta_window_mutation(method, kwargs)
 
-        primitives = (bool, str, int, float)
-
         try:
-            kwargs = self._resolve_arm_columns(kwargs)
-
-            for col_name, expr in kwargs.items():
-                if not isinstance(expr, (*primitives, Column, Func)):
-                    if not isinstance(expr, ColumnExpr):
-                        raise DataChainColumnError(
-                            col_name,
-                            f"{method} value has type {type(expr)} but expected "
-                            "bool, str, int, float, Column, Func, or ColumnExpr",
-                        )
-                    bound = bind_expr(self.signals_schema, expr, coerce=True)
-                    if isinstance(bound.sa_expr.type, NullType):
-                        raise DataChainColumnError(
-                            col_name,
-                            f"{method} cannot infer type for "
-                            f"expression {bound.sa_expr}",
-                        )
-                    kwargs[col_name] = bound.sa_expr
-
-            mutated = {}
-            schema = self.signals_schema
-            for name, value in kwargs.items():
-                if isinstance(value, Column):
-                    # renaming existing column
-                    src_name = extract_col_ref(value)[0]
-                    signals = schema_columns(schema, name=src_name)
-                    src_node = lookup_node(schema.graph, src_name, allow_dunder=True)
-                    src_db = (
-                        src_node.db_name
-                        if src_node is not None
-                        else ColumnMeta.to_db_name(src_name)
-                    )
-                    target_db = ColumnMeta.to_db_name(name)
-                    for signal in signals:
-                        mutated_name = signal.name.replace(src_db, target_db, 1)
-                        mutated[mutated_name] = signal
-                elif isinstance(value, Func):
-                    # adding new signal
-                    mutated[name] = value.get_column(schema)
-                elif isinstance(value, primitives):
-                    val = literal(value)
-                    val.type = python_to_sql(type(value))()
-                    mutated[name] = val  # type: ignore[assignment]
-                else:
-                    mutated[name] = value  # type: ignore[assignment]
-
-            new_schema = _mutate_schema(schema, kwargs)
-            new_schema.graph.validate_collisions(with_sys=False)
+            new_schema, mutated, dropped_cols = plan_mutate(
+                self.signals_schema, kwargs, method=method
+            )
+        except AmbiguousSignalError:
+            raise
         except SignalResolvingError as err:
             raise SignalResolvingError(None, f"{method} error - {err}") from err
 
         return self._evolve(
-            query=self._query.mutate(new_schema=new_schema, **mutated),
+            query=self._query.mutate(*mutated.items(), _dropped_cols=dropped_cols),
             signal_schema=new_schema,
         )
 
