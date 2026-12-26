@@ -44,7 +44,7 @@ def _infer_scalar(sqlite_type: str, col: str, tbl: str) -> dc_types.SQLType:
         return cls()
     if "INT" in s:
         return dc_types.Int64()
-    if any(k in s for k in ("REAL", "FLOA", "DOU" "B")):
+    if any(k in s for k in ("REAL", "FLOA", "DOU" + "B")):
         return dc_types.Float64()
     return dc_types.String()
 
