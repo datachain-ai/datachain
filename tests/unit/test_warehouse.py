@@ -819,7 +819,7 @@ def test_read_records_staging_cleanup_and_reservation_release(
     with monkeypatch.context() as m:
         m.setattr(wh, "drop_table", tracking_drop)
         wh.drop_dataset_rows_table(dsr, ver.version)
-    assert dropped == [staging_name, final_name]
+    assert dropped == [final_name, staging_name]
     assert not wh.has_table(staging_name)
     assert not wh.has_table(final_name)
     catalog.release_reservation(dsr, ver.version, ver.job_id)
