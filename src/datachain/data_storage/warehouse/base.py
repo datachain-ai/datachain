@@ -117,6 +117,19 @@ class AbstractWarehouse(ABC, Serializable):
     def initialize_storage(self, metastore: "AbstractMetastore") -> None:
         """Run any backend-specific one-time local storage initialization."""
 
+    def migrate_legacy_storage(
+        self,
+        metastore: "AbstractMetastore",
+        *,
+        prune: bool = False,
+        on_migrated: Callable[[str, str], None] | None = None,
+    ) -> Any | None:
+        """Migrate backend-specific legacy local storage; None if not applicable."""
+        return None
+
+    def prepare_rename_dataset_tables(self, dataset: DatasetRecord) -> None:
+        """Run any backend-specific work required before a dataset rename commits."""
+
     def normalize_limit_offset(self, query: GenerativeSelect) -> GenerativeSelect:
         """Return query adjusted for warehouse-specific LIMIT/OFFSET semantics."""
         return query

@@ -30,9 +30,14 @@ from datachain.data_storage.warehouse.base import (
     AbstractWarehouse,
     UnnestColumnSpec,
 )
-from datachain.data_storage.writer import ID_BITS, LEDGER_COLUMNS
+from datachain.data_storage.warehouse.writer import ID_BITS, LEDGER_COLUMNS
 from datachain.dataset import DatasetRecord, StorageURI
-from datachain.error import DataChainError, TableMissingError, TableRenameError
+from datachain.error import (
+    DataChainError,
+    DatasetNotFoundError,
+    TableMissingError,
+    TableRenameError,
+)
 from datachain.progress import tqdm
 from datachain.sql import types as dc_types
 from datachain.sql.duckdb import duckdb_dialect
@@ -1557,6 +1562,7 @@ class DuckDBWarehouse(AbstractWarehouse):
         self.schema: DuckDBSchema = DuckDBSchema()
         super().__init__()
         self.team_id = team_id
+        self._metastore_ref: weakref.ref[AbstractMetastore] | None = None
         self.db = db or DuckDBDatabaseEngine(
             datasets_dir=datasets_dir,
             checkpoints_dir=checkpoints_dir,
@@ -1566,21 +1572,92 @@ class DuckDBWarehouse(AbstractWarehouse):
             read_only=read_only,
         )
 
+    def _get_metastore(self) -> "AbstractMetastore | None":
+        ms = self._metastore_ref() if self._metastore_ref is not None else None
+        if ms is None or getattr(getattr(ms, "db", None), "is_closed", False):
+            return None
+        return ms
+
+    def _resolve_legacy_sqlite_db(
+        self, metastore: "AbstractMetastore | None" = None
+    ) -> str | None:
+        legacy_db = self.db.legacy_sqlite_db
+        ms_db = getattr(getattr(metastore, "db", None), "db_file", None)
+        if (
+            (not legacy_db or not os.path.isfile(legacy_db))
+            and isinstance(ms_db, str)
+            and ms_db != ":memory:"
+            and os.path.isfile(ms_db)
+        ):
+            legacy_db = ms_db
+        return legacy_db if legacy_db and os.path.isfile(legacy_db) else None
+
     def initialize_storage(self, metastore: "AbstractMetastore") -> None:
+        self._metastore_ref = weakref.ref(metastore)
         if self.db._root.read_only:
             return
-        legacy_db, ds_dir = self.db.legacy_sqlite_db, self.db.datasets_dir
-        if (
-            legacy_db
-            and ds_dir
-            and os.path.isfile(legacy_db)
-            and not os.path.isfile(os.path.join(ds_dir, ".legacy_sqlite_migrated"))
-        ):
+        ds_dir = self.db.datasets_dir
+        if not ds_dir:
+            return
+        legacy_db = self._resolve_legacy_sqlite_db(metastore)
+        if legacy_db:
+            with self.db._root.lock:
+                self.db._root.legacy_sqlite_db = legacy_db
             from datachain.data_storage.warehouse.legacy_sqlite_migration import (
-                migrate_legacy_sqlite_datasets,
+                check_legacy_sqlite_storage,
             )
 
-            migrate_legacy_sqlite_datasets(metastore, self, legacy_db)
+            try:
+                check_legacy_sqlite_storage(metastore, self, legacy_db)
+            except (DataChainError, OSError) as exc:
+                logger.warning(
+                    "Skipping legacy SQLite migration check for '%s': %s",
+                    legacy_db,
+                    exc,
+                )
+
+    def migrate_legacy_storage(
+        self,
+        metastore: "AbstractMetastore",
+        *,
+        prune: bool = False,
+        on_migrated: Callable[[str, str], None] | None = None,
+    ) -> Any | None:
+        if self.db._root.read_only:
+            raise DataChainError(
+                "Cannot migrate legacy storage on a read-only warehouse"
+            )
+        legacy_db = self._resolve_legacy_sqlite_db(metastore)
+        if not legacy_db:
+            return None
+        from datachain.data_storage.warehouse.legacy_sqlite_migration import (
+            migrate_legacy_sqlite_datasets,
+        )
+
+        return migrate_legacy_sqlite_datasets(
+            metastore,
+            self,
+            legacy_db,
+            prune=prune,
+            on_migrated=on_migrated,
+        )
+
+    def _ensure_legacy_migrated(self, dataset: DatasetRecord, version: str) -> None:
+        if self.db._root.read_only or not self.db.datasets_dir:
+            return
+        name = self.dataset_table_name(dataset, version)
+        pq_path = self.db.parquet_path_for_table(name)
+        if not pq_path or os.path.isfile(pq_path):
+            return
+        if not (legacy_db := self._resolve_legacy_sqlite_db()):
+            return
+        from datachain.data_storage.warehouse.legacy_sqlite_migration import (
+            migrate_legacy_sqlite_dataset_version,
+        )
+
+        migrate_legacy_sqlite_dataset_version(
+            self, legacy_db, dataset, version, metastore=self._get_metastore()
+        )
 
     def dataset_table_name(self, dataset: DatasetRecord, version: str) -> str:
         dv = dataset.get_version(version)
@@ -1588,13 +1665,53 @@ class DuckDBWarehouse(AbstractWarehouse):
         suffix = f"{dv.id}_{uid}" if uid else str(dv.id)
         return f"{self.DATASET_TABLE_PREFIX}v_{suffix}"
 
+    def dataset_rows(
+        self,
+        dataset: DatasetRecord,
+        version: str | None = None,
+        column: str = "file",
+    ):
+        ver = version or dataset.latest_version
+        self._ensure_legacy_migrated(dataset, ver)
+        return super().dataset_rows(dataset, version=version, column=column)
+
+    def dataset_stats(
+        self, dataset: DatasetRecord, version: str
+    ) -> tuple[int | None, int | None]:
+        self._ensure_legacy_migrated(dataset, version)
+        return super().dataset_stats(dataset, version)
+
     def dataset_table_selectable(
         self, dataset: DatasetRecord, version: str, columns: Sequence[sa.Column]
     ) -> "FromClause":
+        self._ensure_legacy_migrated(dataset, version)
         name = self.dataset_table_name(dataset, version)
         if (sel := self.db.managed_selectable(name, columns=columns)) is not None:
             return sel
         return super().dataset_table_selectable(dataset, version, columns)
+
+    def prepare_rename_dataset_tables(self, dataset: DatasetRecord) -> None:
+        # Migrate any unmigrated legacy SQLite versions under the old name BEFORE
+        # the metastore commits the rename so a migration failure leaves the
+        # legacy table intact and reachable under its original name.
+        if not self.db.datasets_dir or not self._resolve_legacy_sqlite_db():
+            return
+        full_ds = dataset
+        if (ms := self._get_metastore()) is not None:
+            try:
+                full_ds = ms.get_dataset(
+                    dataset.name,
+                    namespace_name=dataset.project.namespace.name,
+                    project_name=dataset.project.name,
+                    versions=None,
+                    include_incomplete=True,
+                )
+            except DatasetNotFoundError:
+                return
+        if not full_ds._versions_loaded:
+            return
+        for v in full_ds.versions:
+            self._ensure_legacy_migrated(full_ds, v.version)
 
     def rename_dataset_tables(
         self, dataset: DatasetRecord, dataset_updated: DatasetRecord
@@ -1660,7 +1777,9 @@ class DuckDBWarehouse(AbstractWarehouse):
         self.db.close_root()
 
     def clone(self, use_new_connection: bool = False) -> "DuckDBWarehouse":
-        return DuckDBWarehouse(db=self.db.clone())
+        cloned = DuckDBWarehouse(db=self.db.clone())
+        cloned._metastore_ref = self._metastore_ref
+        return cloned
 
     def clone_params(self) -> tuple[Callable[..., Any], list[Any], dict[str, Any]]:
         return (
