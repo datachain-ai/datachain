@@ -6,6 +6,7 @@ remains pure Python and higher-level operations never touch discriminators or
 guard SQL directly.
 """
 
+from collections.abc import Callable
 from inspect import isclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -21,6 +22,7 @@ from datachain.lib.schema.graph import (
     SchemaNode,
     SignalSchemaError,
 )
+from datachain.lib.schema.transform import KeyOverlayPlan
 from datachain.lib.signal_schema import SignalSchema
 from datachain.query.schema import Column, bind_column
 from datachain.sql.types import SQLType, String
@@ -189,3 +191,39 @@ def carry_optional_tags(graph: SchemaGraph, seen_cols: set[str]) -> list[Column]
         for n in graph.all_leaves
         if n.is_type_tag and n.db_name not in seen_cols
     ]
+
+
+def overlay_key_projection(
+    plan: KeyOverlayPlan,
+    when: sa.ColumnElement[bool],
+    left_col: Callable[[str], Column],
+    right_col: Callable[[str], Column],
+) -> dict[str, sa.ColumnElement]:
+    """Lower a pure L1 ``KeyOverlayPlan`` into a single-stage SQL overlay."""
+    widened = set(plan.widened_leaves)
+    proj: dict[str, sa.ColumnElement] = {
+        l_leaf.db_name: sa.type_coerce(
+            sa.case(
+                (when, right_col(r_leaf.db_name)),
+                else_=left_col(l_leaf.db_name),
+            ),
+            SQLType.as_nullable(node_sql_type(l_leaf))
+            if l_leaf in widened
+            else node_sql_type(l_leaf),
+        ).label(l_leaf.db_name)
+        for l_leaf, r_leaf in plan.leaf_map.items()
+    }
+    for l_model, r_model in plan.paired_models:
+        pred = (
+            presence_predicate(p, right_col)
+            if (p := r_model.presence) is not None
+            else None
+        )
+        tag_name, restored = optional_tag_expr(l_model, pred)
+        tag_node = l_model.tag_node
+        assert tag_node is not None
+        proj[tag_name] = sa.type_coerce(
+            sa.case((when, restored), else_=left_col(tag_name)),
+            node_sql_type(tag_node),
+        ).label(tag_name)
+    return proj

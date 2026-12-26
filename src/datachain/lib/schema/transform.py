@@ -6,6 +6,7 @@ Zero SQLAlchemy, zero ``File``, zero query/func imports.
 import hashlib
 import types
 from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Union, get_args, get_origin
 
 from pydantic import BaseModel, Field
@@ -16,17 +17,23 @@ from datachain.lib.data_model import (
     fingerprint_field_entry,
     hash_model_fingerprint,
     inherited_added_fields,
+    is_nullable_scalar,
+    unwrap_optional,
     widen_nullable,
 )
 from datachain.lib.model_store import ModelStore
+from datachain.lib.utils import type_to_str
 
 from .graph import (
+    KeyPresence,
     SchemaGraph,
     SchemaNode,
     SignalResolvingTypeError,
     SignalSchemaError,
     ascii_lower,
     lookup_node,
+    pair_subtrees,
+    resolve_node,
     type_tag_error,
     validate_signal_names,
 )
@@ -194,40 +201,52 @@ def _make_partial_model(
     return existing
 
 
-def _rebuild_model_node(
-    node: SchemaNode,
-    field_types: dict[str, Any],
-    fp_tree: dict[str, object],
-) -> Any:
-    assert node.model_cls is not None
-    rebuilt = _make_partial_model(node.model_cls, field_types, fp_tree)
-    return (rebuilt | None) if node.kind == "optional_model" else rebuilt
-
-
-def _build_partial_type(
-    node: SchemaNode, selection: dict[str, Any] | None
+def _transform_model_node(
+    node: SchemaNode, targets: dict[str, Any] | None, *, widen: bool
 ) -> tuple[Any, dict[str, object] | None]:
-    if selection is None or node.is_multiarm_union:
-        return node.typ, None
+    if targets is None or (not widen and node.is_multiarm_union):
+        return (widen_nullable(node.typ) if widen else node.typ), None
     model = node.model_cls
     assert model is not None, "Expected complex type to be a Pydantic model"
 
     field_types: dict[str, Any] = {}
     fp_tree: dict[str, object] = {}
-    all_unchanged = len(selection) == len(model.model_fields)
-    for field_name, sub_selection in selection.items():
-        field_info = model.model_fields[field_name]
-        assert field_info.annotation is not None, "Model fields must be typed"
-        partial_type, child_tree = _build_partial_type(
-            node.children_by_name[field_name], sub_selection
-        )
-        fp_tree[field_name] = fingerprint_field_entry(field_info, child_tree)
-        if partial_type != field_info.annotation:
-            all_unchanged = False
-        field_types[field_name] = _preserve_field_spec(field_info, partial_type)
+    all_unchanged = not widen and len(targets) == len(model.model_fields)
+    fields = model.model_fields if widen else targets
+    for fname in fields:
+        finfo = model.model_fields[fname]
+        assert finfo.annotation is not None, "Model fields must be typed"
+        if fname in targets:
+            sub = targets[fname]
+            new_type, child_tree = _transform_model_node(
+                node.children_by_name[fname], sub, widen=widen
+            )
+            entry = fingerprint_field_entry(finfo, child_tree)
+            if widen and sub is None:
+                entry["type"] = type_to_str(new_type)
+            if new_type != finfo.annotation:
+                all_unchanged = False
+        else:
+            new_type, entry = finfo.annotation, fingerprint_field_entry(finfo)
+        fp_tree[fname] = entry
+        field_types[fname] = _preserve_field_spec(finfo, new_type)
     if all_unchanged:
         return node.typ, fp_tree
-    return _rebuild_model_node(node, field_types, fp_tree), fp_tree
+    rebuilt = _make_partial_model(model, field_types, fp_tree)
+    return ((rebuilt | None) if node.kind == "optional_model" else rebuilt), fp_tree
+
+
+def widen_leaf_paths(
+    graph: SchemaGraph, leaves: Sequence[SchemaNode]
+) -> dict[str, DataType]:
+    """Return updated root types with each leaf in ``leaves`` widened to nullable."""
+    targets: dict[str, Any] = {}
+    for leaf in leaves:
+        _insert_path_tree(targets, _root_split_path(graph, leaf.path))
+    return {
+        sig: _transform_model_node(graph.roots[sig], sub, widen=True)[0]
+        for sig, sub in targets.items()
+    }
 
 
 def build_partial_values(
@@ -243,7 +262,7 @@ def build_partial_values(
         _insert_path_tree(selections, _validate_partial_path(graph, col))
 
     return {
-        sig: _build_partial_type(graph.roots[sig], sel)[0]
+        sig: _transform_model_node(graph.roots[sig], sel, widen=False)[0]
         for sig, sel in selections.items()
     }
 
@@ -381,3 +400,119 @@ def plan_merge(
     result = type(left)(merged)
     result.graph.validate_collisions(with_sys=True)
     return result, renames, left_tags, right_tags
+
+
+class UnrestorableKeyError(ValueError):
+    """Raised when an overlay key targets a subfield inside an unpaired optional."""
+
+    def __init__(self, owner: str) -> None:
+        self.owner = owner
+        super().__init__(
+            f"cannot restore key subfield inside unpaired optional model {owner!r}"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class KeyOverlayPlan:
+    """Pure schema plan for pairing keys and overlaying deleted rows."""
+
+    left_cols: list[str]
+    right_cols: list[str]
+    leaf_map: dict[SchemaNode, SchemaNode]
+    paired_models: tuple[tuple[SchemaNode, SchemaNode], ...]
+    widened_leaves: tuple[SchemaNode, ...]
+    right_overlay_cols: frozenset[str]
+    presence_pairs: tuple[tuple[KeyPresence, KeyPresence], ...] = ()
+
+
+def plan_key_overlay(
+    left: SchemaGraph,
+    right: SchemaGraph,
+    on: Sequence[str],
+    right_on: Sequence[str] | None = None,
+    *,
+    include_overlay: bool = True,
+) -> KeyOverlayPlan:
+    """Pair key subtrees and plan deleted-row widening and optional-model tags.
+
+    When ``include_overlay=True``, rejects keys targeting a subfield inside an
+    unpaired optional model so deleted rows never leave a ``NULL`` model tag
+    with populated child fields.
+    """
+    pairs: dict[tuple[str, str], None] = {}
+    leaf_map: dict[SchemaNode, SchemaNode] = {}
+    paired_models: dict[SchemaNode, SchemaNode] = {}
+    presence: dict[tuple[KeyPresence, KeyPresence], None] = {}
+    for left_name, right_name in zip(on, right_on or on, strict=True):
+        left_node = resolve_node(left, left_name)
+        right_node = resolve_node(right, right_name)
+        paired = pair_subtrees(left_node, right_node, exact_shape=True) or (
+            pair_subtrees(left_node, right_node, exact_shape=False)
+        )
+        if paired is not None:
+            paired_models.update(
+                (lm, rm) for lm, rm in paired.models if lm.kind == "optional_model"
+            )
+            leaf_pairs = paired.leaves
+            data_pairs = tuple(
+                (ln, rn) for ln, rn in paired.leaves if not ln.is_type_tag
+            )
+            for pp in paired.presence_pairs:
+                presence[pp] = None
+        else:
+            left_leaves = list(left_node.iter_leaves(include_sentinels=False))
+            right_leaves = list(right_node.iter_leaves(include_sentinels=False))
+            if len(left_leaves) != len(right_leaves):
+                raise ValueError("'on' and 'right_on' must have the same length")
+            if left_node.kind == "optional_model" and right_node.kind in (
+                "model",
+                "optional_model",
+            ):
+                paired_models[left_node] = right_node
+            if left_node.guards or right_node.guards:
+                presence[(left_node.presence, right_node.presence)] = None
+            leaf_pairs = data_pairs = tuple(zip(left_leaves, right_leaves, strict=True))
+        if not leaf_pairs:
+            raise ValueError(f"key {left_name!r} has no comparable columns")
+        for left_leaf, right_leaf in leaf_pairs:
+            pairs[(left_leaf.db_name, right_leaf.db_name)] = None
+        leaf_map.update(data_pairs)
+
+    left_cols = [lc for lc, _ in pairs]
+    right_cols = [rc for _, rc in pairs]
+    presence_pairs = tuple(presence)
+    if not include_overlay:
+        return KeyOverlayPlan(
+            left_cols, right_cols, leaf_map, (), (), frozenset(), presence_pairs
+        )
+
+    restored_guards = {lm.guards[-1] for lm in paired_models}
+    for node in (*leaf_map, *paired_models):
+        for g in node.enclosing_guards:
+            if g not in restored_guards:
+                raise UnrestorableKeyError(".".join(g.owner_path))
+
+    widened = tuple(
+        left_leaf
+        for left_leaf, right_leaf in leaf_map.items()
+        if not unwrap_optional(left_leaf.typ)[1]
+        and (
+            unwrap_optional(right_leaf.typ)[1]
+            or (not left_leaf.is_nullable() and right_leaf.is_nullable())
+        )
+        and is_nullable_scalar(unwrap_optional(left_leaf.typ)[0])
+    )
+    right_overlay_cols = {right_leaf.db_name for right_leaf in leaf_map.values()} | {
+        rp[0]
+        for right_model in paired_models.values()
+        if (rp := right_model.presence) is not None
+    }
+    return KeyOverlayPlan(
+        left_cols,
+        right_cols,
+        leaf_map,
+        tuple(paired_models.items()),
+        widened,
+        frozenset(right_overlay_cols),
+        presence_pairs,
+    )
