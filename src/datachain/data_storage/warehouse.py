@@ -31,6 +31,7 @@ from datachain.utils import LIKE_ESCAPE_CHAR, batched, safe_closing, sql_escape_
 
 if TYPE_CHECKING:
     import pyarrow as pa
+    from sqlalchemy.engine.interfaces import Dialect
     from sqlalchemy.sql._typing import (
         _ColumnsClauseArgument,
         _FromClauseArgument,
@@ -114,7 +115,7 @@ class AbstractWarehouse(ABC, Serializable):
         """The value stored for None, and read back for NULL."""
         if not isinstance(sql_type, SQLType) or sql_type.dc_nullable:
             return None
-        return sql_type.default_value(self.db.dialect)
+        return sql_type.default_value(self.dialect)
 
     def row_codec(self, columns: Iterable[Any]) -> RowCodec:
         """The codec of rows of `columns`, given as columns or SQL types."""
@@ -139,6 +140,25 @@ class AbstractWarehouse(ABC, Serializable):
         for test cleanup only, as some Warehouse implementations may handle this
         differently."""
         self.close()
+
+    @property
+    def dialect(self) -> "Dialect":
+        return self.db.dialect
+
+    def execute(self, query) -> Iterator[tuple[Any, ...]]:
+        return self.db.execute(query)
+
+    def has_table(self, name: str) -> bool:
+        return self.db.has_table(name)
+
+    def list_tables(self, pattern: str = "") -> list[str]:
+        return self.db.list_tables(pattern=pattern)
+
+    def drop_table(self, table: sa.Table | str, if_exists: bool = False) -> None:
+        if isinstance(table, str):
+            cached = self.db.metadata.tables.get(table)
+            table = cached if cached is not None else sa.Table(table, sa.MetaData())
+        self.db.drop_table(table, if_exists=if_exists)
 
     #
     # Query Tables
@@ -341,15 +361,10 @@ class AbstractWarehouse(ABC, Serializable):
     ) -> None:
         """Drops a dataset rows table for the given dataset name."""
         table_name = self.dataset_table_name(dataset, version)
-        names = [table_name]
+        self.drop_table(table_name, if_exists=if_exists)
         if dataset.has_version(version):
-            names.append(f"{table_name}__{dataset.get_version(version).uuid[:8]}")
-        for name in names:
-            table = sa.Table(name, self.db.metadata)
-            self.db.drop_table(table, if_exists=if_exists)
-            # Remove from metadata cache to allow recreation
-            if name in self.db.metadata.tables:
-                self.db.metadata.remove(self.db.metadata.tables[name])
+            staging_name = f"{table_name}__{dataset.get_version(version).uuid[:8]}"
+            self.drop_table(staging_name, if_exists=True)
 
     def dataset_rows_select(
         self,
@@ -448,7 +463,7 @@ class AbstractWarehouse(ABC, Serializable):
         """
         Returns tuple with dataset stats: total number of rows and total dataset size.
         """
-        if not (self.db.has_table(self.dataset_table_name(dataset, version))):
+        if not self.has_table(self.dataset_table_name(dataset, version)):
             return None, None
 
         file_signals = list(
@@ -1112,15 +1127,15 @@ class AbstractWarehouse(ABC, Serializable):
                 preserve_sys_ids=preserve_sys_ids,
             )
         except BaseException:
-            self.db.drop_table(staging_table, if_exists=True)
+            self.drop_table(staging_table, if_exists=True)
             raise
 
         try:
             return self.rename_table(staging_table, name)
         except TableRenameError:
             # Another process won the race - clean up our staging table
-            self.db.drop_table(staging_table, if_exists=True)
-            if self.db.has_table(name):
+            self.drop_table(staging_table, if_exists=True)
+            if self.has_table(name):
                 return self.get_table(name)
             raise
 
@@ -1193,7 +1208,7 @@ class AbstractWarehouse(ABC, Serializable):
     ) -> sa.Select:
         """Explode a SQL array/list column into one row per element."""
         raise NotImplementedError(
-            f"unnest() is not implemented for dialect {self.db.dialect.name!r}"
+            f"unnest() is not implemented for dialect {self.dialect.name!r}"
         )
 
     @abstractmethod
@@ -1208,11 +1223,7 @@ class AbstractWarehouse(ABC, Serializable):
         return name.startswith(self.TMP_TABLE_NAME_PREFIX)
 
     def get_temp_table_names(self) -> list[str]:
-        return [
-            t
-            for t in sa.inspect(self.db.engine).get_table_names()
-            if self.is_temp_table_name(t)
-        ]
+        return [t for t in self.list_tables() if self.is_temp_table_name(t)]
 
     def cleanup_tables(self, names: Iterable[str]) -> None:
         """
@@ -1221,9 +1232,8 @@ class AbstractWarehouse(ABC, Serializable):
         This should be implemented to ensure that the provided tables
         are cleaned up as soon as they are no longer needed.
         """
-        to_drop = set(names)
-        for name in to_drop:
-            self.db.drop_table(sa.Table(name, self.db.metadata), if_exists=True)
+        for name in set(names):
+            self.drop_table(name, if_exists=True)
 
     def reclaim_space(self) -> None:
         """Reclaim freed storage pages when supported by the backend."""

@@ -2558,7 +2558,7 @@ class Catalog:
             if ch.partial:
                 output_tables.append(parts_table_name(ch.table_name))
                 output_tables.extend(
-                    self.warehouse.db.list_tables(pattern=f"{ch.table_name}_%")
+                    self.warehouse.list_tables(pattern=f"{ch.table_name}_%")
                 )
         output_tables = list(dict.fromkeys(output_tables))
         if output_tables:
@@ -2569,7 +2569,7 @@ class Catalog:
 
         # Partition tables — job-scoped, filter by expired job IDs
         expired_job_ids = {ch.job_id for ch in checkpoints}
-        all_partition_tables = self.warehouse.db.list_tables(
+        all_partition_tables = self.warehouse.list_tables(
             pattern=Checkpoint.partition_table_pattern()
         )
         partition_tables = [
@@ -2587,7 +2587,7 @@ class Catalog:
 
         # Shared input tables — only when entire run group is inactive
         for group_id in inactive_group_ids:
-            input_tables = self.warehouse.db.list_tables(
+            input_tables = self.warehouse.list_tables(
                 pattern=Checkpoint.input_table_pattern(group_id)
             )
             if input_tables:

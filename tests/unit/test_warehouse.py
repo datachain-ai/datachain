@@ -643,4 +643,192 @@ def test_append_arrow_raises_when_writer_runs_out_of_ids(warehouse_tmpfile):
             with pytest.raises(RuntimeError, match="ran out of ids"):
                 writer.append_arrow(pa.record_batch([[1]], names=["x"]))
     finally:
-        warehouse.db.drop_table(table)
+        warehouse.drop_table(table)
+
+
+def test_no_direct_warehouse_db_access_outside_data_storage():
+    import ast
+    from pathlib import Path
+
+    pkg_root = Path(__file__).resolve().parents[2] / "src" / "datachain"
+    violations = [
+        f"{path.relative_to(pkg_root)}:{node.lineno}"
+        for path in sorted(pkg_root.rglob("*.py"))
+        if path.relative_to(pkg_root).parts[0] != "data_storage"
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), str(path)))
+        if isinstance(node, ast.Attribute)
+        and node.attr == "db"
+        and (
+            (isinstance(node.value, ast.Attribute) and node.value.attr == "warehouse")
+            or (isinstance(node.value, ast.Name) and node.value.id == "warehouse")
+        )
+    ]
+    assert violations == [], f"Direct warehouse.db access found: {violations}"
+
+
+def test_temp_table_cleanup_avoids_sa_inspect(warehouse, monkeypatch):
+    from tests.conftest import check_temp_tables_cleaned_up
+
+    name = warehouse.temp_table_name()
+    warehouse.create_dataset_rows_table(name, [sa.Column("x", Int)])
+    monkeypatch.setattr(
+        sa, "inspect", lambda *_a, **_kw: pytest.fail("sa.inspect must not be called")
+    )
+    assert name in warehouse.get_temp_table_names()
+
+    warehouse.drop_table(name, if_exists=True)
+    assert name not in warehouse.get_temp_table_names()
+    check_temp_tables_cleaned_up(warehouse)
+
+
+def test_dialect_dispatch_is_explicit():
+    import warnings
+
+    from sqlalchemy.dialects import postgresql, sqlite
+    from sqlalchemy.engine.default import DefaultDialect
+
+    from datachain.func.conditional import _NanToNull
+    from datachain.lib.dc.schema_widening import _UnionSchemaWidener
+    from datachain.lib.listing import _PatternMatch
+    from datachain.query.dataset import SQLDistinct
+    from tests.utils import clickhouse_dialect
+
+    unknown_dialect = type("_UnknownDialect", (DefaultDialect,), {"name": "unknown"})()
+    duckdb_dialect = type("_DuckDBDialect", (DefaultDialect,), {"name": "duckdb"})()
+    ch_dialect = clickhouse_dialect()
+    sq_dialect = sqlite.dialect()
+    pg_dialect = postgresql.dialect()
+
+    # SQLDistinct
+    base_q = sa.select(sa.column("a"), sa.column("b")).select_from(sa.table("t"))
+    assert "GROUP BY" in str(
+        SQLDistinct((sa.column("a"),), dialect="sqlite")
+        .apply_sql_clause(base_q)
+        .compile(dialect=sq_dialect)
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", sa.exc.SADeprecationWarning)
+        assert "DISTINCT" in str(
+            SQLDistinct((sa.column("a"),), dialect="clickhouse")
+            .apply_sql_clause(base_q)
+            .compile(dialect=ch_dialect)
+        )
+    for unsupported in ("postgresql", "duckdb", "unknown"):
+        with pytest.raises(NotImplementedError):
+            SQLDistinct((sa.column("a"),), dialect=unsupported).apply_sql_clause(base_q)
+
+    # _NanToNull: SQLite is no-op, ClickHouse & default render CASE, others raise
+    nan_expr = _NanToNull(sa.column("v"))
+    assert "v != v" in str(nan_expr)
+    assert str(nan_expr.compile(dialect=sq_dialect)) == "v"
+    assert "v != v" in str(nan_expr.compile(dialect=ch_dialect))
+    for unsupported_dialect in (pg_dialect, duckdb_dialect, unknown_dialect):
+        with pytest.raises(NotImplementedError):
+            nan_expr.compile(dialect=unsupported_dialect)
+
+    # _PatternMatch
+    pm_expr = _PatternMatch(sa.column("p"), "^a.*$", "^a.*\\Z")
+    assert "pattern_match(p," in str(pm_expr)
+    assert "REGEXP" in str(pm_expr.compile(dialect=sq_dialect))
+    assert "REGEXP" in str(pm_expr.compile(dialect=ch_dialect))
+    for unsupported_dialect in (duckdb_dialect, unknown_dialect):
+        with pytest.raises(NotImplementedError):
+            pm_expr.compile(dialect=unsupported_dialect)
+
+    # _UnionSchemaWidener._typed_null_expr: only ClickHouse uses literal default
+    non_null_col = sa.Column("x", Int())
+    assert isinstance(
+        _UnionSchemaWidener(ch_dialect)._typed_null_expr(non_null_col),
+        sa.sql.elements.BindParameter,
+    )
+    assert isinstance(
+        _UnionSchemaWidener(sq_dialect)._typed_null_expr(non_null_col),
+        sa.sql.elements.Cast,
+    )
+    assert isinstance(
+        _UnionSchemaWidener(duckdb_dialect)._typed_null_expr(non_null_col),
+        sa.sql.elements.Cast,
+    )
+
+
+def test_read_records_staging_cleanup_and_reservation_release(
+    test_session, monkeypatch
+):
+    from datachain.error import TableRenameError
+    from datachain.lib.utils import DataChainParamsError
+
+    catalog = test_session.catalog
+    wh = catalog.warehouse
+    before_tables = set(wh.list_tables())
+    before_ds = {
+        d.name
+        for d in catalog.metastore.list_datasets_by_prefix("", include_incomplete=True)
+    }
+
+    with pytest.raises(DataChainParamsError, match="Unexpected keys"):
+        dc.read_records(
+            [{"x": 1, "extra": 2}],
+            schema={"x": int},
+            session=test_session,
+        )
+    assert set(wh.list_tables()) == before_tables
+    assert {
+        d.name
+        for d in catalog.metastore.list_datasets_by_prefix("", include_incomplete=True)
+    } == before_ds
+
+    # Primary exception is preserved and staging table is still dropped even if
+    # release_reservation fails.
+    with monkeypatch.context() as m:
+        m.setattr(
+            catalog,
+            "release_reservation",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("metastore down")),
+        )
+        with pytest.raises(DataChainParamsError, match="Unexpected keys"):
+            dc.read_records(
+                [{"x": 1, "extra": 2}],
+                schema={"x": int},
+                session=test_session,
+            )
+    assert set(wh.list_tables()) == before_tables
+
+    # Concurrent removal drops the staging table before the final table so a
+    # racing rename cannot orphan a final table.
+    dsr = catalog.create_dataset(
+        "concurrent_records_race",
+        catalog.metastore.default_project,
+        columns=[sa.Column("x", Int())],
+    )
+    ver = dsr.versions[0]
+    final_name = wh.dataset_table_name(dsr, ver.version)
+    staging_name = f"{final_name}__{ver.uuid[:8]}"
+    staging_table = wh.create_dataset_rows_table(staging_name, [sa.Column("x", Int())])
+
+    dropped: list[str] = []
+    orig_drop = wh.drop_table
+
+    def tracking_drop(table, if_exists=False):
+        name = table if isinstance(table, str) else table.name
+        dropped.append(name)
+        orig_drop(table, if_exists=if_exists)
+        if name == staging_name:
+            with pytest.raises(TableRenameError):
+                wh.rename_table(staging_table, final_name)
+
+    with monkeypatch.context() as m:
+        m.setattr(wh, "drop_table", tracking_drop)
+        wh.drop_dataset_rows_table(dsr, ver.version)
+    assert dropped == [final_name, staging_name]
+    assert not wh.has_table(staging_name)
+    assert not wh.has_table(final_name)
+    catalog.release_reservation(dsr, ver.version, ver.job_id)
+
+    # Normal read_records succeeds cleanly with no leftover temp/staging tables.
+    chain = dc.read_records(
+        [{"x": 1}, {"x": 2}],
+        schema={"x": int},
+        session=test_session,
+    )
+    assert chain.order_by("x").to_list("x") == [(1,), (2,)]
+    assert wh.get_temp_table_names() == []

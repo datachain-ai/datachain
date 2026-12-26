@@ -152,9 +152,23 @@ def create_tar_dataset(session, uri: str, ds_name: str) -> dc.DataChain:
 
 posix_only = pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
 
+
+def _is_non_sqlite_metastore_env() -> bool:
+    metastore = os.environ.get("DATACHAIN_METASTORE")
+    return bool(metastore and not metastore.endswith(".SQLiteMetastore"))
+
+
+def _is_non_sqlite_warehouse_env() -> bool:
+    warehouse = os.environ.get("DATACHAIN_WAREHOUSE")
+    return bool(warehouse and not warehouse.endswith(".SQLiteWarehouse"))
+
+
+def _is_non_sqlite_env() -> bool:
+    return _is_non_sqlite_metastore_env() or _is_non_sqlite_warehouse_env()
+
+
 skip_if_not_sqlite = pytest.mark.skipif(
-    os.environ.get("DATACHAIN_METASTORE") is not None
-    or os.environ.get("DATACHAIN_WAREHOUSE") is not None,
+    _is_non_sqlite_env(),
     reason="This test is not supported on other data storages",
 )
 
