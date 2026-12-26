@@ -361,12 +361,10 @@ class AbstractWarehouse(ABC, Serializable):
     ) -> None:
         """Drops a dataset rows table for the given dataset name."""
         table_name = self.dataset_table_name(dataset, version)
+        self.drop_table(table_name, if_exists=if_exists)
         if dataset.has_version(version):
-            # Drop the reservation-bound staging table before the final table so
-            # a concurrent rename cannot orphan the final table.
             staging_name = f"{table_name}__{dataset.get_version(version).uuid[:8]}"
             self.drop_table(staging_name, if_exists=True)
-        self.drop_table(table_name, if_exists=if_exists)
 
     def dataset_rows_select(
         self,
