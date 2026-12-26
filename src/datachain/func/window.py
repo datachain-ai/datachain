@@ -1,34 +1,30 @@
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-from sqlalchemy import asc, desc, nulls_first, nulls_last
-from sqlalchemy.sql import operators
 from sqlalchemy.sql.elements import (
     BindParameter,
     ClauseElement,
+    ColumnClause,
     ColumnElement,
+    FunctionFilter,
     Over,
     UnaryExpression,
+    WithinGroup,
 )
 from sqlalchemy.sql.functions import FunctionElement, _FunctionGenerator
-from sqlalchemy.sql.selectable import Exists, ScalarSelect, SelectBase, Subquery
-from sqlalchemy.sql.sqltypes import NullType as sa_NullType
-from sqlalchemy.sql.visitors import iterate
+from sqlalchemy.sql.selectable import Exists, SelectBase
 
-from datachain.lib.data_model import unwrap_optional
-from datachain.lib.schema.graph import resolve_node
 from datachain.lib.utils import DataChainParamsError
-from datachain.query.schema import Column, ColumnExpr, ColumnMeta
-from datachain.query.schema_expr import bind_expr
-from datachain.query.schema_sql import node_column
+from datachain.query.schema import (
+    ORDER_MODIFIERS,
+    ColumnExpr,
+    ColumnMeta,
+    iter_expr_nodes,
+)
+from datachain.sql.sa_compat import frame_can_be_empty
 
 from .base import Function
-
-if TYPE_CHECKING:
-    from sqlalchemy import TableClause
-
-    from datachain.lib.signal_schema import SignalSchema
 
 WindowColT = str | ColumnExpr | Function
 FrameBoundT = int | None
@@ -36,7 +32,7 @@ FrameBoundsT = tuple[FrameBoundT, FrameBoundT]
 _MAX_INT64 = (1 << 63) - 1
 
 
-def normalize_window_cols(cols: Any) -> list[Any] | None:
+def _normalize_window_cols(cols: Any) -> list[Any] | None:
     if cols is None:
         return []
     if isinstance(cols, (str, ColumnElement, Function)):
@@ -47,9 +43,7 @@ def normalize_window_cols(cols: Any) -> list[Any] | None:
 
 
 def _validate_window_cols(name: str, cols: Any) -> list[WindowColT]:
-    from .aggregate import _contains_unwindowed_aggregate, _has_order_modifier
-
-    items = normalize_window_cols(cols)
+    items = _normalize_window_cols(cols)
     if items is None:
         raise DataChainParamsError(
             f"Invalid {name} {cols!r}: expected str, ColumnExpr, Func, "
@@ -62,11 +56,11 @@ def _validate_window_cols(name: str, cols: Any) -> list[WindowColT]:
             )
         if contains_window(item):
             raise DataChainParamsError(f"Window {name} cannot contain window functions")
-        if _contains_unwindowed_aggregate(item):
+        if contains_unwindowed_aggregate(item):
             raise DataChainParamsError(
                 f"Window {name} cannot contain aggregate functions"
             )
-        if name == "partition_by" and _has_order_modifier(item):
+        if name == "partition_by" and has_order_modifier(item):
             raise DataChainParamsError(
                 "Window partition_by cannot use ordering modifiers "
                 "(.asc()/.desc()/nulls_first()/nulls_last())"
@@ -112,6 +106,7 @@ def _inner_eq(a: Any, b: Any) -> bool:
         return (
             a.__code__.co_code == b.__code__.co_code
             and a.__code__.co_consts == b.__code__.co_consts
+            and _window_val_eq(a.__defaults__, b.__defaults__)
             and _window_val_eq(
                 [c.cell_contents for c in (a.__closure__ or ())],
                 [c.cell_contents for c in (b.__closure__ or ())],
@@ -134,19 +129,19 @@ def _window_val_eq(a: Any, b: Any) -> bool:  # noqa: PLR0911
             and _inner_eq(getattr(a, "inner", None), getattr(b, "inner", None))
             and _window_val_eq(a.cols, b.cols)
             and _window_val_eq(a.args, b.args)
-            and _window_val_eq(getattr(a, "kwargs", {}), getattr(b, "kwargs", {}))
-            and getattr(a, "window", None) == getattr(b, "window", None)
-            and getattr(a, "col_label", None) == getattr(b, "col_label", None)
-            and getattr(a, "result_type", None) == getattr(b, "result_type", None)
-            and getattr(a, "is_window", False) == getattr(b, "is_window", False)
-            and getattr(a, "is_agg", False) == getattr(b, "is_agg", False)
+            and _window_val_eq(a.kwargs, b.kwargs)
+            and a.window == b.window
+            and a.col_label == b.col_label
+            and a.result_type == b.result_type
+            and a.is_window == b.is_window
+            and a.is_agg == b.is_agg
         )
     if isinstance(a, ClauseElement):
         if isinstance(a, BindParameter):
             return _window_val_eq(a.value, b.value) and type(a.type) is type(b.type)
         return bool(a.compare(b)) and _window_val_eq(
-            [el.value for el in iterate(a) if isinstance(el, BindParameter)],
-            [el.value for el in iterate(b) if isinstance(el, BindParameter)],
+            [el.value for el in iter_expr_nodes(a) if isinstance(el, BindParameter)],
+            [el.value for el in iter_expr_nodes(b) if isinstance(el, BindParameter)],
         )
     if isinstance(a, (list, tuple)):
         return len(a) == len(b) and all(
@@ -200,236 +195,165 @@ class Window:  # noqa: PLW1641
 
     def can_frame_be_empty(self) -> bool:
         """Return True if the explicit frame bounds can exclude the current row."""
-        bounds = self.rows if self.rows is not None else self.range_
-        if bounds is None:
-            return False
-        start, end = bounds
-        return (end is not None and end < 0) or (start is not None and start > 0)
-
-    def to_over_kwargs(
-        self,
-        signals_schema: "SignalSchema | None",
-        *,
-        use_frame: bool = True,
-        table: "TableClause | None" = None,
-    ) -> dict[str, Any]:
-        """Resolve window clauses into keyword arguments for SQLAlchemy ``over()``."""
-        partition_by = _resolve_window_cols(
-            self.partition_by, signals_schema, expand_model=True, table=table
-        )
-        order_by_raw = _resolve_window_cols(self.order_by, signals_schema, table=table)
-        if use_frame and self.range_ is not None:
-            _validate_range_order_by(
-                normalize_window_cols(self.order_by) or [], signals_schema
-            )
-        # NULLS LAST so window ordering matches across backends (SQLite
-        # orders NULLs first by default, ClickHouse last).
-        order_by = [_window_order_col(item, self.desc) for item in order_by_raw]
-        over_kwargs: dict[str, Any] = {
-            "partition_by": partition_by or None,
-            "order_by": order_by or None,
-        }
-        if use_frame:
-            if self.rows is not None:
-                over_kwargs["rows"] = self.rows
-            if self.range_ is not None:
-                over_kwargs["range_"] = self.range_
-        return over_kwargs
+        return frame_can_be_empty(self.rows if self.rows is not None else self.range_)
 
 
-_ORDER_MODIFIERS = (
-    operators.asc_op,
-    operators.desc_op,
-    operators.nulls_first_op,
-    operators.nulls_last_op,
-)
-_ORDER_MODIFIER_WRAPPERS: dict[Any, Callable[[Any], ColumnElement[Any]]] = {
-    operators.asc_op: asc,
-    operators.desc_op: desc,
-    operators.nulls_first_op: nulls_first,
-    operators.nulls_last_op: nulls_last,
-}
+def _func_children(node: Any) -> Iterable[Any]:
+    if isinstance(node, BindParameter):
+        items = node.value if isinstance(node.value, (list, tuple)) else (node.value,)
+        return [x for x in items if isinstance(x, (ClauseElement, Function))]
+    if isinstance(node, ClauseElement):
+        return node.get_children()
+    if isinstance(node, Function):
+        return (*node.cols, *node.args, *node.kwargs.values())
+    if isinstance(node, (tuple, list)):
+        return node
+    if isinstance(node, dict):
+        return node.values()
+    return ()
 
 
-def _unwrap_order_modifiers(col: Any) -> tuple[Any, list[Any]]:
-    modifiers: list[Any] = []
-    node = col
-    while isinstance(node, UnaryExpression) and node.modifier in _ORDER_MODIFIERS:
-        modifiers.append(node.modifier)
-        node = node.element
-    return node, modifiers
+def iter_func_nodes(
+    expr: Any, *, stop_at: Callable[[Any], bool] | None = None
+) -> Iterator[Any]:
+    """Yield every SA and DataChain ``Function`` node in ``expr`` once."""
+    return iter_expr_nodes(expr, stop_at=stop_at, children=_func_children)
 
 
-def _attach_order_modifiers(node: Any, modifiers: list[Any]) -> Any:
-    for mod in reversed(modifiers):
-        node = _ORDER_MODIFIER_WRAPPERS[mod](node)
-    return node
-
-
-def _bind_col_name(
-    name: str | Column, table: "TableClause | None", modifiers: list[Any]
-) -> Any:
-    if table is not None:
-        col_node = Column(name.name if isinstance(name, Column) else name)
-        col_node.table = table
-        return _attach_order_modifiers(col_node, modifiers)
-    node = Column(name) if modifiers and isinstance(name, str) else name
-    return _attach_order_modifiers(node, modifiers)
-
-
-def _resolve_window_col(
-    key: Any,
-    signals_schema: "SignalSchema | None",
-    *,
-    expand_model: bool = False,
-    table: "TableClause | None" = None,
-) -> list[Any]:
-    key, modifiers = _unwrap_order_modifiers(key)
-    is_col_ref = isinstance(key, str) or (
-        isinstance(key, Column) and bool(key.name) and signals_schema is not None
-    )
-    if not is_col_ref:
-        if isinstance(key, (Function, ColumnElement)):
-            from .func import _resolve_expr_operand
-
-            resolved_expr: Any = _resolve_expr_operand(key, signals_schema, table)
-        else:
-            resolved_expr = key
-        return [_attach_order_modifiers(resolved_expr, modifiers)]
-    if signals_schema is None:
-        assert isinstance(key, str)
-        return [_bind_col_name(ColumnMeta.to_db_name(key), table, modifiers)]
-    resolved = resolve_node(
-        signals_schema.graph,
-        key,
-        allow_subtree=True,
-        allow_tagged_root=False,
-    )
-    if resolved.model_cls is not None:
-        if expand_model and not modifiers:
-            return [
-                _bind_col_name(leaf.db_name, table, [])
-                for leaf in resolved.iter_leaves()
-            ]
-        raise DataChainParamsError(
-            f"Window specification cannot order by complex object "
-            f"column '{resolved.dotted}'; use a scalar leaf field instead."
-        )
-    if modifiers:
-        return [_attach_order_modifiers(node_column(resolved, table), modifiers)]
-    return [_bind_col_name(resolved.db_name, table, [])]
-
-
-def _resolve_window_cols(
-    spec: Any,
-    signals_schema: "SignalSchema | None",
-    *,
-    expand_model: bool = False,
-    table: "TableClause | None" = None,
-) -> list[Any]:
-    cols: list[Any] = []
-    for item in normalize_window_cols(spec) or ():
-        cols.extend(
-            _resolve_window_col(
-                item, signals_schema, expand_model=expand_model, table=table
-            )
-        )
-    return cols
-
-
-def _window_order_col(col: Any, default_desc: bool) -> Any:
-    node, modifiers = _unwrap_order_modifiers(col)
-    direction_mod = next(
-        (m for m in modifiers if m in (operators.asc_op, operators.desc_op)), None
-    )
-    nulls_mod = next(
-        (
-            m
-            for m in modifiers
-            if m in (operators.nulls_first_op, operators.nulls_last_op)
-        ),
-        None,
+def has_order_modifier(expr: Any) -> bool:
+    """Whether ``expr`` contains an ORDER BY modifier outside nested subqueries."""
+    return any(
+        isinstance(node, UnaryExpression) and node.modifier in ORDER_MODIFIERS
+        for node in iter_func_nodes(expr, stop_at=lambda n: isinstance(n, SelectBase))
     )
 
-    if direction_mod is None:
-        ordering: ColumnElement[Any] = desc(node) if default_desc else asc(node)
-    elif direction_mod is operators.desc_op:
-        ordering = desc(node)
-    else:
-        ordering = asc(node)
 
-    if nulls_mod is operators.nulls_first_op:
-        return nulls_first(ordering)
-    return nulls_last(ordering)
+def _is_window_node(node: Any) -> bool:
+    if isinstance(node, Function):
+        return node.is_window or node.window is not None
+    return is_sa_window(node)
 
 
-def _validate_range_order_by(
-    order_by_raw: list[Any], signals_schema: "SignalSchema | None"
-) -> None:
-    if signals_schema is None or not order_by_raw:
-        return
-    key, _ = _unwrap_order_modifiers(order_by_raw[0])
-    if isinstance(key, (str, Column)):
-        order_type = resolve_node(signals_schema.graph, key, allow_subtree=False).typ
-    else:
-        from .func import _is_null_literal, expand_func_binds
-
-        if _is_null_literal(key) or isinstance(getattr(key, "type", None), sa_NullType):
-            raise DataChainParamsError(
-                "Window with 'range_' frame requires a numeric (int or float) "
-                "'order_by' column, got None"
-            )
-        order_type = bind_expr(
-            expand_func_binds(key, signals_schema), signals_schema.graph
-        ).py_type
-    order_inner, _ = unwrap_optional(order_type)
-    if order_inner not in (int, float):
-        type_name = getattr(order_inner, "__name__", str(order_inner))
-        raise DataChainParamsError(
-            "Window with 'range_' frame requires a numeric (int or float) "
-            f"'order_by' column, got {type_name}"
-        )
-
-
-_SQL_WINDOW_NAMES = frozenset(
-    str.split(
-        "row_number rank dense_rank first first_value last_value nth_value "
-        "ntile lag lead cume_dist percent_rank"
-    )
-)
-_SUBQUERY_TYPES = (SelectBase, ScalarSelect, Subquery, Exists)
-
-
-def _is_sql_window(obj: Any) -> bool:
-    return isinstance(obj, Over) or (
-        isinstance(obj, FunctionElement)
-        and (getattr(obj, "name", None) or "").lower() in _SQL_WINDOW_NAMES
-    )
+def _is_agg_node(node: Any) -> bool:
+    return node.is_agg if isinstance(node, Function) else is_sa_agg(node)
 
 
 def contains_window(obj: Any) -> bool:
     """Return True if ``obj`` contains a window expression outside a nested subquery."""
-    if isinstance(obj, _SUBQUERY_TYPES):
-        return False
-    if _is_sql_window(obj):
-        return True
-    if isinstance(obj, Function):
-        if getattr(obj, "is_window", False) or getattr(obj, "window", None) is not None:
-            return True
-        has_window = getattr(obj, "has_window", None)
-        return bool(has_window()) if callable(has_window) else False
-    if isinstance(obj, BindParameter):
-        return contains_window(obj.value)
-    children = (
-        obj.values()
-        if isinstance(obj, dict)
-        else obj
-        if isinstance(obj, (tuple, list))
-        else obj.get_children()
-        if isinstance(obj, ClauseElement)
-        else ()
+    return any(
+        _is_window_node(node)
+        for node in iter_func_nodes(obj, stop_at=lambda n: isinstance(n, SelectBase))
     )
-    return any(contains_window(child) for child in children)
+
+
+def contains_unwindowed_aggregate(obj: Any) -> bool:
+    """Whether ``obj`` has a DataChain or SQLAlchemy aggregate outside any window."""
+    return any(
+        _is_agg_node(node)
+        for node in iter_func_nodes(
+            obj,
+            stop_at=lambda n: (
+                isinstance(n, (Over, SelectBase))
+                or (isinstance(n, Function) and n.window is not None)
+            ),
+        )
+    )
+
+
+_SQL_WINDOW_FUNC_NAMES = frozenset(
+    str.split(
+        "cume_dist dense_rank first_value lag last_value lead nth_value "
+        "ntile percent_rank rank row_number"
+    )
+)
+_SQL_AGG_FUNC_NAMES = frozenset(
+    str.split(
+        "aggregate_strings any_value arg_max arg_min argmax argmin array_agg "
+        "avg avgif bit_and bit_or bit_xor bool_and bool_or collect count "
+        "count_distinct countif every group_concat grouparray json_agg "
+        "json_group_array json_object_agg max median min mode percentile_cont "
+        "percentile_disc stddev stddev_pop stddev_samp string_agg sum sumif "
+        "total uniq uniqexact var_pop var_samp variance xor_agg"
+    )
+)
+_SCALAR_MULTIARG_FUNCS = frozenset({"min", "max", "bit_and", "bit_or", "bit_xor"})
+
+
+def is_sa_window(el: Any) -> bool:
+    return isinstance(el, Over) or (
+        isinstance(el, FunctionElement)
+        and (getattr(el, "name", None) or "").lower() in _SQL_WINDOW_FUNC_NAMES
+    )
+
+
+def is_sa_agg(el: Any) -> bool:
+    if isinstance(el, (WithinGroup, FunctionFilter)):
+        return True
+    if not isinstance(el, FunctionElement):
+        return False
+    name = (getattr(el, "name", None) or "").lower()
+    if name in _SCALAR_MULTIARG_FUNCS and len(tuple(el.clauses)) > 1:
+        return False
+    return name in _SQL_AGG_FUNC_NAMES
+
+
+def inspect_expr(expr: Any) -> tuple[bool, set[str], set[str]]:
+    """Return ``(has_unwindowed_agg, outside_refs, all_refs)`` for ``expr``."""
+    has_agg, outside, refs = False, set(), set()
+    seen: set[tuple[int, bool, bool]] = set()
+    stack: list[tuple[Any, bool, bool]] = [(expr, False, False)]
+    while stack:
+        node, in_agg, str_lit = stack.pop()
+        if not isinstance(node, str):
+            key = (id(node), in_agg, str_lit)
+            if key in seen:
+                continue
+            seen.add(key)
+        if isinstance(node, ColumnClause):
+            name = node.name if not node.is_literal and node.name else None
+        elif isinstance(node, str) and not str_lit:
+            name = node
+        else:
+            if isinstance(node, (SelectBase, Exists, Over)):
+                pass
+            elif isinstance(node, Function) and node.window is None:
+                has_agg, ca = has_agg or node.is_agg, in_agg or node.is_agg
+                stack.extend((c, ca, isinstance(c, tuple)) for c in node.cols)
+                stack.extend((x, ca, True) for x in (*node.args, *node.kwargs.values()))
+            elif isinstance(node, BindParameter):
+                stack.append((node.value, in_agg, True))
+            elif isinstance(node, ClauseElement):
+                is_agg = is_sa_agg(node)
+                has_agg = has_agg or is_agg
+                stack.extend((c, in_agg or is_agg, True) for c in node.get_children())
+            elif isinstance(node, (tuple, list)):
+                stack.extend((x, in_agg, str_lit) for x in node)
+            elif isinstance(node, dict):
+                stack.extend((x, in_agg, True) for x in node.values())
+            continue
+        if name:
+            db = ColumnMeta.to_db_name(name)
+            refs.add(db)
+            if not in_agg:
+                outside.add(db)
+    return has_agg, outside, refs
+
+
+def validate_no_window_or_agg(
+    node: Any,
+    op_name: str,
+    param_name: str,
+    *,
+    exc_cls: type[Exception] = DataChainParamsError,
+) -> None:
+    """Reject DataChain or native SQLAlchemy window/aggregate functions."""
+    for el in iter_func_nodes(node):
+        if _is_window_node(el):
+            raise exc_cls(f"{op_name} '{param_name}' cannot contain window functions")
+        if _is_agg_node(el):
+            raise exc_cls(
+                f"{op_name} '{param_name}' cannot contain aggregate functions"
+            )
 
 
 def validate_window_placement(op_name: str, *exprs: Any) -> None:

@@ -21,6 +21,7 @@ from sqlalchemy.sql.functions import (
 from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
 from datachain import json
+from datachain.sql.sa_compat import frame_can_be_empty
 from datachain.sql.types import JSON, Array, Binary, Float, Int64, String
 from datachain.sql.utils import compiler_not_implemented
 
@@ -69,6 +70,14 @@ class any_value_if(FunctionElement):  # noqa: N801
 class collect(ReturnTypeFromArgs):  # noqa: N801
     """
     Returns an array of the column.
+    """
+
+    inherit_cache = True
+
+
+class first_value(ReturnTypeFromArgs):  # noqa: N801
+    """
+    Returns the first value in a window frame.
     """
 
     inherit_cache = True
@@ -343,20 +352,6 @@ def compile_lag_lead_clickhouse(element, compiler, **kwargs) -> str:
 _CH_EMPTY_FRAME_GUARDED_FUNCS = frozenset({"sum", "avg", "min", "max", "first_value"})
 
 
-def _frame_can_be_empty(frame: Any) -> bool:
-    """Version-compatible check for SQLAlchemy 2.0 tuples and 2.1 FrameClause."""
-    if frame is None:
-        return False
-    if isinstance(frame, tuple):
-        start, end = frame
-        return (isinstance(end, int) and end < 0) or (
-            isinstance(start, int) and start > 0
-        )
-    upper_name = getattr(getattr(frame, "upper_type", None), "name", None)
-    lower_name = getattr(getattr(frame, "lower_type", None), "name", None)
-    return upper_name == "PRECEDING" or lower_name == "FOLLOWING"
-
-
 @compiles(Over, "clickhouse")
 def compile_over_clickhouse(element: Over, compiler: Any, **kwargs: Any) -> str:
     # ClickHouse lagInFrame/leadInFrame read only within the window frame;
@@ -374,7 +369,7 @@ def compile_over_clickhouse(element: Over, compiler: Any, **kwargs: Any) -> str:
     # NULL (or empty collection) instead of scalar defaults (0, '', NaN).
     frame = element.rows if element.rows is not None else element.range_
     if (
-        _frame_can_be_empty(frame)
+        frame_can_be_empty(frame)
         and isinstance(element.element, FunctionElement)
         and (func_name := (element.element.name or "").lower())
         in _CH_EMPTY_FRAME_GUARDED_FUNCS

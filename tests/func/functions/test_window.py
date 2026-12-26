@@ -324,11 +324,7 @@ def test_lag_lead_clickhouse_and_postgres_sql_compilation():
     fltc, fltsql = comp(func.lag("vf", 1, 0).over(w), lit=True)
     assert fltc.type.dc_nullable is False and "lagInFrame(vf, 1, 0.0)" in fltsql
     optc, optsql = comp(func.lag("opt", 1, C("v")).over(w))
-    assert (
-        optc.type.dc_nullable is True
-        and "lagInFrame(CAST(opt AS" in optsql
-        and ", 1, CAST(v AS" in optsql
-    )
+    assert optc.type.dc_nullable is True and "lagInFrame(opt, 1, CAST(v AS" in optsql
     _, bsql = comp(func.lead("raw", 1, b"end").over(w), lit=True)
     assert "leadInFrame(raw, 1, unhex('656e64'))" in bsql
     assert "CASE WHEN" in comp(func.sum("v").over(wp), d=_CH)[1].upper()

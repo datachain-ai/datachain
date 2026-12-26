@@ -16,7 +16,11 @@ from sqlalchemy.sql.functions import FunctionElement
 from sqlalchemy.sql.selectable import Select
 
 from datachain.hash_utils import hash_column_elements
-from datachain.query.schema import bind_to_subquery, referenced_columns
+from datachain.query.schema import (
+    bind_to_subquery,
+    referenced_columns,
+    unwrap_order_modifiers,
+)
 from datachain.sql.types import Float, Int64, SQLType
 from datachain.sql.utils import compiler_not_implemented
 
@@ -54,19 +58,8 @@ def _compile_datetime_diff_seconds_clickhouse(element, compiler, **kwargs):
 
 def _group_runs_order_col(expr: ColumnElement) -> ColumnElement:
     """Apply explicit ``NULLS LAST`` unless the caller specified NULL placement."""
-    cur: Any = expr
-    has_nulls = False
-    while isinstance(cur, UnaryExpression) and cur.modifier in (
-        sa_ops.asc_op,
-        sa_ops.desc_op,
-        sa_ops.nulls_first_op,
-        sa_ops.nulls_last_op,
-    ):
-        if cur.modifier in (sa_ops.nulls_first_op, sa_ops.nulls_last_op):
-            has_nulls = True
-            break
-        cur = cur.element
-    if has_nulls:
+    _, mods = unwrap_order_modifiers(expr)
+    if any(m in (sa_ops.nulls_first_op, sa_ops.nulls_last_op) for m in mods):
         return expr
     if isinstance(expr, UnaryExpression) and expr.modifier in (
         sa_ops.asc_op,

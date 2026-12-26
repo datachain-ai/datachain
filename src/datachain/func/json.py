@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, get_origin
+from typing import get_origin
 
 from sqlalchemy.sql.elements import BindParameter
 
@@ -6,23 +6,21 @@ from datachain.lib.data_model import unwrap_optional
 from datachain.lib.utils import DataChainParamsError
 from datachain.sql.functions.json import json_extract, parse_path
 
-from .func import ColT, Func, infer_col_type
-
-if TYPE_CHECKING:
-    from datachain.lib.signal_schema import SignalSchema
+from .binder import ExprBinder
+from .func import ColT, Func
 
 
 class _JsonExtract(Func):
     _nullable = True
 
-    def _validate_sql_func_columns(self, signals_schema: "SignalSchema | None") -> None:
-        super()._validate_sql_func_columns(signals_schema)
-        if signals_schema is None or not self.cols:
+    def _validate_sql_func_columns(self, binder: ExprBinder) -> None:
+        super()._validate_sql_func_columns(binder)
+        if binder.schema is None or not self.cols:
             return
         col = self.cols[0]
         if isinstance(col, BindParameter) and col.value is None:
             return
-        col_type = infer_col_type(signals_schema, col)
+        col_type = binder.type_of(col)
         inner, _ = unwrap_optional(col_type)
         if inner not in (str, dict) and get_origin(inner) is not dict:
             type_name = getattr(inner, "__name__", str(inner))

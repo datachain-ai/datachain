@@ -1549,8 +1549,6 @@ def test_aggregate_where_compilation_and_hashing():
     import sqlalchemy as sa
     from sqlalchemy.dialects import postgresql, sqlite
 
-    from datachain.func.base import Function
-    from datachain.func.func import expand_func_binds
     from datachain.lib.dc.group_runs import _validate_aggregate_node
     from datachain.query.dataset import SQLGroupBy
     from tests.utils import clickhouse_dialect
@@ -1645,17 +1643,8 @@ def test_aggregate_where_compilation_and_hashing():
     w = f.window(partition_by="a", order_by=c("b").desc())
     assert "where" in distinct[1].kwargs and distinct[0].kwargs == {}
     assert not distinct[1].has_window() and distinct[1].over(w).has_window()
-    assert _validate_aggregate_node(distinct[1], "n", in_agg=False) is True
-    assert _validate_aggregate_node(distinct[6], "n", in_agg=False) is True
-
-    class _SelfRefFunc(Function):
-        def get_column(self, signals_schema=None, label=None, table=None):
-            return sa.bindparam("loop", value=self)
-
-    assert (
-        expand_func_binds(c("a") == sa.bindparam("p", value=_SelfRefFunc()), None)
-        is not None
-    )
+    assert _validate_aggregate_node(distinct[1], "n") is True
+    assert _validate_aggregate_node(distinct[6], "n") is True
 
 
 def test_coalesce_unit_types_nullability_and_compilation():
@@ -1733,14 +1722,17 @@ def test_coalesce_unit_types_nullability_and_compilation():
     for dialect in (sq, ch):
         assert _compile_sql(ordered, dialect) == "coalesce(t.opt_i, 0, t.opt_i2)"
 
+    from datachain.sql.types import Float, SQLType
+
     for expr, expected_sql in (
-        (func.coalesce("opt_i", 0.5), "coalesce(opt_i * 1.0, 0.5)"),
-        (func.coalesce("opt_i", "opt_f"), "coalesce(opt_i * 1.0, opt_f)"),
+        (func.coalesce("opt_i", 0.5), "coalesce(CAST(opt_i AS {nfloat}), 0.5)"),
+        (func.coalesce("opt_i", "opt_f"), "coalesce(CAST(opt_i AS {nfloat}), opt_f)"),
         (func.coalesce("opt_f", func.literal(0)), "coalesce(opt_f, 0.0)"),
     ):
         col = expr.get_column(schema, label="out")
-        assert _compile_sql(col, ch) == expected_sql
-        assert _compile_sql(col, sq) == expected_sql
+        for dialect in (ch, sq):
+            nf = SQLType.as_nullable(Float()).compile(dialect=dialect)
+            assert _compile_sql(col, dialect) == expected_sql.format(nfloat=nf)
 
     # datetime (raw + func.literal) and bytes (raw + func.literal) ClickHouse safety
     dt = datetime(2025, 1, 1, 0, 0, 0, tzinfo=UTC)
@@ -1854,13 +1846,16 @@ def test_safe_divide_unit_validation_nullability_and_compilation():
         ),
         (
             func.safe_divide("a", "b", default="a"),
-            "coalesce(divide(t.a, nullif(t.b, 0)), t.a * 1.0)",
+            "coalesce(divide(t.a, nullif(t.b, 0)), CAST(t.a AS {float_t}))",
         ),
     ]
+    from datachain.sql.types import Float
+
     for expr, expected_sql in cases:
         col = expr.get_column(schema, label="r", table=tbl)
         for dialect in (sq, ch):
-            assert _compile_sql(col, dialect) == expected_sql
+            float_t = Float().compile(dialect=dialect)
+            assert _compile_sql(col, dialect) == expected_sql.format(float_t=float_t)
 
 
 def test_case_unit_column_expr_and_func_branches():
@@ -1892,7 +1887,7 @@ def test_case_unit_column_expr_and_func_branches():
         (func.case((dc.C("flag"), dc.C("b") - dc.C("a"))), int, True),
         (func.case((dc.C("flag"), dc.C("f") - dc.C("a")), else_=0), float, False),
         (func.case((dc.C("flag"), None), else_=1), int, True),
-        (func.case((dc.C("flag"), opt_func), else_=1), int, False),
+        (func.case((dc.C("flag"), opt_func), else_=1), int, True),
         (
             func.case(
                 (dc.C("flag"), dc.C("opt_a")), (dc.C("a") > 0, dc.C("a")), else_=0
@@ -1919,28 +1914,31 @@ def test_case_unit_column_expr_and_func_branches():
         (dc.C("flag"), dc.C("b") - dc.C("a")),
         else_=func.coalesce("opt_a", 0) + 1,
     ).get_column(schema, label="out", table=tbl)
-    from datachain.sql.types import Int64, SQLType
+    from datachain.sql.types import Int64
 
     for dialect in (sq, ch):
-        int_t = SQLType.as_nullable(Int64()).compile(dialect=dialect)
+        int_t = Int64().compile(dialect=dialect)
         assert _compile_sql(c3, dialect) == (
             f"CASE WHEN t.flag THEN CAST(t.b - t.a AS {int_t}) "
             f"ELSE CAST(coalesce(t.opt_a, 0) + 1 AS {int_t}) END"
         )
 
+    from datachain.sql.types import Float
+
     for expr, expected_sql in (
         (
             func.case((dc.C("flag"), dc.C("a")), else_=0.5),
-            "CASE WHEN flag THEN a * 1.0 ELSE 0.5 END",
+            "CASE WHEN flag THEN CAST(a AS {float_t}) ELSE 0.5 END",
         ),
         (
             func.case((dc.C("flag"), dc.C("f")), else_=dc.C("a")),
-            "CASE WHEN flag THEN f ELSE a * 1.0 END",
+            "CASE WHEN flag THEN f ELSE CAST(a AS {float_t}) END",
         ),
     ):
         col = expr.get_column(schema, label="out")
-        assert _compile_sql(col, ch) == expected_sql
-        assert _compile_sql(col, sq) == expected_sql
+        for dialect in (ch, sq):
+            ft = Float().compile(dialect=dialect)
+            assert _compile_sql(col, dialect) == expected_sql.format(float_t=ft)
 
     c3_len = func.case(
         (dc.C("flag"), dc.C("b") - dc.C("a")),

@@ -6,7 +6,6 @@ from numpy.testing import assert_array_almost_equal
 from datachain import func
 from datachain.sql import select
 from datachain.sql.sqlite import vector
-from datachain.sql.types import Float, Int, String
 
 
 def test_sqlite_vector_fallback_preserves_json_arrays():
@@ -205,8 +204,6 @@ def test_length(warehouse):
 
 
 def test_get_element(warehouse):
-    db_dialect = warehouse.db.dialect
-
     query = select(
         func.array.get_element(["abc", "def", "g", "hi"], 0).label("first1"),
         func.array.get_element(["abc", "def", "g", "hi"], 1).label("second1"),
@@ -231,16 +228,14 @@ def test_get_element(warehouse):
             2,
             1,
             2.0,
-            String.default_value(db_dialect),
-            String.default_value(db_dialect),
-            Int.default_value(db_dialect),
+            None,
+            None,
+            None,
         ),
     )
 
 
 def test_get_element_negative_index(warehouse):
-    db_dialect = warehouse.db.dialect
-
     query = select(
         # Strings: -1 = last, -2 = second from last
         func.array.get_element(["a", "b", "c", "d"], -1).label("str_neg1"),
@@ -261,30 +256,22 @@ def test_get_element_negative_index(warehouse):
         func.array.get_element([1.0, 2.0], -3).label("oob_float"),
     )
     result = tuple(warehouse.dataset_rows_select(query))
-    assert len(result) == 1
-    row = result[0]
-    expected = (
-        "d",
-        "c",
-        "a",
-        30,
-        20,
-        10,
-        3.0,
-        2.0,
-        "only",
-        String.default_value(db_dialect),
-        Int.default_value(db_dialect),
+    assert result == (
+        (
+            "d",
+            "c",
+            "a",
+            30,
+            20,
+            10,
+            3.0,
+            2.0,
+            "only",
+            None,
+            None,
+            None,
+        ),
     )
-    # Compare all but the last element (float OOB) which may be nan
-    assert row[:-1] == expected
-    float_default = Float.default_value(db_dialect)
-    if float_default is None:
-        assert row[-1] is None
-    elif math.isnan(float_default):
-        assert math.isnan(row[-1])
-    else:
-        assert row[-1] == float_default
 
 
 def test_contains(warehouse):

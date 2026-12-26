@@ -2,19 +2,11 @@ from collections.abc import Iterable, Mapping, Sequence
 from itertools import count
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
-import sqlalchemy as sa
-from sqlalchemy.sql.elements import BindParameter, ClauseElement, Over
-from sqlalchemy.sql.sqltypes import NullType as sa_NullType
-
-from datachain.func.aggregate import _has_order_modifier, _is_sql_aggregate
 from datachain.func.aggregate import count as agg_count
 from datachain.func.base import Function
-from datachain.func.func import (
-    _SUBQUERY_TYPES,
-    Func,
-    _is_null_literal,
-    expand_func_binds,
-)
+from datachain.func.binder import bind_expr
+from datachain.func.func import Func
+from datachain.func.window import has_order_modifier, inspect_expr
 from datachain.lib.convert.sql_to_python import sql_to_python
 from datachain.lib.data_model import as_optional, unwrap_optional
 from datachain.lib.schema.graph import (
@@ -24,11 +16,12 @@ from datachain.lib.schema.graph import (
     validate_signal_names,
 )
 from datachain.lib.utils import DataChainColumnError, DataChainParamsError
-from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
-from datachain.query.schema_expr import bind_expr
+from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr
 from datachain.query.schema_sql import carry_optional_tags, node_column
+from datachain.sql.sa_compat import is_null_literal
 
 if TYPE_CHECKING:
+    from datachain.lib.data_model import DataType
     from datachain.lib.dc.datachain import DataChain
     from datachain.lib.signal_schema import SignalSchema
 
@@ -39,12 +32,13 @@ def _plan_group_by_partitions(
     schema: "SignalSchema",
     partition_by: Sequence[str | Func | ColumnExpr],
     aggs: Mapping[str, object],
-) -> tuple[list[Column], list[Column], "SignalSchema"]:
-    """Plan ``group_by()`` partitions: ``(partition_cols, signal_cols, partial)``."""
+) -> tuple[list[Column], list[Column], "SignalSchema", dict[str, "DataType"]]:
+    """Plan ``group_by()`` partitions and computed partition signal types."""
     graph = schema.graph
     partition_cols: list[Column] = []
     seen_partition: set[str] = set()
     signal_cols: list[Column] = []
+    col_types: dict[str, DataType] = {}
     schema_partition_by: list[str] = []
 
     def _add_partition(column: Column) -> None:
@@ -87,15 +81,13 @@ def _plan_group_by_partitions(
             for leaf in node.iter_leaves():
                 _add_partition(node_column(leaf))
             schema_partition_by.append(node.dotted)
-        elif isinstance(col, Function):
-            column = col.get_column(schema, label=_next_label(col.col_label))
+        elif isinstance(col, (Function, ColumnExpr)):
+            label = _next_label(col.col_label if isinstance(col, Function) else None)
+            bound = bind_expr(schema, col, label=label)
+            column = cast("Column", bound.sa_expr)
             _add_partition(column)
             signal_cols.append(column)
-        elif isinstance(col, ColumnExpr):
-            enriched = bind_expr(col, graph).sa_expr
-            labeled = cast("Column", enriched.label(_next_label(None)))
-            _add_partition(labeled)
-            signal_cols.append(labeled)
+            col_types[column.name] = bound.py_type
         else:
             raise DataChainColumnError(
                 col,
@@ -118,19 +110,25 @@ def _plan_group_by_partitions(
             name,
             f"partition_by name '{name}' conflicts with aggregation column name",
         )
-    return partition_cols, signal_cols, partial
+    return partition_cols, signal_cols, partial, col_types
 
 
 def _group_by_schema(
     partial: "SignalSchema",
     signal_cols: Sequence[Column],
     partition_cols: Sequence[Column] = (),
+    col_types: "Mapping[str, DataType] | None" = None,
 ) -> tuple["SignalSchema", list[Column]]:
     """Build the output schema and carry outer ``Optional[Model]`` tags via ``MAX``."""
     cols = list(signal_cols)
     validate_signal_names([c.name for c in cols], allow_sys=False)
+    overrides = col_types or {}
     vals = {
-        c.name: as_optional(sql_to_python(c), getattr(c.type, "dc_nullable", False))
+        c.name: (
+            overrides[c.name]
+            if c.name in overrides
+            else as_optional(sql_to_python(c), getattr(c.type, "dc_nullable", False))
+        )
         for c in cols
     }
     result = type(partial)(partial.values | vals)
@@ -140,52 +138,16 @@ def _group_by_schema(
     return result, cols
 
 
-def _inspect_expr(expr: Any) -> tuple[bool, set[str], set[str]]:
-    """Return ``(has_agg, outside_refs, all_refs)`` for ``expr``."""
-    has_agg, outside, refs = False, set(), set()
-    stack: list[tuple[Any, bool, bool]] = [(expr, False, False)]
-    while stack:
-        node, in_agg, str_lit = stack.pop()
-        if isinstance(node, sa.ColumnClause):
-            name = node.name if not node.is_literal and node.name else None
-        elif isinstance(node, str) and not str_lit:
-            name = node
-        else:
-            if isinstance(node, (*_SUBQUERY_TYPES, Over)):
-                pass
-            elif isinstance(node, Func) and node.window is None:
-                has_agg, ca = has_agg or node.is_agg, in_agg or node.is_agg
-                stack.extend((c, ca, isinstance(c, tuple)) for c in node.cols)
-                stack.extend((x, ca, True) for x in (*node.args, *node.kwargs.values()))
-            elif isinstance(node, BindParameter):
-                stack.append((node.value, in_agg, True))
-            elif isinstance(node, ClauseElement):
-                is_agg = _is_sql_aggregate(node)
-                has_agg = has_agg or is_agg
-                stack.extend((c, in_agg or is_agg, True) for c in node.get_children())
-            elif isinstance(node, (tuple, list)):
-                stack.extend((x, in_agg, str_lit) for x in node)
-            elif isinstance(node, dict):
-                stack.extend((x, in_agg, True) for x in node.values())
-            continue
-        if name:
-            db = ColumnMeta.to_db_name(name)
-            refs.add(db)
-            if not in_agg:
-                outside.add(db)
-    return has_agg, outside, refs
-
-
 def contains_aggregate(expr: Any) -> bool:
     """Return True if ``expr`` contains any unwindowed aggregate."""
-    return _inspect_expr(expr)[0]
+    return inspect_expr(expr)[0]
 
 
 def extract_referenced_columns(
     expr: Any, *, outside_aggregate_only: bool = False
 ) -> set[str]:
     """Return DB-normalized column names referenced by ``expr``."""
-    _, outside, refs = _inspect_expr(expr)
+    _, outside, refs = inspect_expr(expr)
     return outside if outside_aggregate_only else refs
 
 
@@ -306,9 +268,9 @@ def _apply_having(
 ) -> "DataChainT":
     schema = result.signals_schema
     for pred in preds:
-        if _has_order_modifier(pred):
+        if has_order_modifier(pred):
             raise DataChainParamsError("group_by() 'having' forbids ordering modifiers")
-        has_agg, _, refs = _inspect_expr(pred)
+        has_agg, _, refs = inspect_expr(pred)
         if has_agg:
             raise DataChainParamsError(
                 "group_by() 'having' forbids direct aggregate functions"
@@ -319,15 +281,12 @@ def _apply_having(
                 raise DataChainParamsError(
                     f"group_by() 'having' references unavailable column '{name}'"
                 )
-        if isinstance(pred, Func):
-            got: Any = unwrap_optional(pred.get_result_type(schema))[0]
-        else:
-            e = bind_expr(expand_func_binds(pred, schema), schema.graph).sa_expr
-            got = (
-                None
-                if _is_null_literal(e) or isinstance(e.type, sa_NullType)
-                else sql_to_python(e)
-            )
+        bound = bind_expr(schema, pred)
+        got: Any = (
+            None
+            if is_null_literal(bound.sa_expr) or bound.py_type is Any
+            else unwrap_optional(bound.py_type)[0]
+        )
         if got is not bool:
             raise DataChainParamsError(
                 f"group_by() 'having' must evaluate to bool, got {got}"
@@ -344,9 +303,12 @@ def execute_group_by(
 ) -> "DataChainT":
     """Validate and execute ``DataChain.group_by()``."""
     schema, all_names = chain.signals_schema, set(kwargs)
-    partition_by_columns, partition_signal_columns, partial = _plan_group_by_partitions(
-        schema, partition_by, kwargs
-    )
+    (
+        partition_by_columns,
+        partition_signal_columns,
+        partial,
+        partition_signal_types,
+    ) = _plan_group_by_partitions(schema, partition_by, kwargs)
     computed = {c.name for c in partition_signal_columns}
     agg_kwargs: dict[str, Func] = {}
     derived_kwargs: dict[str, Func | ColumnExpr] = {}
@@ -360,7 +322,7 @@ def execute_group_by(
                 f"Column {col} has type {type(expr)} but expected Func object or "
                 "ColumnExpr",
             )
-        has_agg, outside, refs = _inspect_expr(expr)
+        has_agg, outside, refs = inspect_expr(expr)
         inspected[col] = (outside, refs)
         if has_agg:
             if not isinstance(expr, Func):
@@ -370,25 +332,36 @@ def execute_group_by(
         else:
             derived_kwargs[col] = expr
 
+    agg_bound = {
+        col: bind_expr(schema, fn, label=col) for col, fn in agg_kwargs.items()
+    }
     base_cols = [
         *partition_signal_columns,
-        *(fn.get_column(schema, label=col) for col, fn in agg_kwargs.items()),
+        *(b.sa_expr for b in agg_bound.values()),
     ]
+    base_types = {
+        **partition_signal_types,
+        **{col: b.py_type for col, b in agg_bound.items()},
+    }
     if not derived_kwargs:
-        g_schema, g_cols = _group_by_schema(partial, base_cols, partition_by_columns)
+        g_schema, g_cols = _group_by_schema(
+            partial, base_cols, partition_by_columns, base_types
+        )
         result = chain._evolve(
             query=chain._query.group_by(g_cols, partition_by_columns),
             signal_schema=g_schema,
         )
     else:
-        part_schema, _ = _group_by_schema(partial, partition_signal_columns)
+        part_schema, _ = _group_by_schema(
+            partial, partition_signal_columns, col_types=partition_signal_types
+        )
         deps = build_derived_deps(
             schema, part_schema, derived_kwargs, inspected, agg_kwargs
         )
         layers = topo_layers(deps, list(derived_kwargs))
         if base_cols:
             b_schema, q_cols = _group_by_schema(
-                partial, base_cols, partition_by_columns
+                partial, base_cols, partition_by_columns, base_types
             )
         elif partition_by_columns:
             q_cols, b_schema = partition_by_columns, part_schema
