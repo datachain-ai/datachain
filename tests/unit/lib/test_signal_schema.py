@@ -11,7 +11,6 @@ from typing import (
     Optional,
     TypeVar,
     Union,
-    cast,
     get_args,
     get_origin,
 )
@@ -23,8 +22,16 @@ from typing_extensions import TypedDict
 from datachain import Column, DataModel, Sys, func
 from datachain.lib.convert.flatten import flatten
 from datachain.lib.data_model import is_mapping_annotation
-from datachain.lib.file import File, TextFile
+from datachain.lib.dc.datachain import _mutate_schema
+from datachain.lib.file import (
+    File,
+    TextFile,
+    clone_without_file_signals,
+    make_file_stream_setter,
+)
 from datachain.lib.model_store import ModelStore
+from datachain.lib.schema.serialization import resolve_serialized_type
+from datachain.lib.schema.transform import plan_merge
 from datachain.lib.signal_schema import (
     SetupError,
     SignalRemoveError,
@@ -35,6 +42,12 @@ from datachain.lib.signal_schema import (
     SignalSchemaWarning,
 )
 from datachain.lib.utils import DataChainColumnError
+from datachain.query.schema_expr import bind_expr
+from datachain.query.schema_sql import (
+    schema_columns,
+    schema_from_column_types,
+    schema_udf_spec,
+)
 from datachain.sql.types import (
     JSON,
     Array,
@@ -53,14 +66,18 @@ from datachain.sql.types import (
 )
 
 
+def set_file_streams(schema: SignalSchema, objs, catalog, **kwargs) -> None:
+    make_file_stream_setter(schema)(objs, catalog, **kwargs)
+
+
 def _features(schema: SignalSchema, row, catalog) -> list:
-    objs = schema.row_reader(cast("list[str]", schema.db_signals()))(row)
-    schema.set_file_streams(objs, catalog)
+    objs = schema.row_reader(schema.db_signals())(row)
+    set_file_streams(schema, objs, catalog)
     return objs
 
 
 def _read(schema: SignalSchema, values) -> list:
-    return schema.row_reader(list(schema.to_udf_spec()))(values)
+    return schema.row_reader(list(schema_udf_spec(schema)))(values)
 
 
 @pytest.fixture
@@ -539,7 +556,7 @@ def test_feature_schema_serialize_complex_old():
 
 
 def test_serialize_from_column():
-    signals = SignalSchema.from_column_types({"age": Float, "name": String}).values
+    signals = schema_from_column_types({"age": Float, "name": String}).values
 
     assert len(signals) == 2
     assert signals["name"] is str
@@ -548,7 +565,7 @@ def test_serialize_from_column():
 
 def test_serialize_from_column_error():
     with pytest.raises(SignalSchemaError):
-        SignalSchema.from_column_types({"age": Float, "wrong_type": File})
+        schema_from_column_types({"age": Float, "wrong_type": File})
 
 
 def test_to_udf_spec():
@@ -557,7 +574,7 @@ def test_to_udf_spec():
         {"init": lambda: 37},
     )
 
-    spec = schema.to_udf_spec()
+    spec = schema_udf_spec(schema)
 
     assert len(spec) == 2 + len(File.model_fields)
 
@@ -607,7 +624,7 @@ def test_resolve_error(names):
 def test_clone_without_file_signals():
     schema = SignalSchema({**File.model_fields, "name": str, "age": float})
 
-    new = schema.clone_without_file_signals()
+    new = clone_without_file_signals(schema)
     assert isinstance(new, SignalSchema)
 
     signals = new.values
@@ -619,14 +636,14 @@ def test_clone_without_file_signals():
 
 def test_clone_without_file_signals_preserves_user_md5_without_flat_file():
     plain = SignalSchema({"feature": int, "md5": str, "is_deleted": int})
-    assert plain.clone_without_file_signals().values == {
+    assert clone_without_file_signals(plain).values == {
         "feature": int,
         "md5": str,
         "is_deleted": int,
     }
 
     nested = SignalSchema({"file": File, "md5": str, "is_deleted": bool})
-    assert nested.clone_without_file_signals().values == {
+    assert clone_without_file_signals(nested).values == {
         "file": File,
         "md5": str,
         "is_deleted": bool,
@@ -634,7 +651,7 @@ def test_clone_without_file_signals_preserves_user_md5_without_flat_file():
 
     # Base legacy file field names keep main's behavior; only added fields are guarded.
     partial_flat = SignalSchema({"path": str, "md5": str, "label": int})
-    assert partial_flat.clone_without_file_signals().values == {
+    assert clone_without_file_signals(partial_flat).values == {
         "md5": str,
         "label": int,
     }
@@ -715,7 +732,7 @@ def test_merge():
     schema = SignalSchema({"name": str, "age": float})
     another_schema = SignalSchema({"age": int, "address": str, "f": MyType1})
 
-    new = schema.merge(another_schema, "s2_")
+    new, _, _, _ = plan_merge(schema, another_schema, "s2_")
     assert isinstance(new, SignalSchema)
 
     signals = new.values
@@ -732,7 +749,7 @@ def test_merge_nested_key_without_collision():
     left = SignalSchema({"item.score": float})
     right = SignalSchema({"metadata.score": float})
 
-    merged = left.merge(right, "right_")
+    merged, _, _, _ = plan_merge(left, right, "right_")
 
     assert merged.values["item.score"] is float
     assert merged.values["metadata.score"] is float
@@ -753,7 +770,7 @@ def test_merge_applies_suffix_when_prefixed_name_exists():
         }
     )
 
-    merged = left.merge(right, "right_")
+    merged, _, _, _ = plan_merge(left, right, "right_")
 
     assert merged.values["item.score"] is float
     assert merged.values["right_item.score"] is float
@@ -774,7 +791,7 @@ def test_merge_rename_collides_with_existing_column():
         }
     )
 
-    merged = left.merge(right, "right_")
+    merged, _, _, _ = plan_merge(left, right, "right_")
 
     assert merged.values["item.score"] is float
     assert merged.values["right_item.score"] is str
@@ -840,9 +857,14 @@ def test_select_except_signals():
 
     signals = new.values
     assert len(signals) == 2
-    assert {"age", "f"} == signals.keys()
+    assert list(signals) == ["age", "f"]
     assert signals["age"] is float
     assert signals["f"] is MyType1
+
+    reordered = SignalSchema({"z": int, "m": str, "a": float}).select_except_signals(
+        "m"
+    )
+    assert list(reordered.values) == ["z", "a"]
 
 
 def test_select_except_signals_nested_exclusion_creates_partial_model():
@@ -1311,8 +1333,10 @@ def test_set_file_streams_rereads_fields_after_a_forward_ref_resolves(test_sessi
         child: "OuterInner | None" = None
 
     # model_construct skips validation, so an incomplete model can be traversed
-    SignalSchema({"s": str}, setup={"s": lambda: None}).set_file_streams(
-        [Outer.model_construct()], test_session.catalog
+    set_file_streams(
+        SignalSchema({"s": str}, setup={"s": lambda: None}),
+        [Outer.model_construct()],
+        test_session.catalog,
     )
 
     class OuterInner(BaseModel):
@@ -1321,8 +1345,10 @@ def test_set_file_streams_rereads_fields_after_a_forward_ref_resolves(test_sessi
     Outer.model_rebuild(_types_namespace={"OuterInner": OuterInner, "File": File})
     file = File(path="resolved.txt")
 
-    SignalSchema({"s": str}, setup={"s": lambda: None}).set_file_streams(
-        [Outer(child=OuterInner(file=file))], test_session.catalog
+    set_file_streams(
+        SignalSchema({"s": str}, setup={"s": lambda: None}),
+        [Outer(child=OuterInner(file=file))],
+        test_session.catalog,
     )
 
     assert file._catalog is test_session.catalog
@@ -1348,8 +1374,10 @@ def test_set_file_streams_does_not_pin_recursive_model_classes(test_session):
         nested = File(path=f"{i}-nested.txt")
         # a self-referential model cannot be a signal type, so go via setup
         schema = SignalSchema({"s": str}, setup={"s": lambda: None})
-        schema.set_file_streams(
-            [node_cls(file=file, child=node_cls(file=nested))], test_session.catalog
+        set_file_streams(
+            schema,
+            [node_cls(file=file, child=node_cls(file=nested))],
+            test_session.catalog,
         )
         assert file._catalog is test_session.catalog
         assert nested._catalog is test_session.catalog
@@ -1368,8 +1396,10 @@ def test_set_file_streams_handles_generic_typed_dict_field(test_session):
 
     file = File(path="a.txt")
 
-    SignalSchema({"b": Bundle}).set_file_streams(
-        [Bundle(payload={"x": 1}, file=file)], test_session.catalog
+    set_file_streams(
+        SignalSchema({"b": Bundle}),
+        [Bundle(payload={"x": 1}, file=file)],
+        test_session.catalog,
     )
 
     assert file._catalog is test_session.catalog
@@ -1382,8 +1412,10 @@ def test_set_file_streams_in_nested_collections(test_session):
     file = File(path="nested.txt")
     holder = FileHolder(file=file)
 
-    SignalSchema({"c": list[dict[str, FileHolder]]}).set_file_streams(
-        [[{"holder": holder}]], test_session.catalog
+    set_file_streams(
+        SignalSchema({"c": list[dict[str, FileHolder]]}),
+        [[{"holder": holder}]],
+        test_session.catalog,
     )
 
     assert file._catalog is test_session.catalog
@@ -1398,7 +1430,7 @@ def test_set_file_streams_handles_abstract_sequence(test_session):
     # the holder keeps a UserList, which is what makes this an abstract case
     assert isinstance(holder.files, UserList)
 
-    SignalSchema({"h": SeqHolder}).set_file_streams([holder], test_session.catalog)
+    set_file_streams(SignalSchema({"h": SeqHolder}), [holder], test_session.catalog)
 
     assert all(f._catalog is test_session.catalog for f in files)
 
@@ -1411,7 +1443,7 @@ def test_set_file_streams_handles_abstract_mapping(test_session):
     # validation would coerce a UserDict to a plain dict, hiding the ABC branch
     holder = MapHolder.model_construct(files=UserDict({"a": files[0], "b": files[1]}))
 
-    SignalSchema({"h": MapHolder}).set_file_streams([holder], test_session.catalog)
+    set_file_streams(SignalSchema({"h": MapHolder}), [holder], test_session.catalog)
 
     assert all(f._catalog is test_session.catalog for f in files)
 
@@ -1431,8 +1463,10 @@ def test_set_file_streams_visits_a_shared_object_once(test_session, monkeypatch)
 
     monkeypatch.setattr(File, "_set_stream", record)
 
-    SignalSchema({"h": Holder}).set_file_streams(
-        [Holder(left=file, right=file)], test_session.catalog
+    set_file_streams(
+        SignalSchema({"h": Holder}),
+        [Holder(left=file, right=file)],
+        test_session.catalog,
     )
 
     assert len(streamed) == 1
@@ -1446,8 +1480,10 @@ def test_set_file_streams_visits_mapping_keys(test_session):
 
     key = HashableFile(path="key.txt")
 
-    SignalSchema({"m": dict[HashableFile, int]}).set_file_streams(
-        [{key: 1}], test_session.catalog
+    set_file_streams(
+        SignalSchema({"m": dict[HashableFile, int]}),
+        [{key: 1}],
+        test_session.catalog,
     )
 
     assert key._catalog is test_session.catalog
@@ -1460,7 +1496,7 @@ def test_set_file_streams_reaches_a_file_after_a_plain_model(test_session):
     schema = SignalSchema({"p": Plain, "f": File})
     file = File(path="nested.txt")
 
-    schema.set_file_streams([Plain(name="x"), file], test_session.catalog)
+    set_file_streams(schema, [Plain(name="x"), file], test_session.catalog)
 
     assert file._catalog is test_session.catalog
 
@@ -1550,7 +1586,7 @@ def test_resolve_types():
     }
 
     for s, t in mapping.items():
-        assert SignalSchema._resolve_type(s, {}) == t
+        assert resolve_serialized_type(s, {}) == t
 
     # Test that unknown types are ignored, but raise a warning.
     mapping_warnings = {
@@ -1561,7 +1597,7 @@ def test_resolve_types():
     }
     for s, t in mapping_warnings.items():
         with pytest.warns(SignalSchemaWarning):
-            assert SignalSchema._resolve_type(s, {}) == t
+            assert resolve_serialized_type(s, {}) == t
 
 
 def test_resolve_types_errors():
@@ -1577,7 +1613,7 @@ def test_resolve_types_errors():
 
     for t, m in bogus_types_messages.items():
         with pytest.raises(ValueError, match=m):
-            SignalSchema._resolve_type(t, {})
+            resolve_serialized_type(t, {})
 
 
 def test_db_signals():
@@ -1610,7 +1646,7 @@ def test_db_signals_filtering_by_name():
 
 def test_db_signals_as_columns():
     spec = {"name": str, "age": float, "fr": MyType2}
-    lst = list(SignalSchema(spec).db_signals(as_columns=True))
+    lst = list(schema_columns(SignalSchema(spec)))
 
     assert all(isinstance(s, Column) for s in lst)
 
@@ -1759,11 +1795,13 @@ def test_setup_error():
         SignalResolvingError(None, "empty path"),
         SignalResolvingTypeError("order_by", 123),
         SignalRemoveError(["file", "size"], "cannot remove"),
+        DataChainColumnError("col", "invalid column"),
     ],
 )
 def test_signal_schema_errors_are_picklable(err):
     restored = pickle.loads(pickle.dumps(err))  # noqa: S301
     assert str(restored) == str(err)
+    assert restored.args == err.args
     assert type(restored) is type(err)
 
 
@@ -1776,30 +1814,6 @@ def test_signal_resolving_type_error_with_unpicklable_field():
     restored = pickle.loads(pickle.dumps(err))  # noqa: S301
     assert str(restored) == str(err)
     assert type(restored) is SignalResolvingTypeError
-
-
-@pytest.mark.parametrize(
-    "schema,hidden_fields",
-    [
-        ({"name": str, "value": int}, []),
-        (
-            {"file": File},
-            [
-                "file__source",
-                "file__version",
-                "file__etag",
-                "file__is_latest",
-                "file__last_modified",
-                "file__location",
-                "file__md5",
-                "file__is_deleted",
-            ],
-        ),
-    ],
-)
-def test_get_flatten_hidden_fields(schema, hidden_fields):
-    schema_serialized = SignalSchema(schema).serialize()
-    assert SignalSchema.get_flatten_hidden_fields(schema_serialized) == hidden_fields
 
 
 def test_slice():
@@ -1900,12 +1914,14 @@ def test_slice_nested():
 
 def test_mutate_rename():
     schema = SignalSchema({"name": str})
-    schema = schema.mutate({"new_name": Column("name")})
+    schema = _mutate_schema(schema, {"new_name": Column("name")})
     assert schema.values == {"new_name": str}
 
 
 def test_mutate_rename_leaf(nested_file_schema):
-    schema = nested_file_schema.mutate({"new_name": Column("my_f__nested_file")})
+    schema = _mutate_schema(
+        nested_file_schema, {"new_name": Column("my_f__nested_file")}
+    )
     assert schema.values == {**nested_file_schema.values, "new_name": File}
 
 
@@ -1914,18 +1930,18 @@ def test_mutate_new_signal():
     with pytest.raises(
         SignalResolvingError, match="cannot resolve signal name 'age': is not found"
     ):
-        schema.mutate({"age": Column("age", Float)})
+        _mutate_schema(schema, {"age": Column("age", Float)})
 
 
 def test_mutate_change_type():
     schema = SignalSchema({"name": str, "age": float, "f": File})
-    schema = schema.mutate({"age": int, "f": TextFile})
+    schema = _mutate_schema(schema, {"age": int, "f": TextFile})
     assert schema.values == {"name": str, "age": int, "f": TextFile}
 
 
 def test_mutate_func():
     schema = SignalSchema({"name": str, "age": float, "f": File})
-    schema = schema.mutate({"age": func.sum("age")})
+    schema = _mutate_schema(schema, {"age": func.sum("age")})
     assert schema.values == {"name": str, "age": float, "f": File}
 
 
@@ -1949,7 +1965,7 @@ def test_mutate_func():
     ],
 )
 def test_column_types(column_type, signal_type):
-    signals = SignalSchema.from_column_types({"val": column_type}).values
+    signals = schema_from_column_types({"val": column_type}).values
 
     assert len(signals) == 1
     assert signals["val"] is signal_type
@@ -2000,7 +2016,7 @@ def test_enrich_expr_types(expr_fn, expected_type):
     from datachain.lib.convert.sql_to_python import sql_to_python
 
     schema = SignalSchema({"a": int, "b": float})
-    result = schema.enrich_expr_types(expr_fn())
+    result = bind_expr(expr_fn(), schema.graph).sa_expr
     assert sql_to_python(result) is expected_type
 
 
@@ -2008,5 +2024,5 @@ def test_enrich_expr_types_unknown_column():
     from sqlalchemy.sql.sqltypes import NullType
 
     schema = SignalSchema({"a": int})
-    result = schema.enrich_expr_types(Column("nope"))
+    result = bind_expr(Column("nope"), schema.graph).sa_expr
     assert isinstance(result.type, NullType)

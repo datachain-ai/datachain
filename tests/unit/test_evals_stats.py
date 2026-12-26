@@ -1291,11 +1291,20 @@ def test_evals_strict_model_typing_and_input_validation(test_session, monkeypatc
                 baseline="a",
                 candidate="b",
                 metric="v",
-                on="meta__task",
+                on="meta.task",
             ).to_records()
         )
         == 1
     )
+    with pytest.raises(ValueError, match="not found in schema"):
+        evals.diff(
+            c_models,
+            by="arm",
+            baseline="a",
+            candidate="b",
+            metric="v",
+            on="meta__task",
+        )
 
 
 def test_diff_datetime_microseconds_and_large_int_threshold(test_session):

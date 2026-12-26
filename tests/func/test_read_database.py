@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from datachain import C, DataModel, read_database
 from datachain.lib.dc import database
 from datachain.lib.signal_schema import SignalSchema
+from datachain.lib.utils import DataChainColumnError
 from datachain.query.pushdown import ReadRequest
 from datachain.query.session import Session as DcSession
 from tests.utils import reset_session_job_state, unnarrowed
@@ -419,8 +420,13 @@ def test_key_name_swap_and_case_collision_decline_wrapping(
         dup = read_database("SELECT a, a FROM tbl", db_uri, session=test_session)
         stmts.clear()
         assert dup.to_values("a") == [1] and all("_dc_src" not in s for s, _ in stmts)
-    case_c = read_database('SELECT 1 AS "a", 2 AS "A"', db_uri, session=test_session)
-    assert _gen(case_c).narrow(ReadRequest(columns=frozenset({"A"}))) is None
+    with pytest.raises(DataChainColumnError, match="maps to the same export column"):
+        read_database('SELECT 1 AS "a", 2 AS "A"', db_uri, session=test_session)
+    case_gen = database._DatabaseGenerator(
+        text('SELECT 1 AS "a", 2 AS "A"'), db_uri, None, ["a", "A"], {}
+    )
+    case_gen.output = SignalSchema({"a": int, "A": int})
+    assert case_gen.narrow(ReadRequest(columns=frozenset({"A"}))) is None
 
 
 def test_missing_column_at_execution_raises_and_extra_output_fills_none(

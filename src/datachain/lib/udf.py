@@ -22,12 +22,13 @@ from fsspec.callbacks import DEFAULT_CALLBACK
 
 from datachain.asyn import AsyncMapper
 from datachain.cache import temporary_cache
-from datachain.error import RowEncodeError
+from datachain.error import JsonSerializationError, RowEncodeError, UdfError
 from datachain.hash_utils import hash_callable
-from datachain.lib.data_model import union_arms
-from datachain.lib.file import File, VFileError
+from datachain.lib.data_model import union_arms, unwrap_optional
+from datachain.lib.file import File, VFileError, make_file_stream_setter
+from datachain.lib.schema.graph import presence_matches
 from datachain.lib.settings import AUTO_PREFETCH, AUTO_PREFETCH_BYTES, DEFAULT_PREFETCH
-from datachain.lib.signal_schema import SignalSchema
+from datachain.lib.signal_schema import SignalSchema, make_row_flattener
 from datachain.lib.utils import AbstractUDF, DataChainParamsError, type_to_str
 from datachain.query.batch import (
     Batch,
@@ -36,7 +37,7 @@ from datachain.query.batch import (
     Partition,
     RowsOutputBatch,
 )
-from datachain.query.schema import DEFAULT_DELIMITER
+from datachain.query.schema_sql import schema_udf_spec
 from datachain.utils import TIME_ZERO, internal, safe_closing
 
 logger = logging.getLogger("datachain")
@@ -52,8 +53,8 @@ if TYPE_CHECKING:
     from datachain.catalog import Catalog
     from datachain.data_storage import AbstractWarehouse
     from datachain.data_storage.codec import RowCodec
+    from datachain.lib.schema.graph import KeyPresence
     from datachain.lib.settings import Settings
-    from datachain.lib.signal_schema import KeyPresence
     from datachain.lib.udf_signature import UdfSignature
     from datachain.query.batch import RowsOutput
     from datachain.query.pushdown import Narrowed, ReadRequest
@@ -141,30 +142,6 @@ def reject_var_params(
         )
 
 
-class UdfError(DataChainParamsError):
-    """Exception raised for UDF-related errors."""
-
-    def __init__(self, message: str) -> None:
-        self.message = message
-        super().__init__(message)
-
-    def __str__(self) -> str:
-        return f"{self.__class__.__name__!s}: {self.message!s}"
-
-    def __reduce__(self) -> tuple[type, tuple]:
-        return self.__class__, (self.message,)
-
-
-class JsonSerializationError(UdfError):
-    def __init__(self, message: str, column_name: str, value_repr: str) -> None:
-        self.column_name = column_name
-        self.value_repr = value_repr
-        super().__init__(message)
-
-    def __reduce__(self) -> tuple[type, tuple]:
-        return self.__class__, (self.message, self.column_name, self.value_repr)
-
-
 class UdfRunError(Exception):
     """Exception raised when UDF execution fails."""
 
@@ -239,7 +216,7 @@ def output_value_error(
 ) -> UdfError:
     """The error for a value an output column cannot take."""
     name = names[error.column]
-    expected = type_to_str(schema.get_column_type(name))
+    expected = type_to_str(schema.graph.by_db[name].typ)
     cause = error.__cause__
     if isinstance(cause, JsonSerializationError):
         msg = (
@@ -275,30 +252,52 @@ class OutputRows:
     warehouse's row codec. This is the only place UDF output values convert."""
 
     def __init__(self, udf: "UDFBase", warehouse: "AbstractWarehouse") -> None:
-        spec = udf.output.to_udf_spec()
+        spec = schema_udf_spec(udf.output)
         self.names = list(spec)
         self.width = len(self.names)
+        roots = udf.output.graph.roots
+        self.required_cols = tuple(
+            not unwrap_optional(roots[leaf.path[0]].typ)[1]
+            for leaf in udf.output.data_leaves()
+        )
         self.schema = udf.output
         self.udf_kind = udf.udf_kind
-        self.flatten = udf.output.row_flattener()
+        self.flatten = make_row_flattener(udf.output.graph)
         self.codec: RowCodec = warehouse.row_codec(spec.values())
 
     def __call__(self, result: Any) -> tuple:
         """One UDF result as a stored row."""
-        return self.encode(self.flatten(result))
+        try:
+            values = self.flatten(result)
+        except RowEncodeError as e:
+            raise output_value_error(
+                e, self.names, self.schema, self.udf_kind
+            ) from e.__cause__
+        return self.encode(values)
 
     def encode(self, values: Sequence[Any]) -> tuple:
-        """Leaf values as a stored row: missing trailing values are filled in,
-        extra ones dropped."""
+        """Leaf values as a stored row: missing trailing optional values are
+        filled in, extra ones dropped."""
         num_values = len(values)
         if num_values != self.width:
             values = (*values[: self.width], *(None,) * (self.width - num_values))
         try:
-            return self.codec.encode(values)
+            encoded = self.codec.encode(values)
         except RowEncodeError as e:
             raise output_value_error(
                 e, self.names, self.schema, self.udf_kind, num_values
             ) from e.__cause__
+        if num_values < self.width:
+            for i in range(num_values, self.width):
+                if self.required_cols[i]:
+                    raise output_value_error(
+                        RowEncodeError(i, None),
+                        self.names,
+                        self.schema,
+                        self.udf_kind,
+                        num_values,
+                    )
+        return encoded
 
     def encode_batch(self, batch: "pa.RecordBatch") -> "pa.RecordBatch | list[tuple]":
         """An Arrow batch of leaf columns as stored columns or tuples."""
@@ -565,7 +564,7 @@ class UDFBase(AbstractUDF):
 
     @property
     def signal_names(self) -> Iterable[str]:
-        return self.output.to_udf_spec().keys()
+        return schema_udf_spec(self.output).keys()
 
     def to_udf_wrapper(
         self,
@@ -577,7 +576,7 @@ class UDFBase(AbstractUDF):
             self._configure_prefetch(settings)
         return UDFAdapter(
             self,
-            self.output.to_udf_spec(),
+            schema_udf_spec(self.output),
             batch_size,
             batch,
         )
@@ -655,7 +654,7 @@ class UDFBase(AbstractUDF):
             getter = itemgetter(*(positions[c] for c in names))
             return getter if len(names) > 1 else lambda row: (getter(row),)
         read = self.params.row_reader(udf_fields)
-        set_streams = self.params.set_file_streams
+        set_streams = make_file_stream_setter(self.params)
         id_pos = udf_fields.index("sys__id") if include_id else None
 
         def prepare(row: Sequence[Any]) -> Sequence[Any]:
@@ -1221,9 +1220,7 @@ def _key_presence_values(
     row: Sequence[Any], specs: Sequence[tuple[int, str | None] | None]
 ) -> tuple[bool, ...]:
     return tuple(
-        spec is None
-        or (row[spec[0]] is not None and (spec[1] is None or row[spec[0]] == spec[1]))
-        for spec in specs
+        spec is None or presence_matches(row[spec[0]], spec[1]) for spec in specs
     )
 
 
@@ -1312,8 +1309,11 @@ class Generator(UDFBase):
                 if value != expected:
                     from datachain.delta import delta_key_changed_error
 
+                    node = self.output.graph.by_db.get(column)
+                    if node is None and self.params is not None:
+                        node = self.params.graph.by_db.get(column)
                     raise delta_key_changed_error(
-                        column.split(DEFAULT_DELIMITER)[0], "gen()"
+                        node.path[0] if node is not None else column, "gen()"
                     )
 
         def _stored_rows(result_objs, key) -> "Iterator[UDFResult | pa.RecordBatch]":

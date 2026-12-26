@@ -18,6 +18,7 @@ from datachain.lib.data_model import (
     is_sequence_annotation,
     unwrap_optional,
 )
+from datachain.lib.schema.graph import validate_top_level_name
 from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
 from datachain.lib.udf import (
     BindContext,
@@ -28,7 +29,7 @@ from datachain.lib.udf import (
 )
 from datachain.lib.udf_signature import UdfSignature, _resolve_annotation
 from datachain.lib.utils import DataChainColumnError, DataChainParamsError
-from datachain.query.schema import DEFAULT_DELIMITER, ColumnExpr
+from datachain.query.schema import ColumnExpr
 
 if TYPE_CHECKING:
     from .datachain import DataChain
@@ -292,19 +293,9 @@ def fill_map_chain(
             " every participating delta source to allow this operation."
         )
     for name in signal_map:
-        if name == "sys" or name.startswith(("sys.", "sys__")):
-            raise DataChainParamsError(
-                f"fill_map() cannot overwrite system signal {name!r}"
-            )
-        if (
-            not name.strip()
-            or name != name.strip()
-            or "." in name
-            or DEFAULT_DELIMITER in name
-        ):
-            raise DataChainParamsError(
-                f"Invalid target signal name for fill_map(): {name!r}"
-            )
+        validate_top_level_name(
+            name, "fill_map()", "target", noun="signal", reject_whitespace=True
+        )
     chain._check_delta_key_mutation("fill_map()", dict.fromkeys(signal_map, None))
     _validate_entries(signal_map)
 

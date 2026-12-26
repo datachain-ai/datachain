@@ -306,8 +306,8 @@ class _SafeDivideFunc(Func):
         super()._validate_sql_func_columns(signals_schema)
         if signals_schema is None:
             return
-        db_cols: Any = self._db_cols
-        for role, arg in zip(("num", "denom", "default"), db_cols, strict=False):
+        cols: Any = self.cols
+        for role, arg in zip(("num", "denom", "default"), cols, strict=False):
             if _is_null_literal(arg) or (
                 isinstance(arg, (int, float)) and not isinstance(arg, bool)
             ):

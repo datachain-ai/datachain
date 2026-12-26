@@ -41,7 +41,7 @@ from .func import (
 )
 
 if TYPE_CHECKING:
-    from sqlalchemy import TableClause
+    from sqlalchemy.sql.selectable import TableClause
 
     from datachain import DataType
     from datachain.lib.signal_schema import SignalSchema
@@ -63,12 +63,11 @@ class _IsNoneFunc(_TagAwareFunc):
 
     def _tag_column(
         self,
-        tag_path: str,
+        tag: Column,
         label: str | None,
-        table: "TableClause | None",
+        signals_schema: "SignalSchema",
+        table: "TableClause | None" = None,
     ) -> Column:
-        tag = Column(tag_path)
-        tag.table = table
         func_col = sql_case((tag.is_(None), True), else_=False)
         return self._finalize_column(func_col, python_to_sql(bool), label)
 
@@ -181,7 +180,7 @@ class _CaseFunc(Func):
             return super().get_result_type(None)
 
         values = [
-            *(b[1] for b in self._db_cols if isinstance(b, tuple) and len(b) >= 2),
+            *(b[1] for b in self.cols if isinstance(b, tuple) and len(b) >= 2),
             self.kwargs.get("else_"),
         ]
         inferred = _merge_value_types(values, signals_schema, str_is_col=False)
@@ -299,7 +298,7 @@ class _GreatestLeastFunc(Func):
     def get_result_type(
         self, signals_schema: "SignalSchema | None" = None
     ) -> "DataType":
-        if signals_schema is not None and self._db_cols:
+        if signals_schema is not None and self.cols:
             inferred = self._result_type_from_db_cols(signals_schema)
             if inferred is not None:
                 return inferred
@@ -664,7 +663,7 @@ class _CoalesceFunc(Func):
         self, signals_schema: "SignalSchema | None" = None
     ) -> "DataType":
         inferred = _merge_value_types(
-            self._db_cols,
+            self.cols,
             signals_schema,
             str_is_col=True,
             err_prefix=f"{self.name}() arguments must have compatible types",
@@ -673,7 +672,7 @@ class _CoalesceFunc(Func):
             if signals_schema is None and any(
                 not _is_null_literal(arg)
                 and isinstance(arg, (str, ColumnElement, Func))
-                for arg in self._db_cols
+                for arg in self.cols
             ):
                 raise DataChainColumnError(
                     str(self),

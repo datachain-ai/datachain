@@ -21,6 +21,7 @@ from datachain.lib.dc.storage_pattern import (
 )
 from datachain.lib.file import File, FileRow, FileType, get_file_type
 from datachain.lib.listing import Versions
+from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.storage_config import (
     _session_client_config,
     client_configs,
@@ -823,7 +824,10 @@ def _prepare_listing(
     if compare_md5 and chain._query.delta_spec is not None:
         chain._query.delta_spec = evolve(chain._query.delta_spec, compare_md5=True)
     prepared.add(name)
-    chain.signals_schema = chain.signals_schema.mutate({"file": file_type})
+    if chain.signals_schema.values.get("file") is not file_type:
+        chain.signals_schema = SignalSchema(
+            chain.signals_schema.values | {"file": file_type}
+        )
     # A reused snapshot can cover a parent: always refresh its whole prefix.
     snapshot_uri = listing_lib.listing_uri_from_name(name)
     chain._query.set_listing_fn(

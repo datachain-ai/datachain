@@ -35,10 +35,7 @@ if TYPE_CHECKING:
     from pydantic import BaseModel
 
     from datachain.lib.data_model import UnionLayout
-    from datachain.lib.signal_schema import AddedFileColumn
-
-    # A parent's tag column, its layout, and the arm holding the path read.
-    ParentTag = tuple[str, UnionLayout, Any]
+    from datachain.lib.schema.graph import SchemaNode
 
 
 # Rows per scanned batch: small enough to bound memory over many files.
@@ -355,25 +352,26 @@ def get_datachain_schema(schema: "pa.Schema | None") -> SignalSchema | None:
 
 def missing_file_columns(
     schema: pa.Schema, signal_schema: SignalSchema
-) -> Iterator[tuple[str, "AddedFileColumn", bool]]:
+) -> Iterator[tuple[str, "SchemaNode", bool]]:
     """Missing inherited File fields under a stored parent, and whether the
     writer predated each field."""
     present = set(schema.names)
     custom_types = None
-    for info in signal_schema.added_file_columns():
-        name = ".".join(info.path)
-        prefix = ".".join(info.path[:-1]) + "."
+    for node in signal_schema.graph.added_file_nodes:
+        name = node.dotted
+        prefix = ".".join(node.path[:-1]) + "."
         if name in present or not any(c.startswith(prefix) for c in present):
             continue
         if custom_types is None:
             raw = json.loads(schema.metadata[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
             types = raw.get("_custom_types")
             custom_types = types if isinstance(types, dict) else {}
-        entry = custom_types.get(ModelStore.get_name(info.owner))
+        assert node.added_file_owner is not None
+        entry = custom_types.get(ModelStore.get_name(node.added_file_owner))
         fields = entry if isinstance(entry, dict) else {}
         if isinstance(nested := fields.get("fields"), dict):
             fields = nested
-        yield name, info, info.field not in fields
+        yield name, node, node.raw_name not in fields
 
 
 def col_name_map(names: Sequence[str]) -> dict[str, str]:

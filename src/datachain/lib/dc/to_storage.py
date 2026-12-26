@@ -15,6 +15,7 @@ from datachain.lib.file import File, FileError, VFileRegistry
 from datachain.lib.file_export import (
     EXPORT_FILES_MAX_THREADS,
     FileExporter,
+    _canonical_cloud_uri,
     _is_case_insensitive_dir,
     _realpath_local,
     _record_relpath_key,
@@ -22,10 +23,10 @@ from datachain.lib.file_export import (
     validate_relpaths,
 )
 from datachain.lib.file_export import ExportPlacement as FileExportPlacement
+from datachain.lib.schema.graph import resolve_node
 from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
 from datachain.lib.tree_file import TreeFile
 from datachain.progress import tqdm
-from datachain.query.schema import DEFAULT_DELIMITER
 from datachain.sql.functions import path as pathfunc
 from datachain.sql.functions import string as stringfunc
 from datachain.utils import safe_closing
@@ -78,7 +79,7 @@ def to_storage(
 
 def _resolve_file_db_col(schema: SignalSchema, signal: str, field: str) -> str | None:
     try:
-        return schema.to_db_col(f"{signal}.{field}")
+        return resolve_node(schema.graph, f"{signal}.{field}").db_name
     except SignalResolvingError:
         return None
 
@@ -90,7 +91,7 @@ def _preflight_to_storage(
     placement: FileExportPlacement | None,
 ) -> None:
     schema = chain.signals_schema
-    arms, _ = union_arms(schema.get_column_type(signal, with_subtree=True))
+    arms, _ = union_arms(resolve_node(schema.graph, signal).typ)
     may_contain_tree_file = any(
         inspect.isclass(arm) and issubclass(arm, TreeFile) for arm in arms
     )
@@ -111,9 +112,8 @@ def _preflight_to_storage(
     has_inherited_deleted = bool(
         deleted_col
         and any(
-            info.field == "is_deleted"
-            and DEFAULT_DELIMITER.join(info.path) == deleted_col
-            for info in schema.added_file_columns()
+            node.raw_name == "is_deleted" and node.db_name == deleted_col
+            for node in schema.graph.added_file_nodes
         )
     )
     check_filename_collision = effective_placement == "filename"
@@ -123,7 +123,9 @@ def _preflight_to_storage(
         subq = chain._query.apply_steps().select().subquery()
 
         if check_filename_collision:
-            filename_path_col = path_col or schema.to_db_col(f"{signal}.path")
+            filename_path_col = (
+                path_col or resolve_node(schema.graph, f"{signal}.path").db_name
+            )
             _check_filename_collisions(db, subq, subq.c[filename_path_col], output)
 
         if has_inherited_deleted and deleted_col and deleted_col in subq.c:
@@ -225,17 +227,6 @@ def _check_filename_collisions(
             if key in seen:
                 raise ValueError("Files with the same name found")
             seen.add(key)
-
-
-def _canonical_cloud_uri(uri: str) -> str:
-    from datachain.client.fsspec import Client
-    from datachain.fs.utils import path_to_fsspec_uri
-
-    norm = path_to_fsspec_uri(uri)
-    cls = Client.get_implementation(norm)
-    storage, rel = cls.split_url(norm)
-    base = str(cls.storage_uri(storage))
-    return f"{base}{rel}" if base.endswith("/") else f"{base}/{rel}"
 
 
 def _local_key(path: str, *, case_insensitive: bool) -> str:

@@ -24,7 +24,6 @@ from datachain.lib.file import File
 from datachain.lib.signal_schema import SignalSchema
 from datachain.node import DirType, DirTypeGroup, Node, NodeWithPath, get_path
 from datachain.query.batch import DEFAULT_BATCH_SIZE, RowsOutput
-from datachain.query.schema import ColumnMeta
 from datachain.sql.functions import path as pathfunc
 from datachain.sql.types import SQLType
 from datachain.utils import LIKE_ESCAPE_CHAR, batched, safe_closing, sql_escape_like
@@ -451,16 +450,20 @@ class AbstractWarehouse(ABC, Serializable):
         if not (self.db.has_table(self.dataset_table_name(dataset, version))):
             return None, None
 
-        file_signals = list(
-            SignalSchema.deserialize(dataset.feature_schema).get_signals(File)
-        )
+        schema = SignalSchema.deserialize(dataset.feature_schema)
+        size_column_names = {
+            c.db_name
+            for node in schema.graph.all_nodes
+            if node.model_cls is not None
+            and issubclass(node.model_cls, File)
+            and (c := node.children_by_name.get("size")) is not None
+        }
 
         dr = self.dataset_rows(dataset, version)
         table = dr.get_table()
         expressions: tuple[_ColumnsClauseArgument[Any], ...] = (
             sa.func.count(table.c.sys__id),
         )
-        size_column_names = [ColumnMeta.to_db_name(s) + "__size" for s in file_signals]
         size_columns = [c for c in table.columns if c.name in size_column_names]
 
         if size_columns:

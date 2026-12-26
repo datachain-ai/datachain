@@ -22,7 +22,7 @@ import pytest
 import datachain as dc
 from datachain import C, func
 from datachain.lib.data_model import DataModel
-from datachain.lib.file import File
+from datachain.lib.file import File, get_file_signal
 
 
 class UFoo(DataModel):
@@ -204,7 +204,7 @@ def test_nullable_union_annotated_udf_param(test_session):
 def test_file_signal_coexists_with_union(test_session):
     chain = _si(test_session, [1, 2], ["hi", 42])
     # schema introspection must not issubclass() a Union (raises under py<3.11)
-    assert chain.signals_schema.get_file_signal() is None
+    assert get_file_signal(chain.signals_schema) is None
     assert "value" in chain.signals_schema.values
     assert chain.count() == 2
 

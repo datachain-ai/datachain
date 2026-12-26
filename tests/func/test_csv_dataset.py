@@ -130,7 +130,7 @@ def test_csv_dataset_cell_reversibility_and_nested_compositions(
     exp_dt = [{"2023-01-01T00:00:00Z": 1}]
     assert dt_ch.to_values("m") == dt_src.to_values("m") == exp_dt
     w1 = func.window(partition_by="u.ArmReq.s", order_by="id")
-    w2 = func.window(partition_by="u__ArmReq__s", order_by="id", desc=True)
+    w2 = func.window(partition_by=C("u__ArmReq__s"), order_by="id", desc=True)
     r1, r2 = func.row_number().over(w1), func.row_number().over(w2)
     w_ch = edge_rd.mutate(r1=r1, r2=r2).filter(C("id").in_([0, 5])).order_by("id")
     assert w_ch.to_list("id", "r1", "r2") == [(0, 1, 2), (5, 2, 1)]

@@ -247,7 +247,9 @@ def narrow_step(
     assert res.source.output is not None
     fh = hash_column_elements(res.pushed_terms) if res.pushed_terms else ""
     res.source._set_read_identity(fh)
+    from datachain.query.schema_sql import schema_udf_spec
+
     udf = attrs.evolve(
-        step.udf, inner=res.source, output=res.source.output.to_udf_spec()
+        step.udf, inner=res.source, output=schema_udf_spec(res.source.output)
     )
     return attrs.evolve(step, udf=udf)

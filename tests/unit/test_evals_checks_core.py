@@ -23,6 +23,7 @@ from datachain.lib.utils import DataChainParamsError
 from datachain.llm import engine
 from datachain.llm.spec import LLMConfigError
 from datachain.llm.types import Usage
+from datachain.query.schema_sql import schema_udf_spec
 from tests.llm_fakes import FakeLiteLLM
 from tests.utils import reset_session_job_state
 
@@ -144,13 +145,13 @@ def test_check_state_validation_and_roundtrip(test_session):
         c=[clean, failed, partial, errored], session=test_session
     ).to_values("c") == [clean, failed, partial, errored]
 
-    assert list(SignalSchema({"chk": Check}).to_udf_spec()) == [
+    assert list(schema_udf_spec(SignalSchema({"chk": Check}))) == [
         "chk__status",
         "chk__rules",
         "chk__details",
         "chk__error",
     ]
-    chk_spec = SignalSchema({"chk": Check | None}).to_udf_spec()
+    chk_spec = schema_udf_spec(SignalSchema({"chk": Check | None}))
     assert getattr(chk_spec["chk__status"], "dc_nullable", False) is True
     assert getattr(chk_spec["chk__error"], "dc_nullable", False) is True
 
@@ -713,12 +714,12 @@ def test_score_status_validation_and_roundtrip(test_session):
     ).to_values("score")
     assert rows == [ok_score, abstain_score, err_score]
 
-    assert list(SignalSchema({"score": Score}).to_udf_spec()) == [
+    assert list(schema_udf_spec(SignalSchema({"score": Score}))) == [
         "score__value",
         "score__status",
         "score__reason",
     ]
-    status_sql = SignalSchema({"score": Score | None}).to_udf_spec()["score__status"]
+    status_sql = schema_udf_spec(SignalSchema({"score": Score | None}))["score__status"]
     assert getattr(status_sql, "dc_nullable", False) is True
     assert dc.read_values(
         score=[ok_score, None],

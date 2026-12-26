@@ -865,14 +865,16 @@ def test_pair_by_output_collisions(test_session):
         v=[rm(task_id="a"), rm(task_id="b")],
     )
     u_vals = [_UnionOuter(child=_UnionInner(x=1, label="w")), _UnionOther(z=2.0)]
-    _chk(
-        "High___Type_Tag",
-        "v.child",
-        High___Type_Tag=["t1", "t1"],
-        v=u_vals,
-        output={"High___Type_Tag": str, "r": float, "v": _UnionOuter | _UnionOther},
-    )
-    _chk(("g", "G"), g=["a", "a"], G=["b", "b"], v=["x", "y"])
+    with pytest.raises(DataChainParamsError, match="reserved '___type_tag'"):
+        _read(
+            test_session,
+            r=[1.0, 0.0],
+            High___Type_Tag=["t1", "t1"],
+            v=u_vals,
+            output={"High___Type_Tag": str, "r": float, "v": _UnionOuter | _UnionOther},
+        )
+    with pytest.raises(DataChainParamsError, match="same export column"):
+        _read(test_session, r=[1.0, 0.0], g=["a", "a"], G=["b", "b"], v=["x", "y"])
 
     a2 = ["a", "a"]
     base = _read(

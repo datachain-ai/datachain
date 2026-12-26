@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 from pydantic import BaseModel, RootModel
 
 from datachain import json
-from datachain.error import RowEncodeError
+from datachain.error import JsonSerializationError, RowEncodeError
 from datachain.lib.model_store import ModelStore
 
 if TYPE_CHECKING:
@@ -313,8 +313,6 @@ def _check_merged_keys(obj: Any, dumped: Any) -> None:
             return
     if isinstance(obj, dict) and isinstance(dumped, dict):
         if len(dumped) < len(obj) and any(type(k) is not str for k in obj):
-            from datachain.lib.udf import JsonSerializationError
-
             raise JsonSerializationError(
                 "Two keys serialize to the same JSON key, so one of their values "
                 "would be lost.",
@@ -358,8 +356,6 @@ def to_jsonable(obj: Any, key_converter: Callable[[Any], str] | None = None) -> 
                 else to_json_text(k)
             )
             if key in out:
-                from datachain.lib.udf import JsonSerializationError
-
                 raise JsonSerializationError(
                     f"Two keys serialize to the JSON key {key!r}, so one of "
                     "their values would be lost.",
@@ -381,8 +377,6 @@ def to_json_text(value: Any) -> str:
 
 
 def encode_json(value: Any, key_converter: Callable[[Any], str] | None = None) -> str:
-    from datachain.lib.udf import JsonSerializationError
-
     value = _numpy_to_python(value)
     if type(value) is str:
         return value

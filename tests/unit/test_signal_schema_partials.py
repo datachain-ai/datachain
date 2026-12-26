@@ -3,7 +3,7 @@ from pydantic import Field
 
 from datachain import DataModel
 from datachain.lib.data_model import compute_model_fingerprint
-from datachain.lib.file import File, TextFile
+from datachain.lib.file import File, TextFile, get_file_signal
 from datachain.lib.model_store import ModelStore
 from datachain.lib.signal_schema import (
     SignalResolvingTypeError,
@@ -209,8 +209,8 @@ def test_to_partial_nested():
 
 
 def test_get_file_signal():
-    assert SignalSchema({"name": str, "f": File}).get_file_signal() == "f"
-    assert SignalSchema({"name": str}).get_file_signal() is None
+    assert get_file_signal(SignalSchema({"name": str, "f": File})) == "f"
+    assert get_file_signal(SignalSchema({"name": str})) is None
 
 
 def test_to_partial_complex_signal_entire_file():
