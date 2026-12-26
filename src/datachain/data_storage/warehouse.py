@@ -39,8 +39,10 @@ if TYPE_CHECKING:
     )
     from sqlalchemy.sql.selectable import FromClause
 
+    from datachain.checkpoint import Checkpoint
     from datachain.data_storage import schema
     from datachain.data_storage.db_engine import DatabaseEngine
+    from datachain.data_storage.metastore import AbstractMetastore
     from datachain.data_storage.schema import DataTable
 
 
@@ -100,6 +102,14 @@ class AbstractWarehouse(ABC, Serializable):
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
         """Default behavior is to do nothing, as connections may be shared."""
+
+    @classmethod
+    def normalize_init_args(cls, args: dict[str, Any]) -> dict[str, Any]:
+        """Normalize warehouse init kwargs (e.g. legacy env-var aliases)."""
+        return args
+
+    def initialize_storage(self, metastore: "AbstractMetastore") -> None:
+        """Run any backend-specific one-time local storage initialization."""
 
     def normalize_limit_offset(self, query: GenerativeSelect) -> GenerativeSelect:
         """Return query adjusted for warehouse-specific LIMIT/OFFSET semantics."""
@@ -179,6 +189,18 @@ class AbstractWarehouse(ABC, Serializable):
             self.db,
             dataset.get_schema(version),
             column=column,
+        )
+
+    def dataset_table_selectable(
+        self,
+        dataset: DatasetRecord,
+        version: str,
+        columns: Sequence["sa.Column"],
+    ) -> "FromClause":
+        """Build a read-only selectable for ``dataset@version`` from known columns."""
+        return self.schema.dataset_row_cls.new_table(
+            self.dataset_table_name(dataset, version),
+            columns=columns,
         )
 
     @property
@@ -312,13 +334,14 @@ class AbstractWarehouse(ABC, Serializable):
             version,
         )
 
+    @classmethod
     def _construct_dataset_table_name(
-        self, namespace: str, project: str, dataset_name: str, version: str
+        cls, namespace: str, project: str, dataset_name: str, version: str
     ) -> str:
-        prefix = self.DATASET_TABLE_PREFIX
+        prefix = cls.DATASET_TABLE_PREFIX
         if Client.is_data_source_uri(dataset_name):
             # for datasets that are created for bucket listing we use different prefix
-            prefix = self.DATASET_SOURCE_TABLE_PREFIX
+            prefix = cls.DATASET_SOURCE_TABLE_PREFIX
         return (
             f"{prefix}{namespace}_{project}_{dataset_name}_{version.replace('.', '_')}"
         )
@@ -1184,11 +1207,15 @@ class AbstractWarehouse(ABC, Serializable):
             .subquery(f"__dc_tgt_keys_{suffix}")
         )
 
+        def _key_eq(left_col, right_col):
+            if type(left_col.type) is not type(right_col.type):
+                return sa.cast(left_col, sa.String()).is_not_distinct_from(
+                    sa.cast(right_col, sa.String())
+                )
+            return left_col.is_not_distinct_from(right_col)
+
         on_clause = sa.and_(
-            *[
-                sq.c[left].is_not_distinct_from(target_keys.c[left])
-                for left, _ in key_pairs
-            ]
+            *[_key_eq(sq.c[left], target_keys.c[left]) for left, _ in key_pairs]
         )
 
         return (
@@ -1236,8 +1263,63 @@ class AbstractWarehouse(ABC, Serializable):
         for name in set(names):
             self.drop_table(name, if_exists=True)
 
-    def reclaim_space(self) -> None:
-        """Reclaim freed storage pages when supported by the backend."""
+    def cleanup_checkpoint_tables(
+        self,
+        checkpoints: Sequence["Checkpoint"],
+        inactive_group_ids: Sequence[str],
+        *,
+        job_to_group: dict[str, str] | None = None,
+    ) -> list["Checkpoint"]:
+        """Drop warehouse tables for expired checkpoints and inactive run groups.
+
+        Returns the subset of `checkpoints` whose warehouse state was cleaned up
+        and may be marked DELETED in the metastore.
+        """
+        from datachain.checkpoint import Checkpoint
+        from datachain.data_storage.schema import parts_table_name
+
+        output_tables = [ch.table_name for ch in checkpoints]
+        for ch in checkpoints:
+            if ch.partial:
+                output_tables.append(parts_table_name(ch.table_name))
+                output_tables.extend(self.list_tables(pattern=f"{ch.table_name}_%"))
+        output_tables = list(dict.fromkeys(output_tables))
+        if output_tables:
+            logger.info(
+                "Removing %d UDF output tables: %s", len(output_tables), output_tables
+            )
+            self.cleanup_tables(output_tables)
+
+        expired_job_ids = {ch.job_id for ch in checkpoints}
+        all_partition_tables = self.list_tables(
+            pattern=Checkpoint.partition_table_pattern()
+        )
+        partition_tables = [
+            t
+            for t in all_partition_tables
+            if any(job_id in t for job_id in expired_job_ids)
+        ]
+        if partition_tables:
+            logger.info(
+                "Removing %d partition tables: %s",
+                len(partition_tables),
+                partition_tables,
+            )
+            self.cleanup_tables(partition_tables)
+
+        for group_id in inactive_group_ids:
+            input_tables = self.list_tables(
+                pattern=Checkpoint.input_table_pattern(group_id)
+            )
+            if input_tables:
+                logger.info(
+                    "Removing %d shared input tables: %s",
+                    len(input_tables),
+                    input_tables,
+                )
+                self.cleanup_tables(input_tables)
+
+        return list(checkpoints)
 
 
 def _random_string(length: int) -> str:

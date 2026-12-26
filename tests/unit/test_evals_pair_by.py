@@ -17,7 +17,7 @@ from datachain.lib.signal_schema import SignalResolvingError
 from datachain.lib.utils import DataChainColumnError, DataChainParamsError
 from datachain.query.pair_by import _int_margin_sql, _is_integer_score_type
 from datachain.sql import types as sql_types
-from datachain.sql.sqlite.base import sqlite_dialect
+from datachain.sql.duckdb import duckdb_dialect
 from tests.utils import is_sha256_hex
 
 
@@ -424,10 +424,10 @@ def test_pair_by_score_expressions_and_int_scores(test_session):
         (func.string.length("a") * 0.1, 0.2),
     ):
         assert _p(expr, min_margin=mm).to_list("high", "low") == [("hello", "hi")]
-    # ClickHouse forbids mixed Int/Float least(); check type always, run on SQLite.
+    # ClickHouse forbids mixed Int/Float least(); check type always, run on DuckDB.
     least_mixed = _p(func.least("ir", 2.5), min_margin=1.5)
     assert not _is_integer_score_type(least_mixed._query.steps[-1].score_expr.type)
-    if test_session.catalog.warehouse.db.dialect.name == "sqlite":
+    if test_session.catalog.warehouse.db.dialect.name == "duckdb":
         assert least_mixed.to_list("high", "low") == [("hello", "hi")]
     dec = sa.case((C("ir") > 2, C("ir")), else_=sa.literal(Decimal("0.5")))
     dec_p = _p(dec)
@@ -466,7 +466,7 @@ def test_pair_by_score_expressions_and_int_scores(test_session):
         _p(func.string.length("a") * 0.1)
         ._query.apply_steps()
         .select()
-        .compile(dialect=sqlite_dialect, compile_kwargs={"literal_binds": True})
+        .compile(dialect=duckdb_dialect, compile_kwargs={"literal_binds": True})
     )
     assert "0.1" in lit_sql
 
@@ -685,7 +685,7 @@ def test_pair_by_sql_plan_projection_and_dialects(test_session):
         tie_break="u",
         k=1,
     )
-    sq, ch = _sql(paired, sqlite_dialect), _sql(paired, _clickhouse_dialect())
+    ddb, ch = _sql(paired, duckdb_dialect), _sql(paired, _clickhouse_dialect())
     toks = (
         "ROW_NUMBER() OVER",
         "COUNT(*) OVER",
@@ -693,7 +693,7 @@ def test_pair_by_sql_plan_projection_and_dialects(test_session):
         "GROUP BY",
         "HAVING",
     )
-    for sql in (sq, ch):
+    for sql in (ddb, ch):
         up = sql.upper()
         assert (
             all(t in up for t in toks)
@@ -701,7 +701,12 @@ def test_pair_by_sql_plan_projection_and_dialects(test_session):
             and not up.startswith("WITH ")
             and "unused" not in sql
         )
-    assert "min(" in sq.lower() and "max(CASE WHEN" in sq
+    assert (
+        "least(" not in ddb.lower()
+        and "CASE WHEN" in ddb
+        and "isfinite(" in ddb
+        and "any_value(CASE WHEN" in ddb
+    )
     assert (
         "least(" not in ch.lower()
         and "CASE WHEN" in ch
@@ -1090,11 +1095,11 @@ def test_pair_by_custom_names_and_index(test_session):
     dpo = dc.evals.pair_by(
         ch, "g", score="r", value="a", k=2, names=["chosen", "rejected"]
     )
-    sq = _sql(dpo, sqlite_dialect)
+    ddb = _sql(dpo, duckdb_dialect)
     assert (
         list(dpo.schema) == cols
-        and "AS pair_idx" not in sq
-        and "GROUP BY" in sq.upper()
+        and "AS pair_idx" not in ddb
+        and "GROUP BY" in ddb.upper()
     )
     got = sorted(
         dpo.to_list("g", "chosen", "rejected", "chosen_score", "rejected_score")

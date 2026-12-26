@@ -203,18 +203,24 @@ def step_result(
 
 def _bind_shared_names(cols: Iterable[Any], query: Select) -> tuple[Any, ...]:
     """Bind bare names that several of the query's sources have, like both
-    sides of a join, to the columns the query selects under those names."""
+    sides of a join, to the columns the query selects under those names, and
+    attach column types from the query to untyped bare ``C(...)`` references."""
     seen: set[str] = set()
     shared: set[str] = set()
     for source in query.columns_clause_froms:
         shared |= seen & set(source.c.keys())
         seen |= set(source.c.keys())
-    names = {
+    selected = {
         name: c.element if isinstance(c, Label) else c
         for name, c in query.selected_columns.items()
-        if name in shared
     }
-    if not names:
+    names = {name: c for name, c in selected.items() if name in shared}
+    types = {
+        name: c.type
+        for name, c in selected.items()
+        if name not in names and not isinstance(c.type, sa.types.NullType)
+    }
+    if not names and not types:
         return tuple(cols)
 
     def bind(element, **_kwargs):
@@ -223,7 +229,13 @@ def _bind_shared_names(cols: Iterable[Any], query: Select) -> tuple[Any, ...]:
         if isinstance(element, SelectBase):
             return element
         if isinstance(element, C) and element.table is None:
-            return names.get(element.name)
+            if (bound := names.get(element.name)) is not None:
+                return bound
+            if (
+                isinstance(element.type, sa.types.NullType)
+                and (col_type := types.get(element.name)) is not None
+            ):
+                return sqlalchemy.type_coerce(element, col_type)
         return None
 
     return tuple(
@@ -837,64 +849,39 @@ class UDFStep(Step, ABC):
         *,
         apply_mask: bool = False,
     ) -> Select:
-        """Get a select query for UDF input."""
-        # Table was created from original_query by create_pre_udf_table,
-        # so they should have the same columns. However, reflected tables
-        # carry database-specific types (e.g. ClickHouse types) instead of
-        # SQLTypes.
-        # To preserve SQLTypes for proper type conversion while keeping columns bound
-        # to the table (to avoid ambiguous column names), we use type_coerce.
-        table = input_table
-
-        # Create a mapping of column names to SQLTypes from original query
+        """Get a select query for UDF input preserving SQLTypes via type_coerce."""
         orig_col_types = {col.name: col.type for col in original_query.selected_columns}
-
-        # Sys columns are added by create_udf_table and may not be in original query
-        sys_col_types = {
+        col_types = {
             col.name: col.type for col in self.warehouse.dataset_row_cls.sys_columns()
         }
+        col_types.update(orig_col_types)
 
-        # Build select using bound columns from table, with type coercion for SQLTypes
         select_columns = []
-        for table_col in table.c:
-            if table_col.name in orig_col_types:
-                # Use type_coerce to preserve SQLType while keeping column bound
-                # to table. Use label() to preserve the column name
-                select_columns.append(
-                    sqlalchemy.type_coerce(
-                        table_col, orig_col_types[table_col.name]
-                    ).label(table_col.name)
-                )
-            elif table_col.name in sys_col_types:
-                # Sys column added by create_udf_table - use known type
-                select_columns.append(
-                    sqlalchemy.type_coerce(
-                        table_col, sys_col_types[table_col.name]
-                    ).label(table_col.name)
-                )
-            else:
+        for table_col in input_table.c:
+            if table_col.name not in col_types:
                 raise RuntimeError(
                     f"Unexpected column '{table_col.name}' in input table"
                 )
+            select_columns.append(
+                sqlalchemy.type_coerce(table_col, col_types[table_col.name]).label(
+                    table_col.name
+                )
+            )
 
-        if self.input_schema is not None and any(
-            name not in table.c for name in orig_col_types
-        ):
-            added = [
+        added = (
+            [
                 col
-                for col in _added_file_columns(table, self.input_schema)
+                for col in _added_file_columns(input_table, self.input_schema)
                 if col.name in orig_col_types
             ]
-            if added:
-                inner = sa.select(*select_columns, *added).select_from(table)
-                if apply_mask and self.mask_col is not None:
-                    inner = inner.where(table.c[self.mask_col] == True)  # noqa: E712
-                projected = inner.subquery()
-                return sqlalchemy.select(*projected.c)
-        res = sqlalchemy.select(*select_columns).select_from(table)
+            if self.input_schema is not None
+            and any(name not in input_table.c for name in orig_col_types)
+            else []
+        )
+        res = sa.select(*select_columns, *added).select_from(input_table)
         if apply_mask and self.mask_col is not None:
-            res = res.where(table.c[self.mask_col] == True)  # noqa: E712
-        return res
+            res = res.where(input_table.c[self.mask_col] == True)  # noqa: E712
+        return sqlalchemy.select(*res.subquery().c) if added else res
 
     def _count_input_rows(self, input_table: "Table", query: Select) -> int:
         if self.mask_col is not None:
@@ -1425,6 +1412,14 @@ class UDFStep(Step, ABC):
                         self._run_group_id_short(job),
                         ch,
                     )
+                    if self.partition_by is not None:
+                        query, _ = self._prepare_partition_query(
+                            query,
+                            hash_input,
+                            temp_tables,
+                            job=job,
+                            _continue=False,
+                        )
                     output_table, input_table = self._run_from_scratch(
                         partial_hash, ch.hash, hash_input, query, job
                     )
@@ -2478,10 +2473,17 @@ class SQLDistinct(SQLClause):
 
     def apply_sql_clause(self, query):
         args = _bind_shared_names(self.args, query)
-        if self.dialect == "sqlite":
-            return query.group_by(*args)
         if self.dialect == "clickhouse":
             return query.distinct(*args)
+        if self.dialect == "duckdb":
+            if not args:
+                return query.distinct()
+            cloned = query._clone()
+            cloned._distinct_on = (
+                *cloned._distinct_on,
+                *(sqlalchemy.column(a) if isinstance(a, str) else a for a in args),
+            )
+            return cloned
         raise NotImplementedError(
             f"distinct() is not implemented for dialect {self.dialect!r}"
         )

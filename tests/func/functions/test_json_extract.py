@@ -205,30 +205,37 @@ def test_large_integers(test_session):
             assert s is None
 
 
-def test_sqlite_nested_extract_evaluates_input_once(sqlite_db):
+def test_duckdb_nested_extract_evaluates_input_once():
+    from datachain.data_storage.duckdb import DuckDBDatabaseEngine
+
     calls = []
 
-    def counted(doc):
+    def counted(doc: str) -> str:
         calls.append(doc)
         return doc
 
-    sqlite_db.db.create_function("counted", 1, counted)
-    docs = [
-        json.dumps({"a": json.dumps({"b": 1})}),
-        json.dumps({"a": json.dumps({"b": 2})}),
-    ]
-    rows = sa.union_all(
-        *(sa.select(sa.literal(d).label("doc")) for d in docs)
-    ).subquery()
-    q = sa.select(
-        json_extract(
-            json_extract(sa.func.counted(rows.c.doc), parse_path("a"), str),
-            parse_path("b"),
-            int,
-        )
-    ).select_from(rows)
-    assert str(q.compile(dialect=sqlite_db.dialect)).count("counted(") == 1
-    assert list(sqlite_db.execute(q)) == [(1,), (2,)] and calls == docs
+    db = DuckDBDatabaseEngine(in_memory=True)
+    try:
+        db._ensure_open()
+        db.conn.create_function("counted", counted, ["VARCHAR"], "VARCHAR")
+        docs = [
+            json.dumps({"a": json.dumps({"b": 1})}),
+            json.dumps({"a": json.dumps({"b": 2})}),
+        ]
+        rows = sa.union_all(
+            *(sa.select(sa.literal(d).label("doc")) for d in docs)
+        ).subquery()
+        q = sa.select(
+            json_extract(
+                json_extract(sa.func.counted(rows.c.doc), parse_path("a"), str),
+                parse_path("b"),
+                int,
+            )
+        ).select_from(rows)
+        assert str(q.compile(dialect=db.dialect)).count("counted(") == 1
+        assert list(db.execute(q)) == [(1,), (2,)] and calls == docs
+    finally:
+        db.close_root()
 
 
 def test_star_import_preserves_stdlib_json():
@@ -264,76 +271,72 @@ def test_json_extract_over_window_and_embedded_nullability(test_session):
     ]
 
 
-def test_json_extract_sqlite_custom_aggregate_and_zero_arg_volatile(
-    test_session, sqlite_db
-):
-    class _LastDocAgg:
-        def __init__(self):
-            self.last = None
-
-        def step(self, val):
-            self.last = val
-
-        def finalize(self):
-            return self.last
+def test_json_extract_duckdb_aggregate_and_zero_arg_volatile(test_session):
+    from datachain.data_storage.duckdb import DuckDBDatabaseEngine
 
     calls = 0
 
-    def _next_doc():
+    def _next_doc() -> str:
         nonlocal calls
         calls += 1
         return f'{{"n": {calls}}}'
 
-    sqlite_db.db.create_aggregate("custom_last_doc", 1, _LastDocAgg)
-    sqlite_db.db.create_function("zero_arg_doc", 0, _next_doc, deterministic=False)
-
-    docs = ['{"a": 1}', '{"a": 2}']
-    rows = sa.union_all(
-        *(sa.select(sa.literal(d).label("doc")) for d in docs)
-    ).subquery()
-
-    agg_q = sa.select(
-        json_extract(
-            sa.func.custom_last_doc(rows.c.doc),
-            parse_path("a"),
-            int,
+    db = DuckDBDatabaseEngine(in_memory=True)
+    try:
+        db._ensure_open()
+        db.conn.create_function(
+            "zero_arg_doc", _next_doc, [], "VARCHAR", side_effects=True
         )
-    ).select_from(rows)
-    assert list(sqlite_db.execute(agg_q)) == [(2,)]
 
-    vol_q = sa.select(
-        json_extract(
-            sa.func.zero_arg_doc(),
-            parse_path("n"),
-            int,
-        )
-    ).select_from(rows)
-    assert list(sqlite_db.execute(vol_q)) == [(1,), (2,)] and calls == 2
+        docs = ['{"a": 1}', '{"a": 2}']
+        rows = sa.union_all(
+            *(sa.select(sa.literal(d).label("doc")) for d in docs)
+        ).subquery()
 
-    # Non-standard JSON constants (NaN/Infinity), huge int-to-float overflow,
-    # unpaired UTF-16 surrogates, and duplicate keys (first key wins).
-    edge_docs = [
-        '{"x": NaN}',
-        '{"x": Infinity}',
-        f'{{"x": {"9" * 400}}}',
-    ]
-    edge_rows = sa.union_all(
-        *(sa.select(sa.literal(d).label("doc")) for d in edge_docs)
-    ).subquery()
-    edge_q = sa.select(
-        json_extract(edge_rows.c.doc, parse_path("x"), float)
-    ).select_from(edge_rows)
-    assert list(sqlite_db.execute(edge_q)) == [(None,), (None,), (None,)]
+        agg_q = sa.select(
+            json_extract(
+                sa.func.last(rows.c.doc),
+                parse_path("a"),
+                int,
+            )
+        ).select_from(rows)
+        assert list(db.execute(agg_q)) == [(2,)]
 
-    surr_rows = sa.union_all(
-        sa.select(sa.literal('{"s": "\\ud800"}').label("doc")),
-        sa.select(sa.literal('{"s": "ok", "s": "second"}').label("doc")),
-        sa.select(sa.literal(f'{{"big": {"9" * 4301}, "s": "yes"}}').label("doc")),
-    ).subquery()
-    surr_q = sa.select(json_extract(surr_rows.c.doc, parse_path("s"), str)).select_from(
-        surr_rows
-    )
-    assert list(sqlite_db.execute(surr_q)) == [(None,), ("ok",), ("yes",)]
+        vol_q = sa.select(
+            json_extract(
+                sa.func.zero_arg_doc(),
+                parse_path("n"),
+                int,
+            )
+        ).select_from(rows)
+        assert list(db.execute(vol_q)) == [(1,), (2,)] and calls == 2
+
+        # Non-standard JSON constants (NaN/Infinity), huge int-to-float overflow,
+        # unpaired UTF-16 surrogates, and duplicate keys (first key wins).
+        edge_docs = [
+            '{"x": NaN}',
+            '{"x": Infinity}',
+            f'{{"x": {"9" * 400}}}',
+        ]
+        edge_rows = sa.union_all(
+            *(sa.select(sa.literal(d).label("doc")) for d in edge_docs)
+        ).subquery()
+        edge_q = sa.select(
+            json_extract(edge_rows.c.doc, parse_path("x"), float)
+        ).select_from(edge_rows)
+        assert list(db.execute(edge_q)) == [(None,), (None,), (None,)]
+
+        surr_rows = sa.union_all(
+            sa.select(sa.literal('{"s": "\\ud800"}').label("doc")),
+            sa.select(sa.literal('{"s": "ok", "s": "second"}').label("doc")),
+            sa.select(sa.literal(f'{{"big": {"9" * 4301}, "s": "yes"}}').label("doc")),
+        ).subquery()
+        surr_q = sa.select(
+            json_extract(surr_rows.c.doc, parse_path("s"), str)
+        ).select_from(surr_rows)
+        assert list(db.execute(surr_q)) == [(None,), ("ok",), ("yes",)]
+    finally:
+        db.close_root()
 
     for bad_col, vals in (("n", [1, 2]), ("xs", [[1], [2]])):
         with pytest.raises(DataChainParamsError, match="requires a JSON string"):

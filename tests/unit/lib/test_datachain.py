@@ -183,7 +183,7 @@ def test_pandas_conversion_in_memory():
     chain = dc.read_pandas(df, in_memory=True)
     assert chain.session.catalog.in_memory is True
     assert chain.session.catalog.metastore.db.db_file == ":memory:"
-    assert chain.session.catalog.warehouse.db.db_file == ":memory:"
+    assert chain.session.catalog.warehouse.db.in_memory is True
     chain = chain.select("first_name", "age", "city").to_pandas()
     assert chain.equals(df)
 
@@ -377,7 +377,7 @@ def test_read_records_basic_in_memory():
     ds = dc.read_records([{"seed": 0}], schema={"seed": int}, in_memory=True)
     assert ds.session.catalog.in_memory is True
     assert ds.session.catalog.metastore.db.db_file == ":memory:"
-    assert ds.session.catalog.warehouse.db.db_file == ":memory:"
+    assert ds.session.catalog.warehouse.db.in_memory is True
     ds = ds.gen(lambda prm: [File(path="")] * 5, params="seed", output={"file": File})
 
     ds_name = "my_ds"
@@ -626,11 +626,11 @@ def test_read_records_with_nested_datamodel(test_session):
 
 @skip_if_not_sqlite
 def test_read_records_with_iterator_is_lazy(test_session, monkeypatch):
-    from datachain.data_storage.sqlite import SQLiteWarehouse
+    from datachain.data_storage.duckdb import DuckDBWarehouse
 
     # Use a small batch size to ensure multiple batches with our test data
     BATCH_SIZE = 100  # noqa: N806
-    monkeypatch.setattr(SQLiteWarehouse, "INSERT_BATCH_SIZE", BATCH_SIZE)
+    monkeypatch.setattr(DuckDBWarehouse, "INSERT_BATCH_SIZE", BATCH_SIZE)
 
     TOTAL_RECORDS = 1000  # noqa: N806
     yielded_count = 0
@@ -642,17 +642,17 @@ def test_read_records_with_iterator_is_lazy(test_session, monkeypatch):
             yielded_count += 1
             yield {"id": i, "value": i * 2}
 
-    original_executemany = test_session.catalog.warehouse.db.executemany
+    original_insert_block = test_session.catalog.warehouse.insert_block
 
-    def spy_executemany(stmt, params):
+    def spy_insert_block(table, columns, rows, *args, **kwargs):
         batch_executions.append(
-            {"yielded_so_far": yielded_count, "batch_size": len(params)}
+            {"yielded_so_far": yielded_count, "batch_size": len(rows)}
         )
 
-        return original_executemany(stmt, params)
+        return original_insert_block(table, columns, rows, *args, **kwargs)
 
     monkeypatch.setattr(
-        test_session.catalog.warehouse.db, "executemany", spy_executemany
+        test_session.catalog.warehouse, "insert_block", spy_insert_block
     )
 
     ds = dc.read_records(
@@ -801,7 +801,7 @@ def test_datasets_in_memory():
     ds = dc.datasets(column="dataset", in_memory=True)
     assert ds.session.catalog.in_memory is True
     assert ds.session.catalog.metastore.db.db_file == ":memory:"
-    assert ds.session.catalog.warehouse.db.db_file == ":memory:"
+    assert ds.session.catalog.warehouse.db.in_memory is True
     datasets = [d for d in ds.to_values("dataset") if d.name == "fibonacci"]
     assert len(datasets) == 0
 
@@ -810,7 +810,7 @@ def test_datasets_in_memory():
     ds = dc.datasets(column="dataset", in_memory=True)
     assert ds.session.catalog.in_memory is True
     assert ds.session.catalog.metastore.db.db_file == ":memory:"
-    assert ds.session.catalog.warehouse.db.db_file == ":memory:"
+    assert ds.session.catalog.warehouse.db.in_memory is True
     datasets = [d for d in ds.to_values("dataset") if d.name == "fibonacci"]
     assert len(datasets) == 1
     assert datasets[0].num_objects == 6
@@ -818,7 +818,7 @@ def test_datasets_in_memory():
     ds = dc.datasets(column="foo", in_memory=True)
     assert ds.session.catalog.in_memory is True
     assert ds.session.catalog.metastore.db.db_file == ":memory:"
-    assert ds.session.catalog.warehouse.db.db_file == ":memory:"
+    assert ds.session.catalog.warehouse.db.in_memory is True
     datasets = [d for d in ds.to_values("foo") if d.name == "fibonacci"]
     assert len(datasets) == 1
     assert datasets[0].num_objects == 6
@@ -1054,7 +1054,7 @@ def test_from_features_simple_types_in_memory():
     ds = dc.read_values(fib=fib, odds=values, in_memory=True)
     assert ds.session.catalog.in_memory is True
     assert ds.session.catalog.metastore.db.db_file == ":memory:"
-    assert ds.session.catalog.warehouse.db.db_file == ":memory:"
+    assert ds.session.catalog.warehouse.db.in_memory is True
 
     df = ds.to_pandas()
     assert len(df) == len(fib)
@@ -1972,16 +1972,14 @@ def test_read_dataset_name_version(test_session):
 
 
 @contextlib.contextmanager
-def _trace_sqlite_statements(session):
+def _trace_metastore_statements(session):
     executed: list[str] = []
-    conns = {session.catalog.metastore.db.db, session.catalog.warehouse.db.db}
-    for conn in conns:
-        conn.set_trace_callback(executed.append)
+    conn = session.catalog.metastore.db.db
+    conn.set_trace_callback(executed.append)
     try:
         yield executed
     finally:
-        for conn in conns:
-            conn.set_trace_callback(None)
+        conn.set_trace_callback(None)
 
 
 @skip_if_not_sqlite
@@ -1990,34 +1988,36 @@ def _trace_sqlite_statements(session):
     [(None, 3), ("1.0.0", 1), (1, 2), (">=1.0.0,<2.0.0", 2)],
     ids=["latest", "exact", "major-int", "range"],
 )
-def test_read_dataset_to_list_runs_two_statements(test_session, version, expected):
+def test_read_dataset_to_list_runs_minimal_metastore_statements(
+    test_session, version, expected
+):
     dc.read_values(num=[1], session=test_session).save("selected", version="1.0.0")
     dc.read_values(num=[2], session=test_session).save("selected", version="1.10.0")
     dc.read_values(num=[3], session=test_session).save("selected", version="2.0.0")
 
-    with _trace_sqlite_statements(test_session) as executed:
+    with _trace_metastore_statements(test_session) as executed:
         rows = dc.read_dataset(
             "selected", version=version, session=test_session
         ).to_list("num")
 
     assert rows == [(expected,)]
-    assert len(executed) == 2
+    assert len(executed) == 1
 
     test_session.catalog.warehouse.db.metadata.clear()
-    with _trace_sqlite_statements(test_session) as cold_executed:
+    with _trace_metastore_statements(test_session) as cold_executed:
         cold_rows = dc.read_dataset(
             "selected", version=version, session=test_session
         ).to_list("num")
 
     assert cold_rows == [(expected,)]
-    assert len(cold_executed) == 3
+    assert len(cold_executed) == 1
 
 
 @skip_if_not_sqlite
 def test_save_in_default_project_skips_projects_query(test_session):
     dc.read_values(num=[1, 2], session=test_session).save("proj_shortcut_src")
 
-    with _trace_sqlite_statements(test_session) as executed:
+    with _trace_metastore_statements(test_session) as executed:
         dc.read_dataset("proj_shortcut_src", session=test_session).filter(
             dc.C("num") == 1
         ).save("proj_shortcut_out")
@@ -2147,7 +2147,7 @@ def test_parse_tabular_in_memory(tmp_dir):
     chain = dc.read_storage(path.as_uri(), in_memory=True).parse_tabular()
     assert chain.session.catalog.in_memory is True
     assert chain.session.catalog.metastore.db.db_file == ":memory:"
-    assert chain.session.catalog.warehouse.db.db_file == ":memory:"
+    assert chain.session.catalog.warehouse.db.in_memory is True
     df1 = chain.select("first_name", "age", "city").to_pandas()
 
     assert df_equal(df1, df)

@@ -11,6 +11,7 @@ import tarfile
 import threading
 import uuid
 from collections.abc import Generator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path, PosixPath
 from time import sleep
@@ -29,7 +30,6 @@ from datachain.data_storage import AbstractMetastore, JobQueryType, JobStatus
 from datachain.data_storage.sqlite import (
     SQLiteDatabaseEngine,
     SQLiteMetastore,
-    SQLiteWarehouse,
 )
 from datachain.dataset import (
     DatasetListRecord,
@@ -271,8 +271,30 @@ def cleanup_udf_tables(warehouse):
         warehouse.drop_table(table_name, if_exists=True)
 
 
+@contextmanager
+def _duckdb_test_warehouse(tmp_path_factory: TempPathFactory):
+    from datachain.data_storage.duckdb import DuckDBWarehouse
+
+    # Isolate DuckDB's internal dirs in a sibling temp dir so tests scanning
+    # `tmp_path` (e.g. `read_storage(tmp_path.as_uri())`) never see Parquet files.
+    duck_dir = tmp_path_factory.mktemp("duckdb_wh")
+    _warehouse = DuckDBWarehouse(
+        datasets_dir=str(duck_dir / "datasets"),
+        checkpoints_dir=str(duck_dir / "checkpoints"),
+        temp_dir=str(duck_dir / "tmp"),
+    )
+    try:
+        yield _warehouse
+        try:
+            check_temp_tables_cleaned_up(_warehouse)
+        finally:
+            cleanup_udf_tables(_warehouse)
+    finally:
+        _warehouse.close_on_exit()
+
+
 @pytest.fixture
-def warehouse(metastore):
+def warehouse(metastore, tmp_path_factory):
     if _is_non_sqlite_warehouse_env():
         _warehouse = get_warehouse()
         try:
@@ -287,17 +309,8 @@ def warehouse(metastore):
         finally:
             _warehouse.close_on_exit()
     else:
-        _warehouse = SQLiteWarehouse(db_file=":memory:")
-        try:
+        with _duckdb_test_warehouse(tmp_path_factory) as _warehouse:
             yield _warehouse
-            try:
-                check_temp_tables_cleaned_up(_warehouse)
-            finally:
-                cleanup_sqlite_db(_warehouse.db.clone(), metastore.default_table_names)
-        finally:
-            # Close the connection so that the SQLite file is no longer open, to avoid
-            # pytest throwing: OSError: [Errno 24] Too many open files
-            _warehouse.close_on_exit()
 
 
 @pytest.fixture
@@ -394,7 +407,7 @@ def metastore_tmpfile(monkeypatch, tmp_path):
 
 
 @pytest.fixture
-def warehouse_tmpfile(tmp_path, metastore_tmpfile):
+def warehouse_tmpfile(tmp_path, tmp_path_factory, metastore_tmpfile):
     if _is_non_sqlite_warehouse_env():
         _warehouse = get_warehouse()
         try:
@@ -407,19 +420,8 @@ def warehouse_tmpfile(tmp_path, metastore_tmpfile):
         finally:
             _warehouse.close_on_exit()
     else:
-        _warehouse = SQLiteWarehouse(db_file=str(tmp_path / "test.db"))
-        try:
+        with _duckdb_test_warehouse(tmp_path_factory) as _warehouse:
             yield _warehouse
-            try:
-                check_temp_tables_cleaned_up(_warehouse)
-            finally:
-                cleanup_sqlite_db(
-                    _warehouse.db.clone(), metastore_tmpfile.default_table_names
-                )
-        finally:
-            # Close the connection so that the SQLite file is no longer open, to avoid
-            # pytest throwing: OSError: [Errno 24] Too many open files
-            _warehouse.close_on_exit()
 
 
 @pytest.fixture

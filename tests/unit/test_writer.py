@@ -1,10 +1,7 @@
-import sqlite3
-
 import pyarrow as pa
 import pytest
 import sqlalchemy as sa
 
-from datachain.data_storage.sqlite import RETRY_MAX_TIMES
 from datachain.data_storage.writer import (
     ID_BITS,
     MAX_WRITER_NO,
@@ -110,78 +107,6 @@ def test_trim_after_a_crash(warehouse, tables):
     assert warehouse.claim_writer_no(parts) == 3
 
 
-class _BusyOnce:
-    """The sqlite3 connection, except that the first executemany consumes one
-    parameter row and then fails as a lock error, as SQLITE_BUSY does."""
-
-    def __init__(self, db):
-        self._db = db
-        self.failed = False
-
-    def executemany(self, sql, params):
-        if not self.failed:
-            self.failed = True
-            next(iter(params))
-            error = sqlite3.OperationalError("database is locked")
-            error.sqlite_errorcode = 5  # SQLITE_BUSY
-            raise error
-        return self._db.executemany(sql, params)
-
-    def __getattr__(self, name):
-        return getattr(self._db, name)
-
-    def __enter__(self):
-        return self._db.__enter__()
-
-    def __exit__(self, *exc):
-        return self._db.__exit__(*exc)
-
-
-@skip_if_not_sqlite  # retries SQLite's "database is locked"
-def test_lock_retry_writes_every_row(warehouse, tables, monkeypatch):
-    table, parts = tables
-    monkeypatch.setattr(warehouse.db, "db", _BusyOnce(warehouse.db.db))
-    with warehouse.writer(table, ["x"], parts=parts) as w:
-        w.extend([(10,), (20,), (30,)])
-        w.commit(42)
-    assert warehouse.db.db.failed
-    assert rows(warehouse, table) == [(1, 10), (2, 20), (3, 30)]
-    assert ledger(warehouse, parts) == [(42, 0, 1, 3)]
-
-
-class _BusyInsertOnce(_BusyOnce):
-    def execute(self, sql, *args):
-        if sql.startswith("INSERT") and not self.failed:
-            self.executemany(sql, [()])
-        return self._db.execute(sql, *args)
-
-
-@skip_if_not_sqlite
-def test_claim_retries_a_locked_insert(warehouse, tables, monkeypatch):
-    _, parts = tables
-    monkeypatch.setattr("datachain.data_storage.sqlite.sleep", lambda _: None)
-    monkeypatch.setattr(warehouse.db, "db", _BusyInsertOnce(warehouse.db.db))
-    assert warehouse.claim_writer_no(parts) == 0
-    assert warehouse.db.db.failed
-
-
-@skip_if_not_sqlite
-def test_blocked_claim_gives_up_after_one_round_of_lock_retries(
-    warehouse_tmpfile, monkeypatch
-):
-    db = warehouse_tmpfile.db
-    parts = warehouse_tmpfile.create_parts_table("out_parts")
-    db.execute_str("PRAGMA busy_timeout = 0")
-    monkeypatch.setattr("datachain.data_storage.sqlite.sleep", lambda _: None)
-    statements = []
-    db.db.set_trace_callback(statements.append)
-    with db.clone() as holder, holder.transaction():
-        with pytest.raises(sqlite3.OperationalError, match="locked"):
-            warehouse_tmpfile.claim_writer_no(parts)
-    assert statements.count("BEGIN IMMEDIATE") == RETRY_MAX_TIMES
-    assert not db.db.in_transaction
-
-
 def test_trim_after_many_claims(warehouse, tables):
     table, parts = tables
     warehouse.insert_block(
@@ -227,8 +152,10 @@ def test_trim_after_arrow_batches_keeps_committed_parts(warehouse):
         wh.db.drop_table(parts)
 
 
-@skip_if_not_sqlite  # duplicate primary keys abort a SQLite transaction
+@skip_if_not_sqlite  # DuckDB atomic statement rollback on Arrow conversion error
 def test_arrow_failure_rolls_back_rows_and_leaves_part_uncommitted(warehouse_tmpfile):
+    import duckdb
+
     wh = warehouse_tmpfile
     table = wh.create_dataset_rows_table("arrow_fail", columns=[sa.Column("x", Int)])
     parts = wh.create_parts_table("arrow_fail_parts")
@@ -236,11 +163,11 @@ def test_arrow_failure_rolls_back_rows_and_leaves_part_uncommitted(warehouse_tmp
         with wh.writer(table, ["sys__id", "x"], parts=parts) as w:
             w.append_arrow(pa.record_batch([[1], [10]], names=["sys__id", "x"]))
             w.commit(1)
-            with pytest.raises(sqlite3.IntegrityError):
-                # The first row inserts, then the second fails on a duplicate id.
+            with pytest.raises(duckdb.ConversionException):
+                # Early rows convert cleanly, then the last row fails conversion.
                 w.append_arrow(
                     pa.record_batch(
-                        [[*range(2, 2049), 1], [20] * 2048],
+                        [[*range(2, 2049), 2049], [*map(str, range(2047)), "bad"]],
                         names=["sys__id", "x"],
                     )
                 )

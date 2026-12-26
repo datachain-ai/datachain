@@ -26,11 +26,12 @@ def test_round_robin_batch(urls, num_workers, expected):
     assert _round_robin_batch(urls, num_workers) == expected
 
 
-def test_fix_columns_converts_optional_datetime():
+def test_fix_arrow_table_converts_optional_datetime():
     """pull_dataset must convert epoch timestamps back to datetimes for both plain
     and Optional[datetime] columns. A nullable type deserializes to an instance, a
     plain one to the class, so the column-selection must accept both."""
-    pd = pytest.importorskip("pandas")
+    import pyarrow as pa
+
     from datachain.dataset import parse_schema
     from datachain.sql.types import DateTime, Int
 
@@ -41,16 +42,17 @@ def test_fix_columns_converts_optional_datetime():
     fetcher = object.__new__(DatasetRowsFetcher)
     fetcher.schema = {"sys__id": Int, **schema}
 
-    df = pd.DataFrame(
+    table = pa.table(
         {
             "sys__id": [1, 2],
             "ts": [1700000000, 1700000001],
             "ts_opt": [1700000000, None],
         }
     )
-    out = fetcher.fix_columns(df)
-    assert pd.api.types.is_datetime64_any_dtype(out["ts"])
-    assert pd.api.types.is_datetime64_any_dtype(out["ts_opt"])
+    out = fetcher._fix_arrow_table(table)
+    assert "sys__id" not in out.column_names
+    assert pa.types.is_timestamp(out.schema.field("ts").type)
+    assert pa.types.is_timestamp(out.schema.field("ts_opt").type)
 
 
 def test_mixed_warehouse_and_external_versions_complete_move_and_remove(
@@ -127,9 +129,9 @@ def test_mixed_warehouse_and_external_versions_complete_move_and_remove(
     dc.move_dataset("mixed_ds", "moved_ds", session=test_session)
     moved = catalog.get_dataset("moved_ds", versions=None)
     moved_v1_table = warehouse.dataset_table_name(moved, "1.0.0")
-    assert not warehouse.db.has_table(v1_table) and warehouse.db.has_table(
-        moved_v1_table
-    )
+    if moved_v1_table != v1_table:
+        assert not warehouse.db.has_table(v1_table)
+    assert warehouse.db.has_table(moved_v1_table)
     assert not warehouse.db.has_table(warehouse.dataset_table_name(moved, "2.0.0"))
 
     catalog.remove_dataset_version(moved, "2.0.0", keep_metadata=True)

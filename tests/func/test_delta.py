@@ -2191,9 +2191,26 @@ def _strip_file_md5_from_stored_dataset(
 
     added_cols = set(File._ADDED_COLUMNS)
     added_suffixes = tuple(f"__{c}" for c in added_cols)
-    for col in [c.name for c in db.get_table(table_name).columns]:
-        if col.endswith(added_suffixes):
-            db.execute_str(f'ALTER TABLE "{table_name}" DROP COLUMN "{col}"')
+    all_cols = [c.name for c in db.get_table(table_name).columns]
+    drop_cols = [c for c in all_cols if c.endswith(added_suffixes)]
+    if drop_cols:
+        if db.dialect.name == "duckdb":
+            keep = ", ".join(f'"{c}"' for c in all_cols if c not in drop_cols)
+            pq_path = db.parquet_path_for_table(table_name)
+            if pq_path:
+                tmp_pq = f"{pq_path}.strip.tmp"
+                db.execute_str(
+                    f"COPY (SELECT {keep} FROM read_parquet("  # noqa: S608
+                    f"'{pq_path}', hive_partitioning=false)) "
+                    f"TO '{tmp_pq}' (FORMAT PARQUET)"
+                )
+                os.replace(tmp_pq, pq_path)
+            else:
+                for col in drop_cols:
+                    db.execute_str(f'ALTER TABLE "{table_name}" DROP COLUMN "{col}"')
+        else:
+            for col in drop_cols:
+                db.execute_str(f'ALTER TABLE "{table_name}" DROP COLUMN "{col}"')
 
     if table_name in db.metadata.tables:
         db.metadata.remove(db.metadata.tables[table_name])

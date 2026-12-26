@@ -10,7 +10,7 @@ Datasets are the primary output and collaboration mechanism in DataChain. This g
 
 DataChain separates a dataset's **registry metadata** (name, version, Pydantic schema, provenance) from **where its rows live**:
 
-- **Dataset DB (`save("name")`)** — stores rows directly in DataChain's SQL warehouse (SQLite locally, ClickHouse in Studio). Best for intermediate stages, iterative exploration, fast repeated SQL queries, and centralized team collaboration.
+- **Dataset DB (`save("name")`)** — stores rows in DataChain's SQL warehouse (DuckDB + ZSTD Parquet files under `.datachain/datasets/` locally, ClickHouse in Studio). Best for intermediate stages, iterative exploration, fast repeated SQL queries, and centralized team collaboration.
 - **Your own files (`save("name", to=...)`)** — writes versioned Parquet, Lance, or CSV/TSV files directly to your storage or project. Best for open-format deliverables, training handoffs (PyTorch, DuckDB, Polars, LanceDB), and avoiding duplicate copies in the warehouse.
 - **Existing files (`dc.register_dataset(...)`)** — registers existing Parquet, Lance, or CSV files as a versioned dataset with zero copy.
 

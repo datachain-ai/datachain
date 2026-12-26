@@ -10,7 +10,8 @@ import datachain as dc
 from datachain.catalog import Catalog
 from datachain.client.local import FileClient
 from datachain.client.s3 import ClientS3
-from datachain.data_storage.sqlite import SQLiteMetastore, SQLiteWarehouse
+from datachain.data_storage.duckdb import DuckDBWarehouse
+from datachain.data_storage.sqlite import SQLiteMetastore
 from datachain.dataset import DatasetStatus
 from datachain.error import DataChainError, DatasetNotFoundError
 from datachain.fs.utils import path_to_fsspec_uri
@@ -416,10 +417,14 @@ def test_save_to_failure_lifecycle(tmp_dir, test_session, monkeypatch, fmt):
 def test_save_to_versioned_file_detects_replacement(tmp_dir, test_session, monkeypatch):
     p_race = tmp_dir / "race" / "1.0.0.parquet"
     orig_link = os.link
+
+    def link_and_corrupt(s, d):
+        orig_link(s, d)
+        if os.path.abspath(os.fspath(d)) == os.path.abspath(str(p_race)):
+            p_race.write_bytes(b"changed")
+
     with monkeypatch.context() as m:
-        m.setattr(
-            os, "link", lambda s, d: (orig_link(s, d), p_race.write_bytes(b"changed"))
-        )
+        m.setattr(os, "link", link_and_corrupt)
         rv(x=[1], session=test_session).save("race", to=tmp_dir / "race")
     with pytest.raises(FileNotFoundError, match="changed in storage"):
         rd("race", session=test_session).to_list()
@@ -622,7 +627,12 @@ def test_save_to_project_relative_paths_move_symlinks_md5_and_studio_rejection(
         outside / f"via.{fmt}",
     )
     (link_dir := proj_a / "linked_out").symlink_to(outside, target_is_directory=True)
-    ms_a, wh_a = SQLiteMetastore(db_file=db_a), SQLiteWarehouse(db_file=db_a)
+    ms_a = SQLiteMetastore(db_file=db_a)
+    wh_a = DuckDBWarehouse(
+        datasets_dir=str(proj_a / ".datachain" / "datasets"),
+        checkpoints_dir=str(proj_a / ".datachain" / "checkpoints"),
+        temp_dir=str(proj_a / ".datachain" / "tmp"),
+    )
     with Catalog(ms_a, wh_a) as cat_a, Session("A", catalog=cat_a) as s_a:
         assert cat_a.project_root == str(proj_a)
         rv(id=[1, 2], n=["a", "b"], session=s_a).order_by("id").save(
@@ -651,7 +661,12 @@ def test_save_to_project_relative_paths_move_symlinks_md5_and_studio_rejection(
     monkeypatch.chdir(notebooks)
 
     db_b = str(proj_b / ".datachain/db")
-    ms_b, wh_b = SQLiteMetastore(db_file=db_b), SQLiteWarehouse(db_file=db_b)
+    ms_b = SQLiteMetastore(db_file=db_b)
+    wh_b = DuckDBWarehouse(
+        datasets_dir=str(proj_b / ".datachain" / "datasets"),
+        checkpoints_dir=str(proj_b / ".datachain" / "checkpoints"),
+        temp_dir=str(proj_b / ".datachain" / "tmp"),
+    )
     with Catalog(ms_b, wh_b) as cat_b, Session("B", catalog=cat_b) as s_b:
         params, _ = cat_b.get_init_params(), monkeypatch.chdir(outside)
         w_cat = Catalog(ms_b, wh_b, **params)
@@ -689,7 +704,14 @@ def test_lance_ownership_after_git_init(tmp_dir, monkeypatch):
 
     def save(value, path="cats.lance"):
         with (
-            Catalog(SQLiteMetastore(db_file=db), SQLiteWarehouse(db_file=db)) as cat,
+            Catalog(
+                SQLiteMetastore(db_file=db),
+                DuckDBWarehouse(
+                    datasets_dir=str(tmp_dir / ".datachain" / "datasets"),
+                    checkpoints_dir=str(tmp_dir / ".datachain" / "checkpoints"),
+                    temp_dir=str(tmp_dir / ".datachain" / "tmp"),
+                ),
+            ) as cat,
             Session("lance", catalog=cat) as session,
         ):
             saved = rv(x=[value], session=session).save("cats", to=path)
@@ -806,9 +828,16 @@ def test_relative_storage_paths_resolve_against_db_root_from_other_git_repo(
         p.mkdir(parents=True)
     db_a = str(proj_a / ".datachain" / "db")
 
+    def _wh_a():
+        return DuckDBWarehouse(
+            datasets_dir=str(proj_a / ".datachain" / "datasets"),
+            checkpoints_dir=str(proj_a / ".datachain" / "checkpoints"),
+            temp_dir=str(proj_a / ".datachain" / "tmp"),
+        )
+
     monkeypatch.chdir(proj_a)
     with (
-        Catalog(SQLiteMetastore(db_file=db_a), SQLiteWarehouse(db_file=db_a)) as cat_a,
+        Catalog(SQLiteMetastore(db_file=db_a), _wh_a()) as cat_a,
         Session("A", catalog=cat_a) as s_a,
     ):
         rv(x=[1, 2], session=s_a).order_by("x").save("pq_a", to="data/a.parquet")
@@ -818,7 +847,7 @@ def test_relative_storage_paths_resolve_against_db_root_from_other_git_repo(
     # Open repo A's DB while CWD is inside repo B (a different Git repo).
     monkeypatch.chdir(proj_b)
     with (
-        Catalog(SQLiteMetastore(db_file=db_a), SQLiteWarehouse(db_file=db_a)) as cat_b,
+        Catalog(SQLiteMetastore(db_file=db_a), _wh_a()) as cat_b,
         Session("B", catalog=cat_b) as s_b,
     ):
         assert cat_b.project_root == str(proj_a)
@@ -1072,7 +1101,12 @@ def test_symlinked_project_root_normalizes_lance_and_register_paths(
 
     monkeypatch.chdir(link_proj)
     db = str(link_proj / ".datachain" / "db")
-    ms, wh = SQLiteMetastore(db_file=db), SQLiteWarehouse(db_file=db)
+    ms = SQLiteMetastore(db_file=db)
+    wh = DuckDBWarehouse(
+        datasets_dir=str(link_proj / ".datachain" / "datasets"),
+        checkpoints_dir=str(link_proj / ".datachain" / "checkpoints"),
+        temp_dir=str(link_proj / ".datachain" / "tmp"),
+    )
     with Catalog(ms, wh) as cat, Session("sym", catalog=cat) as s:
         assert cat.project_root == str(link_proj)
 

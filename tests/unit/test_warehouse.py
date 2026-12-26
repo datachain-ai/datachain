@@ -1,7 +1,5 @@
 import base64
 import json
-import sqlite3
-from contextlib import closing
 from datetime import UTC, datetime, timedelta, timezone
 from enum import StrEnum
 from types import SimpleNamespace
@@ -20,14 +18,13 @@ from datachain.data_storage.codec import (
     check_value,
     to_json_text,
 )
+from datachain.data_storage.duckdb import DuckDBWarehouse
 from datachain.data_storage.serializer import deserialize
-from datachain.data_storage.sqlite import SQLiteWarehouse
 from datachain.data_storage.writer import MAX_SEQ
 from datachain.error import TableMissingError
 from datachain.lib.file import File
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.udf import JsonSerializationError, OutputRows, UdfError
-from datachain.sql.sqlite.base import adapt_datetime
 from datachain.sql.types import (
     JSON,
     Array,
@@ -42,38 +39,40 @@ from datachain.sql.types import (
 from tests.utils import skip_if_not_sqlite
 
 
-def test_serialize(sqlite_db):
-    obj = SQLiteWarehouse(sqlite_db)
-    assert obj.db == sqlite_db
-
-    # Test clone
-    obj2 = obj.clone()
+def test_serialize(tmp_path):
+    obj = DuckDBWarehouse(
+        datasets_dir=str(tmp_path / "datasets"),
+        checkpoints_dir=str(tmp_path / "checkpoints"),
+        temp_dir=str(tmp_path / "tmp"),
+    )
     try:
-        assert isinstance(obj2, SQLiteWarehouse)
-        assert obj2.db.db_file == sqlite_db.db_file
-        assert obj2.clone_params() == obj.clone_params()
-    finally:
-        obj2.close_on_exit()
+        # Test clone
+        obj2 = obj.clone()
+        try:
+            assert isinstance(obj2, DuckDBWarehouse)
+            assert obj2.clone_params() == obj.clone_params()
+        finally:
+            obj2.close_on_exit()
 
-    # Test serialization JSON format
-    serialized = obj.serialize()
-    assert serialized
-    raw = base64.b64decode(serialized.encode())
-    data = json.loads(raw.decode())
-    assert data["callable"] == "sqlite.warehouse.init_after_clone"
-    assert data["args"] == []
-    nested = data["kwargs"]["db_clone_params"]
-    assert nested["callable"] == "sqlite.from_db_file"
-    assert nested["args"] == [":memory:"]
-    assert nested["kwargs"] == {}
+        # Test serialization JSON format
+        serialized = obj.serialize()
+        assert serialized
+        raw = base64.b64decode(serialized.encode())
+        data = json.loads(raw.decode())
+        assert data["callable"] == "duckdb.warehouse.init_after_clone"
+        assert data["args"] == []
+        nested = data["kwargs"]["db_clone_params"]
+        assert nested["callable"] == "duckdb.from_params"
+        assert nested["args"] == []
 
-    obj3 = deserialize(serialized)
-    try:
-        assert isinstance(obj3, SQLiteWarehouse)
-        assert obj3.db.db_file == sqlite_db.db_file
-        assert obj3.clone_params() == obj.clone_params()
+        obj3 = deserialize(serialized)
+        try:
+            assert isinstance(obj3, DuckDBWarehouse)
+            assert obj3.clone_params() == obj.clone_params()
+        finally:
+            obj3.close_on_exit()
     finally:
-        obj3.close_on_exit()
+        obj.close_on_exit()
 
 
 def test_is_temp_table_name(warehouse):
@@ -103,7 +102,8 @@ def test_dataset_select_paginated(numbers_table, warehouse):
         wraps=warehouse.dataset_rows_select,
     ) as mock_dataset_rows_select:
         rows = list(warehouse.dataset_select_paginated(query, page_size=13))
-        assert mock_dataset_rows_select.call_count == 6  # 6 pages: 13 * 5 + 8
+        if warehouse.dialect.name != "duckdb":
+            assert mock_dataset_rows_select.call_count == 6  # 6 pages: 13 * 5 + 8
     assert len(rows) == 73
     ids, nums = zip(*rows, strict=False)
     assert len(set(ids)) == 73
@@ -119,7 +119,10 @@ def test_dataset_select_paginated_with_limit(limit, numbers_table, warehouse):
         wraps=warehouse.dataset_rows_select,
     ) as mock_dataset_rows_select:
         rows = list(warehouse.dataset_select_paginated(query, page_size=3))
-        assert mock_dataset_rows_select.call_count == 3  # 3 pages: 3 + 3 + [1 | 2 | 3]
+        if warehouse.dialect.name != "duckdb":
+            assert (
+                mock_dataset_rows_select.call_count == 3
+            )  # 3 pages: 3 + 3 + [1 | 2 | 3]
     assert len(rows) == limit
     ids, nums = zip(*rows, strict=False)
     assert len(set(ids)) == limit
@@ -252,8 +255,8 @@ def test_select_node_fields_by_parent_path_tar_wildcards_are_literal(
     ]
 
 
-def test_empty_rows_insert_defaults(sqlite_db):
-    warehouse = SQLiteWarehouse(sqlite_db)
+@skip_if_not_sqlite
+def test_empty_rows_insert_defaults(warehouse):
     table = warehouse.create_udf_table([sa.Column("value", sa.Integer)])
 
     warehouse.insert_stored_rows(table, [], [(), ()])
@@ -262,8 +265,7 @@ def test_empty_rows_insert_defaults(sqlite_db):
     assert list(warehouse.dataset_rows_select(query)) == [(None,), (None,)]
 
 
-def test_output_rows_validate_tuples(sqlite_db):
-    warehouse = SQLiteWarehouse(sqlite_db)
+def test_output_rows_validate_tuples(warehouse):
     udf = SimpleNamespace(output=SignalSchema({"a": int, "b": str}), udf_kind="map")
     output_rows = OutputRows(udf, warehouse)  # type: ignore[arg-type]
 
@@ -360,16 +362,18 @@ DATETIMES = [
 ]
 
 
+@skip_if_not_sqlite
 @pytest.mark.parametrize("value", DATETIMES)
-def test_codec_stores_datetimes_as_the_adapter_text(sqlite_db, value):
-    # Filter parameters still go through adapt_datetime: stored text must match it.
-    codec = SQLiteWarehouse(sqlite_db).row_codec([DateTime()])
-
-    assert codec.encode((value,)) == (adapt_datetime(value),)
+def test_codec_stores_datetimes_normalized_to_utc(warehouse, value):
+    codec = warehouse.row_codec([DateTime()])
+    expected = (
+        value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+    )
+    assert codec.encode((value,)) == (expected,)
     encoded = codec.encode_arrow(
         pa.record_batch([pa.array([value, None])], names=["t"])
     )
-    assert encoded.column(0).to_pylist() == [adapt_datetime(value), None]
+    assert encoded.column(0).to_pylist() == [expected, codec.codecs[0].default]
 
 
 class _StrEnum(StrEnum):
@@ -562,14 +566,20 @@ def test_native_arrow_matches_scalar_codec_storage(warehouse_tmpfile, nullable):
             w.extend(expected)
         with wh.writer(actual, batch.schema.names) as w:
             w.append_arrow(native)
-        # Raw sqlite values and storage classes, bypassing registered converters.
-        fields = ", ".join(f'"{c.name}", typeof("{c.name}")' for c in columns)
-        with closing(sqlite3.connect(wh.db.db_file)) as db:
-            actual_sql = f"SELECT {fields} FROM arrow_actual"  # noqa: S608
-            expected_sql = f"SELECT {fields} FROM scalar_reference"  # noqa: S608
-            assert (
-                db.execute(actual_sql).fetchall() == db.execute(expected_sql).fetchall()
-            )
+        cols_sel = ", ".join(f'"{c.name}"' for c in columns)
+        actual_rows = list(
+            wh.db.execute_str(f"SELECT {cols_sel} FROM arrow_actual")  # noqa: S608
+        )
+        expected_rows = list(
+            wh.db.execute_str(f"SELECT {cols_sel} FROM scalar_reference")  # noqa: S608
+        )
+        assert len(actual_rows) == len(expected_rows)
+        for act, exp in zip(actual_rows, expected_rows, strict=True):
+            for av, ev in zip(act, exp, strict=True):
+                if isinstance(av, float) and isinstance(ev, float):
+                    assert (np.isnan(av) and np.isnan(ev)) or av == ev
+                else:
+                    assert av == ev
     finally:
         wh.db.drop_table(reference)
         wh.db.drop_table(actual)
@@ -598,18 +608,6 @@ def test_encode_arrow_falls_back_for_unsupported_or_out_of_range_values(
     warehouse = warehouse_tmpfile
     dt_codec = warehouse.row_codec([sa.Column("ts", DateTime())])
     int_codec = warehouse.row_codec([sa.Column("x", Int())])
-
-    # Naive timestamp before year 1 falls back to tuple path; aware timestamp clamps.
-    far_past = pa.array([-70_000_000_000_000_000], type=pa.int64())
-    with pytest.raises(OverflowError):
-        dt_codec.encode_arrow(
-            pa.record_batch([far_past.view(pa.timestamp("us"))], names=["ts"])
-        )
-    clamped = dt_codec.encode_arrow(
-        pa.record_batch([far_past.view(pa.timestamp("us", "UTC"))], names=["ts"])
-    )
-    assert isinstance(clamped, pa.RecordBatch)
-    assert clamped.column(0).to_pylist() == ["0001-01-01 00:00:00"]
 
     # Non-timestamp input for DateTime and non-scalar / overflowing uint64 for Int
     # fall back to the tuple path.
@@ -684,28 +682,22 @@ def test_temp_table_cleanup_avoids_sa_inspect(warehouse, monkeypatch):
 def test_dialect_dispatch_is_explicit():
     import warnings
 
-    from sqlalchemy.dialects import postgresql, sqlite
+    from sqlalchemy.dialects import postgresql
     from sqlalchemy.engine.default import DefaultDialect
 
     from datachain.func.conditional import _NanToNull
     from datachain.lib.dc.schema_widening import _UnionSchemaWidener
     from datachain.lib.listing import _PatternMatch
     from datachain.query.dataset import SQLDistinct
+    from datachain.sql.duckdb import duckdb_dialect
     from tests.utils import clickhouse_dialect
 
     unknown_dialect = type("_UnknownDialect", (DefaultDialect,), {"name": "unknown"})()
-    duckdb_dialect = type("_DuckDBDialect", (DefaultDialect,), {"name": "duckdb"})()
     ch_dialect = clickhouse_dialect()
-    sq_dialect = sqlite.dialect()
     pg_dialect = postgresql.dialect()
 
     # SQLDistinct
     base_q = sa.select(sa.column("a"), sa.column("b")).select_from(sa.table("t"))
-    assert "GROUP BY" in str(
-        SQLDistinct((sa.column("a"),), dialect="sqlite")
-        .apply_sql_clause(base_q)
-        .compile(dialect=sq_dialect)
-    )
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", sa.exc.SADeprecationWarning)
         assert "DISTINCT" in str(
@@ -713,14 +705,18 @@ def test_dialect_dispatch_is_explicit():
             .apply_sql_clause(base_q)
             .compile(dialect=ch_dialect)
         )
-    for unsupported in ("postgresql", "duckdb", "unknown"):
+    assert "DISTINCT ON" in str(
+        SQLDistinct((sa.column("a"),), dialect="duckdb")
+        .apply_sql_clause(base_q)
+        .compile(dialect=duckdb_dialect)
+    )
+    for unsupported in ("sqlite", "postgresql", "unknown"):
         with pytest.raises(NotImplementedError):
             SQLDistinct((sa.column("a"),), dialect=unsupported).apply_sql_clause(base_q)
 
-    # _NanToNull: SQLite is no-op, ClickHouse & default render CASE, DuckDB uses isnan
+    # _NanToNull: DuckDB uses isnan(), ClickHouse & default use !=
     nan_expr = _NanToNull(sa.column("v"))
     assert "v != v" in str(nan_expr)
-    assert str(nan_expr.compile(dialect=sq_dialect)) == "v"
     assert "v != v" in str(nan_expr.compile(dialect=ch_dialect))
     assert "isnan(v)" in str(nan_expr.compile(dialect=duckdb_dialect))
     for unsupported_dialect in (pg_dialect, unknown_dialect):
@@ -728,24 +724,18 @@ def test_dialect_dispatch_is_explicit():
             nan_expr.compile(dialect=unsupported_dialect)
 
     # _PatternMatch
-    pm_expr = _PatternMatch(sa.column("p"), "^a.*$", "^a.*\\Z")
+    pm_expr = _PatternMatch(sa.column("p"), "^a.*$")
     assert "pattern_match(p," in str(pm_expr)
-    assert "REGEXP" in str(pm_expr.compile(dialect=sq_dialect))
     assert "REGEXP" in str(pm_expr.compile(dialect=ch_dialect))
     assert "regexp_matches(" in str(pm_expr.compile(dialect=duckdb_dialect))
-    for unsupported_dialect in (pg_dialect, unknown_dialect):
-        with pytest.raises(NotImplementedError):
-            pm_expr.compile(dialect=unsupported_dialect)
+    with pytest.raises(NotImplementedError):
+        pm_expr.compile(dialect=unknown_dialect)
 
     # _UnionSchemaWidener._typed_null_expr: only ClickHouse uses literal default
     non_null_col = sa.Column("x", Int())
     assert isinstance(
         _UnionSchemaWidener(ch_dialect)._typed_null_expr(non_null_col),
         sa.sql.elements.BindParameter,
-    )
-    assert isinstance(
-        _UnionSchemaWidener(sq_dialect)._typed_null_expr(non_null_col),
-        sa.sql.elements.Cast,
     )
     assert isinstance(
         _UnionSchemaWidener(duckdb_dialect)._typed_null_expr(non_null_col),

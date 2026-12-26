@@ -57,7 +57,7 @@ class DatabaseEngine(ABC, Serializable):
     @classmethod
     def compile_to_args(
         cls, statement: "ClauseElement", **kwargs
-    ) -> tuple[str] | tuple[str, dict[str, Any]]:
+    ) -> tuple[str] | tuple[str, Any]:
         """
         Compile a sqlalchemy query or ddl object to an args tuple.
 

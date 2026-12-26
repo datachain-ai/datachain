@@ -8,8 +8,8 @@ from sqlalchemy.ext.compiler import compiles
 import datachain as dc
 from datachain import DataModel
 from datachain.lib.dc.datachain import SIMILARITY_SCORE_COL_NAME
+from datachain.sql.duckdb import duckdb_dialect
 from datachain.sql.functions import array as sql_array
-from datachain.sql.sqlite.base import sqlite_dialect
 from tests.utils import clickhouse_dialect
 
 
@@ -370,7 +370,7 @@ def test_deterministic_tie_breaking_default_and_explicit(test_session):
     no_tb = chain_order_1.similarity_search(
         "emb", [1.0, 0.0], k=3, score_column="dist", tie_break=[]
     )
-    no_tb_sql = str(no_tb._query.apply_steps().select().compile(dialect=sqlite_dialect))
+    no_tb_sql = str(no_tb._query.apply_steps().select().compile(dialect=duckdb_dialect))
     order_clause = no_tb_sql.split("ORDER BY", 1)[1]
     assert "sys__id" not in order_clause
 
@@ -411,7 +411,7 @@ def test_score_column_replaces_embedding_column(test_session):
         score_column="emb",
         tie_break="emb",
     )
-    sql = str(q._query.apply_steps().select().compile(dialect=sqlite_dialect))
+    sql = str(q._query.apply_steps().select().compile(dialect=duckdb_dialect))
     # ORDER BY ... LIMIT must be on the outermost query and not repeat "emb"
     assert "ORDER BY" in sql
     tail = sql.rsplit("ORDER BY", 1)[1]

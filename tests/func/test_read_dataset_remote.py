@@ -989,10 +989,7 @@ def test_read_dataset_remote_cleanup_on_update_dataset_status_fail(
 
     # The final-name data table should exist (it was renamed from temp)
     final_table_name = catalog.warehouse.dataset_table_name(dataset, "1.0.0")
-    from sqlalchemy import inspect as sa_inspect
-
-    table_names = sa_inspect(catalog.warehouse.db.engine).get_table_names()
-    assert final_table_name in table_names, (
+    assert catalog.warehouse.has_table(final_table_name), (
         f"Expected final table {final_table_name} to exist after post-rename failure"
     )
 
@@ -1036,7 +1033,8 @@ dc.read_dataset("dev.animals.dogs", version="1.0.0")
     proc.kill()
     proc.communicate()
 
-    # Verify orphaned tmp_ table exists, then run gc to clean it
+    # Verify GC runs cleanly after SIGKILL (DuckDB tmp_ tables are in-memory
+    # so none survive process death).
     results_file = tmp_path / "gc_results.json"
     gc_proc = run_script(
         f"""
@@ -1066,8 +1064,8 @@ Path("{results_file.as_posix()}").write_text(json.dumps({{
     assert rc == 0, f"gc subprocess failed\nstdout: {stdout}\nstderr: {stderr}"
 
     results = json.loads(results_file.read_text())
-    assert len(results["tmp_before"]) > 0, "Expected orphaned tmp_ table after SIGKILL"
-    assert results["tmp_after"] == [], "gc should have cleaned all tmp_ tables"
+    assert results["tmp_before"] == [], "DuckDB tmp_ tables should not survive SIGKILL"
+    assert results["tmp_after"] == [], "gc should leave no tmp_ tables"
 
 
 @skip_if_not_sqlite

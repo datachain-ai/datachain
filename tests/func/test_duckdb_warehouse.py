@@ -1,0 +1,2063 @@
+import concurrent.futures
+import errno
+import math
+import os
+import subprocess
+import sys
+import time
+from datetime import UTC, datetime
+from types import SimpleNamespace
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+import sqlalchemy as sa
+
+import datachain as dc
+from datachain import C, func
+from datachain.catalog import Catalog
+from datachain.data_storage.duckdb import DuckDBWarehouse
+from datachain.data_storage.job import JobStatus
+from datachain.data_storage.sqlite import SQLiteMetastore
+from datachain.error import TableRenameError
+from datachain.evals import pass_at_k, pass_hat_k
+from datachain.query.session import Session
+from datachain.sql.types import Int64, String
+
+
+def _make_duckdb_session(tmp_path, *, in_memory: bool = False):
+    metastore = SQLiteMetastore(db_file=str(tmp_path / "meta.db"))
+    warehouse = DuckDBWarehouse(
+        datasets_dir=None if in_memory else str(tmp_path / "datasets"),
+        checkpoints_dir=None if in_memory else str(tmp_path / "checkpoints"),
+        temp_dir=str(tmp_path / "tmp"),
+        in_memory=in_memory,
+    )
+    catalog = Catalog(metastore=metastore, warehouse=warehouse)
+    session = Session("DuckTest", catalog=catalog)
+    return metastore, warehouse, catalog, session
+
+
+def test_managed_parquet_persistence_across_connections_and_in_memory(tmp_path):
+    t0 = datetime(2024, 6, 15, 12, 30, 45, 123456, tzinfo=UTC)
+    _, w1, c1, s1 = _make_duckdb_session(tmp_path)
+    try:
+        dc.read_values(
+            id=[1, 2, 3],
+            name=["alpha", "beta", "gamma"],
+            score=[1.5, float("nan"), None],
+            tags=[["a", "b"], [], ["c"]],
+            payload=[b"\x00\x01", b"", b"xyz"],
+            meta=[{"k": 1}, {"k": 2}, {"k": 3}],
+            ts=[t0, t0, t0],
+            output={
+                "id": int,
+                "name": str,
+                "score": float | None,
+                "tags": list[str],
+                "payload": bytes,
+                "meta": dict,
+                "ts": datetime,
+            },
+            session=s1,
+        ).save("persisted_ds")
+
+        # Session temp dataset via persist() also publishes to Parquet so
+        # clone_params() / worker readers can access it, and is cleaned up on close.
+        persisted_tmp = dc.read_values(x=[10, 20], session=s1).persist()
+        w_cloned_fn, w_cloned_args, w_cloned_kwargs = w1.clone_params()
+        w_reopened = w_cloned_fn(*w_cloned_args, **w_cloned_kwargs)
+        try:
+            assert w_reopened.has_table(
+                w_reopened.dataset_table_name(persisted_tmp.dataset, "1.0.0")
+            )
+        finally:
+            w_reopened.close_on_exit()
+
+        ds = c1.get_dataset("persisted_ds", versions=["1.0.0"])
+        ver = ds.get_version("1.0.0")
+        assert not ver.is_external
+        assert ver.storage is None
+
+        pq_files = sorted(os.listdir(tmp_path / "datasets"))
+        assert len(pq_files) >= 2
+        assert all(f.endswith(".parquet") for f in pq_files)
+        assert f"v_{ver.id}.parquet" in pq_files
+    finally:
+        s1._close()
+        c1.close()
+
+    # After session close, temp persist() Parquets are removed while saved ds remains
+    assert len(os.listdir(tmp_path / "datasets")) == 1
+
+    # Reopen a completely new DuckDBWarehouse pointing to the same directories
+    _, _, c2, s2 = _make_duckdb_session(tmp_path)
+    try:
+        rows = (
+            dc.read_dataset("persisted_ds", session=s2)
+            .order_by("id")
+            .to_list("id", "name", "score", "tags", "payload", "meta", "ts")
+        )
+        assert len(rows) == 3
+        assert rows[0] == (1, "alpha", 1.5, ["a", "b"], b"\x00\x01", {"k": 1}, t0)
+        assert rows[1][0] == 2 and math.isnan(rows[1][2]) and rows[1][3] == []
+        assert rows[2] == (3, "gamma", None, ["c"], b"xyz", {"k": 3}, t0)
+
+        # Rename dataset -> metadata-only, physical v_<id>.parquet stays invariant
+        c2.edit_dataset("persisted_ds", new_name="renamed_ds")
+        pq_after_rename = sorted(os.listdir(tmp_path / "datasets"))
+        assert pq_after_rename == [f"v_{ver.id}.parquet"]
+        assert dc.read_dataset("renamed_ds", session=s2).order_by("id").to_values(
+            "name"
+        ) == ["alpha", "beta", "gamma"]
+
+        # Remove dataset -> Parquet file unlinked
+        c2.remove_dataset("renamed_ds", force=True)
+        assert os.listdir(tmp_path / "datasets") == []
+    finally:
+        s2._close()
+        c2.close()
+
+    # Pure in_memory=True must create zero Parquet/checkpoint files on disk
+    mem_dir = tmp_path / "in_mem"
+    mem_dir.mkdir()
+    _, _, c3, s3 = _make_duckdb_session(mem_dir, in_memory=True)
+    try:
+        dc.read_values(a=[1, 2, 3], session=s3).save("mem_ds")
+        assert dc.read_dataset("mem_ds", session=s3).count() == 3
+        assert not (mem_dir / "datasets").exists()
+        assert not (mem_dir / "checkpoints").exists()
+    finally:
+        s3._close()
+        c3.close()
+
+
+def test_parquet_column_pruning_through_4_level_nested_select_star(tmp_path):
+    _, w, c, s = _make_duckdb_session(tmp_path)
+    try:
+        dc.read_values(
+            c0=list(range(200)),
+            c1=[i * 2 for i in range(200)],
+            c2=[i * 3 for i in range(200)],
+            c3=[f"row_{i}" for i in range(200)],
+            c4=[float(i) for i in range(200)],
+            session=s,
+        ).save("wide_ds")
+
+        ds = c.get_dataset("wide_ds", versions=["1.0.0"])
+        pq_path = w.db.parquet_path_for_table(w.dataset_table_name(ds, "1.0.0"))
+        assert pq_path is not None
+        plan_rows = list(
+            w.db.execute_str(
+                "EXPLAIN ANALYZE SELECT c0 FROM ("  # noqa: S608
+                "  SELECT * FROM ("
+                "    SELECT * FROM ("
+                "      SELECT * FROM read_parquet("
+                f"'{pq_path}', hive_partitioning=false)"
+                "    ) l1"
+                "  ) l2"
+                ") l3 WHERE c0 < 10"
+            )
+        )
+        plan_text = "\n".join(str(r[1]) for r in plan_rows)
+        assert "READ_PARQUET" in plan_text
+        assert "c0" in plan_text
+        assert "c3" not in plan_text
+        assert "c4" not in plan_text
+    finally:
+        s._close()
+        c.close()
+
+
+def test_clone_cursor_does_not_close_root_and_checkpoint_reopen(tmp_path):
+    _, w, c, s = _make_duckdb_session(tmp_path)
+    try:
+        tbl = w.create_dataset_rows_table("tmp_alive", [sa.Column("v", Int64())])
+        w.insert_block(tbl, ["v", "sys__id"], [(42, 1)])
+
+        # Closing a clone must NOT close the root connection
+        with w.clone() as cloned:
+            assert list(cloned.db.execute(sa.select(tbl.c.v))) == [(42,)]
+        assert list(w.db.execute(sa.select(tbl.c.v))) == [(42,)]
+        w.drop_table(tbl, if_exists=True)
+
+        # Checkpoint persistence across close_on_exit + reopen (under an active job)
+        rg = "run-group-reopen-test"
+        prev_job = Session._CURRENT_JOB
+        Session._CURRENT_JOB = SimpleNamespace(id="job-reopen-1", run_group_id=rg)
+        try:
+            alias = w.db.ensure_checkpoint_db()
+            assert alias is not None
+            udf_tbl = w.create_udf_table(
+                [sa.Column("val", String())], name="udf_cp_out"
+            )
+            parts_tbl = w.create_parts_table("udf_cp_out_parts")
+            writer_no = w.claim_writer_no(parts_tbl)
+            assert writer_no == 0
+            with w.writer(udf_tbl, ["val"], writer_no=writer_no, parts=parts_tbl) as wr:
+                wr.extend([("committed_1",), ("committed_2",)])
+                wr.commit(100)
+                # Simulate uncommitted trailing rows written before crash
+                wr.extend([("uncommitted_3",)])
+                wr.flush()
+        finally:
+            Session._CURRENT_JOB = prev_job
+    finally:
+        s._close()
+        c.close()
+
+    # Reopen fresh warehouse and attach same run-group checkpoint DB
+    _, w2, c2, s2 = _make_duckdb_session(tmp_path)
+    try:
+        prev_job = Session._CURRENT_JOB
+        Session._CURRENT_JOB = SimpleNamespace(
+            id="job-reopen-2", run_group_id="run-group-reopen-test"
+        )
+        try:
+            assert w2.db.ensure_checkpoint_db() is not None
+            assert w2.has_table("udf_cp_out")
+            assert w2.has_table("udf_cp_out_parts")
+            t_out = w2.get_table("udf_cp_out")
+            t_parts = w2.get_table("udf_cp_out_parts")
+            assert w2.table_rows_count(t_out) == 3
+            w2.trim_to_ledger(t_out, t_parts)
+            rows = sorted(r[0] for r in w2.execute(sa.select(t_out.c.val)))
+            assert rows == ["committed_1", "committed_2"]
+        finally:
+            Session._CURRENT_JOB = prev_job
+    finally:
+        s2._close()
+        c2.close()
+
+
+def test_native_insert_arrow_and_streaming_paginated(tmp_path):
+    _, w, c, s = _make_duckdb_session(tmp_path)
+    try:
+        tbl = w.create_dataset_rows_table(
+            "tmp_arrow_test",
+            [sa.Column("x", Int64()), sa.Column("label", String())],
+        )
+        batch = pa.record_batch(
+            [
+                pa.array(list(range(1, 51)), type=pa.int64()),
+                pa.array([i * 10 for i in range(1, 51)], type=pa.int64()),
+                pa.array([f"item_{i}" for i in range(1, 51)], type=pa.string()),
+            ],
+            names=["sys__id", "x", "label"],
+        )
+        w.insert_arrow(tbl, batch)
+        q = sa.select(tbl.c.sys__id, tbl.c.x, tbl.c.label)
+        streamed = list(w.dataset_select_paginated(q, page_size=7))
+        assert len(streamed) == 50
+        assert [r[0] for r in streamed] == list(range(1, 51))
+        assert streamed[0] == (1, 10, "item_1")
+        assert streamed[-1] == (50, 500, "item_50")
+        w.drop_table(tbl, if_exists=True)
+    finally:
+        s._close()
+        c.close()
+
+
+def test_end_to_end_analytical_pipeline(tmp_path):
+    def run_pipeline(session: Session) -> dict:
+        out: dict = {}
+
+        base = dc.read_values(
+            id=[1, 2, 3, 4, 5],
+            grp=["a", "a", "b", "b", "b"],
+            score=[10.0, 20.0, 30.0, None, 50.0],
+            tags=[["x", "y"], [], ["z"], None, ["w"]],
+            doc=[
+                '{"k": 1, "s": "one"}',
+                '{"k": 2, "s": "two"}',
+                '{"k": "bad"}',
+                "not-json",
+                '{"k": 5, "s": "five"}',
+            ],
+            ts=[
+                datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC),
+                datetime(2024, 1, 1, 0, 0, 5, tzinfo=UTC),
+                datetime(2024, 1, 1, 0, 0, 10, tzinfo=UTC),
+                datetime(2024, 1, 1, 0, 0, 40, tzinfo=UTC),
+                datetime(2024, 1, 1, 0, 0, 42, tzinfo=UTC),
+            ],
+            passed=[True, False, True, True, False],
+            output={
+                "id": int,
+                "grp": str,
+                "score": float | None,  # type: ignore[dict-item]
+                "tags": list[str] | None,  # type: ignore[dict-item]
+                "doc": str,
+                "ts": datetime,
+                "passed": bool,
+            },
+            session=session,
+        ).save("diff_base")
+
+        # Aggregates + evals + json_extract
+        out["agg"] = (
+            base.group_by(
+                n=func.count(),
+                c=func.count(where=C("passed") == True),  # noqa: E712
+                avg_s=func.avg("score"),
+                top_id=func.arg_max("id", "score"),
+                low_id=func.arg_min("id", "score"),
+                p_at_2=pass_at_k("n", "c", 2),
+                p_hat_2=pass_hat_k("n", "c", 2),
+                partition_by="grp",
+            )
+            .order_by("grp")
+            .to_list("grp", "n", "c", "avg_s", "top_id", "low_id", "p_at_2", "p_hat_2")
+        )
+
+        # JSON extract + fillna + mutate
+        out["json_fillna"] = (
+            base.mutate(
+                jk=func.json_extract("doc", "k", result_type=int),
+                js=func.json_extract("doc", "s", result_type=str),
+                ratio=func.safe_divide("score", "id", default=-1.0),
+            )
+            .fillna(score=0.0)
+            .order_by("id")
+            .to_list("id", "score", "jk", "js", "ratio")
+        )
+
+        # Unnest with keep_empty=True and index
+        out["unnest"] = (
+            base.unnest("tags", output="tag", index="idx", keep_empty=True)
+            .order_by("id", "idx")
+            .to_list("id", "tag", "idx")
+        )
+
+        # group_runs with datetime max_gap
+        out["group_runs"] = (
+            base.group_runs(
+                C("id") > 0,
+                partition_by="grp",
+                time="ts",
+                max_gap=10.0,
+            )
+            .order_by("grp", "start")
+            .to_list("grp", "count", "duration")
+        )
+
+        # Merge (left & full) + subtract + distinct + union
+        right = dc.read_values(
+            id=[2, 4, 6],
+            label=["r2", "r4", "r6"],
+            session=session,
+        )
+        out["merge_left"] = (
+            base.select("id", "grp")
+            .merge(right, on="id", inner=False)
+            .order_by("id")
+            .to_list("id", "grp", "label")
+        )
+        out["merge_full"] = sorted(
+            base.select("id", "grp")
+            .merge(right, on="id", full=True)
+            .to_list("id", "grp", "right_id", "label"),
+            key=lambda r: (r[0] or 0, r[2] or 0),
+        )
+        out["subtract"] = (
+            base.select("id")
+            .subtract(right.select("id"), on="id")
+            .order_by("id")
+            .to_values("id")
+        )
+        out["distinct"] = sorted(base.distinct("grp").to_values("grp"))
+        return out
+
+    # Run on DuckDB and verify expected analytical outputs
+    dk_dir = tmp_path / "dk"
+    dk_dir.mkdir()
+    _, _, dk_cat, dk_sess = _make_duckdb_session(dk_dir)
+    try:
+        dk_res = run_pipeline(dk_sess)
+    finally:
+        dk_sess._close()
+        dk_cat.close()
+
+    assert dk_res["agg"] == [
+        ("a", 2, 1, 15.0, 2, 1, 1.0, 0.0),
+        ("b", 3, 2, 40.0, 5, 3, 1.0, pytest.approx(1 / 3)),
+    ]
+    assert dk_res["json_fillna"] == [
+        (1, 10.0, 1, "one", 10.0),
+        (2, 20.0, 2, "two", 10.0),
+        (3, 30.0, None, None, 10.0),
+        (4, 0.0, None, None, -1.0),
+        (5, 50.0, 5, "five", 10.0),
+    ]
+    assert dk_res["unnest"] == [
+        (1, "x", 0),
+        (1, "y", 1),
+        (2, None, None),
+        (3, "z", 0),
+        (4, None, None),
+        (5, "w", 0),
+    ]
+    assert dk_res["group_runs"] == [("a", 2, 5.0), ("b", 1, 0.0), ("b", 2, 2.0)]
+    assert dk_res["merge_left"] == [
+        (1, "a", None),
+        (2, "a", "r2"),
+        (3, "b", None),
+        (4, "b", "r4"),
+        (5, "b", None),
+    ]
+    assert dk_res["merge_full"] == [
+        (None, None, 6, "r6"),
+        (1, "a", None, None),
+        (2, "a", 2, "r2"),
+        (3, "b", None, None),
+        (4, "b", 4, "r4"),
+        (5, "b", None, None),
+    ]
+    assert dk_res["subtract"] == [1, 3, 5]
+    assert dk_res["distinct"] == ["a", "b"]
+
+
+def test_session_substring_dataset_name_persists(tmp_path):
+    _, _, c1, s1 = _make_duckdb_session(tmp_path)
+    try:
+        dc.read_values(x=[1, 2, 3], session=s1).save("user_session_logs")
+        dc.read_values(x=[4, 5], session=s1).save("session_stats")
+        dc.read_values(y=[10], session=s1).persist()
+        v1 = c1.get_dataset("user_session_logs", versions=["1.0.0"]).get_version(
+            "1.0.0"
+        )
+        v2 = c1.get_dataset("session_stats", versions=["1.0.0"]).get_version("1.0.0")
+        pq_files = os.listdir(tmp_path / "datasets")
+        assert len(pq_files) >= 3
+        assert f"v_{v1.id}.parquet" in pq_files
+        assert f"v_{v2.id}.parquet" in pq_files
+    finally:
+        s1._close()
+        c1.close()
+    assert len(os.listdir(tmp_path / "datasets")) == 2
+
+    _, _, c2, s2 = _make_duckdb_session(tmp_path)
+    try:
+        assert dc.read_dataset("user_session_logs", session=s2).order_by("x").to_values(
+            "x"
+        ) == [1, 2, 3]
+        assert dc.read_dataset("session_stats", session=s2).order_by("x").to_values(
+            "x"
+        ) == [4, 5]
+    finally:
+        s2._close()
+        c2.close()
+
+
+def test_case_insensitive_coexistence_and_no_clobber_publication(tmp_path):
+    _, w1, c1, s1 = _make_duckdb_session(tmp_path)
+    try:
+        # Version-ID Parquet files (v_<id>.parquet) allow case-differing dataset names
+        # to coexist cleanly on case-insensitive filesystems (macOS/Windows).
+        dc.read_values(x=[1, 2, 3], session=s1).save("cats")
+        dc.read_values(x=[999], session=s1).save("Cats")
+
+        assert dc.read_dataset("cats", session=s1).order_by("x").to_values("x") == [
+            1,
+            2,
+            3,
+        ]
+        assert dc.read_dataset("Cats", session=s1).order_by("x").to_values("x") == [999]
+
+        # No-clobber publication: existing destination file cannot be overwritten
+        t_src = w1.create_dataset_rows_table(
+            "ds_v_999999__deadbeef",
+            [sa.Column("v", Int64())],
+        )
+        w1.insert_block(t_src, ["v", "sys__id"], [(1, 1)])
+        dst_name = "ds_v_999999"
+        dst_pq = w1.db.parquet_path_for_table(dst_name)
+        assert dst_pq is not None
+        os.makedirs(os.path.dirname(dst_pq), exist_ok=True)
+        with open(dst_pq, "wb") as fh:
+            fh.write(b"sentinel")
+        with pytest.raises(TableRenameError):
+            w1.db.rename_table(t_src.name, dst_name)
+        with open(dst_pq, "rb") as fh:
+            assert fh.read() == b"sentinel"
+        os.unlink(dst_pq)
+        w1.drop_table(t_src, if_exists=True)
+    finally:
+        s1._close()
+        c1.close()
+
+    # Reopen and verify both 'cats' and 'Cats' persisted intact on disk
+    _, _, c2, s2 = _make_duckdb_session(tmp_path)
+    try:
+        assert dc.read_dataset("cats", session=s2).order_by("x").to_values("x") == [
+            1,
+            2,
+            3,
+        ]
+        assert dc.read_dataset("Cats", session=s2).order_by("x").to_values("x") == [999]
+    finally:
+        s2._close()
+        c2.close()
+
+
+def test_concurrent_claim_writer_no_and_insert_dataframe(tmp_path):
+    _, w, c, s = _make_duckdb_session(tmp_path)
+    try:
+        parts = w.create_parts_table("udf_conc_parts")
+
+        def claim(_):
+            with w.clone() as wh:
+                return wh.claim_writer_no(parts)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            claims = list(pool.map(claim, range(4)))
+        assert sorted(claims) == [0, 1, 2, 3]
+
+        tbl = w.create_dataset_rows_table(
+            "tmp_conc_df",
+            [sa.Column("v", Int64())],
+        )
+
+        def insert_batch(worker_idx: int):
+            tbl_arrow = pa.table({"v": [worker_idx * 1000 + i for i in range(250)]})
+            with w.clone() as wh:
+                return wh.db.insert_dataframe(tbl.name, tbl_arrow)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            counts = list(pool.map(insert_batch, range(4)))
+        assert counts == [250, 250, 250, 250]
+
+        rows = list(w.db.execute(sa.select(tbl.c.sys__id, tbl.c.v)))
+        assert len(rows) == 1000
+        assert len({r[0] for r in rows}) == 1000
+    finally:
+        s._close()
+        c.close()
+
+
+def test_nan_filter_reserved_column_and_parallel_guard(tmp_path):
+    _, _, c, s = _make_duckdb_session(tmp_path)
+    try:
+        # IEEE NaN filter via DataChain API
+        vals = (
+            dc.read_values(f=[0.1, float("nan"), 0.9], session=s)
+            .filter(C("f") > 0.5)
+            .to_values("f")
+        )
+        assert vals == [0.9]
+
+        # DuckDB reserved keyword as signal name
+        dc.read_values(qualify=[10, 20], session=s).save("reserved_col_ds")
+        assert dc.read_dataset("reserved_col_ds", session=s).order_by(
+            "qualify"
+        ).to_values("qualify") == [10, 20]
+
+        # Computed GROUP BY alias via DataChain API
+        grouped = (
+            dc.read_values(x=["a", "b", "cc"], session=s)
+            .group_by(
+                n=func.count(),
+                partition_by=func.string.length("x").label("x"),
+            )
+            .order_by("x")
+            .to_list("x", "n")
+        )
+        assert grouped == [(1, 2), (2, 1)]
+
+        # parallel > 1 runs through coordinator-only multi-process execution
+        mapped = (
+            dc.read_values(x=[1, 2, 3, 4], session=s)
+            .settings(parallel=2)
+            .map(y=lambda x: x * 10, output=int)
+            .order_by("x")
+            .to_values("y")
+        )
+        assert mapped == [10, 20, 30, 40]
+    finally:
+        s._close()
+        c.close()
+
+
+def test_checkpoint_gc_and_lock_fallback(tmp_path):
+    # 1. Checkpoint GC detaches & deletes expired run-group `.duckdb` files
+    m1, w1, c1, s1 = _make_duckdb_session(tmp_path)
+    rg = "rg-gc-test"
+    try:
+        job_id = m1.create_job(name="gc-job", query="q", run_group_id=rg)
+        prev_job = Session._CURRENT_JOB
+        Session._CURRENT_JOB = SimpleNamespace(id=job_id, run_group_id=rg)
+        try:
+            assert w1.db.ensure_checkpoint_db() is not None
+            cp = m1.get_or_create_checkpoint(job_id, "h1")
+            w1.create_udf_table([sa.Column("v", Int64())], name=cp.table_name)
+        finally:
+            Session._CURRENT_JOB = prev_job
+        m1.set_job_status(job_id, JobStatus.COMPLETE)
+        # Without an active job, ensure_checkpoint_db() returns None (no stale alias)
+        assert w1.db.ensure_checkpoint_db() is None
+    finally:
+        s1._close()
+        c1.close()
+
+    cp_files_before = [
+        f for f in os.listdir(tmp_path / "checkpoints") if f.endswith(".duckdb")
+    ]
+    assert len(cp_files_before) == 1
+
+    # Fresh GC warehouse (no active job) cleans up expired checkpoints + .duckdb file
+    _, _, c2, s2 = _make_duckdb_session(tmp_path)
+    try:
+        removed = c2.cleanup_checkpoints(ttl_seconds=0)
+        assert removed == 1
+        assert [
+            f for f in os.listdir(tmp_path / "checkpoints") if f.endswith(".duckdb")
+        ] == []
+    finally:
+        s2._close()
+        c2.close()
+
+    # 2. Lock contention falls back to None and retries once released;
+    #    non-lock I/O errors propagate
+    w_a = DuckDBWarehouse(
+        datasets_dir=str(tmp_path / "d_lock"),
+        checkpoints_dir=str(tmp_path / "cp_lock"),
+        temp_dir=str(tmp_path / "t_lock"),
+    )
+    w_b = DuckDBWarehouse(
+        datasets_dir=str(tmp_path / "d_lock"),
+        checkpoints_dir=str(tmp_path / "cp_lock"),
+        temp_dir=str(tmp_path / "t_lock"),
+    )
+    try:
+        assert w_a.db.ensure_checkpoint_db("rg-retry") is not None
+        assert w_b.db.ensure_checkpoint_db("rg-retry") is None
+        w_a.close_on_exit()
+        assert w_b.db.ensure_checkpoint_db("rg-retry") is not None
+    finally:
+        w_a.close_on_exit()
+        w_b.close_on_exit()
+
+    # Non-lock error (e.g. file exists at checkpoints_dir path) must propagate
+    bad_cp = tmp_path / "not_a_dir"
+    bad_cp.write_text("file")
+    w_bad = DuckDBWarehouse(
+        datasets_dir=str(tmp_path / "d_bad"),
+        checkpoints_dir=str(bad_cp),
+        temp_dir=str(tmp_path / "t_bad"),
+    )
+    try:
+        with pytest.raises(OSError):
+            w_bad.db.ensure_checkpoint_db("rg-bad")
+    finally:
+        w_bad.close_on_exit()
+
+
+def test_orphan_tmp_parquet_cleanup(tmp_path):
+    ds_dir = tmp_path / "orphan_ds"
+    ds_dir.mkdir()
+    stale = ds_dir / f".{'a' * 32}.tmp.parquet"
+    fresh = ds_dir / f".{'b' * 32}.tmp.parquet"
+    other = ds_dir / ".keep"
+    stale.write_bytes(b"stale")
+    fresh.write_bytes(b"fresh")
+    other.write_bytes(b"keep")
+    old_ts = time.time() - 7200
+    os.utime(stale, (old_ts, old_ts))
+
+    w_orph = DuckDBWarehouse(
+        datasets_dir=str(ds_dir),
+        checkpoints_dir=str(tmp_path / "orphan_cp"),
+        temp_dir=str(tmp_path / "orphan_tmp"),
+    )
+    try:
+        w_orph.list_tables()
+        assert not stale.exists()
+        assert fresh.exists()
+        assert other.exists()
+    finally:
+        w_orph.close_on_exit()
+
+
+def test_strict_in_memory_and_true_lazy_init(tmp_path):
+    # 1. Strict in_memory=True ignores temp_dir and sets temp_directory=''
+    unused_tmp = tmp_path / "should_not_exist"
+    w_mem = DuckDBWarehouse(temp_dir=str(unused_tmp), in_memory=True)
+    try:
+        assert w_mem.db._root.temp_dir is None
+        rows = list(w_mem.db.execute_str("SELECT current_setting('temp_directory')"))
+        assert rows == [("",)]
+        assert not unused_tmp.exists()
+    finally:
+        w_mem.close_on_exit()
+
+    # 2. True lazy init: constructing DuckDBWarehouse / Catalog / SQLite serializer
+    #    in a fresh subprocess never imports `duckdb` or creates spill dir
+    env = {
+        **os.environ,
+        "DATACHAIN_ROOT_DIR": str(tmp_path / "lazy_root"),
+        "DATACHAIN_NO_ANALYTICS": "1",
+    }
+    code = (
+        "import os, sys\n"
+        "from datachain.data_storage.sqlite import SQLiteMetastore\n"
+        "from datachain.data_storage.serializer import deserialize\n"
+        # SQLiteMetastore serialize/deserialize must NOT import duckdb
+        "sm = SQLiteMetastore(db_file=':memory:')\n"
+        "raw = sm.serialize()\n"
+        "sm2 = deserialize(raw)\n"
+        "sm.close_on_exit(); sm2.close_on_exit()\n"
+        "assert 'duckdb' not in sys.modules\n"
+        "assert 'datachain.data_storage.duckdb' not in sys.modules\n"
+        # Constructing, cloning, serializing, and closing DuckDBWarehouse must NOT
+        # import the native `duckdb` package or create temp_dir!
+        "from datachain.data_storage.duckdb import DuckDBWarehouse\n"
+        f"tmp_dir = {str(tmp_path / 'lazy_spill')!r}\n"
+        "dw = DuckDBWarehouse(temp_dir=tmp_dir)\n"
+        "_ = dw.dialect\n"
+        "dw_clone = dw.clone()\n"
+        "dw_raw = dw.serialize()\n"
+        "dw_deser = deserialize(dw_raw)\n"
+        "dw_deser.close_on_exit(); dw_clone.close(); dw.close_on_exit()\n"
+        "assert 'duckdb' not in sys.modules, 'duckdb imported eagerly!'\n"
+        "assert not os.path.exists(tmp_dir), 'spill dir created eagerly!'\n"
+        # Metadata-only CLI `datachain ds ls` with DuckDB must NOT import duckdb
+        "from datachain.cli import main as cli_main\n"
+        "assert cli_main(['ds', 'ls']) == 0\n"
+        "assert 'duckdb' not in sys.modules, 'duckdb imported by CLI ds ls!'\n"
+    )
+    env["DATACHAIN_WAREHOUSE"] = "datachain.data_storage.DuckDBWarehouse"
+    subprocess.run([sys.executable, "-c", code], env=env, check=True)  # noqa: S603
+
+
+def test_r2_bool_arg_link_fallback_and_nan_df(tmp_path, monkeypatch):
+    from datachain.data_storage.duckdb import _publish_no_clobber
+    from datachain.sql.types import Float64
+
+    # 1. String boolean parsing for in_memory ("false"/"0"/"" -> False)
+    for raw_false in ("false", "False", "0", "", "no", "off"):
+        w_f = DuckDBWarehouse(
+            datasets_dir=str(tmp_path / "bool_ds"),
+            checkpoints_dir=str(tmp_path / "bool_cp"),
+            temp_dir=str(tmp_path / "bool_tmp"),
+            in_memory=raw_false,
+        )
+        try:
+            assert w_f.db._root.in_memory is False
+            assert w_f.db._root.datasets_dir is not None
+        finally:
+            w_f.close_on_exit()
+    for raw_true in ("true", "1", "yes"):
+        w_t = DuckDBWarehouse(in_memory=raw_true)
+        try:
+            assert w_t.db._root.in_memory is True
+            assert w_t.db._root.datasets_dir is None
+        finally:
+            w_t.close_on_exit()
+
+    # 2. _publish_no_clobber falls back cleanly when os.link raises EOPNOTSUPP
+    src1 = tmp_path / "src1.parquet"
+    dst1 = tmp_path / "dst1.parquet"
+    src1.write_bytes(b"ok")
+
+    def fake_link(_s, _d):
+        raise OSError(errno.EOPNOTSUPP, "hardlinks unsupported")
+
+    monkeypatch.setattr(os, "link", fake_link)
+    _publish_no_clobber(str(src1), str(dst1))
+    assert dst1.read_bytes() == b"ok" and not src1.exists()
+    src2 = tmp_path / "src2.parquet"
+    src2.write_bytes(b"clobber")
+    with pytest.raises(TableRenameError):
+        _publish_no_clobber(str(src2), str(dst1))
+    assert dst1.read_bytes() == b"ok"
+    monkeypatch.undo()
+
+    # 3. insert_dataframe preserves float NaN separately from SQL NULL
+    nan_dir = tmp_path / "nan_df"
+    nan_dir.mkdir()
+    _, w_df, c_df, s_df = _make_duckdb_session(nan_dir)
+    try:
+        tbl = w_df.create_dataset_rows_table(
+            "tmp_nan_df",
+            [sa.Column("f_np", Float64()), sa.Column("f_obj", Float64())],
+        )
+        arrow_tbl = pa.table(
+            {
+                "f_np": pa.array([1.5, float("nan"), 2.5], from_pandas=False),
+                "f_obj": pa.array([1.0, float("nan"), None], from_pandas=False),
+            }
+        )
+        assert w_df.db.insert_dataframe(tbl.name, arrow_tbl) == 3
+        rows = list(
+            w_df.db.execute_str(
+                f"SELECT f_np, isnan(f_np), f_np IS NULL, "  # noqa: S608
+                f"f_obj, isnan(f_obj), f_obj IS NULL FROM {tbl.name} ORDER BY sys__id"
+            )
+        )
+        assert rows[0] == (1.5, False, False, 1.0, False, False)
+        assert math.isnan(rows[1][0]) and rows[1][1] is True and rows[1][2] is False
+        assert math.isnan(rows[1][3]) and rows[1][4] is True and rows[1][5] is False
+        assert rows[2] == (2.5, False, False, None, None, True)
+        w_df.drop_table(tbl, if_exists=True)
+    finally:
+        s_df._close()
+        c_df.close()
+
+
+def test_r2_managed_glob_path_and_standalone_checkpoint_gc(tmp_path):
+    # 1. Managed Parquet inside a directory with glob metacharacters (`dir[1]`)
+    glob_root = tmp_path / "dir[1]"
+    glob_root.mkdir()
+    (tmp_path / "dir1" / "datasets").mkdir(parents=True)
+    _, _, c_g1, s_g1 = _make_duckdb_session(glob_root)
+    try:
+        dc.read_values(v=[10, 20], session=s_g1).save("glob_managed")
+    finally:
+        s_g1._close()
+        c_g1.close()
+    _, _, c_g2, s_g2 = _make_duckdb_session(glob_root)
+    try:
+        assert dc.read_dataset("glob_managed", session=s_g2).order_by("v").to_values(
+            "v"
+        ) == [10, 20]
+    finally:
+        s_g2._close()
+        c_g2.close()
+
+    # 2. Standalone job (NULL run_group_id in metastore) checkpoint GC removes .duckdb
+    gc_dir = tmp_path / "standalone_gc"
+    gc_dir.mkdir()
+    m_st, w_st, c_st, s_st = _make_duckdb_session(gc_dir)
+    prev_job = Session._CURRENT_JOB
+    try:
+        job_id = m_st.create_job(name="standalone", query="q", run_group_id=None)
+        # Force NULL run_group_id to exercise legacy standalone job GC path
+        m_st.db.execute_str(
+            "UPDATE jobs SET run_group_id = NULL WHERE id = ?", [job_id]
+        )
+        Session._CURRENT_JOB = SimpleNamespace(id=job_id, run_group_id=None)
+        assert w_st.db.ensure_checkpoint_db() is not None
+        cp = m_st.get_or_create_checkpoint(job_id, "h_st")
+        w_st.create_udf_table([sa.Column("v", Int64())], name=cp.table_name)
+        m_st.set_job_status(job_id, JobStatus.COMPLETE)
+    finally:
+        Session._CURRENT_JOB = None
+        s_st._close()
+        c_st.close()
+    assert len(os.listdir(gc_dir / "checkpoints")) == 1
+    _, _, c_st2, s_st2 = _make_duckdb_session(gc_dir)
+    try:
+        assert c_st2.cleanup_checkpoints(ttl_seconds=0) == 1
+        assert [
+            f for f in os.listdir(gc_dir / "checkpoints") if f.endswith(".duckdb")
+        ] == []
+    finally:
+        Session._CURRENT_JOB = prev_job
+        s_st2._close()
+        c_st2.close()
+
+
+@pytest.mark.parametrize("parts_first", [False, True])
+def test_checkpoint_storage_pinned_for_execution_attempt_after_lock(
+    tmp_path, parts_first
+):
+    import duckdb
+
+    from datachain.data_storage.duckdb import _checkpoint_db_path
+    from datachain.data_storage.schema import parts_table_name
+
+    run_dir = tmp_path / f"cp_pin_{int(parts_first)}"
+    run_dir.mkdir()
+    m, w, c, s = _make_duckdb_session(run_dir)
+    prev_job = Session._CURRENT_JOB
+    rg = "rg-pinned-attempt"
+    job_id = m.create_job(name="pinned-job", query="q", run_group_id=rg)
+    cp_dir = str(run_dir / "checkpoints")
+    os.makedirs(cp_dir, exist_ok=True)
+    cp_path = _checkpoint_db_path(cp_dir, rg)
+    partial_name = f"udf_{job_id.replace('-', '')}_hash1_partial"
+    parts_name = parts_table_name(partial_name)
+
+    lock_conn = duckdb.connect(cp_path)
+    try:
+        Session._CURRENT_JOB = SimpleNamespace(id=job_id, run_group_id=rg)
+        if parts_first:
+            parts_tbl = w.create_parts_table(parts_name)
+            # Release lock before creating companion partial output table.
+            lock_conn.close()
+            lock_conn = None
+            partial_tbl = w.create_udf_table(
+                [sa.Column("v", Int64())], name=partial_name
+            )
+        else:
+            partial_tbl = w.create_udf_table(
+                [sa.Column("v", Int64())], name=partial_name
+            )
+            # Release lock before creating companion _parts ledger table.
+            lock_conn.close()
+            lock_conn = None
+            parts_tbl = w.create_parts_table(parts_name)
+
+        # Both tables MUST be pinned in memory (never split across memory and cp).
+        assert w.db._find_table_db(partial_name) == "memory"
+        assert w.db._find_table_db(parts_name) == "memory"
+
+        # Single-transaction write to both partial + _parts must succeed!
+        w.insert_block(
+            partial_tbl,
+            ["sys__id", "sys__rand", "v"],
+            [(1, 100, 42)],
+            parts=parts_tbl,
+            ledger=[(1, 0, 1, 1)],
+        )
+        assert w.table_rows_count(partial_tbl) == 1
+        assert w.table_rows_count(parts_tbl) == 1
+    finally:
+        if lock_conn is not None:
+            lock_conn.close()
+        Session._CURRENT_JOB = prev_job
+        s._close()
+        c.close()
+
+
+def test_int_hash_64_column_named_x_and_v(tmp_path):
+    _, _, c, s = _make_duckdb_session(tmp_path)
+    try:
+        rows = (
+            dc.read_values(x=[1, 2, -3], v=[10, 20, 30], session=s)
+            .mutate(hx=func.int_hash_64("x"), hv=func.int_hash_64("v"))
+            .order_by("x")
+            .to_list("x", "hx", "hv")
+        )
+        assert len(rows) == 3
+        assert len({r[1] for r in rows}) == 3
+        assert len({r[2] for r in rows}) == 3
+    finally:
+        s._close()
+        c.close()
+
+
+def test_untyped_float_nan_filter_and_between(tmp_path):
+    _, _, c, s = _make_duckdb_session(tmp_path)
+    try:
+        chain = dc.read_values(
+            id=[1, 2, 3, 4],
+            score=[float("nan"), 0.2, 0.9, None],
+            output={"id": int, "score": float | None},
+            session=s,
+        )
+        # Untyped C("score") compared to float and int literals must exclude NaN
+        assert chain.filter(C("score") > 0.5).to_values("score") == [0.9]
+        assert chain.filter(C("score") > 0).order_by("id").to_values("score") == [
+            0.2,
+            0.9,
+        ]
+        assert chain.filter(C("score") != 0.9).order_by("id").to_values("id") == [1, 2]
+        assert chain.filter((-C("score")) > -0.5).to_values("score") == [0.2]
+
+        # BETWEEN / NOT BETWEEN must follow IEEE 754 NaN semantics
+        assert chain.filter(C("score").between(0.0, 1.0)).order_by("id").to_values(
+            "id"
+        ) == [2, 3]
+        assert chain.filter(C("score").between(0.0, float("nan"))).count() == 0
+        assert chain.filter(~C("score").between(0.0, 1.0)).to_values("id") == [1]
+    finally:
+        s._close()
+        c.close()
+
+
+def test_move_dataset_case_differing_names_metadata_only(tmp_path):
+    from datachain.error import DatasetNotFoundError
+
+    _, w, c, s = _make_duckdb_session(tmp_path)
+    try:
+        dc.read_values(v=[1, 2], session=s).save("Alpha")
+        dc.read_values(v=[3, 4], session=s).save("beta")
+        beta_tbl = w.dataset_table_name(
+            c.get_dataset("beta", versions=["1.0.0"]), "1.0.0"
+        )
+
+        dc.move_dataset("beta", "alpha", session=s)
+
+        # Physical identity is invariant; both "Alpha" and "alpha" coexist cleanly.
+        assert (
+            w.dataset_table_name(c.get_dataset("alpha", versions=["1.0.0"]), "1.0.0")
+            == beta_tbl
+        )
+        assert dc.read_dataset("Alpha", session=s).order_by("v").to_values("v") == [
+            1,
+            2,
+        ]
+        assert dc.read_dataset("alpha", session=s).order_by("v").to_values("v") == [
+            3,
+            4,
+        ]
+        with pytest.raises(DatasetNotFoundError):
+            c.get_dataset("beta")
+    finally:
+        s._close()
+        c.close()
+
+
+def test_studio_pull_preserves_arrow_int64_and_nan(tmp_path):
+    import io
+
+    from datachain.catalog.catalog import DatasetRowsFetcher
+    from datachain.sql.types import DateTime, Float64
+
+    _, w, c, s = _make_duckdb_session(tmp_path)
+    try:
+        big1 = (1 << 53) + 1
+        big2 = (1 << 62) + 7
+        ts = 1700000000.25
+        pq_tbl = pa.table(
+            {
+                "sys__id": pa.array([10, 20, 30], type=pa.int64()),
+                "big": pa.array([big1, None, big2], type=pa.int64()),
+                "score": pa.array([1.5, float("nan"), None], type=pa.float64()),
+                "ts": pa.array([ts, None, ts + 1.0], type=pa.float64()),
+            }
+        )
+        buf = io.BytesIO()
+        pq.write_table(pq_tbl, buf)
+        raw_bytes = buf.getvalue()
+
+        tbl = w.create_dataset_rows_table(
+            "tmp_studio_arrow",
+            [
+                sa.Column("big", Int64(), nullable=True),
+                sa.Column("score", Float64(), nullable=True),
+                sa.Column("ts", DateTime(), nullable=True),
+            ],
+        )
+
+        class _DummyFetcher(DatasetRowsFetcher):
+            def __init__(self):
+                self.warehouse = w
+                self.temp_table_name = tbl.name
+                self.schema = {"big": Int64, "score": Float64, "ts": DateTime}
+                self.last_status_check = time.time()
+                self.progress_bar = None
+                self._count = 0
+
+            def should_check_for_status(self):
+                return False
+
+            def get_parquet_content(self, url):
+                return raw_bytes
+
+            def increase_counter(self, n):
+                self._count += n
+
+            def update_progress_bar(self, _bar):
+                pass
+
+        fetcher = _DummyFetcher()
+        fetcher.do_task(["https://example.invalid/chunk.parquet"])
+        assert fetcher._count == 3
+
+        rows = list(
+            w.db.execute_str(
+                f"SELECT big, score, isnan(score), score IS NULL, ts "  # noqa: S608
+                f"FROM {tbl.name} ORDER BY sys__id"
+            )
+        )
+        assert rows[0][0] == big1 and rows[0][1] == 1.5 and rows[0][3] is False
+        assert rows[0][4] is not None
+        assert rows[1][0] is None and math.isnan(rows[1][1]) and rows[1][2] is True
+        assert rows[1][3] is False and rows[1][4] is None
+        assert rows[2][0] == big2 and rows[2][1] is None and rows[2][3] is True
+        w.drop_table(tbl, if_exists=True)
+    finally:
+        s._close()
+        c.close()
+
+
+def test_union_regenerated_sys_rand_uniform_distribution(tmp_path):
+    _, _, c, s = _make_duckdb_session(tmp_path)
+    try:
+        a = dc.read_values(x=list(range(100)), session=s)
+        b = dc.read_values(x=list(range(100, 200)), session=s)
+        a.union(b).save("union_rand_ds")
+        rands = (
+            dc.read_dataset("union_rand_ds", session=s)
+            .settings(sys=True)
+            .to_values("sys.rand")
+        )
+        assert len(rands) == 200
+        assert len(set(rands)) == 200
+        # Must not be monotonic (unlike LCG on row_number) and must span the int63 range
+        diffs = [rands[i + 1] - rands[i] for i in range(len(rands) - 1)]
+        assert any(d < 0 for d in diffs) and any(d > 0 for d in diffs)
+        mid = (1 << 62) - 1
+        above_mid = sum(1 for r in rands if r > mid)
+        assert 50 < above_mid < 150
+    finally:
+        s._close()
+        c.close()
+
+
+def test_dead_pid_spill_cleanup_and_streaming_select(tmp_path):
+    tmp_dir = tmp_path / "spill_cleanup"
+    tmp_dir.mkdir()
+    stale_dir = tmp_dir / "root_99999999_deadbeef"
+    stale_dir.mkdir()
+    (stale_dir / "junk.tmp").write_bytes(b"stale")
+    live_dir = tmp_dir / f"root_{os.getpid()}_12345678"
+    live_dir.mkdir()
+
+    _, _, c, s = _make_duckdb_session(tmp_path)
+    w_spill = DuckDBWarehouse(
+        datasets_dir=str(tmp_path / "datasets"),
+        checkpoints_dir=str(tmp_path / "checkpoints"),
+        temp_dir=str(tmp_dir),
+    )
+    try:
+        w_spill.db._ensure_open()
+        if os.name != "nt":
+            assert not stale_dir.exists()
+        assert live_dir.exists()
+
+        # Streaming dataset_rows_select via cloned cursor + early exit cleanup
+        chain = dc.read_values(x=list(range(50)), session=s)
+        it = chain.to_iter("x")
+        first_three = [next(it)[0] for _ in range(3)]
+        assert len(first_three) == 3
+        it.close()
+    finally:
+        w_spill.close_on_exit()
+        s._close()
+        c.close()
+
+
+def test_euclidean_distance_fast_path_and_extreme_values(tmp_path):
+    _, _, c, s = _make_duckdb_session(tmp_path)
+    try:
+        rows = (
+            dc.read_values(
+                id=[1, 2, 3, 4, 5, 6, 7],
+                a=[
+                    [1.0, 2.0],
+                    [1.0, 2.0],
+                    [1e200, 0.0],
+                    [1e-200, 0.0],
+                    [1e308, 0.0],
+                    [float("nan"), 1.0],
+                    [1.0],
+                ],
+                b=[
+                    [4.0, 6.0],
+                    [1.0, 2.0],
+                    [0.0, 0.0],
+                    [0.0, 0.0],
+                    [-1e308, 0.0],
+                    [0.0, 1.0],
+                    [1.0, 2.0],
+                ],
+                session=s,
+            )
+            .mutate(d=func.array.euclidean_distance("a", "b"))
+            .order_by("id")
+            .to_list("id", "d")
+        )
+        by_id = dict(rows)
+        assert by_id[1] == pytest.approx(5.0)
+        assert by_id[2] == 0.0
+        assert by_id[3] == pytest.approx(1e200)
+        assert by_id[4] == pytest.approx(1e-200)
+        assert math.isnan(by_id[5])
+        assert math.isnan(by_id[6])
+        assert math.isnan(by_id[7])
+    finally:
+        s._close()
+        c.close()
+
+
+class _LongVideoDetails(dc.DataModel):
+    version: str
+    extra_long_metadata_field: int
+
+
+class _LongCameraView(dc.DataModel):
+    video: _LongVideoDetails
+
+
+class _LongVideosBundle(dc.DataModel):
+    observation_images_exterior_image_1_left: _LongCameraView | None = None
+
+
+def _score_long_model(videos: _LongVideosBundle) -> int:
+    cam = videos.observation_images_exterior_image_1_left
+    return cam.video.extra_long_metadata_field * 10 if cam is not None else -1
+
+
+def test_long_nested_datamodel_columns_save_filter_map_parallel(tmp_path):
+    _, w, c, s = _make_duckdb_session(tmp_path)
+    try:
+        bundles = [
+            _LongVideosBundle(
+                observation_images_exterior_image_1_left=_LongCameraView(
+                    video=_LongVideoDetails(
+                        version=f"v{i}", extra_long_metadata_field=i
+                    )
+                )
+            )
+            if i % 2 == 0
+            else _LongVideosBundle(observation_images_exterior_image_1_left=None)
+            for i in range(6)
+        ]
+        dc.read_values(
+            id=list(range(6)),
+            videos=bundles,
+            session=s,
+        ).save("long_nested_lerobot_ds")
+
+        ds = c.get_dataset("long_nested_lerobot_ds", versions=["1.0.0"])
+        tbl_cols = set(w.get_table(w.dataset_table_name(ds, "1.0.0")).c.keys())
+        col_ver = "videos__observation_images_exterior_image_1_left__video__version"
+        col_meta = (
+            "videos__observation_images_exterior_image_1_left"
+            "__video__extra_long_metadata_field"
+        )
+        col_tag = "videos__observation_images_exterior_image_1_left___type_tag"
+        assert len(col_ver) > 63
+        assert len(col_meta) > 70
+        assert {col_ver, col_meta, col_tag} <= tbl_cols
+
+        # read_dataset + filter on >70-char flattened column
+        filtered = (
+            dc.read_dataset("long_nested_lerobot_ds", session=s)
+            .filter(
+                C(
+                    "videos.observation_images_exterior_image_1_left"
+                    ".video.extra_long_metadata_field"
+                )
+                >= 2
+            )
+            .order_by("id")
+            .to_list(
+                "id",
+                "videos.observation_images_exterior_image_1_left.video.version",
+            )
+        )
+        assert filtered == [(2, "v2"), (4, "v4")]
+
+        # map with parallel=2 (coordinator UDF reading & writing >70-char columns)
+        mapped = (
+            dc.read_dataset("long_nested_lerobot_ds", session=s)
+            .settings(parallel=2)
+            .map(score=_score_long_model, output=int)
+            .order_by("id")
+            .to_list("id", "score")
+        )
+        assert mapped == [(0, 0), (1, -1), (2, 20), (3, -1), (4, 40), (5, -1)]
+    finally:
+        s._close()
+        c.close()
+
+
+def test_insert_block_arrow_roundtrip_all_types_and_fallback(tmp_path, mocker):
+    from datachain.sql.types import (
+        JSON,
+        Array,
+        Binary,
+        Boolean,
+        DateTime,
+        Float32,
+        Float64,
+        Int32,
+        SQLType,
+        UInt32,
+        UInt64,
+    )
+
+    _, w, c, s = _make_duckdb_session(tmp_path)
+    try:
+        cols = [
+            sa.Column("s", SQLType.as_nullable(String)),
+            sa.Column("b", SQLType.as_nullable(Boolean)),
+            sa.Column("i32", SQLType.as_nullable(Int32)),
+            sa.Column("u32", SQLType.as_nullable(UInt32)),
+            sa.Column("i64", SQLType.as_nullable(Int64)),
+            sa.Column("u64", SQLType.as_nullable(UInt64)),
+            sa.Column("f32", SQLType.as_nullable(Float32)),
+            sa.Column("f64", SQLType.as_nullable(Float64)),
+            sa.Column("dt", SQLType.as_nullable(DateTime)),
+            sa.Column("bin", SQLType.as_nullable(Binary)),
+            sa.Column("js", SQLType.as_nullable(JSON)),
+            sa.Column("arr_s", SQLType.as_nullable(Array(String()))),
+            sa.Column("arr_f", SQLType.as_nullable(Array(Float64()))),
+            sa.Column("arr_j", SQLType.as_nullable(Array(JSON()))),
+            sa.Column("arr_u", SQLType.as_nullable(Array(UInt64()))),
+        ]
+        tbl = w.create_dataset_rows_table("tmp_all_types_bulk", cols)
+        parts = w.create_parts_table("tmp_all_types_bulk_parts")
+        col_names = [col.name for col in cols] + ["sys__id"]
+        codec = w.row_codec([*cols, sa.Column("sys__id", Int64())])
+
+        t0 = datetime(2024, 6, 15, 12, 30, 45, 123456, tzinfo=UTC)
+        t_naive = datetime(2024, 1, 2, 3, 4, 5)
+        u64_big = (1 << 64) - 1
+
+        raw_rows = []
+        for i in range(1, 25):  # > 16 rows -> triggers Arrow bulk path
+            if i == 1:
+                raw_rows.append(
+                    (
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        i,
+                    )
+                )
+            elif i == 2:
+                raw_rows.append(
+                    (
+                        "nan_row",
+                        False,
+                        -42,
+                        0,
+                        -(1 << 60),
+                        u64_big,
+                        float("nan"),
+                        float("nan"),
+                        t_naive,
+                        b"\x00\xff",
+                        {"k": [1, 2]},
+                        ["a", None, "b"],
+                        [1, 2.5, float("nan"), None],
+                        [{"x": 1}, None],
+                        [0, u64_big],
+                        i,
+                    )
+                )
+            else:
+                raw_rows.append(
+                    (
+                        f"s_{i}",
+                        bool(i % 2),
+                        i,
+                        i * 2,
+                        i * 1000,
+                        i * 10,
+                        float(i) * 0.5,
+                        i if i % 3 == 0 else float(i) + 0.25,
+                        t0,
+                        f"b_{i}".encode(),
+                        {"i": i},
+                        [f"t_{i}"],
+                        [float(i)],
+                        [{"n": i}],
+                        [i],
+                        i,
+                    )
+                )
+
+        encoded_rows = [codec.encode(r) for r in raw_rows]
+        ledger = [(i, 0, i, i) for i in range(1, 25)]
+
+        reg_spy = mocker.spy(w.db, "_insert_registered")
+        w.insert_block(tbl, col_names, encoded_rows, parts=parts, ledger=ledger)
+        assert reg_spy.call_count == 2  # both bulk rows and bulk ledger used Arrow
+
+        fetched = list(
+            w.dataset_rows_select(
+                sa.select(*(tbl.c[n] for n in col_names)).order_by(tbl.c.sys__id)
+            )
+        )
+        assert len(fetched) == 24
+        assert fetched[0] == (None,) * 15 + (1,)
+        r2 = fetched[1]
+        assert r2[0] == "nan_row"
+        assert r2[1] is False
+        assert r2[2] == -42
+        assert r2[3] == 0
+        assert r2[4] == -(1 << 60)
+        assert r2[5] == u64_big
+        assert math.isnan(r2[6]) and math.isnan(r2[7])
+        assert r2[8] == t_naive.replace(tzinfo=UTC)
+        assert r2[9] == b"\x00\xff"
+        assert r2[10] == {"k": [1, 2]}
+        assert r2[11] == ["a", None, "b"]
+        assert r2[12][0] == 1.0 and r2[12][1] == 2.5
+        assert math.isnan(r2[12][2]) and r2[12][3] is None
+        assert r2[13] == [{"x": 1}, None]
+        assert r2[14] == [0, u64_big]
+        assert r2[15] == 2
+        assert w.table_rows_count(parts) == 24
+
+        # Direct insert_block with bytearray + naive datetime (> 16 rows) uses Arrow
+        direct_rows = [
+            (
+                f"ba_{i}",
+                True,
+                i,
+                i,
+                i,
+                i,
+                1.0,
+                1.0,
+                t_naive,
+                bytearray(b"\x01\x02"),
+                '{"ok": true}',
+                [],
+                [],
+                [],
+                [],
+                50 + i,
+            )
+            for i in range(20)
+        ]
+        reg_spy.reset_mock()
+        w.insert_block(tbl, col_names, direct_rows)
+        assert reg_spy.call_count == 1
+        assert w.table_rows_count(tbl) == 44
+
+        # Exotic fallback path: raw dicts in JSON column (bypassing RowCodec) > 16 rows
+        fallback_rows = [
+            (
+                f"fb_{i}",
+                True,
+                i,
+                i,
+                i,
+                i,
+                1.0,
+                1.0,
+                t0,
+                b"x",
+                {"raw_dict": i},
+                [],
+                [],
+                [],
+                [],
+                100 + i,
+            )
+            for i in range(20)
+        ]
+        execmany_spy = mocker.spy(w.db, "executemany")
+        w.insert_block(tbl, col_names, fallback_rows)
+        assert execmany_spy.call_count == 1
+        assert w.table_rows_count(tbl) == 64
+        w.drop_table(tbl, if_exists=True)
+        w.drop_table(parts, if_exists=True)
+    finally:
+        s._close()
+        c.close()
+
+
+def test_bulk_listing_insert_500k_performance(tmp_path):
+    _, w, c, s = _make_duckdb_session(tmp_path)
+    try:
+        columns = w.dataset_row_cls.listing_columns()
+        names = [col.name for col in columns]
+        tbl = w.create_dataset_rows_table("tmp_perf_listing_500k", columns=columns)
+
+        n_rows = 500_000
+        ts0 = datetime(2024, 6, 15, 0, 0, 0, tzinfo=UTC)
+        # Stored-form listing tuples matching listing_columns() order
+        defaults_by_name = {
+            "file__source": "s3://bench-bucket",
+            "file__size": 4096,
+            "file__version": "",
+            "file__etag": "deadbeef",
+            "file__is_latest": True,
+            "file__last_modified": ts0,
+            "file__location": None,
+            "file__dir_type": 0,
+            "file__md5": "",
+        }
+        path_idx = names.index("file__path")
+        size_idx = names.index("file__size")
+        base_row = [defaults_by_name.get(name) for name in names]
+
+        rows: list[tuple] = []
+        for i in range(n_rows):
+            row = base_row.copy()
+            row[path_idx] = f"prefix/shard_{i // 1000:04d}/obj_{i:07d}.bin"
+            row[size_idx] = i
+            rows.append(tuple(row))
+
+        t0 = time.perf_counter()
+        w.insert_stored_rows(tbl, names, rows, batch_size=50_000)
+        elapsed = time.perf_counter() - t0
+        throughput = n_rows / elapsed
+        print(
+            f"\n[perf] DuckDB 500K listing insert: "
+            f"{elapsed:.3f}s ({throughput:,.0f} rows/sec)"
+        )
+
+        assert w.table_rows_count(tbl) == n_rows
+        assert elapsed < 15.0, (
+            f"500K insert too slow: {elapsed:.3f}s ({throughput:,.0f} rows/sec)"
+        )
+
+        # Verify exact values at boundaries and midpoint
+        sample = list(
+            w.dataset_rows_select(
+                sa.select(
+                    tbl.c.sys__id,
+                    tbl.c.file__source,
+                    tbl.c.file__path,
+                    tbl.c.file__size,
+                    tbl.c.file__is_latest,
+                    tbl.c.file__last_modified,
+                )
+                .where(tbl.c.sys__id.in_([1, 250_000, n_rows]))
+                .order_by(tbl.c.sys__id)
+            )
+        )
+        assert sample == [
+            (1, "s3://bench-bucket", "prefix/shard_0000/obj_0000000.bin", 0, True, ts0),
+            (
+                250_000,
+                "s3://bench-bucket",
+                "prefix/shard_0249/obj_0249999.bin",
+                249_999,
+                True,
+                ts0,
+            ),
+            (
+                500_000,
+                "s3://bench-bucket",
+                "prefix/shard_0499/obj_0499999.bin",
+                499_999,
+                True,
+                ts0,
+            ),
+        ]
+        w.drop_table(tbl, if_exists=True)
+    finally:
+        s._close()
+        c.close()
+
+
+def test_insert_block_arrow_float32_overflow_raises_conversion_error(tmp_path, mocker):
+    import duckdb
+
+    from datachain.sql.types import Array, Float32
+
+    _, w, c, s = _make_duckdb_session(tmp_path)
+    try:
+        tbl = w.create_dataset_rows_table(
+            "tmp_f32_ovf",
+            [sa.Column("f32", Float32()), sa.Column("arr_f32", Array(Float32()))],
+        )
+        execmany_spy = mocker.spy(w.db, "executemany")
+
+        # Scalar Float32 overflow on bulk (> 16 rows) must raise ConversionException
+        scalar_rows = [(1e40 if i == 10 else float(i), [1.0], i) for i in range(1, 22)]
+        with pytest.raises(duckdb.ConversionException):
+            w.insert_block(tbl, ["f32", "arr_f32", "sys__id"], scalar_rows)
+        assert execmany_spy.call_count == 0
+        assert w.table_rows_count(tbl) == 0
+
+        # Array(Float32) overflow on bulk (> 16 rows) must raise ConversionException
+        arr_rows = [(1.0, [1e40] if i == 10 else [float(i)], i) for i in range(1, 22)]
+        with pytest.raises(duckdb.ConversionException):
+            w.insert_block(tbl, ["f32", "arr_f32", "sys__id"], arr_rows)
+        assert execmany_spy.call_count == 0
+        assert w.table_rows_count(tbl) == 0
+
+        w.drop_table(tbl, if_exists=True)
+    finally:
+        s._close()
+        c.close()
+
+
+def test_insert_block_arrow_preserves_constraint_exception(tmp_path):
+    import duckdb
+
+    _, w, c, s = _make_duckdb_session(tmp_path)
+    try:
+        w.db._ensure_open()
+        w.db.conn.execute("CREATE TABLE tmp_pk_bulk (id BIGINT PRIMARY KEY, v VARCHAR)")
+        tbl = w.get_table("tmp_pk_bulk")
+
+        # Duplicate primary key in > 16 row Arrow bulk insert must surface
+        # ConstraintException, never TransactionException from unregister()
+        rows = [(i, f"v{i}") for i in range(1, 20)]
+        rows.append((1, "dup"))
+        with pytest.raises(duckdb.ConstraintException):
+            w.insert_block(tbl, ["id", "v"], rows)
+
+        # Transaction rolled back cleanly and connection remains usable
+        assert w.table_rows_count(tbl) == 0
+        w.insert_block(tbl, ["id", "v"], [(i, f"ok{i}") for i in range(1, 20)])
+        assert w.table_rows_count(tbl) == 19
+        w.drop_table(tbl, if_exists=True)
+    finally:
+        s._close()
+        c.close()
+
+
+def test_insert_block_arrow_array_normalization_and_type_fallback(tmp_path, mocker):
+    import duckdb
+
+    from datachain.sql.types import Array, DateTime, Float64, Int32, SQLType
+
+    _, w, c, s = _make_duckdb_session(tmp_path)
+    try:
+        cols = [
+            sa.Column("arr_f64", SQLType.as_nullable(Array(Float64()))),
+            sa.Column("arr_i64", SQLType.as_nullable(Array(Int64()))),
+            sa.Column("arr_dt", SQLType.as_nullable(Array(DateTime()))),
+            sa.Column("i32", SQLType.as_nullable(Int32())),
+            sa.Column("dt", SQLType.as_nullable(DateTime())),
+        ]
+        tbl = w.create_dataset_rows_table("tmp_arr_norm", cols)
+        col_names = ["arr_f64", "arr_i64", "arr_dt", "i32", "dt", "sys__id"]
+        naive_dt = datetime(2024, 3, 4, 5, 6, 7)
+
+        # Array(Float64) with [1.0, 2**54], Array(Int64) with [1, True],
+        # and Array(DateTime) with naive datetime + None must stay on Arrow path
+        rows = [
+            (
+                [1.0, 2**54],
+                [1, True],
+                [naive_dt, None],
+                i,
+                naive_dt,
+                i,
+            )
+            for i in range(1, 22)
+        ]
+        execmany_spy = mocker.spy(w.db, "executemany")
+        reg_spy = mocker.spy(w.db, "_insert_registered")
+        w.insert_block(tbl, col_names, rows)
+        assert reg_spy.call_count == 1
+        assert execmany_spy.call_count == 0
+
+        got = list(
+            w.dataset_rows_select(
+                sa.select(tbl.c.arr_f64, tbl.c.arr_i64, tbl.c.arr_dt).where(
+                    tbl.c.sys__id == 1
+                )
+            )
+        )
+        assert got == [
+            ([1.0, float(2**54)], [1, 1], [naive_dt.replace(tzinfo=UTC), None])
+        ]
+
+        # Direct insert_block with Int32(1.9) must fall back to executemany
+        # so DuckDB rounds 1.9 -> 2 identically to small batches (not Arrow trunc 1)
+        float_for_int_rows = [(None, None, None, 1.9, None, 100 + i) for i in range(20)]
+        w.insert_block(tbl, col_names, float_for_int_rows)
+        assert execmany_spy.call_count == 1
+        (val_i32,) = w.db.conn.execute(
+            "SELECT i32 FROM tmp_arr_norm WHERE sys__id = 100"
+        ).fetchone()
+        assert val_i32 == 2
+
+        # Direct insert_block with DateTime(0) must fall back to executemany and fail
+        # identically to small batches (not silently interpret 0 as epoch)
+        int_for_dt_rows = [(None, None, None, None, 0, 200 + i) for i in range(20)]
+        with pytest.raises(duckdb.ConversionException):
+            w.insert_block(tbl, col_names, int_for_dt_rows)
+        assert execmany_spy.call_count == 2
+
+        w.drop_table(tbl, if_exists=True)
+    finally:
+        s._close()
+        c.close()
+
+
+def test_cgroup_memory_limit_detection_and_env_override(tmp_path, monkeypatch):
+    from datachain.data_storage import duckdb as ddb
+    from datachain.error import DataChainError
+
+    v2 = tmp_path / "memory.max"
+    v1 = tmp_path / "memory.limit_in_bytes"
+    monkeypatch.setattr(ddb, "_CGROUP_V2_MEMORY_MAX", str(v2))
+    monkeypatch.setattr(ddb, "_CGROUP_V1_MEMORY_LIMIT", str(v1))
+    monkeypatch.setattr(
+        os,
+        "sysconf",
+        lambda name: 4096 if name == "SC_PAGE_SIZE" else 4 * 1024 * 1024,  # 16 GiB
+        raising=False,
+    )
+    monkeypatch.delenv(ddb._DUCKDB_MEMORY_LIMIT_ENV, raising=False)
+
+    # No cgroup file -> None
+    assert ddb._resolve_duckdb_memory_limit() is None
+
+    # cgroup v1 fallback when v2 is absent
+    v1.write_text("4294967296\n", encoding="utf-8")  # 4 GiB -> 2 GiB
+    assert ddb._resolve_duckdb_memory_limit() == f"{4294967296 // 2}B"
+    v1.unlink()
+
+    # cgroup v2: 6 GiB -> 50% = 3221225472B (3.0 GiB)
+    v2.write_text("6442450944\n", encoding="utf-8")
+    assert ddb._resolve_duckdb_memory_limit() == f"{6442450944 // 2}B"
+    assert ddb._resolve_duckdb_memory_limit(in_memory=True) is None
+
+    # cgroup v2: "max", sentinel, or >= host RAM -> ignored (None)
+    v2.write_text("max\n", encoding="utf-8")
+    assert ddb._resolve_duckdb_memory_limit() is None
+    v2.write_text("9223372036854771712\n", encoding="utf-8")
+    assert ddb._resolve_duckdb_memory_limit() is None
+    v2.write_text("6442450944\n", encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            os,
+            "sysconf",
+            lambda name: 4096 if name == "SC_PAGE_SIZE" else 1024 * 1024,  # 4 GiB
+            raising=False,
+        )
+        # host RAM = 4 GiB <= 6 GiB cgroup limit -> ignored
+        assert ddb._resolve_duckdb_memory_limit() is None
+
+    # Floor (128 MiB) when 50% is below 128 MiB, capped at cgroup limit
+    v2.write_text(f"{160 * 1024 * 1024}\n", encoding="utf-8")
+    assert ddb._resolve_duckdb_memory_limit() == f"{128 * 1024 * 1024}B"
+    v2.write_text(f"{64 * 1024 * 1024}\n", encoding="utf-8")
+    assert ddb._resolve_duckdb_memory_limit() == f"{64 * 1024 * 1024}B"
+
+    # Env override takes precedence over cgroup and applies to in_memory=True
+    monkeypatch.setenv(ddb._DUCKDB_MEMORY_LIMIT_ENV, "512MB")
+    assert ddb._resolve_duckdb_memory_limit() == "512MB"
+    assert ddb._resolve_duckdb_memory_limit(in_memory=True) == "512MB"
+
+    # Invalid DATACHAIN_DUCKDB_MEMORY_LIMIT raises DataChainError naming env var & value
+    for bad in ("bogus", "0GB", "-512MB", "512", "512XB", "   "):
+        monkeypatch.setenv(ddb._DUCKDB_MEMORY_LIMIT_ENV, bad)
+        with pytest.raises(DataChainError) as exc_info:
+            ddb._resolve_duckdb_memory_limit()
+        assert ddb._DUCKDB_MEMORY_LIMIT_ENV in str(exc_info.value)
+        assert repr(bad) in str(exc_info.value)
+
+    # Value that passes regex but fails DuckDB SET memory_limit closes conn cleanly
+    monkeypatch.setenv(ddb._DUCKDB_MEMORY_LIMIT_ENV, "999999999999999999TB")
+    w_bad = DuckDBWarehouse(
+        datasets_dir=str(tmp_path / "ds_bad"),
+        checkpoints_dir=str(tmp_path / "cp_bad"),
+        temp_dir=str(tmp_path / "tmp_bad"),
+    )
+    try:
+        with pytest.raises(DataChainError) as exc_info:
+            w_bad.db._ensure_open()
+        assert ddb._DUCKDB_MEMORY_LIMIT_ENV in str(exc_info.value)
+        assert "999999999999999999TB" in str(exc_info.value)
+        assert w_bad.db._root.conn is None
+        assert w_bad.db._root._root_temp_dir is None
+    finally:
+        w_bad.close_on_exit()
+
+
+def test_memory_limit_and_temp_directory_applied_on_connection(tmp_path, monkeypatch):
+    from datachain.data_storage import duckdb as ddb
+
+    v2 = tmp_path / "memory.max"
+    v2.write_text("6442450944\n", encoding="utf-8")  # 6 GiB
+    monkeypatch.setattr(ddb, "_CGROUP_V2_MEMORY_MAX", str(v2))
+    monkeypatch.setattr(
+        ddb, "_CGROUP_V1_MEMORY_LIMIT", str(tmp_path / "memory.limit_in_bytes")
+    )
+    monkeypatch.setattr(
+        os,
+        "sysconf",
+        lambda name: 4096 if name == "SC_PAGE_SIZE" else 4 * 1024 * 1024,  # 16 GiB
+        raising=False,
+    )
+    monkeypatch.delenv(ddb._DUCKDB_MEMORY_LIMIT_ENV, raising=False)
+
+    w1 = DuckDBWarehouse(
+        datasets_dir=str(tmp_path / "ds1"),
+        checkpoints_dir=str(tmp_path / "cp1"),
+        temp_dir=str(tmp_path / "tmp1"),
+    )
+    try:
+        w1.db._ensure_open()
+        (mem_setting,) = w1.db.conn.execute(
+            "SELECT current_setting('memory_limit')"
+        ).fetchone()
+        (tmp_setting,) = w1.db.conn.execute(
+            "SELECT current_setting('temp_directory')"
+        ).fetchone()
+        assert mem_setting == "3.0 GiB"
+        assert tmp_setting and os.path.isdir(tmp_setting)
+        assert tmp_setting.startswith(str(tmp_path / "tmp1"))
+    finally:
+        w1.close_on_exit()
+
+    # Strict in_memory=True skips cgroup clamp when env var is unset
+    w_mem = DuckDBWarehouse(in_memory=True)
+    try:
+        w_mem.db._ensure_open()
+        (mem_setting,) = w_mem.db.conn.execute(
+            "SELECT current_setting('memory_limit')"
+        ).fetchone()
+        assert mem_setting != "3.0 GiB"
+    finally:
+        w_mem.close_on_exit()
+
+    # Explicit DATACHAIN_DUCKDB_MEMORY_LIMIT override applies even to in_memory=True
+    monkeypatch.setenv(ddb._DUCKDB_MEMORY_LIMIT_ENV, "512MB")
+    w2 = DuckDBWarehouse(in_memory=True)
+    try:
+        w2.db._ensure_open()
+        (mem_setting,) = w2.db.conn.execute(
+            "SELECT current_setting('memory_limit')"
+        ).fetchone()
+        assert "MiB" in mem_setting and mem_setting.startswith("488.")
+    finally:
+        w2.close_on_exit()
+
+
+def test_underscore_boundary_datasets_no_collision(tmp_path):
+    """Distinct logical datasets with identical underscore concatenations must
+    have distinct version-ID Parquet files and never clobber each other."""
+    m, w, c, s = _make_duckdb_session(tmp_path)
+    try:
+        m.create_project("team", "train")
+        m.create_project("team", "train_a")
+        dc.read_values(v=[1, 2], session=s).save("team.train.a_b", version="1.0.0")
+        dc.read_values(v=[30, 40], session=s).save("team.train_a.b", version="1.0.0")
+
+        ds1 = c.get_dataset(
+            "a_b", namespace_name="team", project_name="train", versions=["1.0.0"]
+        )
+        ds2 = c.get_dataset(
+            "b", namespace_name="team", project_name="train_a", versions=["1.0.0"]
+        )
+        t1 = w.dataset_table_name(ds1, "1.0.0")
+        t2 = w.dataset_table_name(ds2, "1.0.0")
+        assert t1 != t2
+        assert w.db.parquet_path_for_table(t1) != w.db.parquet_path_for_table(t2)
+
+        assert dc.read_dataset("team.train.a_b", version="1.0.0", session=s).order_by(
+            "v"
+        ).to_values("v") == [1, 2]
+        assert dc.read_dataset("team.train_a.b", version="1.0.0", session=s).order_by(
+            "v"
+        ).to_values("v") == [30, 40]
+    finally:
+        s._close()
+        c.close()
+
+    # Reopen from disk and verify both datasets persist independently
+    _, _, c2, s2 = _make_duckdb_session(tmp_path)
+    try:
+        assert dc.read_dataset("team.train.a_b", version="1.0.0", session=s2).order_by(
+            "v"
+        ).to_values("v") == [1, 2]
+        assert dc.read_dataset("team.train_a.b", version="1.0.0", session=s2).order_by(
+            "v"
+        ).to_values("v") == [30, 40]
+    finally:
+        s2._close()
+        c2.close()
+
+
+def test_concurrent_move_dataset_during_save_leaves_no_missing_versions(
+    tmp_path, monkeypatch
+):
+    """Interleaving move_dataset() after version reservation and before physical
+    publication must leave both versions COMPLETE and readable under the new name."""
+    _, w, c, s = _make_duckdb_session(tmp_path)
+    try:
+        dc.read_values(x=[1, 2], session=s).save("old_ds", version="1.0.0")
+        chain_v2 = dc.read_values(x=[10, 20, 30], session=s)
+
+        orig_rename = w.rename_table
+        moved = [False]
+
+        def interleaved_rename(old_table, new_name):
+            if not moved[0] and new_name.startswith("ds_v_"):
+                moved[0] = True
+                dc.move_dataset("old_ds", "new_ds", session=s)
+            return orig_rename(old_table, new_name)
+
+        from contextlib import suppress
+
+        from datachain.error import DatasetNotFoundError
+
+        monkeypatch.setattr(w, "rename_table", interleaved_rename)
+        # save() reserves old_ds@1.0.1, move_dataset moves old_ds -> new_ds,
+        # then publication & completion proceed against the same version ID.
+        # Returning a DatasetQuery for the old name may raise DatasetNotFoundError;
+        # the stored versions under new_ds must both be COMPLETE and readable!
+        with suppress(DatasetNotFoundError):
+            chain_v2.save("old_ds", version="1.0.1")
+        monkeypatch.undo()
+
+        assert moved[0] is True
+        assert dc.read_dataset("new_ds", version="1.0.0", session=s).order_by(
+            "x"
+        ).to_values("x") == [1, 2]
+        assert dc.read_dataset("new_ds", version="1.0.1", session=s).order_by(
+            "x"
+        ).to_values("x") == [10, 20, 30]
+    finally:
+        s._close()
+        c.close()
+
+
+def test_binary_cast_and_unnest_preserve_exact_utf8_bytes(tmp_path):
+    from datachain import func
+
+    class _BinModel(dc.DataModel):
+        payload: bytes
+
+    _, _, c, s = _make_duckdb_session(tmp_path)
+    try:
+        # func.cast(..., bytes) and back to str preserve raw backslashes and non-ASCII
+        casted = (
+            dc.read_values(s=[r"\x41", "é", "plain"], session=s)
+            .mutate(b=func.cast("s", bytes))
+            .mutate(s2=func.cast("b", str))
+            .order_by("s")
+        )
+        assert casted.to_list("s", "b", "s2") == [
+            (r"\x41", b"\\x41", r"\x41"),
+            ("plain", b"plain", "plain"),
+            ("é", "é".encode(), "é"),
+        ]
+
+        # unnest() on a list of DataModels with a bytes field preserves exact bytes
+        unnested = (
+            dc.read_values(
+                id=[1, 2],
+                items=[
+                    [_BinModel(payload=b"\\x41"), _BinModel(payload="é".encode())],
+                    [_BinModel(payload=b"\x00\x01ok")],
+                ],
+                session=s,
+            )
+            .unnest("items", output="item")
+            .order_by("id", "item.payload")
+        )
+        assert unnested.to_list("id", "item.payload") == [
+            (1, b"\\x41"),
+            (1, "é".encode()),
+            (2, b"\x00\x01ok"),
+        ]
+    finally:
+        s._close()
+        c.close()
+
+
+def test_studio_pull_column_mismatch_and_streaming_select(tmp_path):
+    import io
+
+    from datachain.catalog.catalog import DatasetRowsFetcher
+    from datachain.error import DataChainError
+
+    _, w, c, s = _make_duckdb_session(tmp_path)
+    try:
+        tbl = w.create_dataset_rows_table(
+            "tmp_mismatch",
+            [sa.Column("v", Int64()), sa.Column("other", String())],
+        )
+        # 1. insert_dataframe raises DataChainError on zero overlapping columns
+        with pytest.raises(DataChainError, match="No overlapping columns"):
+            w.db.insert_dataframe(tbl.name, pa.table({"unrelated": [1, 2]}))
+
+        # 2. DatasetRowsFetcher raises DataChainError when required column is missing
+        buf = io.BytesIO()
+        pq.write_table(pa.table({"sys__id": [1], "v": [123]}), buf)
+        raw_bytes = buf.getvalue()
+
+        class _MismatchFetcher(DatasetRowsFetcher):
+            def __init__(self):
+                self.warehouse = w
+                self.temp_table_name = tbl.name
+                self.schema = {"sys__id": Int64, "v": Int64, "other": String}
+                self.last_status_check = time.time()
+                self.progress_bar = None
+
+            def should_check_for_status(self):
+                return False
+
+            def get_parquet_content(self, url):
+                return raw_bytes
+
+            def increase_counter(self, n):
+                pass
+
+            def update_progress_bar(self, _bar):
+                pass
+
+        with pytest.raises(DataChainError, match="missing required columns: other"):
+            _MismatchFetcher().do_task(["https://example.invalid/part.parquet"])
+
+        # 3. dataset_rows_select streams in bounded fetchmany() chunks (no fetchall)
+        w.insert_block(tbl, ["v", "other"], [(i, f"r{i}") for i in range(10)])
+        q = sa.select(tbl.c.v).order_by(tbl.c.v)
+        orig_clone = w.clone
+        fetchmany_sizes: list[int] = []
+
+        class _SpyCursor:
+            def __init__(self, inner):
+                self._inner = inner
+                self.description = inner.description
+
+            def fetchmany(self, size):
+                fetchmany_sizes.append(size)
+                return self._inner.fetchmany(size)
+
+            def fetchall(self):
+                raise AssertionError("dataset_rows_select must not call fetchall()")
+
+        class _SpyWh:
+            def __init__(self, inner):
+                self._inner = inner
+                self.db = SimpleNamespace(
+                    execute_cursor=lambda query: _SpyCursor(
+                        inner.db.execute_cursor(query)
+                    )
+                )
+
+            def __enter__(self):
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self._inner.__exit__(*args)
+
+        w.clone = lambda *a, **kw: _SpyWh(orig_clone(*a, **kw))  # type: ignore[method-assign]
+        try:
+            rows = list(w.dataset_rows_select(q, batch_size=3))
+        finally:
+            w.clone = orig_clone  # type: ignore[method-assign]
+        assert [r[0] for r in rows] == list(range(10))
+        assert fetchmany_sizes and all(sz == 3 for sz in fetchmany_sizes)
+    finally:
+        s._close()
+        c.close()
+
+
+def test_insert_into_distinct_preserves_rows_differing_only_by_sys_id(tmp_path):
+    """insert_into() must strip sys__id AFTER subquerying so SELECT DISTINCT
+    including sys__id does not collapse duplicate non-sys__id rows."""
+    _, w, c, s = _make_duckdb_session(tmp_path)
+    try:
+        src = w.create_dataset_rows_table("tmp_dist_src", [sa.Column("v", Int64())])
+        dst = w.create_dataset_rows_table("tmp_dist_dst", [sa.Column("v", Int64())])
+        w.insert_block(src, ["sys__id", "v"], [(1, 1), (2, 1), (3, 2)])
+
+        # Distinct over (sys__id, v) has 3 unique rows; insert_into must keep all 3
+        w.insert_into(dst, sa.select(src.c.sys__id, src.c.v).distinct())
+        got = sorted(r[0] for r in w.dataset_rows_select(sa.select(dst.c.v)))
+        assert got == [1, 1, 2]
+
+        # Distinct over (v,) alone still deduplicates to [1, 2]
+        dst2 = w.create_dataset_rows_table("tmp_dist_dst2", [sa.Column("v", Int64())])
+        w.insert_into(dst2, sa.select(src.c.v).distinct())
+        got2 = sorted(r[0] for r in w.dataset_rows_select(sa.select(dst2.c.v)))
+        assert got2 == [1, 2]
+    finally:
+        s._close()
+        c.close()

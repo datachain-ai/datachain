@@ -68,7 +68,7 @@ The Compute Engine produces typed records; the [Dataset DB](dataset-db.md) persi
 
 | Aspect | Local | Studio |
 |---|---|---|
-| Dataset DB backend | SQLite | ClickHouse |
+| Dataset DB backend | SQLite (metastore) + DuckDB / Parquet | ClickHouse |
 | Python execution | Processes | Kubernetes clusters |
 | Scale | Single machine | 10-300 machines (BYOC) |
 | Transpiler | Automatic | Automatic (handles dialect differences) |

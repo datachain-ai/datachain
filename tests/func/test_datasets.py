@@ -589,13 +589,14 @@ def test_edit_dataset(test_session, saved_dataset):
     assert dataset.description == "new description"
     assert dataset.attrs == ["cats", "birds"]
 
-    # check if dataset tables are renamed correctly
+    # check if dataset tables are renamed correctly (or immutable by version ID)
     old_dataset_table_name = catalog.warehouse.dataset_table_name(
         saved_dataset, "1.0.0"
     )
     new_dataset_table_name = catalog.warehouse.dataset_table_name(dataset, "1.0.0")
 
-    assert table_row_count(catalog.warehouse.db, old_dataset_table_name) is None
+    if old_dataset_table_name != new_dataset_table_name:
+        assert table_row_count(catalog.warehouse.db, old_dataset_table_name) is None
     expected_table_row_count = table_row_count(
         catalog.warehouse.db, new_dataset_table_name
     )
@@ -655,13 +656,13 @@ def test_move_dataset(
 
     dataset_updated = dc.read_dataset(new_name).dataset
 
-    # check if dataset tables are renamed correctly as well
+    # check if dataset tables are renamed correctly (or immutable by version ID)
     for version in [v.version for v in dataset.versions]:
         old_table_name = catalog.warehouse.dataset_table_name(dataset, version)
         new_table_name = catalog.warehouse.dataset_table_name(dataset_updated, version)
         if old_name == new_name:
             assert old_table_name == new_table_name
-        else:
+        elif old_table_name != new_table_name:
             assert table_row_count(catalog.warehouse.db, old_table_name) is None
 
         assert table_row_count(catalog.warehouse.db, new_table_name) == 3

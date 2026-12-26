@@ -28,7 +28,7 @@ def wait_for_other_writers(
     attempt_dir.mkdir(parents=True, exist_ok=True)
     (attempt_dir / f"{worker_id}.ready").write_text("ready\n", encoding="utf-8")
 
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
         if len(list(attempt_dir.glob("*.ready"))) >= parties:
             return

@@ -170,9 +170,9 @@ See the [walkthrough](https://www.datachain.ai/docs/guide/file-pipelines/) for v
 DataChain separates the **dataset registry** (names, versions, schemas, lineage) from **where rows live**:
 
 - **Your own files (`save(..., to=...)` / `register_dataset()`):** store dataset versions as open Parquet, Lance, or CSV/TSV files in your bucket or project with zero vendor lock-in.
-- **Dataset DB (`save(...)`):** store rows in `.datachain/db` (SQLite locally, ClickHouse in Studio) for faster repeated SQL queries, zero storage-path setup, and centralized team collaboration.
+- **Dataset DB (`save(...)`):** store rows in DataChain's warehouse (DuckDB + ZSTD Parquet under `.datachain/datasets/` locally, ClickHouse in Studio) for faster repeated SQL queries, zero storage-path setup, and centralized team collaboration.
 
-Locally, the registry and DB-backed datasets live in `.datachain/db` and downloaded files use `.datachain/cache`.
+Locally, the registry lives in `.datachain/db` (SQLite), saved dataset versions live in `.datachain/datasets/` (Parquet), and downloaded files use `.datachain/cache`.
 Keep that project state for later sessions. Local use needs no DataChain account or server.
 
 Optional [DataChain Studio](https://datachain.ai) adds shared datasets, versions and jobs, with AI-generated descriptions.
