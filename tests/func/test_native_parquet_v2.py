@@ -400,11 +400,11 @@ def test_native_parquet_v2_qc_regressions(tmp_path, test_session):
     nested.mkdir(parents=True)
     pq.write_table(pa.table({"x": [2]}), nested / "a.parquet")
     assert dc.read_storage(
-        str(nested), session=test_session, settings={"native_scan": "auto"}
+        nested.as_posix(), session=test_session, settings={"native_scan": "auto"}
     ).parse_tabular(
         format="parquet",
         partitioning="hive",
-        partition_base_dir=str(tmp_path / "p=1" / "base"),
+        partition_base_dir=(tmp_path / "p=1" / "base").as_posix(),
         source=False,
     ).to_list("x", "p") == [(2, 2)]
 

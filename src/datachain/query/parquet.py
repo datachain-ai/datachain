@@ -328,9 +328,7 @@ def _iter_manifest_files(
                     and not ((lp := pf.file.get_local_path()) and os.path.exists(lp))
                 ]
                 if to_cache:
-                    with ThreadPoolExecutor(
-                        max_workers=min(16, len(to_cache))
-                    ) as pool:
+                    with ThreadPoolExecutor(max_workers=min(16, len(to_cache))) as pool:
                         list(pool.map(lambda f: f.ensure_cached(), to_cache))
             for pf in page_files:
                 assert pf.file is not None

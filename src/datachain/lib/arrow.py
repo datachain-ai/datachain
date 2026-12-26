@@ -3055,9 +3055,8 @@ def _is_value_preserving_model(
             return False
     elif dec.field_validators or dec.model_validators:
         return False
-    if (
-        cfg.get("allow_inf_nan") is False
-        or any(cfg.get(k) not in (None, False) for k in _MUTATING_MODEL_CONFIG)
+    if cfg.get("allow_inf_nan") is False or any(
+        cfg.get(k) not in (None, False) for k in _MUTATING_MODEL_CONFIG
     ):
         return False
     visited.add(model)
