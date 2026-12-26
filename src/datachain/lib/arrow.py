@@ -591,6 +591,8 @@ class ArrowGenerator(Generator):
     _table_fragments: dict[str, int] | None = None
     _global_limit: int | None = None
     _global_remaining: int | None = None
+    native_plan: Any = None
+    native_decline_reasons: tuple[str, ...] = ()
 
     def __init__(
         self,
@@ -1877,11 +1879,16 @@ def tabular_generator(
     col_names = output if isinstance(output, Sequence) else None
     infer = bool(col_names) or not output
     from_types = infer
+    ordered = schemas
+    null_free: set[str] = schemas_null_free or set()
+    first_phys: list[pa.Schema | None] = [None]
     try:
-        ordered = schemas
-        null_free: set[str] = schemas_null_free or set()
         if infer and ordered is None:
-            ordered, null_free = file_schemas(chain, **kwargs)  # type: ignore[arg-type]
+            ordered, null_free = file_schemas(
+                chain,  # type: ignore[arg-type]
+                _first_phys_out=first_phys,
+                **kwargs,  # type: ignore[arg-type]
+            )
         if infer:
             assert ordered is not None
             schema, output, read = infer_output(
@@ -1895,13 +1902,14 @@ def tabular_generator(
         else:
             model = output
         if not infer:
-            read, schema, file_schema = read_columns(
+            read, schema, file_schema, first_phys_val = _read_columns_with_phys(
                 chain,  # type: ignore[arg-type]
                 model,
                 source and not column,
                 schema=ordered[0] if ordered else None,
                 **kwargs,
             )
+            first_phys[0] = first_phys_val
             written_by_datachain = schema is not None
     except (ValueError, pa.ArrowTypeError) as e:
         raise DatasetPrepareError(
@@ -1916,25 +1924,39 @@ def tabular_generator(
     )
     if source:
         out = {unique_name("source", out): ArrowRow} | out
-    return (
-        ArrowGenerator(
-            schema,
-            model,
-            source,
-            nrows,
-            columns=read,
-            written_by_datachain=written_by_datachain,
-            output_from_types=from_types,
-            prefetch_max_size=PARTIAL_READ_PREFETCH_MAX_SIZE if nrows else None,
-            projectable=infer and not col_names and not column,
-            filterable=(infer or isinstance(output, dict))
-            and not col_names
-            and not column,
-            file_schema=file_schema,
-            **kwargs,
-        ),
-        out,
+    gen = ArrowGenerator(
+        schema,
+        model,
+        source,
+        nrows,
+        columns=read,
+        written_by_datachain=written_by_datachain,
+        output_from_types=from_types,
+        prefetch_max_size=PARTIAL_READ_PREFETCH_MAX_SIZE if nrows else None,
+        projectable=infer and not col_names and not column,
+        filterable=(infer or isinstance(output, dict)) and not col_names and not column,
+        file_schema=file_schema,
+        **kwargs,
     )
+    from datachain.lib.arrow_native import plan_native_parquet
+
+    full_schema = schema or file_schema or (ordered[0] if ordered else None)
+    schemas_checked = ordered is not None
+    uniform = ordered is None or all(s.equals(ordered[0]) for s in ordered[1:])
+    gen.native_plan, gen.native_decline_reasons = plan_native_parquet(
+        gen,
+        out,
+        full_schema,
+        first_physical_schema=first_phys[0],
+        is_dc=bool(written_by_datachain)
+        or (full_schema is not None and is_written_by_datachain(full_schema)),
+        uniform=uniform,
+        schemas_checked=schemas_checked,
+        null_free=null_free,
+        positional_output=bool(col_names),
+        column=column,
+    )
+    return gen, out
 
 
 _EXT_CHANGED_HINT = "Restore the original file or register/save a new dataset version."
@@ -2175,12 +2197,26 @@ def _file_datasets(chain: "DataChain", **kwargs) -> Iterator[Dataset | LanceData
         yield file_dataset(file, kwargs, metadata_only=True)  # type: ignore[arg-type]
 
 
-def file_schemas(chain: "DataChain", **kwargs) -> tuple[list[pa.Schema], set[str]]:
+def _extract_first_physical_schema(ds: Any) -> pa.Schema | None:
+    if isinstance(ds, Dataset):
+        frag = next(iter(ds.get_fragments()), None)
+        return frag.physical_schema if frag is not None else None
+    return None
+
+
+def file_schemas(
+    chain: "DataChain",
+    *,
+    _first_phys_out: list[pa.Schema | None] | None = None,
+    **kwargs,
+) -> tuple[list[pa.Schema], set[str]]:
     """Return the schema of each file in the chain, by path, so the first file
     gives the saved DataChain schema, as in `read_columns`, and the signals and
     columns no file written by DataChain holds a null in."""
     files: list[File] = chain.order_by("file.path").to_values("file")  # type: ignore[assignment]
-    schemas, null_free, _ = schemas_from_files(files, **kwargs)
+    schemas, null_free, _ = schemas_from_files(
+        files, _first_phys_out=_first_phys_out, **kwargs
+    )
     for file, schema in zip(files, schemas, strict=True):
         check_file_schema(file, schema)
     return schemas, null_free
@@ -2190,18 +2226,26 @@ def schemas_from_files(
     files: Sequence[File],
     *,
     count_rows: bool = False,
+    _first_phys_out: list[pa.Schema | None] | None = None,
     **kwargs: Any,
 ) -> tuple[list[pa.Schema], set[str], int | None]:
     kwargs = _dataset_kwargs(kwargs)
     fmt = kwargs.get("format")
 
-    def file_schema(file: File) -> tuple[pa.Schema, set[str], int | None]:
+    def file_schema(
+        file: File,
+    ) -> tuple[pa.Schema, set[str], int | None, pa.Schema | None]:
         file._raise_if_deleted()
         use_cache = not isinstance(file.get_fs(), LocalFileSystem)
         with safe_closing(
             file_dataset(file, kwargs, use_cache=use_cache, metadata_only=True)
         ) as ds:
             schema, null_free, rows = ds.schema, null_free_columns(ds), None
+            phys = (
+                _extract_first_physical_schema(ds)
+                if _first_phys_out is not None
+                else None
+            )
             if count_rows and isinstance(ds, LanceDataset):
                 rows = ds.num_rows
             elif (
@@ -2210,7 +2254,7 @@ def schemas_from_files(
                 and isinstance(ds, (Dataset, _StructParquetDataset))
             ):
                 rows = sum(f.metadata.num_rows for f in ds.get_fragments())
-        return schema, null_free, rows
+        return schema, null_free, rows, phys
 
     with ThreadPoolExecutor(max(1, min(SCHEMA_READ_THREADS, len(files)))) as pool:
         found = list(pool.map(file_schema, files))
@@ -2218,12 +2262,18 @@ def schemas_from_files(
         raise ValueError(
             "Cannot infer schema (no files to process or can't access them)"
         )
+    if _first_phys_out is not None:
+        _first_phys_out[0] = found[0][3]
     total = (
-        sum(r for _, _, r in found if r is not None)
-        if count_rows and all(r is not None for _, _, r in found)
+        sum(r for _, _, r, _ in found if r is not None)
+        if count_rows and all(r is not None for _, _, r, _ in found)
         else None
     )
-    return [s for s, _, _ in found], set.intersection(*(n for _, n, _ in found)), total
+    return (
+        [s for s, _, _, _ in found],
+        set.intersection(*(n for _, n, _, _ in found)),
+        total,
+    )
 
 
 def _user_names(schema: pa.Schema) -> list[str]:
@@ -2713,6 +2763,48 @@ def infer_output(
     return schema, {**sys_signal, **signals}, None
 
 
+def _read_columns_with_phys(
+    chain: "DataChain",
+    model: type["BaseModel"],
+    replace_source: bool,
+    schema: pa.Schema | None = None,
+    **kwargs,
+) -> tuple[list[str], pa.Schema | None, pa.Schema | None, pa.Schema | None]:
+    fragments = None
+    first_phys: pa.Schema | None = None
+    if schema is None:
+        with safe_closing(
+            next(_file_datasets(chain.order_by("file.path").limit(1), **kwargs))
+        ) as ds:
+            schema = ds.schema
+            first_phys = _extract_first_physical_schema(ds)
+            fragments = ds.get_fragments() if isinstance(ds, Dataset) else None
+    fields = len(model.model_fields)
+    if signal_schema := get_datachain_schema(schema):
+        signals = _top_level_signals(signal_schema, replace_source)
+        _check_fields_fit(fields, len(signals))
+        for (field, info), (path, stored) in zip(
+            model.model_fields.items(), signals.items(), strict=True
+        ):
+            _check_output_shape(field, info.annotation, path, stored)
+        return (
+            list(signals),
+            decode_struct_schema(schema, dc_read=True),
+            None,
+            first_phys,
+        )
+
+    if len(schema) > fields and fragments is not None:
+        physical = first_phys or next(fragments).physical_schema
+        extra = set(schema.names) - set(physical.names)
+        index = (schema.pandas_metadata or {}).get("index_columns", [])
+        extra |= {c for c in index if isinstance(c, str)}
+        if set(schema.names[fields:]) <= extra:
+            schema = pa.schema(list(schema)[:fields])
+    _check_fields_fit(fields, len(schema))
+    return schema.names, None, schema, first_phys
+
+
 def read_columns(
     chain: "DataChain",
     model: type["BaseModel"],
@@ -2728,32 +2820,10 @@ def read_columns(
     these names with its own types. Partition and pandas index columns at the end
     are left out when output has no fields for them.
     """
-    fragments = None
-    if schema is None:
-        with safe_closing(
-            next(_file_datasets(chain.order_by("file.path").limit(1), **kwargs))
-        ) as ds:
-            schema = ds.schema
-            fragments = ds.get_fragments() if isinstance(ds, Dataset) else None
-    fields = len(model.model_fields)
-    if signal_schema := get_datachain_schema(schema):
-        signals = _top_level_signals(signal_schema, replace_source)
-        _check_fields_fit(fields, len(signals))
-        for (field, info), (path, stored) in zip(
-            model.model_fields.items(), signals.items(), strict=True
-        ):
-            _check_output_shape(field, info.annotation, path, stored)
-        return list(signals), decode_struct_schema(schema, dc_read=True), None
-
-    if len(schema) > fields and fragments is not None:
-        physical = next(fragments).physical_schema
-        extra = set(schema.names) - set(physical.names)
-        index = (schema.pandas_metadata or {}).get("index_columns", [])
-        extra |= {c for c in index if isinstance(c, str)}
-        if set(schema.names[fields:]) <= extra:
-            schema = pa.schema(list(schema)[:fields])
-    _check_fields_fit(fields, len(schema))
-    return schema.names, None, schema
+    cols, dc_schema, file_schema, _ = _read_columns_with_phys(
+        chain, model, replace_source, schema=schema, **kwargs
+    )
+    return cols, dc_schema, file_schema
 
 
 def _check_fields_fit(fields: int, read: int) -> None:

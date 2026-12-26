@@ -626,7 +626,9 @@ def test_read_parquet_filter_prunes_row_groups_and_streams_payload(
     monkeypatch.setattr(arrow, "SMALL_ROW_GROUP_BYTES", 0)
     scan_rest = mocker.spy(arrow, "_scan_group_rest")
     res = (
-        dc.read_parquet(path.as_uri(), session=test_session)
+        dc.read_parquet(
+            path.as_uri(), session=test_session, settings={"native_scan": "off"}
+        )
         .filter((C("a") >= 10) & (C("b") == 60))
         .select("payload", "source.index")
         .to_list("payload", "source.index")
@@ -652,7 +654,9 @@ def test_read_parquet_filter_coalesces_remaining_row_groups_after_two_match(
     scan_spy = mocker.spy(arrow, "_scan_groups")
     rest_spy = mocker.spy(arrow, "_scan_group_rest")
 
-    chain = dc.read_parquet(path.as_uri(), session=test_session)
+    chain = dc.read_parquet(
+        path.as_uri(), session=test_session, settings={"native_scan": "off"}
+    )
     res = (
         chain.filter(C("a") == 1)
         .select("payload", "source.index")
@@ -677,6 +681,7 @@ def test_read_parquet_filter_coalesces_remaining_row_groups_after_two_match(
 
 @pytest.fixture
 def arrow_rows(monkeypatch):
+    monkeypatch.setenv("DATACHAIN_NATIVE_SCAN", "off")
     rows = []
     for name in ("read_batches", "filter_batches"):
         fn = getattr(arrow, name)
@@ -2596,6 +2601,7 @@ def test_read_parquet_output_dict_order_gets_its_own_checkpoint(
             raise RuntimeError("interrupted on file 2")
         return batches(*a, **kw)
 
+    monkeypatch.setenv("DATACHAIN_NATIVE_SCAN", "off")
     monkeypatch.setattr(arrow, "filter_batches", fail_second)
     with pytest.raises(RuntimeError, match="interrupted on file 2"):
         read("x", "y").filter(C("x") > 0).to_values("y")

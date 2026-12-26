@@ -1,0 +1,389 @@
+"""Dialect-neutral native Parquet batch ingestion orchestrator.
+
+Shared by DuckDB (CLI) and ClickHouse (Studio). Materializes eligible
+``ArrowGenerator`` steps directly into a DataChain output table via bounded
+``warehouse.insert_parquet(...)`` batches.
+"""
+
+import logging
+import os
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote
+
+import pyarrow as pa
+import sqlalchemy as sa
+from fsspec.implementations.local import LocalFileSystem
+from sqlalchemy.sql.selectable import Select
+
+from datachain.error import DataChainError
+from datachain.lib.arrow_filter import to_arrow_filter
+from datachain.lib.arrow_native import ParquetColumn, ParquetPlan, hive_type_spec
+from datachain.lib.file import File
+from datachain.lib.settings import NATIVE_SCAN_MODES, NativeScanMode, SettingsError
+from datachain.query.pushdown import _names_sys, build_request, kept_signals
+from datachain.sql import types as dc_types
+from datachain.utils import safe_closing
+
+if TYPE_CHECKING:
+    from datachain.query.dataset import DatasetQuery, Step, StepResult
+
+logger = logging.getLogger("datachain")
+
+NATIVE_SCAN_ENV_VAR = "DATACHAIN_NATIVE_SCAN"
+DEFAULT_BATCH_MAX_FILES = 1000
+_HIVE_NULL_MARKERS = frozenset({"__HIVE_DEFAULT_PARTITION__"})
+_DUCKDB_GLOB_CHARS = frozenset("*?[]")
+
+
+class NativeScanDeclined(DataChainError):  # noqa: N818
+    """Raised when ``native_scan='require'`` and a Parquet scan cannot run natively."""
+
+    def __init__(self, reasons: Sequence[str]) -> None:
+        self.reasons = tuple(reasons) or ("not eligible for native Parquet scan",)
+        super().__init__(
+            "Native Parquet scan required but declined: " + "; ".join(self.reasons)
+        )
+
+
+def resolve_native_scan_mode(
+    ext_settings: Mapping[str, Any] | None = None,
+) -> NativeScanMode:
+    """Resolve ``native_scan`` mode (chain setting overrides env var)."""
+    val = (ext_settings or {}).get("native_scan")
+    if val is None:
+        raw = os.environ.get(NATIVE_SCAN_ENV_VAR)
+        val = raw.strip().lower() if raw else "auto"
+    if not isinstance(val, str) or val not in NATIVE_SCAN_MODES:
+        raise SettingsError(
+            f"{NATIVE_SCAN_ENV_VAR} must be one of {sorted(NATIVE_SCAN_MODES)}, "
+            f"got {val!r}"
+        )
+    return val  # type: ignore[return-value]
+
+
+@dataclass(frozen=True)
+class ParquetFile:
+    """One resolved Parquet file ready for warehouse ingestion."""
+
+    uri: str = field(repr=False)
+    hive_values: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ParquetBatch:
+    """One bounded batch of Parquet files sharing identical HTTP headers."""
+
+    files: tuple[ParquetFile, ...]
+    headers: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+    is_remote: bool = False
+
+
+def parse_hive_value(raw: str, sql_t: dc_types.SQLType) -> tuple[bool, Any]:  # noqa: PLR0911
+    """Parse a URL-decoded Hive segment value into the target Python value."""
+    val = unquote(raw)
+    if val in _HIVE_NULL_MARKERS:
+        return True, None
+    spec = hive_type_spec(sql_t)
+    if spec is None:
+        return False, None
+    _, py_t = spec
+    if py_t is bool:
+        low = val.lower()
+        if low in ("true", "1"):
+            return True, True
+        if low in ("false", "0"):
+            return True, False
+        return False, None
+    try:
+        return True, py_t(val)
+    except ValueError:
+        return False, None
+
+
+def parse_hive_values(
+    full_path: str,
+    hive_cols: Sequence[ParquetColumn],
+    *,
+    physical_names: frozenset[str] = frozenset(),
+) -> dict[str, Any] | None:
+    """Extract Hive partition values keyed by output name from ``full_path``."""
+    if not hive_cols:
+        return {}
+    wanted = {h.physical_name: h for h in hive_cols}
+    found: dict[str, Any] = {}
+    for seg in full_path.split("/")[:-1]:
+        if "=" not in seg:
+            continue
+        raw_k, v = seg.split("=", 1)
+        k = unquote(raw_k)
+        if k in physical_names:
+            return None
+        if (hc := wanted.get(k)) is not None and hc.name not in found:
+            ok, parsed = parse_hive_value(v, hc.sql_type)
+            if not ok:
+                return None
+            found[hc.name] = parsed
+    return found if len(found) == len(wanted) else None
+
+
+def _prune_hive_files(
+    files: Sequence[ParquetFile],
+    hive_cols: Sequence[ParquetColumn],
+    terms: Sequence[Any],
+    *,
+    table: Any,
+) -> list[ParquetFile]:
+    """Filter ``files`` using Arrow expressions over Hive partition values."""
+    if not files or not hive_cols or not terms:
+        return list(files)
+
+    hive_fields: dict[str, tuple[str, type]] = {}
+    arrays: dict[str, Any] = {}
+    for hc in hive_cols:
+        if (spec := hive_type_spec(hc.sql_type)) is None:
+            continue
+        pa_t, kind = spec
+        hive_fields[hc.name] = (hc.name, kind)
+        arrays[hc.name] = pa.array([f.hive_values[hc.name] for f in files], type=pa_t)
+
+    if not hive_fields:
+        return list(files)
+
+    pushed = to_arrow_filter(tuple(terms), hive_fields, table=table)
+    if pushed is None:
+        return list(files)
+    expr, _, _ = pushed
+    tbl = pa.table(arrays).append_column(
+        "__dc_idx", pa.array(range(len(files)), type=pa.int64())
+    )
+    kept = set(tbl.filter(expr).column("__dc_idx").to_pylist())
+    return [f for i, f in enumerate(files) if i in kept]
+
+
+def _resolve_local_path(file: File) -> tuple[str | None, str | None]:
+    """Return verified local/cached path for ``file``, or ``(None, reason)``."""
+    client = file._catalog.get_client(file.source) if file._catalog else None
+    if client is None:
+        return None, "missing storage client"
+    if isinstance(client.fs, LocalFileSystem):
+        client.check_unchanged(file)
+        local = file.get_fs_path()
+        if any(ch in local for ch in _DUCKDB_GLOB_CHARS):
+            return None, f"local path contains glob metacharacters: {local!r}"
+        return local, None
+    cached = file.get_local_path()
+    if cached and os.path.exists(cached):
+        if any(ch in cached for ch in _DUCKDB_GLOB_CHARS):
+            return None, f"cached path contains glob metacharacters: {cached!r}"
+        return cached, None
+    return None, f"remote Parquet file {file.source}/{file.path} requires HTTPS"
+
+
+def _extract_local_files(  # noqa: PLR0911
+    input_sel: Select,
+    plan: ParquetPlan,
+    *,
+    query: "DatasetQuery",
+) -> tuple[list[ParquetFile] | None, str | None]:
+    """Read file rows from ``input_sel`` (preserving order) and resolve local paths."""
+    cols = {c.name for c in input_sel.selected_columns}
+    required = (
+        "file__source",
+        "file__path",
+        "file__size",
+        "file__version",
+        "file__etag",
+    )
+    if not set(required) <= cols:
+        return None, "input query does not expose File columns"
+
+    opt_cols = ("file__is_latest", "file__location", "file__is_deleted")
+    select_names = [*required, *(c for c in opt_cols if c in cols)]
+    sub = input_sel.subquery("__dc_pq_in")
+    manifest_q = sa.select(*(sub.c[n] for n in select_names)).select_from(sub)
+    with safe_closing(query.catalog.warehouse.dataset_rows_select(manifest_q)) as it:
+        rows = list(it)
+    if not rows:
+        return [], None
+    if not plan.schemas_checked and len(rows) > 1:
+        return None, "multi-file explicit output requires verified uniform schemas"
+
+    seen_uris: set[str] = set()
+    out: list[ParquetFile] = []
+    for raw_row in rows:
+        row = dict(zip(select_names, raw_row, strict=True))
+        if (is_latest := row.get("file__is_latest")) is not None and not is_latest:
+            return None, "non-latest file in input manifest"
+        if row.get("file__is_deleted"):
+            return None, "deleted file in input manifest"
+        if row.get("file__location") not in (None, "", "null"):
+            return None, "archive/vfile location is not supported natively"
+
+        source, path = row["file__source"], row["file__path"]
+        f = File(
+            source=source,
+            path=path,
+            size=row["file__size"] or 0,
+            version=row["file__version"] or "",
+            etag=row["file__etag"] or "",
+            is_latest=True,
+        )
+        f._set_stream(
+            query.catalog, caching_enabled=bool(query.ext_settings.get("cache", False))
+        )
+        uri, err = _resolve_local_path(f)
+        if err is not None or uri is None:
+            return None, err
+        if uri in seen_uris:
+            return None, "duplicate file URI in input manifest"
+        seen_uris.add(uri)
+        hive_vals = parse_hive_values(
+            f"{source}/{path}", plan.hive, physical_names=plan.physical_names
+        )
+        if hive_vals is None:
+            return None, f"missing or conflicting Hive values for {path!r}"
+        out.append(ParquetFile(uri=uri, hive_values=hive_vals))
+    return out, None
+
+
+def _narrow_plan(
+    plan: ParquetPlan,
+    effective: set[str],
+) -> tuple[ParquetPlan | None, str | None]:
+    """Narrow ``plan`` to ``effective`` columns; reject if ``source`` is still live."""
+    if plan.source_col_name:
+        src_prefix = f"{plan.source_col_name}__"
+        if any(
+            k == plan.source_col_name or k.startswith(src_prefix) for k in effective
+        ):
+            return (
+                None,
+                (
+                    "source=True requires Python reader; pass source=False or "
+                    ".select(...) for native Parquet scan"
+                ),
+            )
+    return (
+        replace(
+            plan,
+            columns=tuple(c for c in plan.columns if c.name in effective),
+            hive=tuple(h for h in plan.hive if h.name in effective),
+            source_col_name=None,
+        ),
+        None,
+    )
+
+
+def _materialize_batches(
+    warehouse: Any,
+    plan: ParquetPlan,
+    files: Sequence[ParquetFile],
+    *,
+    temp_tables: list[str],
+    batch_max_files: int,
+) -> sa.Table:
+    out_cols: list[sa.Column[Any]] = [
+        sa.Column(c.name, c.sql_type) for c in (*plan.columns, *plan.hive)
+    ]
+    table = warehouse.create_udf_table(out_cols)
+    temp_tables.append(table.name)
+    try:
+        next_id = 1
+        step_size = max(1, batch_max_files)
+        for start in range(0, len(files), step_size):
+            batch = ParquetBatch(files=tuple(files[start : start + step_size]))
+            next_id += warehouse.insert_parquet(table, plan, batch, first_id=next_id)
+    except Exception:
+        warehouse.drop_table(table)
+        if table.name in temp_tables:
+            temp_tables.remove(table.name)
+        raise
+    return table
+
+
+def try_native_parquet(  # noqa: PLR0911
+    step: "Step",
+    result: "StepResult",
+    later_steps: Sequence["Step"],
+    *,
+    query: "DatasetQuery",
+    temp_tables: list[str],
+    batch_max_files: int | None = None,
+) -> "StepResult | None":
+    """Attempt to materialize an ``ArrowGenerator`` step via warehouse-native
+    ``insert_parquet`` batches into a DataChain output table."""
+    from datachain.lib.arrow import ArrowGenerator
+    from datachain.query.dataset import RowGenerator, step_result
+
+    if not isinstance(step, RowGenerator) or not isinstance(
+        gen := step.udf.inner, ArrowGenerator
+    ):
+        return None
+
+    mode = resolve_native_scan_mode(query.ext_settings)
+    if mode == "off":
+        return None
+
+    def _decline(reasons: Sequence[str]) -> None:
+        if mode == "require":
+            raise NativeScanDeclined(reasons)
+        logger.info("Native Parquet scan declined: %s", "; ".join(reasons))
+
+    warehouse = query.catalog.warehouse
+    if not warehouse.supports_native_parquet:
+        _decline(
+            (f"warehouse {type(warehouse).__name__} does not support native Parquet",)
+        )
+        return None
+
+    plan: ParquetPlan | None = getattr(gen, "native_plan", None)
+    if plan is None:
+        _decline(getattr(gen, "native_decline_reasons", ()) or ("not eligible",))
+        return None
+
+    if query.delta_spec is not None or query.delta_sources():
+        _decline(("delta reads are not supported natively yet",))
+        return None
+
+    if gen.filter is not None and any(
+        _names_sys(s.used_columns()) for s in later_steps
+    ):
+        _decline(("pushed filter with observable sys.id requires Python reader",))
+        return None
+
+    live_outputs = set(step.udf.output.keys())
+    req = build_request(later_steps, live_outputs, table=query.table)
+    effective = (
+        live_outputs
+        if req is None or req.columns is None
+        else (live_outputs & set(kept_signals(dict(step.udf.output), req.columns)))
+    )
+    narrowed, err = _narrow_plan(plan, effective)
+    if err is not None or narrowed is None:
+        _decline((err or "ineligible after projection narrowing",))
+        return None
+
+    input_sel = result.query_generator.select()
+    files, err = _extract_local_files(input_sel, plan, query=query)
+    if err is not None or files is None:
+        _decline((err or "failed to build file manifest",))
+        return None
+
+    if req is not None and req.terms and plan.hive:
+        files = _prune_hive_files(files, plan.hive, req.terms, table=query.table)
+
+    max_files = DEFAULT_BATCH_MAX_FILES if batch_max_files is None else batch_max_files
+    table = _materialize_batches(
+        warehouse, narrowed, files, temp_tables=temp_tables, batch_max_files=max_files
+    )
+
+    def q_scan(*columns: Any) -> Select:
+        return (
+            sa.select(*columns).select_from(table)
+            if columns
+            else sa.select(*table.c).select_from(table)
+        )
+
+    return step_result(q_scan, list(table.c), dependencies=result.dependencies)

@@ -1361,6 +1361,20 @@ class AbstractWarehouse(ABC, Serializable):
 
         return list(checkpoints)
 
+    supports_native_parquet: bool = False
+    supports_local_parquet: bool = False
+
+    def insert_parquet(
+        self,
+        table: "sa.Table",
+        plan: Any,
+        batch: Any,
+        *,
+        first_id: int = 1,
+    ) -> int:
+        """Insert one bounded Parquet batch into ``table`` and return row count."""
+        raise NotImplementedError
+
 
 def _random_string(length: int) -> str:
     alphabet = string.ascii_letters + string.digits
