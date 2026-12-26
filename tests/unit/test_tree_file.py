@@ -1987,12 +1987,8 @@ class TestTreeFilePreflightAndSymlinkSafety:
     def test_preflight_deleted_plain_file_anon_etag_conflict_and_empty_segments(
         self, test_session, tmp_path
     ):
-        from datachain.lib.dc.to_storage import (
-            _check_to_storage_collisions,
-            _preflight_to_storage,
-            _resolve_file_db_col,
-        )
-        from datachain.lib.signal_schema import SignalResolvingError
+        from datachain.lib.dc.to_storage import _preflight_to_storage
+        from datachain.lib.utils import DataChainParamsError
 
         # 1. Plain File chain with is_deleted=True fails SQL preflight before writes.
         src = tmp_path / "src"
@@ -2064,26 +2060,10 @@ class TestTreeFilePreflightAndSymlinkSafety:
         ).to_storage(out_skip, placement="filepath")
         assert (out_skip / "ok.txt").read_bytes() == b"ok"
 
-        # 5. Invalid sub-field / missing columns are safe no-ops in preflight helpers.
+        # 5. Non-file signal is rejected cleanly by preflight.
         plain_chain = dc.read_values(val=[1], session=test_session).persist()
-        with patch.object(
-            plain_chain.signals_schema,
-            "to_db_col",
-            side_effect=SignalResolvingError("val.path", "not a model"),
-        ):
-            assert (
-                _resolve_file_db_col(plain_chain.signals_schema, "val", "path") is None
-            )
-        _check_to_storage_collisions(
-            None,
-            None,
-            plain_chain.signals_schema,
-            "missing",
-            str(tmp_path),
-            "filename",
-            None,
-            None,
-        )
+        with pytest.raises(DataChainParamsError, match="not a file"):
+            _preflight_to_storage(plain_chain, "val", str(tmp_path), "filename")
 
     @pytest.mark.skipif(os.name == "nt", reason="POSIX symlinks test")
     def test_dangling_cyclic_symlinks_retry_and_cached_self_export_match(

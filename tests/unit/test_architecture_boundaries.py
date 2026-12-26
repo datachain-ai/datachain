@@ -132,11 +132,17 @@ def test_schema_sql_bridge_depends_only_downward() -> None:
         "datachain.delta",
         "datachain.data_storage",
     )
-    path = SRC_ROOT / "query" / "schema_sql.py"
-    violations = [
-        imp for imp in sorted(_runtime_imports(path)) if _matches_prefix(imp, forbidden)
-    ]
-    assert not violations, f"query/schema_sql.py upward imports: {violations}"
+    for bridge_rel in (
+        "query/schema_sql.py",
+        "query/file_export.py",
+    ):
+        path = SRC_ROOT / bridge_rel
+        violations = [
+            imp
+            for imp in sorted(_runtime_imports(path))
+            if _matches_prefix(imp, forbidden)
+        ]
+        assert not violations, f"{bridge_rel} upward imports: {violations}"
 
 
 def test_signal_schema_no_top_level_file_import_or_added_columns_leak() -> None:
@@ -270,10 +276,15 @@ def test_func_and_sa_compat_boundaries() -> None:
         f"Dialect @compiles hooks belong in datachain.sql, not func: {compiles_in_func}"
     )
 
-    group_by = SRC_ROOT / "lib" / "dc" / "group_by.py"
     assert not any(
-        _matches_prefix(imp, ("sqlalchemy",)) for imp in _runtime_imports(group_by)
+        _matches_prefix(imp, ("sqlalchemy",))
+        for imp in _runtime_imports(SRC_ROOT / "lib" / "dc" / "group_by.py")
     ), "lib/dc/group_by.py must use func.window.inspect_expr instead of SQLAlchemy"
+
+    assert not any(
+        _matches_prefix(imp, ("sqlalchemy", "datachain.sql"))
+        for imp in _runtime_imports(SRC_ROOT / "lib" / "dc" / "to_storage.py")
+    ), "lib/dc/to_storage.py must delegate SQL preflight to query/file_export.py"
 
 
 def test_schema_package_has_no_import_cycles() -> None:
@@ -333,6 +344,8 @@ def test_schema_package_has_no_import_cycles() -> None:
         "datachain.func",
         "datachain.sql.sa_compat",
         "datachain.query.merge_validate",
+        "datachain.query.projection",
+        "datachain.query.file_export",
         "datachain.data_storage.codec",
     )
     bad_cycles = [

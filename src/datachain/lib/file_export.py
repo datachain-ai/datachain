@@ -303,6 +303,27 @@ def _replace_symlink_atomic(source: str, destination: str) -> None:
         raise
 
 
+def _resolve_local_output(
+    output: str | os.PathLike[str],
+    *,
+    case_insensitive: bool | None = None,
+    is_case_insensitive_dir: Callable[[str], bool] | None = None,
+) -> tuple[str, str | None, str | None, bool]:
+    """Return ``(output_str, output_abs, out_real, case_insensitive)``."""
+    from datachain.client.fsspec import Client
+    from datachain.client.local import FileClient
+
+    output_str = stringify_path(output)
+    if Client.get_implementation(output_str) is not FileClient:
+        return output_str, None, None, bool(case_insensitive)
+    output_abs = os.path.abspath(FileClient.FS_CLASS._strip_protocol(output_str))
+    out_real = _realpath_local(output_abs)
+    if case_insensitive is None:
+        check_ci = is_case_insensitive_dir or _is_case_insensitive_dir
+        case_insensitive = check_ci(out_real)
+    return output_str, output_abs, out_real, case_insensitive
+
+
 def validate_relpaths(
     relpaths: Iterable[str],
     output: str | os.PathLike[str] | None = None,
@@ -310,24 +331,16 @@ def validate_relpaths(
     case_insensitive: bool | None = None,
 ) -> None:
     """Preflight-validate destination paths before export."""
-    from datachain.client.fsspec import Client
     from datachain.client.local import FileClient
 
     output_abs: str | None = None
     out_real: str | None = None
     if output is not None:
-        output_str = stringify_path(output)
-        if Client.get_implementation(output_str) is FileClient:
-            output_abs = os.path.abspath(
-                FileClient.FS_CLASS._strip_protocol(output_str)
-            )
-            out_real = _realpath_local(output_abs)
-            if case_insensitive is None:
-                case_insensitive = _is_case_insensitive_dir(out_real)
-        elif case_insensitive is None:
-            case_insensitive = False
-    elif case_insensitive is None:
-        case_insensitive = False
+        _, output_abs, out_real, case_insensitive = _resolve_local_output(
+            output, case_insensitive=case_insensitive
+        )
+    else:
+        case_insensitive = bool(case_insensitive)
 
     seen: dict[str, str] = {}
     dirs: set[str] = set()
