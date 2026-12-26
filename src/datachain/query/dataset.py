@@ -4146,46 +4146,44 @@ class DatasetQuery:
                 )
 
             warehouse = self.catalog.warehouse
-            temp_table_name = warehouse.temp_table_name()
-            self.temp_table_names.append(temp_table_name)
-            temp_table = warehouse.create_dataset_rows_table(
-                temp_table_name, columns=columns
-            )
-            warehouse.insert_into(temp_table, query.select())
-
-            dataset = self.catalog.create_dataset(
-                name,
-                project,
-                version=version,
-                feature_schema=feature_schema,
-                columns=columns,
-                description=description,
-                attrs=attrs,
-                update_version=update_version,
-                job_id=job_id,
-                query_script=query_script,
-                **kwargs,
-            )
-            version = dataset.versions[0].version
+            staged = warehouse.stage_dataset_from_query(query.select(), columns)
+            published = False
             try:
-                self._link_saved_version(dataset, version, job_id, dependencies)
-
-                warehouse.rename_table(
-                    temp_table, warehouse.dataset_table_name(dataset, version)
+                dataset = self.catalog.create_dataset(
+                    name,
+                    project,
+                    version=version,
+                    feature_schema=feature_schema,
+                    columns=columns,
+                    description=description,
+                    attrs=attrs,
+                    update_version=update_version,
+                    job_id=job_id,
+                    query_script=query_script,
+                    **kwargs,
                 )
-                self.temp_table_names.remove(temp_table_name)
+                version = dataset.versions[0].version
+                try:
+                    self._link_saved_version(dataset, version, job_id, dependencies)
 
-                # Mark as COMPLETE only after all operations succeed.
-                self.catalog.complete_dataset_version(
-                    dataset, version, expected_job_id=job_id
-                )
-            except BaseException:
-                # Give back the reservation, as if it was never made. It is
-                # removed only while still CREATED and ours: an interrupt right
-                # after completion must not remove a published version.
-                with contextlib.suppress(Exception):
-                    self.catalog.release_reservation(dataset, version, job_id)
-                raise
+                    warehouse.publish_staged_dataset(staged, dataset, version)
+                    published = True
+
+                    # Mark as COMPLETE only after all operations succeed.
+                    self.catalog.complete_dataset_version(
+                        dataset, version, expected_job_id=job_id
+                    )
+                except BaseException:
+                    # Give back the reservation, as if it was never made. It is
+                    # removed only while still CREATED and ours: an interrupt right
+                    # after completion must not remove a published version.
+                    with contextlib.suppress(Exception):
+                        self.catalog.release_reservation(dataset, version, job_id)
+                    raise
+            finally:
+                if not published:
+                    with contextlib.suppress(Exception):
+                        warehouse.cleanup_staged_dataset(staged)
         finally:
             self.cleanup()
         return self.__class__(

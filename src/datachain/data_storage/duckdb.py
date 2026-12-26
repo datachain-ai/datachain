@@ -60,6 +60,10 @@ _SPILL_DIR_RE = re.compile(r"^root_(\d+)_[0-9a-f]{8}$")
 _ARROW_INSERT_MIN_ROWS = 16
 _CGROUP_V2_MEMORY_MAX = "/sys/fs/cgroup/memory.max"
 _CGROUP_V1_MEMORY_LIMIT = "/sys/fs/cgroup/memory/memory.limit_in_bytes"
+_PROC_SELF_CGROUP = "/proc/self/cgroup"
+_PROC_SELF_MOUNTINFO = "/proc/self/mountinfo"
+_CGROUP_UNLIMITED_SENTINEL = 1 << 60
+_MOUNTINFO_OCTAL_RE = re.compile(r"\\([0-7]{3})")
 _DUCKDB_MEMORY_LIMIT_ENV = "DATACHAIN_DUCKDB_MEMORY_LIMIT"
 _MEMORY_LIMIT_RE = re.compile(
     r"^\s*(\d+(?:\.\d+)?)\s*(B|KB|MB|GB|TB|KiB|MiB|GiB|TiB)\s*$", re.IGNORECASE
@@ -412,6 +416,149 @@ def _rows_to_arrow_batch(
         return None
 
 
+def _read_cgroup_memory_file(path: str) -> int | None:
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = f.read().strip()
+    except OSError:
+        return None
+    if not raw or raw == "max":
+        return None
+    try:
+        limit = int(raw)
+    except ValueError:
+        return None
+    if limit <= 0 or limit >= _CGROUP_UNLIMITED_SENTINEL:
+        return None
+    return limit
+
+
+def _unescape_mountinfo_path(path: str) -> str:
+    return _MOUNTINFO_OCTAL_RE.sub(lambda m: chr(int(m.group(1), 8)), path)
+
+
+def _read_proc_cgroup_paths() -> tuple[str | None, str | None]:
+    """Return ``(v2_path, v1_memory_path)`` from ``/proc/self/cgroup``."""
+    try:
+        with open(_PROC_SELF_CGROUP, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None, None
+    v2_path: str | None = None
+    v1_path: str | None = None
+    for line in lines:
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        hierarchy_id, controllers, cg_path = parts
+        if hierarchy_id == "0" and controllers == "":
+            v2_path = cg_path or "/"
+        elif "memory" in controllers.split(","):
+            v1_path = cg_path or "/"
+    return v2_path, v1_path
+
+
+def _read_proc_cgroup_mounts() -> tuple[tuple[str, str] | None, tuple[str, str] | None]:
+    """Return ``(v2_mount, v1_memory_mount)`` as ``(mount_root, mount_point)``."""
+    try:
+        with open(_PROC_SELF_MOUNTINFO, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None, None
+    v2_mount: tuple[str, str] | None = None
+    v1_mount: tuple[str, str] | None = None
+    for line in lines:
+        left, sep, right = line.partition(" - ")
+        if not sep:
+            continue
+        left_parts, right_parts = left.split(), right.split()
+        if len(left_parts) < 5 or len(right_parts) < 3:
+            continue
+        fs_type, super_opts = right_parts[0], right_parts[2].split(",")
+        mount_root = _unescape_mountinfo_path(left_parts[3])
+        mount_point = _unescape_mountinfo_path(left_parts[4])
+        if fs_type == "cgroup2" and v2_mount is None:
+            v2_mount = (mount_root, mount_point)
+        elif fs_type == "cgroup" and "memory" in super_opts and v1_mount is None:
+            v1_mount = (mount_root, mount_point)
+    return v2_mount, v1_mount
+
+
+def _walk_cgroup_memory_limits(
+    cg_path: str, mount_root: str, mount_point: str, filename: str
+) -> list[int]:
+    norm_mount_root = os.path.normpath(mount_root)
+    norm_cg_path = os.path.normpath(cg_path)
+    if norm_mount_root == "/":
+        rel = norm_cg_path.lstrip("/")
+    elif norm_cg_path == norm_mount_root:
+        rel = ""
+    elif norm_cg_path.startswith(norm_mount_root + "/"):
+        rel = norm_cg_path[len(norm_mount_root) + 1 :]
+    else:
+        rel = norm_cg_path.lstrip("/")
+
+    root_dir = os.path.normpath(mount_point)
+    cur_dir = os.path.normpath(os.path.join(root_dir, rel)) if rel else root_dir
+    try:
+        if os.path.commonpath([root_dir, cur_dir]) != root_dir:
+            cur_dir = root_dir
+    except ValueError:
+        cur_dir = root_dir
+
+    limits: list[int] = []
+    cur = cur_dir
+    while True:
+        if (limit := _read_cgroup_memory_file(os.path.join(cur, filename))) is not None:
+            limits.append(limit)
+        if cur == root_dir:
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return limits
+
+
+def _detect_cgroup_memory_limit_bytes() -> int | None:
+    try:
+        host_ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (AttributeError, OSError, ValueError):
+        host_ram = 0
+
+    limits: list[int] = []
+    v2_path, v1_path = _read_proc_cgroup_paths()
+    if v2_path is not None or v1_path is not None:
+        v2_mount, v1_mount = _read_proc_cgroup_mounts()
+        if v2_path is not None:
+            m_root, m_point = v2_mount or ("/", os.path.dirname(_CGROUP_V2_MEMORY_MAX))
+            limits.extend(
+                _walk_cgroup_memory_limits(v2_path, m_root, m_point, "memory.max")
+            )
+        if v1_path is not None:
+            m_root, m_point = v1_mount or (
+                "/",
+                os.path.dirname(_CGROUP_V1_MEMORY_LIMIT),
+            )
+            limits.extend(
+                _walk_cgroup_memory_limits(
+                    v1_path, m_root, m_point, "memory.limit_in_bytes"
+                )
+            )
+
+    if not limits:
+        for path in (_CGROUP_V2_MEMORY_MAX, _CGROUP_V1_MEMORY_LIMIT):
+            if (limit := _read_cgroup_memory_file(path)) is not None:
+                limits.append(limit)
+
+    if not limits:
+        return None
+    best = min(limits)
+    if host_ram > 0 and best >= host_ram:
+        return None
+    return best
+
+
 def _resolve_duckdb_memory_limit(*, in_memory: bool = False) -> str | None:
     if raw_env := os.environ.get(_DUCKDB_MEMORY_LIMIT_ENV):
         env_val = raw_env.strip()
@@ -424,23 +571,7 @@ def _resolve_duckdb_memory_limit(*, in_memory: bool = False) -> str | None:
         return env_val
     if in_memory:
         return None
-    limit: int | None = None
-    for cg_path in (_CGROUP_V2_MEMORY_MAX, _CGROUP_V1_MEMORY_LIMIT):
-        try:
-            with open(cg_path, encoding="utf-8") as f:
-                val_int = int(f.read().strip())
-        except (OSError, ValueError):
-            continue
-        if 0 < val_int < (1 << 60):
-            limit = val_int
-            break
-    if limit is None:
-        return None
-    try:
-        host_ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
-    except (AttributeError, OSError, ValueError):
-        host_ram = 0
-    if host_ram > 0 and limit >= host_ram:
+    if (limit := _detect_cgroup_memory_limit_bytes()) is None:
         return None
     return f"{min(limit, max(128 * 1024 * 1024, limit // 2))}B"
 
@@ -1013,6 +1144,18 @@ class DuckDBDatabaseEngine(DatabaseEngine):
         if need_count and rows and rows[0][0] is not None:
             return int(rows[0][0])
         return None
+
+    def copy_query_to_parquet(
+        self, projections_sql: str, query: "Select", tmp_pq: str
+    ) -> None:
+        args = self.compile_to_args(query)
+        copy_sql = (
+            f"COPY (SELECT {projections_sql} "  # noqa: S608
+            f"FROM ({args[0]}) AS __dc_src) "
+            f"TO {sql_str_literal(tmp_pq)} (FORMAT PARQUET)"
+        )
+        with self._root.lock:
+            self._execute_raw(copy_sql, args[1] if len(args) == 2 else None)
 
     def claim_writer_no(self, parts_table_name: str) -> int:
         with self._root.lock:
@@ -1688,6 +1831,71 @@ class DuckDBWarehouse(AbstractWarehouse):
         client_config: Any = None,
     ) -> None:
         raise NotImplementedError("Exporting dataset table not implemented for DuckDB")
+
+    def stage_dataset_from_query(
+        self,
+        query: "Select",
+        columns: Sequence[sa.Column],
+        *,
+        preserve_sys_ids: bool = False,
+    ) -> Any:
+        datasets_dir = self.db.datasets_dir
+        if datasets_dir is None:
+            return super().stage_dataset_from_query(
+                query, columns, preserve_sys_ids=preserve_sys_ids
+            )
+        target_cols = self.schema.dataset_row_cls.new_table(
+            "__dc_stage", columns=columns
+        ).columns
+        selected_names = {c.name for c in query.selected_columns}
+        type_compiler = self.db.dialect.type_compiler_instance
+        projections: list[str] = []
+        for col in target_cols:
+            ddl_type = type_compiler.process(col.type)
+            q_col = quote(col.name)
+            if col.name == "sys__id" and not (
+                preserve_sys_ids and "sys__id" in selected_names
+            ):
+                expr = f"CAST(row_number() OVER () AS {ddl_type})"
+            elif col.name == "sys__rand" and "sys__rand" not in selected_names:
+                expr = f"CAST({RAND_INT_SQL} AS {ddl_type})"
+            elif col.name in selected_names:
+                expr = f"CAST(__dc_src.{q_col} AS {ddl_type})"
+            else:
+                expr = f"CAST(NULL AS {ddl_type})"
+            projections.append(f"{expr} AS {q_col}")
+        os.makedirs(datasets_dir, exist_ok=True)
+        tmp_pq = os.path.join(datasets_dir, f".{uuid4().hex}.tmp.parquet")
+        try:
+            self.db.copy_query_to_parquet(", ".join(projections), query, tmp_pq)
+        except BaseException:
+            with suppress(OSError):
+                _unlink_with_retry(tmp_pq)
+            raise
+        return tmp_pq
+
+    def publish_staged_dataset(
+        self,
+        staged: Any,
+        dataset: DatasetRecord,
+        version: str,
+    ) -> None:
+        if isinstance(staged, str):
+            dst_pq = self.db.parquet_path_for_table(
+                self.dataset_table_name(dataset, version)
+            )
+            assert dst_pq is not None
+            os.makedirs(os.path.dirname(dst_pq), exist_ok=True)
+            _publish_no_clobber(staged, dst_pq)
+            return
+        super().publish_staged_dataset(staged, dataset, version)
+
+    def cleanup_staged_dataset(self, staged: Any) -> None:
+        if isinstance(staged, str):
+            with suppress(OSError):
+                _unlink_with_retry(staged)
+            return
+        super().cleanup_staged_dataset(staged)
 
     def insert_into(
         self,

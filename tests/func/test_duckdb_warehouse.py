@@ -1674,6 +1674,9 @@ def test_insert_block_arrow_array_normalization_and_type_fallback(tmp_path, mock
         c.close()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="Linux cgroup paths use POSIX separators"
+)
 def test_cgroup_memory_limit_detection_and_env_override(tmp_path, monkeypatch):
     from datachain.data_storage import duckdb as ddb
     from datachain.error import DataChainError
@@ -1682,6 +1685,8 @@ def test_cgroup_memory_limit_detection_and_env_override(tmp_path, monkeypatch):
     v1 = tmp_path / "memory.limit_in_bytes"
     monkeypatch.setattr(ddb, "_CGROUP_V2_MEMORY_MAX", str(v2))
     monkeypatch.setattr(ddb, "_CGROUP_V1_MEMORY_LIMIT", str(v1))
+    monkeypatch.setattr(ddb, "_PROC_SELF_CGROUP", str(tmp_path / "no_proc_cg"))
+    monkeypatch.setattr(ddb, "_PROC_SELF_MOUNTINFO", str(tmp_path / "no_mountinfo"))
     monkeypatch.setattr(
         os,
         "sysconf",
@@ -1689,6 +1694,24 @@ def test_cgroup_memory_limit_detection_and_env_override(tmp_path, monkeypatch):
         raising=False,
     )
     monkeypatch.delenv(ddb._DUCKDB_MEMORY_LIMIT_ENV, raising=False)
+
+    # Hierarchical cgroup v2 ancestor walk picks minimum across leaf & parent
+    cg_root = tmp_path / "cg2"
+    cg_leaf = cg_root / "kubepods" / "pod1"
+    cg_leaf.mkdir(parents=True)
+    (cg_root / "kubepods" / "memory.max").write_text("4294967296\n", encoding="utf-8")
+    (cg_leaf / "memory.max").write_text("8589934592\n", encoding="utf-8")
+    proc_cg = tmp_path / "proc_cgroup"
+    proc_mi = tmp_path / "proc_mountinfo"
+    proc_cg.write_text("0::/kubepods/pod1\n", encoding="utf-8")
+    proc_mi.write_text(
+        f"29 22 0:26 / {cg_root} rw,nosuid - cgroup2 cgroup2 rw\n", encoding="utf-8"
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(ddb, "_PROC_SELF_CGROUP", str(proc_cg))
+        mp.setattr(ddb, "_PROC_SELF_MOUNTINFO", str(proc_mi))
+        # min(8 GiB leaf, 4 GiB parent) = 4 GiB -> 50% = 2 GiB
+        assert ddb._resolve_duckdb_memory_limit() == f"{4294967296 // 2}B"
 
     # No cgroup file -> None
     assert ddb._resolve_duckdb_memory_limit() is None
@@ -1871,20 +1894,20 @@ def test_concurrent_move_dataset_during_save_leaves_no_missing_versions(
         dc.read_values(x=[1, 2], session=s).save("old_ds", version="1.0.0")
         chain_v2 = dc.read_values(x=[10, 20, 30], session=s)
 
-        orig_rename = w.rename_table
+        orig_publish = w.publish_staged_dataset
         moved = [False]
 
-        def interleaved_rename(old_table, new_name):
-            if not moved[0] and new_name.startswith("ds_v_"):
+        def interleaved_publish(staged, dataset, version):
+            if not moved[0]:
                 moved[0] = True
                 dc.move_dataset("old_ds", "new_ds", session=s)
-            return orig_rename(old_table, new_name)
+            return orig_publish(staged, dataset, version)
 
         from contextlib import suppress
 
         from datachain.error import DatasetNotFoundError
 
-        monkeypatch.setattr(w, "rename_table", interleaved_rename)
+        monkeypatch.setattr(w, "publish_staged_dataset", interleaved_publish)
         # save() reserves old_ds@1.0.1, move_dataset moves old_ds -> new_ds,
         # then publication & completion proceed against the same version ID.
         # Returning a DatasetQuery for the old name may raise DatasetNotFoundError;
@@ -2058,6 +2081,85 @@ def test_insert_into_distinct_preserves_rows_differing_only_by_sys_id(tmp_path):
         w.insert_into(dst2, sa.select(src.c.v).distinct())
         got2 = sorted(r[0] for r in w.dataset_rows_select(sa.select(dst2.c.v)))
         assert got2 == [1, 2]
+    finally:
+        s._close()
+        c.close()
+
+
+def test_save_streams_directly_via_copy_without_staging_table(tmp_path, monkeypatch):
+    """Persistent DuckDB save() streams via COPY TO parquet without creating a
+    tmp_* staging table, preserves DISTINCT semantics, respects preserve_sys_ids,
+    and cleans up on failure."""
+    _, w, c, s = _make_duckdb_session(tmp_path)
+    try:
+        dc.read_values(x=[3, 1, 2, 2], label=["c", "a", "b", "b"], session=s).save(
+            "src_ds"
+        )
+
+        created_tables: list[str] = []
+        executed_sql: list[str] = []
+        orig_create = w.create_dataset_rows_table
+        orig_exec_raw = w.db._execute_raw
+
+        def spy_create(name, *args, **kwargs):
+            created_tables.append(name)
+            return orig_create(name, *args, **kwargs)
+
+        def spy_exec_raw(sql, params=None):
+            executed_sql.append(sql)
+            return orig_exec_raw(sql, params)
+
+        monkeypatch.setattr(w, "create_dataset_rows_table", spy_create)
+        monkeypatch.setattr(w.db, "_execute_raw", spy_exec_raw)
+
+        saved = (
+            dc.read_dataset("src_ds", session=s)
+            .filter(dc.C("x") >= 2)
+            .order_by("x")
+            .save("dst_ds")
+        )
+        assert not any(t.startswith("tmp_") for t in created_tables)
+        assert any(
+            sql.startswith("COPY (SELECT ") and "(FORMAT PARQUET)" in sql
+            for sql in executed_sql
+        )
+        assert saved.settings(sys=True).order_by("sys.id").to_list(
+            "sys.id", "x", "label"
+        ) == [(1, 2, "b"), (2, 2, "b"), (3, 3, "c")]
+
+        # preserve_sys_ids=True keeps source sys__id values
+        q = sa.select(
+            sa.literal(101).label("sys__id"), sa.literal(2).label("x")
+        ).union_all(
+            sa.select(sa.literal(102).label("sys__id"), sa.literal(3).label("x"))
+        )
+        staged = w.stage_dataset_from_query(
+            q, [sa.Column("x", Int64())], preserve_sys_ids=True
+        )
+        try:
+            assert isinstance(staged, str) and os.path.isfile(staged)
+            rows = list(
+                w.db.execute_str(
+                    "SELECT sys__id, x FROM read_parquet(?) ORDER BY sys__id",
+                    [staged],
+                )
+            )
+            assert rows == [(101, 2), (102, 3)]
+        finally:
+            w.cleanup_staged_dataset(staged)
+        assert not os.path.exists(staged)
+
+        # Failed save after staging cleans up temporary .tmp.parquet file
+        datasets_dir = w.db.datasets_dir
+        assert datasets_dir is not None
+
+        def fail_create(*args, **kwargs):
+            raise RuntimeError("boom during reservation")
+
+        monkeypatch.setattr(c, "create_dataset", fail_create)
+        with pytest.raises(RuntimeError, match="boom during reservation"):
+            dc.read_dataset("src_ds", session=s).save("never_published")
+        assert not any(fn.endswith(".tmp.parquet") for fn in os.listdir(datasets_dir))
     finally:
         s._close()
         c.close()

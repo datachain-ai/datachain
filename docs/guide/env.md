@@ -42,6 +42,10 @@ To choose a different directory, set `DATACHAIN_DIR` or `DATACHAIN_ROOT_DIR` (se
 
 See [Scaling and Performance](scaling.md) for how processes, workers and tasks work together.
 
+### DuckDB and Parquet
+
+- `DATACHAIN_DUCKDB_MEMORY_LIMIT` – Overrides the in-memory DuckDB memory limit (e.g., `4GB`, `512MB`). Defaults to auto-detection respecting container cgroup limits.
+
 ### Checkpoints
 
 - `DATACHAIN_IGNORE_CHECKPOINTS` – Set to `1` or `true` to ignore saved checkpoints for that run.
