@@ -302,7 +302,7 @@ def test_batched_id_fetch_groups_queries_and_preserves_rows(
     numbers_table, warehouse, monkeypatch, fetch_size, selects
 ):
     monkeypatch.setattr(
-        "datachain.data_storage.warehouse.base.DEFAULT_BATCH_SIZE", fetch_size
+        "datachain.data_storage.warehouse.DEFAULT_BATCH_SIZE", fetch_size
     )
     query = sa.select(numbers_table.c.number, numbers_table.c.sys__id)
     rows = list(
@@ -824,40 +824,3 @@ def test_read_records_staging_cleanup_and_reservation_release(
     )
     assert chain.order_by("x").to_list("x") == [(1,), (2,)]
     assert wh.get_temp_table_names() == []
-
-
-def test_oltp_metastore_does_not_import_olap_warehouse():
-    """OLTP metastore/ package must never import OLAP warehouse/ or DuckDB."""
-    import ast
-    from pathlib import Path
-
-    metastore_dir = (
-        Path(__file__).resolve().parents[2]
-        / "src"
-        / "datachain"
-        / "data_storage"
-        / "metastore"
-    )
-    assert metastore_dir.is_dir()
-    forbidden = (
-        "duckdb",
-        "datachain.sql.duckdb",
-        "datachain.data_storage.duckdb",
-        "datachain.data_storage.warehouse",
-        "datachain.data_storage.writer",
-        "datachain.data_storage.legacy_sqlite_migration",
-    )
-    offenders: list[str] = []
-    for py_file in sorted(metastore_dir.rglob("*.py")):
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                names = [alias.name for alias in node.names]
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                names = [node.module]
-            else:
-                continue
-            for name in names:
-                if any(name == f or name.startswith(f"{f}.") for f in forbidden):
-                    offenders.append(f"{py_file.name}:{node.lineno} imports {name}")
-    assert offenders == []

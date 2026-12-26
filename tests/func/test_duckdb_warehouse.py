@@ -40,7 +40,7 @@ def _make_duckdb_session(tmp_path, *, in_memory: bool = False):
 
 def test_managed_parquet_persistence_across_connections_and_in_memory(tmp_path):
     t0 = datetime(2024, 6, 15, 12, 30, 45, 123456, tzinfo=UTC)
-    m1, w1, c1, s1 = _make_duckdb_session(tmp_path)
+    _, w1, c1, s1 = _make_duckdb_session(tmp_path)
     try:
         dc.read_values(
             id=[1, 2, 3],
@@ -91,7 +91,7 @@ def test_managed_parquet_persistence_across_connections_and_in_memory(tmp_path):
     assert len(os.listdir(tmp_path / "datasets")) == 1
 
     # Reopen a completely new DuckDBWarehouse pointing to the same directories
-    m2, w2, c2, s2 = _make_duckdb_session(tmp_path)
+    _, _, c2, s2 = _make_duckdb_session(tmp_path)
     try:
         rows = (
             dc.read_dataset("persisted_ds", session=s2)
@@ -121,7 +121,7 @@ def test_managed_parquet_persistence_across_connections_and_in_memory(tmp_path):
     # Pure in_memory=True must create zero Parquet/checkpoint files on disk
     mem_dir = tmp_path / "in_mem"
     mem_dir.mkdir()
-    m3, w3, c3, s3 = _make_duckdb_session(mem_dir, in_memory=True)
+    _, _, c3, s3 = _make_duckdb_session(mem_dir, in_memory=True)
     try:
         dc.read_values(a=[1, 2, 3], session=s3).save("mem_ds")
         assert dc.read_dataset("mem_ds", session=s3).count() == 3
@@ -1106,7 +1106,7 @@ def test_dead_pid_spill_cleanup_and_streaming_select(tmp_path):
     live_dir = tmp_dir / f"root_{os.getpid()}_12345678"
     live_dir.mkdir()
 
-    _, w, c, s = _make_duckdb_session(tmp_path)
+    _, _, c, s = _make_duckdb_session(tmp_path)
     w_spill = DuckDBWarehouse(
         datasets_dir=str(tmp_path / "datasets"),
         checkpoints_dir=str(tmp_path / "checkpoints"),

@@ -16,10 +16,8 @@ from datachain.data_storage.legacy_sqlite_migration import (
     migrate_legacy_sqlite_datasets,
 )
 from datachain.data_storage.sqlite import SQLiteMetastore
-from datachain.data_storage.warehouse.legacy_sqlite_migration import (
-    legacy_migration_marker_path,
-)
 from datachain.dataset import DatasetStatus
+from datachain.error import DataChainError
 from datachain.lib.signal_schema import SignalSchema
 from datachain.query.session import Session
 from datachain.sql.types import (
@@ -206,13 +204,9 @@ def test_one_time_migration_all_types_numeric_arrays_idempotent_and_move(tmp_pat
         Catalog(ms, wh) as cat,
         Session("mig", catalog=cat) as session,
     ):
-        pq_matches = list(datasets_dir.glob(f"v_{version_id}_*.parquet"))
-        assert len(pq_matches) == 1
-        pq_path = pq_matches[0]
+        pq_path = datasets_dir / f"v_{version_id}.parquet"
         assert pq_path.is_file()
-        assert Path(
-            legacy_migration_marker_path(str(datasets_dir), str(db_file), ms)
-        ).is_file()
+        assert (datasets_dir / ".legacy_sqlite_migrated").is_file()
 
         chain = dc.read_dataset("legacy_all_types", version="1.0.0", session=session)
         got = chain.order_by("id").to_list(
@@ -333,7 +327,7 @@ def test_separate_metastore_preserves_array_float_and_readonly_legacy_db(tmp_pat
             Catalog(ms, wh) as cat,
             Session("sep", catalog=cat) as session,
         ):
-            assert len(list(datasets_dir.glob(f"v_{ver_id}_*.parquet"))) == 1
+            assert (datasets_dir / f"v_{ver_id}.parquet").is_file()
             got = (
                 dc.read_dataset("sep_floats", session=session)
                 .order_by("sys.id")
@@ -418,10 +412,10 @@ def test_one_time_migration_empty_source_skips_incomplete_external_orphans(tmp_p
         Catalog(ms, wh) as cat,
         Session("skip", catalog=cat) as session,
     ):
-        assert len(list(datasets_dir.glob(f"v_{empty_vid}_*.parquet"))) == 1
-        assert len(list(datasets_dir.glob(f"v_{src_vid}_*.parquet"))) == 1
-        assert not list(datasets_dir.glob(f"v_{inc_vid}_*.parquet"))
-        assert not list(datasets_dir.glob(f"v_{ext_vid}_*.parquet"))
+        assert (datasets_dir / f"v_{empty_vid}.parquet").is_file()
+        assert (datasets_dir / f"v_{src_vid}.parquet").is_file()
+        assert not (datasets_dir / f"v_{inc_vid}.parquet").exists()
+        assert not (datasets_dir / f"v_{ext_vid}.parquet").exists()
         assert dc.read_dataset("empty_legacy", session=session).to_values("x") == []
         assert dc.read_dataset("file:///legacy_src", session=session).to_values(
             "x"
@@ -469,7 +463,7 @@ def test_one_time_migration_empty_source_skips_incomplete_external_orphans(tmp_p
     ],
 )
 def test_one_time_migration_corrupt_edges_leave_no_partial_parquet(
-    tmp_path, caplog, case, ddl, rows, schema, match
+    tmp_path, case, ddl, rows, schema, match
 ):
     db_file = tmp_path / "db"
     datasets_dir = tmp_path / "datasets"
@@ -491,13 +485,10 @@ def test_one_time_migration_corrupt_edges_leave_no_partial_parquet(
             legacy_sqlite_db=str(db_file),
         ) as wh,
     ):
-        with caplog.at_level("WARNING", logger="datachain"):
-            assert migrate_legacy_sqlite_datasets(ms, wh, str(db_file)) == 0
-        assert match in caplog.text
-        assert not list(datasets_dir.glob(f"v_{vid}*.parquet"))
-        assert not Path(
-            legacy_migration_marker_path(str(datasets_dir), str(db_file), ms)
-        ).exists()
+        with pytest.raises(DataChainError, match=match):
+            migrate_legacy_sqlite_datasets(ms, wh, str(db_file))
+        assert not (datasets_dir / f"v_{vid}.parquet").exists()
+        assert not (datasets_dir / ".legacy_sqlite_migrated").exists()
         if datasets_dir.is_dir():
             assert not any(
                 fn.endswith(".tmp.parquet") for fn in os.listdir(datasets_dir)

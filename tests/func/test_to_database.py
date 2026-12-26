@@ -12,6 +12,7 @@ from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session
 
 import datachain as dc
+from tests.utils import skip_if_not_sqlite
 
 
 def get_postgres_uri():
@@ -1079,6 +1080,7 @@ def test_to_database_comprehensive_data_types(connection, test_session):
     assert count_result == 3
 
 
+@skip_if_not_sqlite
 def test_to_database_sqlite_none_array_datetime_list_and_parse_decltypes(
     test_session, tmp_path
 ):
