@@ -1,0 +1,1998 @@
+import errno
+import hashlib
+import logging
+import math
+import os
+import re
+import shutil
+import tempfile
+import threading
+import time
+import warnings
+import weakref
+from collections.abc import Callable, Generator, Iterator, Sequence
+from contextlib import contextmanager, suppress
+from datetime import UTC, datetime
+from functools import partial
+from typing import TYPE_CHECKING, Any, cast
+from uuid import uuid4
+
+import sqlalchemy as sa
+from sqlalchemy import Column, MetaData, Table
+from sqlalchemy.schema import CreateIndex, CreateTable, DropTable
+from sqlalchemy.sql import func
+
+import datachain.sql.duckdb
+from datachain.data_storage import codec as dc_codec
+from datachain.data_storage.db_engine import DatabaseEngine
+from datachain.data_storage.schema import PARTITION_COLUMN_ID, DataTable, Schema
+from datachain.data_storage.warehouse import (
+    SELECT_BATCH_SIZE,
+    AbstractWarehouse,
+    UnnestColumnSpec,
+)
+from datachain.data_storage.warehouse.writer import ID_BITS, LEDGER_COLUMNS
+from datachain.dataset import DatasetRecord, StorageURI
+from datachain.error import DataChainError, TableMissingError, TableRenameError
+from datachain.progress import tqdm
+from datachain.sql import types as dc_types
+from datachain.sql.duckdb import duckdb_dialect
+from datachain.sql.duckdb.base import RAND_INT_SQL, DeriveSysRand, sql_str_literal
+from datachain.utils import DataChainDir, interprocess_file_lock
+
+if TYPE_CHECKING:
+    import pyarrow as pa
+    from sqlalchemy.sql._typing import _FromClauseArgument, _OnClauseArgument
+    from sqlalchemy.sql.elements import ClauseElement, ColumnElement
+    from sqlalchemy.sql.selectable import FromClause, Select
+
+    from datachain.checkpoint import Checkpoint
+    from datachain.data_storage.metastore import AbstractMetastore
+
+logger = logging.getLogger("datachain")
+datachain.sql.duckdb.setup()
+quote = duckdb_dialect.identifier_preparer.quote
+
+_MANAGED_VERSION_TABLE_RE = re.compile(r"^ds_v_(\d+)$")
+_VERSION_PARQUET_RE = re.compile(r"^v_(\d+)\.parquet$")
+_ORPHAN_TMP_PARQUET_RE = re.compile(r"^\.[0-9a-f]{32}\.tmp\.parquet$")
+_SPILL_DIR_RE = re.compile(r"^root_(\d+)_[0-9a-f]{8}$")
+_ARROW_INSERT_MIN_ROWS = 16
+_CGROUP_V2_MEMORY_MAX = "/sys/fs/cgroup/memory.max"
+_CGROUP_V1_MEMORY_LIMIT = "/sys/fs/cgroup/memory/memory.limit_in_bytes"
+_PROC_SELF_CGROUP = "/proc/self/cgroup"
+_PROC_SELF_MOUNTINFO = "/proc/self/mountinfo"
+_CGROUP_UNLIMITED_SENTINEL = 1 << 60
+_MOUNTINFO_OCTAL_RE = re.compile(r"\\([0-7]{3})")
+_DUCKDB_MEMORY_LIMIT_ENV = "DATACHAIN_DUCKDB_MEMORY_LIMIT"
+_MEMORY_LIMIT_RE = re.compile(
+    r"^\s*(\d+(?:\.\d+)?)\s*(B|KB|MB|GB|TB|KiB|MiB|GiB|TiB)\s*$", re.IGNORECASE
+)
+_LINK_FALLBACK_ERRNOS = frozenset(
+    e
+    for name in ("EOPNOTSUPP", "ENOTSUP", "EXDEV", "EPERM", "ENOSYS")
+    if (e := getattr(errno, name, None)) is not None
+)
+_LOCK_MARKERS = (
+    "could not set lock",
+    "conflicting lock",
+    "unique file handle conflict",
+    "already attached",
+    "being used by another process",
+    "file is already open",
+)
+
+
+def _parse_bool_arg(value: bool | str | int) -> bool:
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in ("", "0", "false", "no", "off"):
+            return False
+        if v in ("1", "true", "yes", "on"):
+            return True
+        raise ValueError(f"Invalid boolean value for in_memory: {value!r}")
+    return bool(value)
+
+
+def _is_duckdb_lock_error(exc: Exception, duckdb_mod: Any) -> bool:
+    riu = getattr(duckdb_mod, "ResourceInUseException", None)
+    return (riu is not None and isinstance(exc, riu)) or (
+        isinstance(exc, duckdb_mod.IOException)
+        and any(m in str(exc).lower() for m in _LOCK_MARKERS)
+    )
+
+
+def _checkpoint_db_path(checkpoints_dir: str, run_group_id: str) -> str:
+    return os.path.join(
+        checkpoints_dir, f"{hashlib.sha256(run_group_id.encode()).hexdigest()}.duckdb"
+    )
+
+
+def _checkpoint_alias(run_group_id: str) -> str:
+    return f"cp_{hashlib.sha256(run_group_id.encode()).hexdigest()[:12]}"
+
+
+def _unlink_with_retry(path: str) -> bool:
+    for attempt in range(5):
+        try:
+            os.unlink(path)
+            return True
+        except FileNotFoundError:
+            return False
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+    return False
+
+
+def _publish_no_clobber(src: str, dst: str) -> None:
+    """Atomically publish `src` to `dst` without overwriting `dst`."""
+    try:
+        os.link(src, dst)
+    except FileExistsError as exc:
+        raise TableRenameError(f"Destination Parquet exists: {dst}") from exc
+    except OSError as exc:
+        if exc.errno not in _LINK_FALLBACK_ERRNOS:
+            raise
+        with interprocess_file_lock(
+            os.path.join(os.path.dirname(dst), ".publish.lock")
+        ):
+            if os.path.exists(dst):
+                raise TableRenameError(f"Destination Parquet exists: {dst}") from exc
+            os.replace(src, dst)
+        return
+    _unlink_with_retry(src)
+
+
+@contextmanager
+def parquet_publish_target(
+    dst_pq: str, *, ignore_existing: bool = False
+) -> Iterator[str]:
+    """Yield a temporary Parquet path next to `dst_pq` and publish it atomically."""
+    os.makedirs(os.path.dirname(dst_pq), exist_ok=True)
+    tmp_pq: str | None = os.path.join(
+        os.path.dirname(dst_pq), f".{uuid4().hex}.tmp.parquet"
+    )
+    assert tmp_pq is not None
+    try:
+        yield tmp_pq
+        try:
+            _publish_no_clobber(tmp_pq, dst_pq)
+            tmp_pq = None
+        except TableRenameError:
+            if not (ignore_existing and os.path.isfile(dst_pq)):
+                raise
+    finally:
+        if tmp_pq is not None:
+            with suppress(OSError):
+                _unlink_with_retry(tmp_pq)
+
+
+def _import_duckdb():
+    import duckdb
+
+    return duckdb
+
+
+def _parquet_path_literal(path: str) -> str:
+    return sql_str_literal("".join(f"[{c}]" if c in "*?[" else c for c in path))
+
+
+def _cleanup_stale_spill_dirs(temp_dir: str) -> None:
+    if os.name == "nt" or not os.path.isdir(temp_dir):
+        return
+    with suppress(OSError):
+        for name in os.listdir(temp_dir):
+            if m := _SPILL_DIR_RE.match(name):
+                pid = int(m.group(1))
+                alive = pid > 0
+                if alive:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        alive = False
+                    except OSError:
+                        pass
+                if not alive:
+                    shutil.rmtree(os.path.join(temp_dir, name), ignore_errors=True)
+
+
+def _cleanup_orphan_tmp_parquets(ds_dir: str | None, *, max_age: float = 3600) -> int:
+    if not ds_dir or not os.path.isdir(ds_dir):
+        return 0
+    cutoff, removed = time.time() - max_age, 0
+    with suppress(OSError):
+        for fn in os.listdir(ds_dir):
+            if _ORPHAN_TMP_PARQUET_RE.match(fn):
+                full = os.path.join(ds_dir, fn)
+                with suppress(OSError):
+                    if os.stat(full).st_mtime <= cutoff and _unlink_with_retry(full):
+                        removed += 1
+    return removed
+
+
+def _sql_like_to_regex(pattern: str) -> re.Pattern[str]:
+    parts, i = ["^"], 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < len(pattern):
+            parts.append(re.escape(pattern[i + 1]))
+            i += 2
+        else:
+            parts.append(".*" if ch == "%" else "." if ch == "_" else re.escape(ch))
+            i += 1
+    return re.compile("".join([*parts, "$"]), re.DOTALL)
+
+
+def _decode_duckdb_datetime(v: Any) -> Any:
+    d = dc_codec.decode_datetime(v)
+    return None if d is None else dc_codec.normalize_utc_datetime(d)
+
+
+def _decode_duckdb_binary(v: Any) -> Any:
+    return (
+        bytes(v)
+        if isinstance(v, (bytearray, memoryview))
+        else dc_codec.decode_binary(v)
+    )
+
+
+def _decode_duckdb(sql_type: Any) -> Callable[[Any], Any] | None:
+    if isinstance(sql_type, dc_types.DateTime):
+        return _decode_duckdb_datetime
+    if isinstance(sql_type, dc_types.Binary):
+        return _decode_duckdb_binary
+    return dc_codec.base_decode(sql_type, _decode_duckdb)
+
+
+_DUCKDB_TYPE_MAP: dict[str, type[dc_types.SQLType]] = {
+    alias: cls
+    for cls, aliases in (
+        (dc_types.String, ("VARCHAR", "TEXT", "STRING")),
+        (dc_types.Boolean, ("BOOLEAN", "BOOL")),
+        (dc_types.Int32, ("INTEGER", "INT", "INT4", "SIGNED")),
+        (dc_types.UInt32, ("UINTEGER", "UINT4")),
+        (dc_types.Int64, ("BIGINT", "INT8", "LONG", "HUGEINT")),
+        (dc_types.UInt64, ("UBIGINT", "UINT8", "UHUGEINT")),
+        (dc_types.Float32, ("FLOAT", "REAL", "FLOAT4")),
+        (dc_types.Float64, ("DOUBLE", "DOUBLE PRECISION", "FLOAT8")),
+        (dc_types.DateTime, ("DATE",)),
+        (dc_types.Binary, ("BLOB", "BYTEA", "BINARY", "VARBINARY")),
+        (dc_types.JSON, ("JSON",)),
+    )
+    for alias in aliases
+}
+
+
+def _duckdb_type_to_sql_type(type_str: str) -> dc_types.SQLType:
+    s = type_str.strip().upper()
+    if s.endswith("[]"):
+        return dc_types.Array(_duckdb_type_to_sql_type(s[:-2]))
+    if s.startswith("TIMESTAMP"):
+        return dc_types.DateTime()
+    return _DUCKDB_TYPE_MAP.get(s, dc_types.String)()
+
+
+def _adapt_param(v: Any) -> Any:
+    res: Any = v
+    if v is None or isinstance(v, (bool, int, float, str, bytes)):
+        res = v
+    elif isinstance(v, (bytearray, memoryview)):
+        res = bytes(v)
+    elif isinstance(v, datetime):
+        res = dc_codec.normalize_utc_datetime(v)
+    elif hasattr(v, "tolist") and not isinstance(v, (list, tuple)):
+        res = _adapt_param(v.tolist())
+    elif isinstance(v, dict):
+        res = dc_codec.to_json_text(v)
+    elif isinstance(v, (list, tuple)):
+        res = [_adapt_param(x) for x in v]
+    return res
+
+
+def _insert_sql(table_ref: str, columns: Sequence[str]) -> str:
+    if not columns:
+        return f"INSERT INTO {table_ref} DEFAULT VALUES"
+    names = ", ".join(quote(c) for c in columns)
+    return f"INSERT INTO {table_ref} ({names}) VALUES ({', '.join('?' * len(columns))})"  # noqa: S608
+
+
+def _sql_type_to_arrow(sql_type: Any) -> "pa.DataType | None":
+    import pyarrow as pa
+
+    if isinstance(sql_type, type):
+        sql_type = sql_type()
+    if isinstance(sql_type, dc_types.Array):
+        item = _sql_type_to_arrow(sql_type.item_type)
+        return pa.list_(item) if item is not None else None
+    for cls, arrow_t in (
+        ((dc_types.String, dc_types.JSON, sa.String, sa.Text, sa.JSON), pa.string()),
+        ((dc_types.Boolean, sa.Boolean), pa.bool_()),
+        (dc_types.Int32, pa.int32()),
+        (dc_types.UInt32, pa.uint32()),
+        (dc_types.UInt64, pa.uint64()),
+        ((dc_types.Int64, dc_types.Int, sa.BigInteger), pa.int64()),
+        (sa.Integer, pa.int32()),
+        ((dc_types.Float32, dc_types.Float64, dc_types.Float, sa.Float), pa.float64()),
+        ((dc_types.DateTime, sa.DateTime), pa.timestamp("us", tz="UTC")),
+        ((dc_types.Binary, sa.LargeBinary), pa.binary()),
+    ):
+        if isinstance(sql_type, cls):
+            return arrow_t
+    return None
+
+
+def _is_ok(vals: Sequence[Any], kinds: set[type], cls: Any) -> bool:
+    exact = cls if isinstance(cls, tuple) else (cls,)
+    return kinds <= {*exact, type(None)} or all(
+        v is None or isinstance(v, cls) for v in vals
+    )
+
+
+def _prepare_arrow_scalar(
+    vals: Sequence[Any], at: "pa.DataType", pt: Any
+) -> Sequence[Any]:
+    kinds, none = set(map(type, vals)), type(None)
+    if (
+        (pt.is_string(at) and _is_ok(vals, kinds, str))
+        or (pt.is_binary(at) and _is_ok(vals, kinds, (bytes, bytearray, memoryview)))
+        or (pt.is_boolean(at) and kinds <= {bool, none})
+    ):
+        return vals
+    if pt.is_integer(at) and _is_ok(vals, kinds, int):
+        return (
+            vals
+            if kinds <= {int, none}
+            else [None if v is None else int(v) for v in vals]
+        )
+    if pt.is_floating(at) and _is_ok(vals, kinds, (float, int)):
+        return (
+            vals
+            if kinds <= {float, none}
+            else [v if v is None or type(v) is float else float(v) for v in vals]
+        )
+    if pt.is_timestamp(at) and _is_ok(vals, kinds, datetime):
+        if all(v is None or v.tzinfo is UTC for v in vals):
+            return vals
+        return [
+            v if v is None or v.tzinfo is UTC else dc_codec.normalize_utc_datetime(v)
+            for v in vals
+        ]
+    raise TypeError(f"Incompatible values {kinds} for {at}")
+
+
+def _prepare_arrow_values(
+    vals: Sequence[Any], at: "pa.DataType", pa: Any
+) -> Sequence[Any]:
+    if not vals:
+        return vals
+    if not pa.types.is_list(at):
+        return _prepare_arrow_scalar(vals, at, pa.types)
+    item_t = at.value_type
+    out: list[Any] = []
+    for v in vals:
+        if v is None:
+            out.append(None)
+        elif isinstance(v, (list, tuple)):
+            out.append(_prepare_arrow_values(v, item_t, pa))
+        else:
+            raise TypeError(f"Expected list/tuple for {at}, got {type(v)}")
+    return out
+
+
+def _rows_to_arrow_batch(
+    table: Table, columns: Sequence[str], rows: Sequence[tuple]
+) -> "pa.Table | None":
+    import pyarrow as pa
+
+    if not columns or not rows:
+        return None
+    col_types = [
+        _sql_type_to_arrow(c.type) if (c := table.c.get(n)) is not None else None
+        for n in columns
+    ]
+    if any(t is None for t in col_types):
+        return None
+    try:
+        arrays: list[Any] = []
+        for col_vals, arrow_t in zip(zip(*rows, strict=True), col_types, strict=True):
+            assert arrow_t is not None
+            prep = _prepare_arrow_values(col_vals, arrow_t, pa)
+            try:
+                arr = pa.array(prep, type=arrow_t, from_pandas=False)
+            except pa.ArrowCapacityError:
+                large = {
+                    pa.string(): pa.large_string(),
+                    pa.binary(): pa.large_binary(),
+                }.get(arrow_t)
+                if large is None:
+                    raise
+                arr = pa.array(prep, type=large, from_pandas=False)
+            arrays.append(arr)
+        return pa.Table.from_arrays(arrays, names=list(columns))
+    except (pa.ArrowException, TypeError, ValueError, OverflowError) as exc:
+        logger.debug("Falling back to executemany for %s: %s", table.name, exc)
+        return None
+
+
+def _read_cgroup_memory_file(path: str) -> int | None:
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = f.read().strip()
+    except OSError:
+        return None
+    if not raw or raw == "max":
+        return None
+    try:
+        limit = int(raw)
+    except ValueError:
+        return None
+    if limit <= 0 or limit >= _CGROUP_UNLIMITED_SENTINEL:
+        return None
+    return limit
+
+
+def _unescape_mountinfo_path(path: str) -> str:
+    return _MOUNTINFO_OCTAL_RE.sub(lambda m: chr(int(m.group(1), 8)), path)
+
+
+def _read_proc_cgroup_paths() -> tuple[str | None, str | None]:
+    """Return ``(v2_path, v1_memory_path)`` from ``/proc/self/cgroup``."""
+    try:
+        with open(_PROC_SELF_CGROUP, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None, None
+    v2_path: str | None = None
+    v1_path: str | None = None
+    for line in lines:
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        hierarchy_id, controllers, cg_path = parts
+        if hierarchy_id == "0" and controllers == "":
+            v2_path = cg_path or "/"
+        elif "memory" in controllers.split(","):
+            v1_path = cg_path or "/"
+    return v2_path, v1_path
+
+
+def _read_proc_cgroup_mounts() -> tuple[tuple[str, str] | None, tuple[str, str] | None]:
+    """Return ``(v2_mount, v1_memory_mount)`` as ``(mount_root, mount_point)``."""
+    try:
+        with open(_PROC_SELF_MOUNTINFO, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None, None
+    v2_mount: tuple[str, str] | None = None
+    v1_mount: tuple[str, str] | None = None
+    for line in lines:
+        left, sep, right = line.partition(" - ")
+        if not sep:
+            continue
+        left_parts, right_parts = left.split(), right.split()
+        if len(left_parts) < 5 or len(right_parts) < 3:
+            continue
+        fs_type, super_opts = right_parts[0], right_parts[2].split(",")
+        mount_root = _unescape_mountinfo_path(left_parts[3])
+        mount_point = _unescape_mountinfo_path(left_parts[4])
+        if fs_type == "cgroup2" and v2_mount is None:
+            v2_mount = (mount_root, mount_point)
+        elif fs_type == "cgroup" and "memory" in super_opts and v1_mount is None:
+            v1_mount = (mount_root, mount_point)
+    return v2_mount, v1_mount
+
+
+def _walk_cgroup_memory_limits(
+    cg_path: str, mount_root: str, mount_point: str, filename: str
+) -> list[int]:
+    norm_mount_root = os.path.normpath(mount_root)
+    norm_cg_path = os.path.normpath(cg_path)
+    if norm_mount_root == "/":
+        rel = norm_cg_path.lstrip("/")
+    elif norm_cg_path == norm_mount_root:
+        rel = ""
+    elif norm_cg_path.startswith(norm_mount_root + "/"):
+        rel = norm_cg_path[len(norm_mount_root) + 1 :]
+    else:
+        rel = norm_cg_path.lstrip("/")
+
+    root_dir = os.path.normpath(mount_point)
+    cur_dir = os.path.normpath(os.path.join(root_dir, rel)) if rel else root_dir
+    try:
+        if os.path.commonpath([root_dir, cur_dir]) != root_dir:
+            cur_dir = root_dir
+    except ValueError:
+        cur_dir = root_dir
+
+    limits: list[int] = []
+    cur = cur_dir
+    while True:
+        if (limit := _read_cgroup_memory_file(os.path.join(cur, filename))) is not None:
+            limits.append(limit)
+        if cur == root_dir:
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return limits
+
+
+def _detect_cgroup_memory_limit_bytes() -> int | None:
+    try:
+        host_ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (AttributeError, OSError, ValueError):
+        host_ram = 0
+
+    limits: list[int] = []
+    v2_path, v1_path = _read_proc_cgroup_paths()
+    if v2_path is not None or v1_path is not None:
+        v2_mount, v1_mount = _read_proc_cgroup_mounts()
+        if v2_path is not None:
+            m_root, m_point = v2_mount or ("/", os.path.dirname(_CGROUP_V2_MEMORY_MAX))
+            limits.extend(
+                _walk_cgroup_memory_limits(v2_path, m_root, m_point, "memory.max")
+            )
+        if v1_path is not None:
+            m_root, m_point = v1_mount or (
+                "/",
+                os.path.dirname(_CGROUP_V1_MEMORY_LIMIT),
+            )
+            limits.extend(
+                _walk_cgroup_memory_limits(
+                    v1_path, m_root, m_point, "memory.limit_in_bytes"
+                )
+            )
+
+    if not limits:
+        for path in (_CGROUP_V2_MEMORY_MAX, _CGROUP_V1_MEMORY_LIMIT):
+            if (limit := _read_cgroup_memory_file(path)) is not None:
+                limits.append(limit)
+
+    if not limits:
+        return None
+    best = min(limits)
+    if host_ram > 0 and best >= host_ram:
+        return None
+    return best
+
+
+def _resolve_duckdb_memory_limit(*, in_memory: bool = False) -> str | None:
+    if raw_env := os.environ.get(_DUCKDB_MEMORY_LIMIT_ENV):
+        env_val = raw_env.strip()
+        m = _MEMORY_LIMIT_RE.match(env_val)
+        if not m or not (math.isfinite(val := float(m.group(1))) and val > 0):
+            raise DataChainError(
+                f"Invalid {_DUCKDB_MEMORY_LIMIT_ENV}={raw_env!r}: expected positive "
+                "finite size with unit (B, KB, MB, GB, TB, KiB, MiB, GiB, TiB)"
+            )
+        return env_val
+    if in_memory:
+        return None
+    if (limit := _detect_cgroup_memory_limit_bytes()) is None:
+        return None
+    return f"{min(limit, max(128 * 1024 * 1024, limit // 2))}B"
+
+
+class _DuckDBRoot:
+    """Shared root DuckDB `:memory:` instance and catalog state for a process."""
+
+    def __init__(
+        self,
+        *,
+        datasets_dir: str | None = None,
+        checkpoints_dir: str | None = None,
+        temp_dir: str | None = None,
+        legacy_sqlite_db: str | None = None,
+        in_memory: bool | str = False,
+    ) -> None:
+        self.in_memory = _parse_bool_arg(in_memory)
+        self.datasets_dir = None if self.in_memory else datasets_dir
+        self.checkpoints_dir = None if self.in_memory else checkpoints_dir
+        self.temp_dir = None if self.in_memory else temp_dir
+        self.legacy_sqlite_db = None if self.in_memory else legacy_sqlite_db
+        self.lock = threading.RLock()
+        self.attached_cps: dict[str, str] = {}
+        self.cp_fallback_pins: set[tuple[str, str | None]] = set()
+        self.search_path_gen, self.closed = 0, False
+        self._root_temp_dir: str | None = None
+        self.conn: Any = None
+
+    def _open_root(self):
+        raw_env = os.environ.get(_DUCKDB_MEMORY_LIMIT_ENV)
+        mem_limit = _resolve_duckdb_memory_limit(in_memory=self.in_memory)
+        conn = _import_duckdb().connect(":memory:")
+        try:
+            conn.execute("SET GLOBAL TimeZone = 'UTC'; SET TimeZone = 'UTC'")
+            if self.in_memory:
+                conn.execute("SET temp_directory = ''")
+            else:
+                if self.temp_dir:
+                    _cleanup_stale_spill_dirs(self.temp_dir)
+                    root_tmp = os.path.join(
+                        self.temp_dir, f"root_{os.getpid()}_{uuid4().hex[:8]}"
+                    )
+                    os.makedirs(root_tmp, exist_ok=True)
+                else:
+                    root_tmp = tempfile.mkdtemp(prefix="datachain_duckdb_")
+                self._root_temp_dir = root_tmp
+                conn.execute(f"SET temp_directory = {sql_str_literal(root_tmp)}")
+            if mem_limit:
+                try:
+                    conn.execute(f"SET memory_limit = {sql_str_literal(mem_limit)}")
+                except Exception as exc:
+                    if raw_env:
+                        raise DataChainError(
+                            f"Failed to apply {_DUCKDB_MEMORY_LIMIT_ENV}="
+                            f"{raw_env!r}: {exc}"
+                        ) from exc
+                    raise
+        except BaseException:
+            with suppress(Exception):
+                conn.close()
+            if self._root_temp_dir:
+                shutil.rmtree(self._root_temp_dir, ignore_errors=True)
+                self._root_temp_dir = None
+            raise
+        return conn
+
+    def search_path_sql(self) -> str:
+        return ",".join(
+            ["memory.main", *(f"{a}.main" for a in self.attached_cps.values())]
+        )
+
+    def ensure_open(self) -> None:
+        with self.lock:
+            if self.conn is None or self.closed:
+                self.attached_cps.clear()
+                self.cp_fallback_pins.clear()
+                self.search_path_gen += 1
+                self.conn, self.closed = self._open_root(), False
+                _cleanup_orphan_tmp_parquets(self.datasets_dir)
+
+    def close(self) -> None:
+        with self.lock:
+            if self.conn is not None and not self.closed:
+                with suppress(Exception):
+                    self.conn.close()
+            self.conn, self.closed = None, True
+            self.attached_cps.clear()
+            self.cp_fallback_pins.clear()
+            if self._root_temp_dir:
+                shutil.rmtree(self._root_temp_dir, ignore_errors=True)
+                self._root_temp_dir = None
+
+
+_SHARED_LOCK = threading.Lock()
+_SHARED_ROOT: _DuckDBRoot | None = None
+_SHARED_REFS = 0
+
+
+def _shared_root_acquire(retain: _DuckDBRoot | None = None) -> _DuckDBRoot | None:
+    global _SHARED_ROOT, _SHARED_REFS  # noqa: PLW0603
+    with _SHARED_LOCK:
+        if retain is not None:
+            if retain is _SHARED_ROOT and not retain.closed:
+                _SHARED_REFS += 1
+                return retain
+            return None
+        if _SHARED_ROOT is None or _SHARED_ROOT.closed:
+            _SHARED_ROOT, _SHARED_REFS = _DuckDBRoot(in_memory=True), 0
+        _SHARED_REFS += 1
+        return _SHARED_ROOT
+
+
+def _shared_root_release(root: _DuckDBRoot) -> None:
+    global _SHARED_ROOT, _SHARED_REFS  # noqa: PLW0603
+    with _SHARED_LOCK:
+        if root is _SHARED_ROOT:
+            _SHARED_REFS = max(0, _SHARED_REFS - 1)
+            if _SHARED_REFS == 0:
+                _SHARED_ROOT = None
+                root.close()
+
+
+class DuckDBDatabaseEngine(DatabaseEngine):
+    dialect = duckdb_dialect
+
+    def __init__(
+        self,
+        *,
+        datasets_dir: str | None = None,
+        checkpoints_dir: str | None = None,
+        temp_dir: str | None = None,
+        legacy_sqlite_db: str | None = None,
+        in_memory: bool | str = False,
+        _root: _DuckDBRoot | None = None,
+        _shared_in_memory: bool = False,
+    ) -> None:
+        self.metadata = MetaData()
+        self.is_closed = self._in_transaction = False
+        self.conn: Any = None
+        self._is_clone = _root is not None
+        self._shared_fin: weakref.finalize | None = None
+        in_mem = _parse_bool_arg(in_memory)
+        if _root is not None:
+            self._root, self._owns_root = _root, False
+            if _shared_root_acquire(_root) is not None:
+                self._shared_fin = weakref.finalize(
+                    self, _shared_root_release, self._root
+                )
+        elif _shared_in_memory and in_mem:
+            root = _shared_root_acquire()
+            assert root is not None
+            self._root, self._owns_root = root, False
+            self._shared_fin = weakref.finalize(self, _shared_root_release, self._root)
+        else:
+            if not in_mem:
+                explicit_ds = datasets_dir is not None
+                if None in (datasets_dir, checkpoints_dir, temp_dir) or (
+                    legacy_sqlite_db is None and not explicit_ds
+                ):
+                    dc_dir = DataChainDir.find()
+                    datasets_dir = datasets_dir or os.path.join(dc_dir.root, "datasets")
+                    checkpoints_dir = checkpoints_dir or os.path.join(
+                        dc_dir.root, "checkpoints"
+                    )
+                    temp_dir = temp_dir or os.path.join(dc_dir.tmp, "duckdb")
+                    if legacy_sqlite_db is None and not explicit_ds:
+                        legacy_sqlite_db = dc_dir.db
+                if legacy_sqlite_db is None and datasets_dir is not None:
+                    legacy_sqlite_db = os.path.join(
+                        os.path.dirname(os.path.abspath(datasets_dir)), "db"
+                    )
+            self._root = _DuckDBRoot(
+                datasets_dir=datasets_dir,
+                checkpoints_dir=checkpoints_dir,
+                temp_dir=temp_dir,
+                legacy_sqlite_db=legacy_sqlite_db,
+                in_memory=in_mem,
+            )
+            self._owns_root = True
+        self._search_path_gen = -1
+
+    def _release_lease(self) -> None:
+        if self._shared_fin is not None:
+            self._shared_fin()
+
+    @property
+    def in_memory(self) -> bool:
+        return self._root.in_memory
+
+    @property
+    def datasets_dir(self) -> str | None:
+        return self._root.datasets_dir
+
+    @property
+    def checkpoints_dir(self) -> str | None:
+        return self._root.checkpoints_dir
+
+    @property
+    def legacy_sqlite_db(self) -> str | None:
+        return self._root.legacy_sqlite_db
+
+    @property
+    def owns_root(self) -> bool:
+        return self._owns_root
+
+    def _sync_search_path(self) -> None:
+        if self._search_path_gen != self._root.search_path_gen:
+            with self._root.lock:
+                sp, gen = self._root.search_path_sql(), self._root.search_path_gen
+            self.conn.execute(f"SET search_path = '{sp}'")
+            self._search_path_gen = gen
+
+    def _bump_search_path(self) -> None:
+        self._root.search_path_gen += 1
+        self._sync_search_path()
+
+    def _drop_cached(self, *names: str) -> None:
+        for name in names:
+            if (cached := self.metadata.tables.get(name)) is not None:
+                self.metadata.remove(cached)
+
+    def _tables_query(self, col: str, where: str = "", params: Any = None) -> list[Any]:
+        sql = f"SELECT {col} FROM duckdb_tables() WHERE schema_name = 'main'{where}"  # noqa: S608
+        return self.conn.execute(sql, params).fetchall()
+
+    def _ensure_open(self) -> None:
+        if (
+            self.conn is None
+            or self.is_closed
+            or self._root.conn is None
+            or self._root.closed
+        ):
+            with self._root.lock:
+                self._root.ensure_open()
+                self.conn = self._root.conn.cursor()
+                self.conn.execute("SET TimeZone = 'UTC'")
+                self.is_closed = False
+                self._search_path_gen = (
+                    -1 if self._root.attached_cps else self._root.search_path_gen
+                )
+        self._sync_search_path()
+
+    def clone(self) -> "DuckDBDatabaseEngine":
+        return DuckDBDatabaseEngine(_root=self._root)
+
+    def clone_params(self) -> tuple[Callable[..., Any], list[Any], dict[str, Any]]:
+        r = self._root
+        return (
+            DuckDBDatabaseEngine.from_params,
+            [],
+            {
+                "datasets_dir": r.datasets_dir,
+                "checkpoints_dir": r.checkpoints_dir,
+                "temp_dir": r.temp_dir,
+                "legacy_sqlite_db": r.legacy_sqlite_db,
+                "in_memory": r.in_memory,
+            },
+        )
+
+    @classmethod
+    def from_params(cls, **kwargs: Any) -> "DuckDBDatabaseEngine":
+        return cls(**kwargs)
+
+    @classmethod
+    def serialize_callable_name(cls) -> str:
+        return "duckdb.from_params"
+
+    def close(self) -> None:
+        if self.conn is not None and not self.is_closed:
+            with suppress(Exception):
+                self.conn.close()
+        self.conn, self.is_closed = None, True
+        if self._is_clone:
+            self._release_lease()
+
+    def close_root(self) -> None:
+        self.close()
+        self._release_lease()
+        if self._owns_root:
+            self._root.close()
+
+    def parquet_path_for_table(self, name: str) -> str | None:
+        if self._root.datasets_dir is None or not (
+            m := _MANAGED_VERSION_TABLE_RE.match(name)
+        ):
+            return None
+        return os.path.join(self._root.datasets_dir, f"v_{m.group(1)}.parquet")
+
+    def is_managed_parquet_name(self, name: str) -> bool:
+        return self.parquet_path_for_table(name) is not None
+
+    def parquet_selectable(
+        self,
+        name: str,
+        path: str,
+        column_types: dict[str, Any] | None = None,
+        *,
+        columns: Sequence[sa.Column] | None = None,
+    ) -> "FromClause":
+        path_lit = _parquet_path_literal(path)
+        if columns is not None:
+            cols = [sa.column(c.name, c.type) for c in columns]
+        else:
+            self._ensure_open()
+            desc = self.conn.execute(
+                "DESCRIBE SELECT * FROM "  # noqa: S608
+                f"read_parquet({path_lit}, hive_partitioning=false)"
+            ).fetchall()
+            ov_map: dict[str, Any] = {
+                "sys__id": dc_types.Int64(),
+                "sys__rand": dc_types.Int64(),
+                **(column_types or {}),
+            }
+            cols = [
+                sa.column(
+                    cn,
+                    (ov() if isinstance(ov, type) else ov)
+                    if (ov := ov_map.get(cn)) is not None
+                    else _duckdb_type_to_sql_type(ct),
+                )
+                for cn, ct, *_ in desc
+            ]
+        return sa.func.read_parquet(
+            sa.literal_column(path_lit),
+            sa.literal_column("hive_partitioning=false"),
+        ).table_valued(*cols, name=name)
+
+    def managed_selectable(
+        self,
+        name: str,
+        *,
+        column_types: dict[str, Any] | None = None,
+        columns: Sequence[sa.Column] | None = None,
+    ) -> "FromClause | None":
+        if (pq := self.parquet_path_for_table(name)) is None:
+            return None
+        if not os.path.isfile(pq):
+            raise TableMissingError(f"Table '{name}' not found")
+        return self.parquet_selectable(name, pq, column_types, columns=columns)
+
+    def _iter_managed_parquet_names(self) -> Iterator[str]:
+        if (d := self._root.datasets_dir) and os.path.isdir(d):
+            with suppress(OSError):
+                for fn in os.listdir(d):
+                    if m := _VERSION_PARQUET_RE.match(fn):
+                        yield f"ds_v_{m.group(1)}"
+
+    def _current_job_and_run_group(self) -> tuple[str | None, str | None]:
+        from datachain.query.session import Session
+
+        job = Session._CURRENT_JOB
+        return (None, None) if job is None else (job.id, job.run_group_id or job.id)
+
+    def ensure_checkpoint_db(self, run_group_id: str | None = None) -> str | None:
+        cp_dir = self._root.checkpoints_dir
+        job_id, cur_rg = self._current_job_and_run_group()
+        if cp_dir is None or not (rg := run_group_id or cur_rg):
+            return None
+        pin = (
+            (rg, job_id)
+            if job_id is not None and (run_group_id is None or rg == cur_rg)
+            else None
+        )
+        with self._root.lock:
+            self._ensure_open()
+            if rg in self._root.attached_cps:
+                self._sync_search_path()
+                return self._root.attached_cps[rg]
+            if pin is not None and pin in self._root.cp_fallback_pins:
+                return None
+            os.makedirs(cp_dir, exist_ok=True)
+            cp_path, alias = _checkpoint_db_path(cp_dir, rg), _checkpoint_alias(rg)
+            try:
+                self.conn.execute(
+                    f"ATTACH {sql_str_literal(cp_path)} AS {quote(alias)}"
+                )
+            except Exception as exc:
+                if _is_duckdb_lock_error(exc, _import_duckdb()):
+                    if pin is not None:
+                        self._root.cp_fallback_pins.add(pin)
+                    return None
+                raise
+            self._root.attached_cps[rg] = alias
+            self._bump_search_path()
+            return alias
+
+    def detach_checkpoint_db(self, run_group_id: str) -> bool:
+        with self._root.lock:
+            self._root.cp_fallback_pins = {
+                k for k in self._root.cp_fallback_pins if k[0] != run_group_id
+            }
+            if (alias := self._root.attached_cps.get(run_group_id)) is None:
+                return True
+            if self._root.conn is None or self._root.closed:
+                self._root.attached_cps.pop(run_group_id, None)
+                return True
+            self._ensure_open()
+            self._root.attached_cps.pop(run_group_id, None)
+            self._bump_search_path()
+            try:
+                self.conn.execute(f"DETACH {quote(alias)}")
+            except Exception:  # noqa: BLE001
+                self._root.attached_cps[run_group_id] = alias
+                self._bump_search_path()
+                return False
+            return True
+
+    def _drop_empty_checkpoint_db(self, run_group_id: str) -> bool:
+        if (cp_dir := self._root.checkpoints_dir) is None:
+            return True
+        with self._root.lock:
+            alias = self._root.attached_cps.get(run_group_id)
+            if alias and self._root.conn is not None and not self._root.closed:
+                self._ensure_open()
+                rows = self._tables_query("count(*)", " AND database_name = ?", [alias])
+                if rows and int(rows[0][0]) > 0:
+                    return True
+        if not self.detach_checkpoint_db(run_group_id):
+            return False
+        cp_path = _checkpoint_db_path(cp_dir, run_group_id)
+        for sfx in ("", ".wal", ".tmp"):
+            if os.path.exists(target := f"{cp_path}{sfx}"):
+                try:
+                    _unlink_with_retry(target)
+                except OSError:
+                    return False
+        return True
+
+    def _find_table_db(self, name: str) -> str | None:
+        self._ensure_open()
+        if name.startswith(AbstractWarehouse.UDF_TABLE_NAME_PREFIX):
+            self.ensure_checkpoint_db()
+        dbs = [
+            r[0]
+            for r in self._tables_query("database_name", " AND table_name = ?", [name])
+        ]
+        return "memory" if "memory" in dbs else dbs[0] if dbs else None
+
+    def qualified_table_name(self, name: str) -> str:
+        db = self._find_table_db(name)
+        return f"{quote(db)}.main.{quote(name)}" if db else quote(name)
+
+    def _max_sys_id(self, tbl_ref: str) -> int:
+        rows = self.conn.execute(
+            f"SELECT coalesce(max(sys__id), 0) FROM {tbl_ref}"  # noqa: S608
+        ).fetchall()
+        return int(rows[0][0]) if rows and rows[0][0] is not None else 0
+
+    def _insert_registered(
+        self,
+        table_name: str,
+        obj: Any,
+        cols: Sequence[str],
+        *,
+        add_sys_cols: bool = False,
+    ) -> None:
+        with self._root.lock:
+            self._ensure_open()
+            tbl_ref = self.qualified_table_name(table_name)
+            insert_cols, select_exprs = list(cols), [quote(c) for c in cols]
+            if add_sys_cols:
+                tcols = {
+                    r[0] for r in self.conn.execute(f"DESCRIBE {tbl_ref}").fetchall()
+                }
+                if "sys__id" in tcols and "sys__id" not in insert_cols:
+                    off = self._max_sys_id(tbl_ref)
+                    select_exprs.append(f"CAST(row_number() OVER () + {off} AS BIGINT)")
+                    insert_cols.append("sys__id")
+                if "sys__rand" in tcols and "sys__rand" not in insert_cols:
+                    select_exprs.append(RAND_INT_SQL)
+                    insert_cols.append("sys__rand")
+            if not insert_cols:
+                return
+            tmp_view = f"__dc_reg_{uuid4().hex[:12]}"
+            self.conn.register(tmp_view, obj)
+            try:
+                cols_sql = ", ".join(quote(c) for c in insert_cols)
+                self.conn.execute(
+                    f"INSERT INTO {tbl_ref} ({cols_sql}) "  # noqa: S608
+                    f"SELECT {', '.join(select_exprs)} FROM {quote(tmp_view)}"
+                )
+            finally:
+                with suppress(Exception):
+                    self.conn.unregister(tmp_view)
+
+    @classmethod
+    def compile_to_args(
+        cls, statement: "ClauseElement", **kwargs: Any
+    ) -> tuple[str] | tuple[str, list[Any]] | tuple[str, dict[str, Any]]:
+        result = cls.compile(statement, **kwargs)
+        if not (params := result.params):
+            return (result.string,)
+        if pos := getattr(result, "positiontup", None):
+            return result.string, [_adapt_param(params[k]) for k in pos]
+        return result.string, {k: _adapt_param(v) for k, v in params.items()}
+
+    def _execute_raw(self, sql: str, params: Any = None) -> Any:
+        self._ensure_open()
+        call: tuple[Any, ...] = (sql,) if params is None else (sql, params)
+        try:
+            return self.conn.execute(*call)
+        except _import_duckdb().CatalogException:
+            rg = self._current_job_and_run_group()[1]
+            if not (
+                rg
+                and rg not in self._root.attached_cps
+                and self.ensure_checkpoint_db(rg) is not None
+            ):
+                raise
+            return self.conn.execute(*call)
+
+    def execute_cursor(self, query: Any) -> Any:
+        return self._execute_raw(*self.compile_to_args(query))
+
+    def execute(self, query: Any) -> Iterator[tuple[Any, ...]]:
+        cur = self.execute_cursor(query)
+        return iter(()) if cur.description is None else iter(cur.fetchall())
+
+    def execute_str(
+        self, sql: str, parameters: Any = None
+    ) -> Iterator[tuple[Any, ...]]:
+        cur = self._execute_raw(sql, parameters)
+        return iter(()) if cur.description is None else iter(cur.fetchall())
+
+    def executemany(self, sql: str, params: Any) -> None:
+        self._ensure_open()
+        if adapted := [tuple(_adapt_param(v) for v in row) for row in params]:
+            self.conn.executemany(sql, adapted)
+
+    def insert_dataframe(self, table_name: str, df: Any) -> int:
+        if not (n := df.num_rows):
+            return 0
+        self._ensure_open()
+        tbl_ref = self.qualified_table_name(table_name)
+        tcols = [r[0] for r in self.conn.execute(f"DESCRIBE {tbl_ref}").fetchall()]
+        src_cols = list(df.column_names)
+        if not (cols := [c for c in src_cols if c in tcols]):
+            raise DataChainError(
+                f"No overlapping columns ({src_cols}) for '{table_name}' ({tcols})"
+            )
+        self._insert_registered(table_name, df.select(cols), cols, add_sys_cols=True)
+        return n
+
+    def insert_select(
+        self,
+        table_name: str,
+        query: "Select",
+        *,
+        preserve_sys_ids: bool = False,
+        need_count: bool = False,
+    ) -> int | None:
+        with self._root.lock:
+            ref = self.qualified_table_name(table_name)
+            if not preserve_sys_ids:
+                sub = query.subquery()
+                id_expr = sa.cast(
+                    func.row_number().over() + self._max_sys_id(ref),
+                    dc_types.Int64(),
+                ).label("sys__id")
+                query = sa.select(
+                    id_expr, *(c for c in sub.c if c.name != "sys__id")
+                ).select_from(sub)
+            cols_sql = ", ".join(quote(c.name) for c in query.selected_columns)
+            args = self.compile_to_args(query)
+            cur = self._execute_raw(
+                f"INSERT INTO {ref} ({cols_sql}) {args[0]}",
+                args[1] if len(args) == 2 else None,
+            )
+            rows = cur.fetchall() if need_count else None
+        if need_count and rows and rows[0][0] is not None:
+            return int(rows[0][0])
+        return None
+
+    def copy_query_to_parquet(
+        self, projections_sql: str, query: "Select", tmp_pq: str
+    ) -> None:
+        args = self.compile_to_args(query)
+        copy_sql = (
+            f"COPY (SELECT {projections_sql} "  # noqa: S608
+            f"FROM ({args[0]}) AS __dc_src) "
+            f"TO {sql_str_literal(tmp_pq)} (FORMAT PARQUET)"
+        )
+        with self._root.lock:
+            self._execute_raw(copy_sql, args[1] if len(args) == 2 else None)
+
+    def claim_writer_no(self, parts_table_name: str) -> int:
+        with self._root.lock:
+            ref = self.qualified_table_name(parts_table_name)
+            sql = (
+                f"INSERT INTO {ref} (part_key, writer_no, lo, hi) "  # noqa: S608
+                f"SELECT NULL, w, (w << {ID_BITS}) + 1, w << {ID_BITS} FROM "
+                f"(SELECT coalesce(max(writer_no), -1) + 1 AS w FROM {ref}) "
+                "RETURNING writer_no"
+            )
+            with self.transaction() as conn:
+                return int(conn.execute(sql).fetchone()[0])
+
+    def is_checkpoint_group_ready(self, group_id: str) -> bool:
+        if (cp_dir := self._root.checkpoints_dir) is None:
+            return False
+        with self._root.lock:
+            if group_id in self._root.attached_cps:
+                return True
+        return (
+            not os.path.exists(_checkpoint_db_path(cp_dir, group_id))
+            or self.ensure_checkpoint_db(group_id) is not None
+        )
+
+    def cleanup_orphan_tmp_parquets(self) -> None:
+        _cleanup_orphan_tmp_parquets(self._root.datasets_dir)
+
+    @contextmanager
+    def transaction(self):
+        self._ensure_open()
+        if self._in_transaction:
+            yield self.conn
+            return
+        self.conn.execute("BEGIN TRANSACTION")
+        self._in_transaction = True
+        try:
+            yield self.conn
+            self.conn.execute("COMMIT")
+        except BaseException:
+            with suppress(Exception):
+                self.conn.execute("ROLLBACK")
+            raise
+        finally:
+            self._in_transaction = False
+
+    def has_table(self, name: str) -> bool:
+        if (pq := self.parquet_path_for_table(name)) and os.path.isfile(pq):
+            return True
+        self._ensure_open()
+        return self._find_table_db(name) is not None
+
+    def list_tables(self, pattern: str = "") -> list[str]:
+        self._ensure_open()
+        if not pattern or pattern.startswith(AbstractWarehouse.UDF_TABLE_NAME_PREFIX):
+            self.ensure_checkpoint_db()
+        names = {r[0] for r in self._tables_query("table_name")} | set(
+            self._iter_managed_parquet_names()
+        )
+        if pattern:
+            rx = _sql_like_to_regex(pattern)
+            return sorted(n for n in names if rx.match(n))
+        return sorted(names)
+
+    def get_table(self, name: str) -> Table:
+        if (
+            not self.is_closed
+            and not self.is_managed_parquet_name(name)
+            and (tbl := self.metadata.tables.get(name)) is not None
+        ):
+            return tbl
+        return self.reflect_table(name)
+
+    def reflect_table(self, name: str) -> Table:
+        if (pq := self.parquet_path_for_table(name)) and os.path.isfile(pq):
+            return cast("Table", self.parquet_selectable(name, pq))
+        self._ensure_open()
+        if (db := self._find_table_db(name)) is None:
+            self._drop_cached(name)
+            raise TableMissingError(f"Table '{name}' not found")
+        try:
+            desc = self.conn.execute(
+                f"DESCRIBE {quote(db)}.main.{quote(name)}"
+            ).fetchall()
+        except _import_duckdb().CatalogException as exc:
+            raise TableMissingError(f"Table '{name}' not found") from exc
+        cols = [
+            Column(cn, _duckdb_type_to_sql_type(ct), nullable=(nn != "NO"))
+            for cn, ct, nn, *_ in desc
+        ]
+        cached = self.metadata.tables.get(name)
+        if cached is not None and [
+            (c.name, c.type.compile(dialect=self.dialect)) for c in cached.columns
+        ] == [(c.name, c.type.compile(dialect=self.dialect)) for c in cols]:
+            return cached
+        self._drop_cached(name)
+        return Table(name, self.metadata, *cols, extend_existing=True)
+
+    def _companion_table_db(self, name: str) -> str | None:
+        comp = (
+            name[:-6]
+            if name.endswith("_parts")
+            else f"{name}_parts"
+            if name.startswith(AbstractWarehouse.UDF_TABLE_NAME_PREFIX)
+            else None
+        )
+        if comp is None:
+            return None
+        rows = self._tables_query(
+            "database_name", " AND table_name = ? LIMIT 1", [comp]
+        )
+        return rows[0][0] if rows else None
+
+    def create_table(
+        self, table: Table, if_not_exists: bool = True, *, kind: str | None = None
+    ) -> None:
+        self._ensure_open()
+        target_db = self._companion_table_db(table.name) or (
+            cp
+            if (
+                kind == "udf"
+                or table.name.startswith(AbstractWarehouse.UDF_TABLE_NAME_PREFIX)
+            )
+            and (cp := self.ensure_checkpoint_db()) is not None
+            else "memory"
+        )
+        sql = str(
+            CreateTable(table, if_not_exists=if_not_exists).compile(
+                dialect=self.dialect
+            )
+        )
+        qt, qual = quote(table.name), f"{quote(target_db)}.main.{quote(table.name)}"
+        if target_db != "memory":
+            sql = sql.replace(
+                f"TABLE IF NOT EXISTS {qt}", f"TABLE IF NOT EXISTS {qual}", 1
+            ).replace(f"TABLE {qt}", f"TABLE {qual}", 1)
+        self.conn.execute(sql)
+        if kind == "udf" and not table.name.startswith(
+            AbstractWarehouse.TMP_TABLE_NAME_PREFIX
+        ):
+            for idx in table.indexes:
+                isql = str(
+                    CreateIndex(idx, if_not_exists=if_not_exists).compile(
+                        dialect=self.dialect
+                    )
+                )
+                if target_db != "memory":
+                    isql = isql.replace(f"ON {qt}", f"ON {qual}", 1)
+                self.conn.execute(isql)
+
+    def drop_table(self, table: Table, if_exists: bool = False) -> None:
+        name, found = table.name, False
+        if (pq := self.parquet_path_for_table(name)) and os.path.isfile(pq):
+            _unlink_with_retry(pq)
+            found = True
+        if not found or (self._root.conn is not None and not self._root.closed):
+            self._ensure_open()
+            if (db := self._find_table_db(name)) is not None:
+                self.conn.execute(
+                    f"DROP TABLE IF EXISTS {quote(db)}.main.{quote(name)}"
+                )
+                found = True
+            elif not found and not if_exists:
+                self.conn.execute(
+                    str(DropTable(table, if_exists=False).compile(dialect=self.dialect))
+                )
+        self._drop_cached(name)
+
+    def _rename_to_managed_parquet(
+        self, old_name: str, new_name: str, old_pq: str | None, src_is_pq: bool
+    ) -> None:
+        dst_pq = self.parquet_path_for_table(new_name)
+        assert dst_pq is not None
+        if src_is_pq:
+            assert old_pq is not None
+            os.makedirs(os.path.dirname(dst_pq), exist_ok=True)
+            _publish_no_clobber(old_pq, dst_pq)
+            return
+        with parquet_publish_target(dst_pq) as tmp_pq:
+            self.conn.execute(
+                f"COPY (SELECT * FROM {self.qualified_table_name(old_name)}) TO "  # noqa: S608
+                f"{sql_str_literal(tmp_pq)} (FORMAT PARQUET)"
+            )
+        src_db = self._find_table_db(old_name) or "memory"
+        self.conn.execute(
+            f"DROP TABLE IF EXISTS {quote(src_db)}.main.{quote(old_name)}"
+        )
+
+    def _rename_db_table(self, old_name: str, new_name: str) -> None:
+        if (src_db := self._find_table_db(old_name)) is None:
+            raise TableRenameError(f"Table '{old_name}' not found for rename")
+        target_db = (
+            cp
+            if new_name.startswith(AbstractWarehouse.UDF_TABLE_NAME_PREFIX)
+            and src_db == "memory"
+            and (cp := self.ensure_checkpoint_db()) is not None
+            else src_db
+        )
+        src_q = f"{quote(src_db)}.main.{quote(old_name)}"
+        dst_q = f"{quote(target_db)}.main.{quote(new_name)}"
+        if target_db == src_db:
+            idxs = self.conn.execute(
+                "SELECT index_name, sql FROM duckdb_indexes() "
+                "WHERE database_name = ? AND schema_name = 'main' AND table_name = ?",
+                [src_db, old_name],
+            ).fetchall()
+            for idx_name, _ in idxs:
+                self.conn.execute(
+                    f"DROP INDEX IF EXISTS {quote(src_db)}.main.{quote(idx_name)}"
+                )
+            self.conn.execute(f"ALTER TABLE {src_q} RENAME TO {quote(new_name)}")
+            for _, isql in idxs:
+                if isql:
+                    with suppress(Exception):
+                        self.conn.execute(
+                            isql.replace(
+                                f"ON {quote(old_name)}", f"ON {dst_q}", 1
+                            ).replace(f"ON {old_name}", f"ON {dst_q}", 1)
+                        )
+            return
+        ddl = self._tables_query(
+            "sql", " AND database_name = ? AND table_name = ?", [src_db, old_name]
+        )[0][0]
+        for pfx in (f'CREATE TABLE "{old_name}"', f"CREATE TABLE {old_name}"):
+            if ddl.startswith(pfx):
+                ddl = f"CREATE TABLE {dst_q}" + ddl[len(pfx) :]
+                break
+        self.conn.execute(ddl)
+        self.conn.execute(f"INSERT INTO {dst_q} SELECT * FROM {src_q}")  # noqa: S608
+        self.conn.execute(f"DROP TABLE {src_q}")
+
+    def rename_table(self, old_name: str, new_name: str) -> None:
+        with self._root.lock:
+            self._ensure_open()
+            if old_name == new_name:
+                return
+            for (existing,) in self._tables_query(
+                "table_name", " AND lower(table_name) = ?", [new_name.lower()]
+            ):
+                if existing != old_name:
+                    raise TableRenameError(
+                        f"Cannot rename '{old_name}' to '{new_name}': "
+                        f"'{existing}' exists"
+                    )
+            if (dst_pq := self.parquet_path_for_table(new_name)) and os.path.exists(
+                dst_pq
+            ):
+                raise TableRenameError(
+                    f"Cannot rename '{old_name}' to '{new_name}': '{dst_pq}' exists"
+                )
+            old_pq = self.parquet_path_for_table(old_name)
+            try:
+                if self.is_managed_parquet_name(new_name):
+                    self._rename_to_managed_parquet(
+                        old_name,
+                        new_name,
+                        old_pq,
+                        bool(old_pq and os.path.isfile(old_pq)),
+                    )
+                else:
+                    self._rename_db_table(old_name, new_name)
+            except TableRenameError:
+                raise
+            except Exception as e:
+                raise TableRenameError(
+                    f"Failed to rename '{old_name}' to '{new_name}': {e}"
+                ) from e
+        self._drop_cached(old_name, new_name)
+
+
+class DuckDBDataTable(DataTable):
+    _cached_table: Table | None = None
+
+    def get_table(self) -> Table:
+        if self._cached_table is not None:
+            return self._cached_table
+        if (
+            isinstance(self.engine, DuckDBDatabaseEngine)
+            and (
+                sel := self.engine.managed_selectable(
+                    self.name, column_types=self.column_types or None
+                )
+            )
+            is not None
+        ):
+            self._cached_table = cast("Table", sel)
+            return self._cached_table
+        return super().get_table()
+
+    @classmethod
+    def sys_columns(cls):
+        return [
+            sa.Column("sys__id", dc_types.Int64, nullable=True),
+            sa.Column(
+                "sys__rand",
+                dc_types.Int64,
+                nullable=False,
+                server_default=sa.text(RAND_INT_SQL),
+            ),
+        ]
+
+
+class DuckDBSchema(Schema[DuckDBDataTable]):
+    def __init__(self) -> None:
+        self.dataset_row_cls = DuckDBDataTable
+
+
+def _cast_extracted_text(ext: Any, sql_t: Any) -> Any:
+    if isinstance(sql_t, dc_types.String):
+        return ext
+    return (
+        func.encode(ext) if isinstance(sql_t, dc_types.Binary) else sa.cast(ext, sql_t)
+    )
+
+
+def _duckdb_unnest_expr(
+    elem: Any, spec: UnnestColumnSpec, sql_t: Any, *, is_json_elem: bool
+) -> Any:
+    doc = sa.cast(elem, sa.VARCHAR)
+    if spec.field_path:
+        path = sa.literal(
+            "$"
+            + "".join(
+                f".{p}" if p.isidentifier() else f'."{p}"' for p in spec.field_path
+            )
+        )
+        raw, is_null = (
+            func.json_extract(doc, path),
+            func.json_type(doc, path) == sa.literal("NULL"),
+        )
+        if spec.type_tag is not None:
+            return sa.case(
+                (
+                    sa.and_(raw.is_not(None), sa.not_(is_null)),
+                    sa.literal(spec.type_tag),
+                ),
+                else_=sa.null(),
+            )
+        if isinstance(sql_t, (dc_types.String, dc_types.DateTime, dc_types.Binary)):
+            return _cast_extracted_text(
+                sa.case(
+                    (is_null, sa.null()), else_=func.json_extract_string(doc, path)
+                ),
+                sql_t,
+            )
+        return sa.case((is_null, sa.null()), else_=sa.cast(raw, sql_t))
+
+    if spec.type_tag is not None:
+        res: Any = sa.case(
+            (
+                sa.and_(elem.is_not(None), doc != sa.literal("null")),
+                sa.literal(spec.type_tag),
+            ),
+            else_=sa.null(),
+        )
+    elif not is_json_elem:
+        res = elem
+    else:
+        valid = func.json_valid(doc)
+        jtype = sa.case((valid, func.json_type(doc)), else_=sa.null())
+        if isinstance(sql_t, dc_types.String):
+            cases: list[tuple[Any, Any]] = [(sa.not_(valid), doc)]
+            if getattr(sql_t, "dc_nullable", False):
+                cases.append((jtype == sa.literal("NULL"), sa.null()))
+            cases.append(
+                (
+                    jtype == sa.literal("VARCHAR"),
+                    func.json_extract_string(doc, sa.literal("$")),
+                )
+            )
+            res = sa.case(*cases, else_=doc)
+        elif isinstance(sql_t, (dc_types.DateTime, dc_types.Binary)):
+            ext = sa.case(
+                (jtype == sa.literal("NULL"), sa.null()),
+                (valid, func.json_extract_string(doc, sa.literal("$"))),
+                else_=doc,
+            )
+            res = _cast_extracted_text(ext, sql_t)
+        else:
+            null_cond = (
+                doc == sa.literal("null")
+                if isinstance(sql_t, (dc_types.Array, dc_types.JSON))
+                else jtype == sa.literal("NULL")
+            )
+            res = sa.case((null_cond, sa.null()), else_=sa.cast(elem, sql_t))
+    return res
+
+
+class DuckDBWarehouse(AbstractWarehouse):
+    """In-memory DuckDB Warehouse with managed Parquet datasets and checkpoint DBs."""
+
+    FULL_JOIN_VERSION = 1
+    db: DuckDBDatabaseEngine
+
+    @classmethod
+    def normalize_init_args(cls, args: dict[str, Any]) -> dict[str, Any]:
+        if "db_file" not in args:
+            return args
+        out = dict(args)
+        db_file = out.pop("db_file")
+        warnings.warn(
+            "DATACHAIN_WAREHOUSE_ARG_DB_FILE is deprecated; "
+            "mapping to legacy_sqlite_db for DuckDBWarehouse.",
+            DeprecationWarning,
+            stacklevel=3,
+        )
+        if db_file == ":memory:":
+            out.setdefault("in_memory", True)
+        else:
+            out.setdefault("legacy_sqlite_db", db_file)
+            from datachain.utils import DataChainDir
+
+            canon = os.path.realpath(db_file)
+            default_db = os.path.realpath(DataChainDir().db)
+            if canon != default_db:
+                scoped_root = f"{canon}.duckdb_data"
+                out.setdefault("datasets_dir", os.path.join(scoped_root, "datasets"))
+                out.setdefault(
+                    "checkpoints_dir", os.path.join(scoped_root, "checkpoints")
+                )
+                out.setdefault("temp_dir", os.path.join(scoped_root, "tmp"))
+        return out
+
+    def __init__(
+        self,
+        db: DuckDBDatabaseEngine | None = None,
+        datasets_dir: str | None = None,
+        checkpoints_dir: str | None = None,
+        temp_dir: str | None = None,
+        legacy_sqlite_db: str | None = None,
+        in_memory: bool | str = False,
+        team_id: str | None = None,
+    ) -> None:
+        self.schema: DuckDBSchema = DuckDBSchema()
+        super().__init__()
+        self.team_id = team_id
+        self.db = db or DuckDBDatabaseEngine(
+            datasets_dir=datasets_dir,
+            checkpoints_dir=checkpoints_dir,
+            temp_dir=temp_dir,
+            legacy_sqlite_db=legacy_sqlite_db,
+            in_memory=in_memory,
+        )
+
+    def initialize_storage(self, metastore: "AbstractMetastore") -> None:
+        legacy_db, ds_dir = self.db.legacy_sqlite_db, self.db.datasets_dir
+        if (
+            legacy_db
+            and ds_dir
+            and os.path.isfile(legacy_db)
+            and not os.path.isfile(os.path.join(ds_dir, ".legacy_sqlite_migrated"))
+        ):
+            from datachain.data_storage.warehouse.legacy_sqlite_migration import (
+                migrate_legacy_sqlite_datasets,
+            )
+
+            migrate_legacy_sqlite_datasets(metastore, self, legacy_db)
+
+    def dataset_table_name(self, dataset: DatasetRecord, version: str) -> str:
+        return f"{self.DATASET_TABLE_PREFIX}v_{dataset.get_version(version).id}"
+
+    def dataset_table_selectable(
+        self, dataset: DatasetRecord, version: str, columns: Sequence[sa.Column]
+    ) -> "FromClause":
+        name = self.dataset_table_name(dataset, version)
+        if (sel := self.db.managed_selectable(name, columns=columns)) is not None:
+            return sel
+        return super().dataset_table_selectable(dataset, version, columns)
+
+    def rename_dataset_tables(
+        self, dataset: DatasetRecord, dataset_updated: DatasetRecord
+    ) -> None:
+        return  # Version-ID Parquet files make dataset renames/moves metadata-only.
+
+    def cleanup_checkpoint_tables(
+        self,
+        checkpoints: Sequence["Checkpoint"],
+        inactive_group_ids: Sequence[str],
+        *,
+        job_to_group: dict[str, str] | None = None,
+    ) -> list["Checkpoint"]:
+        if self.db.checkpoints_dir is None:
+            return super().cleanup_checkpoint_tables(
+                checkpoints, inactive_group_ids, job_to_group=job_to_group
+            )
+        j2g = job_to_group or {}
+        groups = [g for g in dict.fromkeys([*j2g.values(), *inactive_group_ids]) if g]
+        ready = {gid for gid in groups if self.db.is_checkpoint_group_ready(gid)}
+        cleanable = [
+            ch for ch in checkpoints if (g := j2g.get(ch.job_id)) is None or g in ready
+        ]
+        failed: set[str] = set()
+        try:
+            if cleanable:
+                ready_inact = [g for g in inactive_group_ids if g in ready]
+                super().cleanup_checkpoint_tables(
+                    cleanable, ready_inact, job_to_group=job_to_group
+                )
+                failed = {
+                    g for g in ready_inact if not self.db._drop_empty_checkpoint_db(g)
+                }
+        finally:
+            cur_rg = self.db._current_job_and_run_group()[1]
+            for gid in groups:
+                if gid != cur_rg:
+                    self.db.detach_checkpoint_db(gid)
+            self.db.cleanup_orphan_tmp_parquets()
+        return [ch for ch in cleanable if j2g.get(ch.job_id) not in failed]
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        if not self.db.owns_root:
+            self.close()
+
+    def close_on_exit(self) -> None:
+        self.db.close_root()
+
+    def clone(self, use_new_connection: bool = False) -> "DuckDBWarehouse":
+        return DuckDBWarehouse(db=self.db.clone())
+
+    def clone_params(self) -> tuple[Callable[..., Any], list[Any], dict[str, Any]]:
+        return (
+            DuckDBWarehouse.init_after_clone,
+            [],
+            {"db_clone_params": self.db.clone_params()},
+        )
+
+    @classmethod
+    def serialize_callable_name(cls) -> str:
+        return "duckdb.warehouse.init_after_clone"
+
+    @classmethod
+    def init_after_clone(
+        cls, *, db_clone_params: tuple[Callable, list, dict[str, Any]]
+    ) -> "DuckDBWarehouse":
+        fn, args, kwargs = db_clone_params
+        return cls(db=fn(*args, **kwargs))
+
+    def create_dataset_rows_table(
+        self, name: str, columns: Sequence[sa.Column] = (), if_not_exists: bool = True
+    ) -> Table:
+        if if_not_exists and self.db.has_table(name):
+            return self.db.get_table(name)
+        table = self.schema.dataset_row_cls.new_table(
+            name, columns=columns, metadata=self.db.metadata
+        )
+        self.db.create_table(table, if_not_exists=if_not_exists)
+        return table
+
+    def get_dataset_sources(
+        self, dataset: DatasetRecord, version: str
+    ) -> list[StorageURI]:
+        dr = self.dataset_rows(dataset, version)
+        return [
+            StorageURI(r[0])
+            for r in self.db.execute(
+                dr.select(dr.c("source", column="file")).distinct()
+            )
+        ]
+
+    def insert_arrow(self, table: Table, batch: "pa.RecordBatch") -> None:
+        if batch.num_rows:
+            self.db._insert_registered(table.name, batch, batch.schema.names)
+
+    def insert_block(
+        self,
+        table: Table,
+        columns: Sequence[str],
+        rows: Sequence[tuple],
+        parts: Table | None = None,
+        ledger: Sequence[tuple] = (),
+    ) -> None:
+        jobs: list[tuple[Table, Sequence[str], Sequence[tuple]]] = [
+            (table, columns, rows)
+        ]
+        if ledger:
+            assert parts is not None
+            jobs.append((parts, LEDGER_COLUMNS, ledger))
+        prep = [
+            (
+                t,
+                cols,
+                data,
+                _rows_to_arrow_batch(t, cols, data)
+                if len(data) > _ARROW_INSERT_MIN_ROWS
+                else None,
+            )
+            for t, cols, data in jobs
+            if data
+        ]
+        with self.db.transaction():
+            for t, cols, data, batch in prep:
+                if batch is not None:
+                    self.db._insert_registered(t.name, batch, cols)
+                else:
+                    ref = self.db.qualified_table_name(t.name)
+                    self.db.executemany(_insert_sql(ref, cols), data)
+
+    def claim_writer_no(self, parts: Table) -> int:
+        return self.db.claim_writer_no(parts.name)
+
+    def dataset_rows_select(
+        self, query: "Select", **kwargs
+    ) -> Generator[Sequence[Any], None, None]:
+        batch_size = kwargs.pop("batch_size", SELECT_BATCH_SIZE)
+        codec = self.row_codec(query.selected_columns)
+        with self.clone(use_new_connection=True) as wh:
+            cur = wh.db.execute_cursor(query)
+            if cur.description is None:
+                return
+            while batch := cur.fetchmany(batch_size):
+                yield from codec.decode_rows(batch)
+
+    def dataset_select_paginated(
+        self, query: Any, page_size: int | None = None
+    ) -> Generator[Sequence[Any], None, None]:
+        cols = query.selected_columns
+        if names := [n for n in (PARTITION_COLUMN_ID, "sys__id") if n in cols]:
+            query = query.order_by(None).order_by(*(cols[n] for n in names))
+        yield from self.dataset_rows_select(
+            query, batch_size=page_size or SELECT_BATCH_SIZE
+        )
+
+    def instr(self, source: Any, target: Any) -> "ColumnElement":
+        return func.instr(source, target) > 0
+
+    def get_table(self, name: str) -> Table:
+        return self.db.reflect_table(name)
+
+    def rename_table(self, old_table: Table, new_name: str) -> Table:
+        if not self.db.is_managed_parquet_name(new_name):
+            return super().rename_table(old_table, new_name)
+        self.db.rename_table(old_table.name, new_name)
+        sel = self.db.managed_selectable(
+            new_name, column_types={c.name: c.type for c in old_table.columns}
+        )
+        assert sel is not None
+        return cast("Table", sel)
+
+    def type_codec(self, sql_type: Any) -> dc_codec.TypeCodec:
+        codec = dc_codec.value_codec(
+            sql_type,
+            self.column_default(sql_type),
+            _decode_duckdb,
+            json_array_text=True,
+        )
+        if isinstance(sql_type, dc_types.DateTime):
+            return codec._replace(
+                kept=frozenset(),
+                encode=partial(
+                    dc_codec.compose, dc_codec.normalize_utc_datetime, codec.encode
+                ),
+                encode_column=dc_codec.encode_utc_timestamp_column,
+            )
+        if codec.kept and (kept := next(iter(codec.kept))) in (
+            str,
+            bytes,
+            bool,
+            int,
+            float,
+        ):
+            return codec._replace(
+                encode_column=partial(dc_codec.encode_scalar_arrow_column, kept)
+            )
+        return codec
+
+    def export_dataset_table(
+        self,
+        bucket: str,
+        dataset: DatasetRecord,
+        version: str,
+        *,
+        file_format: str | None = None,
+        base_file_name: str,
+        client_config: Any = None,
+    ) -> None:
+        raise NotImplementedError("Exporting dataset table not implemented for DuckDB")
+
+    def stage_dataset_from_query(
+        self,
+        query: "Select",
+        columns: Sequence[sa.Column],
+        *,
+        preserve_sys_ids: bool = False,
+    ) -> Any:
+        datasets_dir = self.db.datasets_dir
+        if datasets_dir is None:
+            return super().stage_dataset_from_query(
+                query, columns, preserve_sys_ids=preserve_sys_ids
+            )
+        target_cols = self.schema.dataset_row_cls.new_table(
+            "__dc_stage", columns=columns
+        ).columns
+        selected_names = {c.name for c in query.selected_columns}
+        type_compiler = self.db.dialect.type_compiler_instance
+        projections: list[str] = []
+        for col in target_cols:
+            ddl_type = type_compiler.process(col.type)
+            q_col = quote(col.name)
+            if col.name == "sys__id" and not (
+                preserve_sys_ids and "sys__id" in selected_names
+            ):
+                expr = f"CAST(row_number() OVER () AS {ddl_type})"
+            elif col.name == "sys__rand" and "sys__rand" not in selected_names:
+                expr = f"CAST({RAND_INT_SQL} AS {ddl_type})"
+            elif col.name in selected_names:
+                expr = f"CAST(__dc_src.{q_col} AS {ddl_type})"
+            else:
+                expr = f"CAST(NULL AS {ddl_type})"
+            projections.append(f"{expr} AS {q_col}")
+        os.makedirs(datasets_dir, exist_ok=True)
+        tmp_pq = os.path.join(datasets_dir, f".{uuid4().hex}.tmp.parquet")
+        try:
+            self.db.copy_query_to_parquet(", ".join(projections), query, tmp_pq)
+        except BaseException:
+            with suppress(OSError):
+                _unlink_with_retry(tmp_pq)
+            raise
+        return tmp_pq
+
+    def publish_staged_dataset(
+        self,
+        staged: Any,
+        dataset: DatasetRecord,
+        version: str,
+    ) -> None:
+        if isinstance(staged, str):
+            dst_pq = self.db.parquet_path_for_table(
+                self.dataset_table_name(dataset, version)
+            )
+            assert dst_pq is not None
+            os.makedirs(os.path.dirname(dst_pq), exist_ok=True)
+            _publish_no_clobber(staged, dst_pq)
+            return
+        super().publish_staged_dataset(staged, dataset, version)
+
+    def cleanup_staged_dataset(self, staged: Any) -> None:
+        if isinstance(staged, str):
+            with suppress(OSError):
+                _unlink_with_retry(staged)
+            return
+        super().cleanup_staged_dataset(staged)
+
+    def insert_into(
+        self,
+        table: Table,
+        query: "Select",
+        progress_cb: Callable[[int], None] | None = None,
+        preserve_sys_ids: bool = False,
+    ) -> None:
+        inserted = self.db.insert_select(
+            table.name,
+            query,
+            preserve_sys_ids=preserve_sys_ids,
+            need_count=progress_cb is not None,
+        )
+        if progress_cb and inserted is not None:
+            progress_cb(inserted)
+
+    def join(
+        self,
+        left: "_FromClauseArgument",
+        right: "_FromClauseArgument",
+        onclause: "_OnClauseArgument",
+        inner: bool = True,
+        full: bool = False,
+        columns: Any = None,
+    ) -> "Select":
+        return sa.select(*columns).select_from(
+            sa.join(left, right, onclause, isouter=full or not inner, full=full)
+        )
+
+    def _system_row_number_expr(self):
+        return func.row_number().over()
+
+    def _system_random_expr(self):
+        return DeriveSysRand(self._system_row_number_expr())
+
+    def unnest_query(
+        self,
+        query: "Select",
+        source_col: str,
+        output_columns: Sequence[UnnestColumnSpec],
+        *,
+        drop_source: bool = True,
+        index_col: tuple[str, Any] | None = None,
+        keep_empty: bool = False,
+    ) -> "Select":
+        src = query.subquery("__dc_unnest_src")
+        src_col = src.c[source_col]
+        is_json_col = isinstance(src_col.type, dc_types.JSON)
+        is_json_elem = is_json_col or isinstance(
+            getattr(src_col.type, "item_type", None), dc_types.JSON
+        )
+        list_expr: Any = (
+            sa.cast(
+                func.from_json(sa.cast(src_col, sa.VARCHAR), sa.literal('["JSON"]')),
+                dc_types.Array(dc_types.String()),
+            )
+            if is_json_col
+            else src_col
+        )
+        lat = (
+            sa.select(
+                func.unnest(list_expr).label("__dc_elem"),
+                (func.generate_subscripts(list_expr, 1) - 1).label("__dc_idx"),
+            )
+            .correlate(src)
+            .lateral("__dc_unnest")
+        )
+        joined = src.join(lat, sa.true(), isouter=keep_empty)
+        drop = (
+            {c.name for c in output_columns}
+            | ({source_col} if drop_source else set())
+            | ({index_col[0]} if index_col is not None else set())
+        )
+        select_cols: list[Any] = [
+            c for c in src.c if c.name not in drop and not c.name.startswith("sys__")
+        ]
+        for spec in output_columns:
+            st = dc_types.String() if spec.sql_type is str else spec.sql_type
+            st = st() if isinstance(st, type) else st
+            expr = _duckdb_unnest_expr(
+                lat.c["__dc_elem"], spec, st, is_json_elem=is_json_elem
+            )
+            select_cols.append(sa.type_coerce(expr, st).label(spec.name))
+        if index_col is not None:
+            select_cols.append(
+                sa.type_coerce(lat.c["__dc_idx"], index_col[1]).label(index_col[0])
+            )
+        inner = sa.select(*select_cols).select_from(joined).subquery()
+        return sa.select(*inner.c).select_from(inner)
+
+    def create_pre_udf_table(self, query: "Select", name: str) -> Table:
+        columns = [sa.Column(c.name, c.type) for c in query.selected_columns]
+        with tqdm(desc="Preparing", unit=" rows", leave=False) as pbar:
+            return self.create_table_from_query(
+                name,
+                query,
+                create_fn=lambda n: self.create_udf_table(columns, name=n),
+                progress_cb=pbar.update,
+            )

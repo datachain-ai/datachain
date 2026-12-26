@@ -533,7 +533,7 @@ def test_batch_map_accepts_any_element_annotation(test_session):
 def test_grouped_id_fetch_preserves_aggregation_partitions(
     test_session_tmpfile, monkeypatch, parallel
 ):
-    monkeypatch.setattr("datachain.data_storage.warehouse.DEFAULT_BATCH_SIZE", 7)
+    monkeypatch.setattr("datachain.data_storage.warehouse.base.DEFAULT_BATCH_SIZE", 7)
 
     def collect(group: list[int], value: list[int]) -> Iterator[tuple[int, list[int]]]:
         yield group[0], value

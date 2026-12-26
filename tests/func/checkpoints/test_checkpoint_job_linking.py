@@ -165,7 +165,7 @@ def test_dataset_version_job_id_stays_on_creator(test_session, nums_dataset):
 
 
 def test_job_ancestry_depth_exceeded(test_session, monkeypatch, nums_dataset):
-    from datachain.data_storage import metastore
+    from datachain.data_storage.metastore import base as metastore
 
     # Mock max depth to a small value (3) for testing
     monkeypatch.setattr(metastore, "JOB_ANCESTRY_MAX_DEPTH", 3)
