@@ -517,7 +517,7 @@ def test_output_sink_uses_prebuilt_db_free_codec_and_chunks_arrow(warehouse):
         insert_max_bytes=50_000,
     )
     encoded = sink.row_codec(cols).encode((7, [1.5, 2.5], None))
-    assert encoded[:2] in ((7, [1.5, 2.5]), (7, "[1.5,2.5]"))
+    assert encoded[:2] == (7, [1.5, 2.5])
 
     with sink.writer("tbl", ["x"], writer_no=2, parts=True, batch_size=2) as w:
         w.extend([(10,), (20,), (30,)])

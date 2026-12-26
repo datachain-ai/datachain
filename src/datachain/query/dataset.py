@@ -305,6 +305,18 @@ class Step(ABC):
         """Names of the input columns this step reads, or None if unknown."""
         return None
 
+    def try_native_apply(
+        self,
+        result: "StepResult",
+        later_steps: Sequence["Step"],
+        *,
+        query: "DatasetQuery",
+        temp_tables: list[str],
+        sys_observable: bool = False,
+    ) -> "StepResult | None":
+        """Optional polymorphic fast-path for warehouse-native step execution."""
+        return None
+
     @abstractmethod
     def apply(
         self,
@@ -2142,6 +2154,24 @@ class RowGenerator(UDFStep):
     def _step_type(self) -> CheckpointStepType:
         return CheckpointStepType.UDF_GEN
 
+    def try_native_apply(
+        self,
+        result: "StepResult",
+        later_steps: Sequence["Step"],
+        *,
+        query: "DatasetQuery",
+        temp_tables: list[str],
+        sys_observable: bool = False,
+    ) -> "StepResult | None":
+        return self.udf.inner.try_native_apply(
+            self,
+            result,
+            later_steps,
+            query=query,
+            temp_tables=temp_tables,
+            sys_observable=sys_observable,
+        )
+
     def create_output_table(self, name: str) -> "Table":
         columns: list[Column] = [
             Column(name, typ) for name, typ in self.udf.output.items()
@@ -3363,22 +3393,17 @@ class DatasetQuery:
             _hash = hasher.hexdigest()
             hash_output = _hash
 
-            native_res = None
-            if (
-                not is_external_reader
-                and isinstance(step, RowGenerator)
-                and "datachain.lib.arrow" in sys.modules
-            ):
-                from datachain.query.parquet import try_native_parquet
-
-                native_res = try_native_parquet(
-                    step,
+            native_res = (
+                None
+                if is_external_reader
+                else step.try_native_apply(
                     result,
                     later_steps,
                     query=self,
                     temp_tables=temp_tables,
                     sys_observable=uses_sys or resolved,
                 )
+            )
 
             result = native_res or step.apply(
                 result.query_generator,

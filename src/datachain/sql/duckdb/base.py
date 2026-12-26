@@ -80,6 +80,27 @@ class DeriveSysRand(sa.sql.functions.FunctionElement):
     inherit_cache = True
 
 
+_GLOB_SLOW_CHARS = frozenset("?[]\\")
+
+
+def _compile_glob_fast_path(left: str, pattern: str) -> str | None:
+    if any(ch in _GLOB_SLOW_CHARS for ch in pattern):
+        return None
+    stripped = pattern.strip("*")
+    if "*" in stripped:
+        return None
+    has_lead = pattern.startswith("*")
+    has_trail = pattern.endswith("*")
+    lit = sql_str_literal(stripped)
+    if has_lead and has_trail:
+        return f"contains({left}, {lit})"
+    if has_trail:
+        return f"starts_with({left}, {lit})"
+    if has_lead:
+        return f"ends_with({left}, {lit})"
+    return f"({left} = {lit})"
+
+
 def _is_non_null_finite_literal(expr: Any) -> bool:
     if not isinstance(expr, BindParameter):
         return False
@@ -328,6 +349,8 @@ class DuckDBSQLCompiler(PGCompiler):
             if pattern is None:
                 return f"regexp_full_match({left}, NULL)"
             if isinstance(pattern, str):
+                if (fast := _compile_glob_fast_path(left, pattern)) is not None:
+                    return fast
                 from datachain.lib.listing import _glob_parts
 
                 parts = _glob_parts(pattern)

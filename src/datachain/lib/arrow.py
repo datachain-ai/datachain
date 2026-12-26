@@ -722,6 +722,28 @@ class ArrowGenerator(Generator):
         )
         return hashlib.sha256((super().hash(include_body) + read).encode()).hexdigest()
 
+    def try_native_apply(
+        self,
+        step: Any,
+        result: Any,
+        later_steps: Any,
+        *,
+        query: Any,
+        temp_tables: list[str],
+        sys_observable: bool = False,
+    ) -> Any:
+        from datachain.query.parquet import try_native_parquet
+
+        return try_native_parquet(
+            self,
+            step,
+            result,
+            later_steps,
+            query=query,
+            temp_tables=temp_tables,
+            sys_observable=sys_observable,
+        )
+
     def narrow(self, request: ReadRequest) -> Narrowed["ArrowGenerator"] | None:
         """Return a narrowed copy of this read and the filter terms it pushed,
         or None if it reads the same."""
@@ -2224,8 +2246,7 @@ def file_schemas(
     columns no file written by DataChain holds a null in.
 
     When ``sample_one=True``, only the first file (by path) is inspected for O(1)
-    footer discovery; ``null_free`` is cleared unless the file uses DataChain
-    format v2/v3 declared nullability.
+    footer discovery; ``null_free`` is cleared unconditionally.
     """
     q = chain.order_by("file.path")
     if sample_one:
@@ -2236,9 +2257,7 @@ def file_schemas(
     )
     for file, schema in zip(files, schemas, strict=True):
         check_file_schema(file, schema)
-    if sample_one and not (
-        is_written_by_datachain(schemas[0]) and format_version(schemas[0]) in (2, 3)
-    ):
+    if sample_one:
         null_free = set()
     return schemas, null_free
 
@@ -3047,6 +3066,8 @@ def _is_value_preserving_model(
     if model in visited:
         return True
     dec, cfg = model.__pydantic_decorators__, model.model_config
+    if dec.validators or dec.root_validators:
+        return False
     if issubclass(model, File):
         if (
             not dec.field_validators.keys() <= _FILE_VALIDATORS[0]

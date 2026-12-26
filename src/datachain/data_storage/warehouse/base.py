@@ -109,11 +109,6 @@ class AbstractWarehouse(ABC, Serializable):
     def __exit__(self, exc_type, exc_value, traceback) -> None:
         """Default behavior is to do nothing, as connections may be shared."""
 
-    @classmethod
-    def normalize_init_args(cls, args: dict[str, Any]) -> dict[str, Any]:
-        """Normalize warehouse init kwargs (e.g. legacy env-var aliases)."""
-        return args
-
     def initialize_storage(self, metastore: "AbstractMetastore") -> None:
         """Run any backend-specific one-time local storage initialization."""
 
@@ -1363,6 +1358,13 @@ class AbstractWarehouse(ABC, Serializable):
 
     supports_native_parquet: bool = False
     supports_local_parquet: bool = False
+    supports_parquet_file_row_number: bool = False
+
+    @classmethod
+    def normalize_init_args(cls, args: dict[str, Any]) -> dict[str, Any]:
+        """Hook for warehouse subclasses to normalize/migrate loader kwargs."""
+        return args
+
     supports_generic_http_parquet: bool = False
 
     def supports_remote_parquet(self) -> bool:

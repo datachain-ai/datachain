@@ -1,5 +1,7 @@
 """One-time read-only migrator from legacy SQLiteWarehouse tables to DuckDB Parquet."""
 
+import hashlib
+import logging
 import os
 import sqlite3
 from collections.abc import Callable
@@ -21,6 +23,8 @@ from datachain.utils import interprocess_file_lock
 if TYPE_CHECKING:
     from datachain.data_storage.metastore import AbstractMetastore
     from datachain.data_storage.warehouse.duckdb import DuckDBWarehouse
+
+logger = logging.getLogger("datachain")
 
 _SCALARS: dict[str, type[dc_types.SQLType]] = {
     "JSON": dc_types.JSON,
@@ -115,7 +119,7 @@ def _make_decoder(t: dc_types.SQLType) -> Callable[[Any], Any]:  # noqa: PLR0911
     return int if isinstance(t, dc_types.Int) else str
 
 
-def _decode_batch(raw, plan, pa_schema, seen_ids: set[int], tbl: str) -> Any:
+def _decode_batch(raw, plan, pa_schema, seen_ids: set[int] | None, tbl: str) -> Any:
     import pyarrow as pa
 
     arrays = []
@@ -123,12 +127,13 @@ def _decode_batch(raw, plan, pa_schema, seen_ids: set[int], tbl: str) -> Any:
         try:
             vals = [None if (v := r[i]) is None else dec(v) for r in raw]
             if cn == "sys__id":
-                prev = len(seen_ids)
                 if any(v is None for v in vals):
                     raise DataChainError(f"Invalid sys__id/sys__rand in '{tbl}'")
-                seen_ids.update(int(v) for v in vals if v is not None)
-                if len(seen_ids) != prev + len(vals):
-                    raise DataChainError(f"Invalid sys__id/sys__rand in '{tbl}'")
+                if seen_ids is not None:
+                    prev = len(seen_ids)
+                    seen_ids.update(int(v) for v in vals if v is not None)
+                    if len(seen_ids) != prev + len(vals):
+                        raise DataChainError(f"Invalid sys__id/sys__rand in '{tbl}'")
             elif cn == "sys__rand" and any(v is None for v in vals):
                 raise DataChainError(f"Invalid sys__id/sys__rand in '{tbl}'")
             arrays.append(pa.array(vals, type=pt, from_pandas=False))
@@ -182,10 +187,11 @@ def _migrate_one_table(
     ]
     pa_schema = pa.schema([(n, pt) for n, _, pt in plan])
     sel = ", ".join(f'"{n.replace(chr(34), chr(34) * 2)}"' for n, _, _ in plan)
-    seen_ids: set[int] = set()
+    pk_cols = [r[1] for r in pragma if r[5]]
+    seen_ids: set[int] | None = None if pk_cols == ["sys__id"] else set()
     cnt = 0
     with parquet_publish_target(dst_pq, ignore_existing=True) as tmp_pq:
-        with pq.ParquetWriter(tmp_pq, pa_schema) as writer:
+        with pq.ParquetWriter(tmp_pq, pa_schema, compression="zstd") as writer:
             try:
                 cur = conn.execute(f'SELECT {sel} FROM "{esc}"')  # noqa: S608
                 while raw := cur.fetchmany(10_000):
@@ -196,7 +202,29 @@ def _migrate_one_table(
             except sqlite3.Error as exc:
                 raise DataChainError(f"Failed to read '{legacy}': {exc}") from exc
         if cnt != expected or (num_objects is not None and cnt != num_objects):
-            raise DataChainError(f"Row count mismatch '{legacy}': {cnt} != {expected}")
+            raise DataChainError(
+                f"Row count mismatch '{legacy}': "
+                f"read {cnt}, expected {expected} (num_objects={num_objects})"
+            )
+
+
+def legacy_migration_marker_path(
+    datasets_dir: str,
+    sqlite_db_path: str,
+    metastore: "AbstractMetastore | None" = None,
+) -> str:
+    """Return the per-source-DB migration marker path under ``datasets_dir``."""
+    real_src = os.path.realpath(sqlite_db_path)
+    ms_file = getattr(getattr(metastore, "db", None), "db_file", None)
+    if isinstance(ms_file, str) and ms_file != ":memory:":
+        real_ms = os.path.realpath(ms_file)
+        key = real_src if real_ms == real_src else f"{real_src}\0{real_ms}"
+    elif ms_file == ":memory:":
+        key = f"{real_src}\0:memory:"
+    else:
+        key = real_src
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:8]
+    return os.path.join(datasets_dir, f".legacy_sqlite_migrated_{digest}")
 
 
 def migrate_legacy_sqlite_datasets(
@@ -234,10 +262,19 @@ def migrate_legacy_sqlite_datasets(
         if not ds_tbls and not udf_tbls:
             return 0
         os.makedirs(ds_dir, exist_ok=True)
+        marker = legacy_migration_marker_path(ds_dir, sqlite_db_path, metastore)
         migrated = 0
+        had_errors = False
         with interprocess_file_lock(
             os.path.join(ds_dir, ".legacy_sqlite_migration.lock")
         ):
+            if os.path.isfile(marker):
+                return 0
+            logger.info(
+                "Migrating legacy SQLite datasets from %s to %s",
+                sqlite_db_path,
+                ds_dir,
+            )
             if udf_tbls and (
                 exp := [
                     cp.id
@@ -247,6 +284,10 @@ def migrate_legacy_sqlite_datasets(
                 ]
             ):
                 metastore.update_checkpoints(exp, status=CheckpointStatus.EXPIRED)
+                logger.info(
+                    "Expired %d legacy SQLite UDF checkpoint(s) during migration",
+                    len(exp),
+                )
             for item in metastore.list_datasets() if ds_tbls else ():
                 ns, proj = item.project.namespace.name, item.project.name
                 matching = [
@@ -284,9 +325,26 @@ def migrate_legacy_sqlite_datasets(
                         k: (t() if isinstance(t, type) else t)
                         for k, t in (dv.schema or {}).items()
                     }
-                    _migrate_one_table(
-                        conn, warehouse, legacy, target, schema, dv.num_objects
-                    )
-                    migrated += 1
-            Path(ds_dir, ".legacy_sqlite_migrated").write_text("1\n", encoding="utf-8")
+                    try:
+                        _migrate_one_table(
+                            conn, warehouse, legacy, target, schema, dv.num_objects
+                        )
+                    except DataChainError as exc:
+                        had_errors = True
+                        logger.warning(
+                            "Failed to migrate legacy SQLite dataset %s@%s (%s): %s",
+                            item.name,
+                            ver,
+                            legacy,
+                            exc,
+                        )
+                    else:
+                        migrated += 1
+            if not had_errors:
+                tmp_marker = f"{marker}.{os.getpid()}.tmp"
+                Path(tmp_marker).write_text("1\n", encoding="utf-8")
+                os.replace(tmp_marker, marker)
+            logger.info(
+                "Migrated %d legacy SQLite dataset version(s) to Parquet", migrated
+            )
     return migrated

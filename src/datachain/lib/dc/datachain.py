@@ -64,7 +64,7 @@ from datachain.lib.data_model import (
 from datachain.lib.file import EXPORT_FILES_MAX_THREADS, File
 from datachain.lib.file import ExportPlacement as FileExportPlacement
 from datachain.lib.model_store import ModelStore
-from datachain.lib.settings import Settings
+from datachain.lib.settings import NativeScanMode, Settings
 from datachain.lib.signal_schema import (
     KeyPresence,
     SignalResolvingError,
@@ -576,7 +576,7 @@ class DataChain:
         llm: str | None = None,
         llm_params: "LLMParams | None" = None,
         prefetch_bytes: int | None = None,
-        native_scan: Any = None,
+        native_scan: NativeScanMode | None = None,
     ) -> "Self":
         """Set chain execution parameters. Returns the chain itself, allowing method
         chaining for subsequent operations. To restore all settings to their default
@@ -620,10 +620,10 @@ class DataChain:
                 credentials, `api_base`). Either a dict, or a no-argument callable
                 returning a dict that is resolved per-worker (so secrets are never
                 serialized into the task).
-            native_scan: Control direct warehouse-native Parquet ingestion: `"auto"`
-                (default, falls back to Python when ineligible), `"off"` (always use
-                Python/PyArrow), or `"require"` (raise `NativeScanDeclined` on
-                fallback). Overrides `DATACHAIN_NATIVE_SCAN`.
+            native_scan: Control direct Parquet ingestion into the warehouse:
+                `"auto"` (default, falls back to Python/PyArrow when ineligible),
+                `"off"` (always use Python/PyArrow), or `"require"` (raise an error
+                if direct ingestion is declined). Overrides `DATACHAIN_NATIVE_SCAN`.
 
         Example:
             ```py

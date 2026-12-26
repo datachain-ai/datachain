@@ -411,6 +411,11 @@ class UDFBase(AbstractUDF):
     _prefetch_bytes: int | None = None
     _prefetch_min_rows: int = 1
     _read_identity: str = ""
+
+    def try_native_apply(self, *args: Any, **kwargs: Any) -> Any:
+        """Optional polymorphic fast-path for warehouse-native execution."""
+        return None
+
     # Class-level default so subclasses that skip super().__init__() still
     # have this attribute; _MultiSignalMapper sets params/output per entry
     # but doesn't call _init(), so _func would otherwise be missing.

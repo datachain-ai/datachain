@@ -40,7 +40,7 @@ def _make_duckdb_session(tmp_path, *, in_memory: bool = False):
 
 def test_managed_parquet_persistence_across_connections_and_in_memory(tmp_path):
     t0 = datetime(2024, 6, 15, 12, 30, 45, 123456, tzinfo=UTC)
-    _, w1, c1, s1 = _make_duckdb_session(tmp_path)
+    _m1, w1, c1, s1 = _make_duckdb_session(tmp_path)
     try:
         dc.read_values(
             id=[1, 2, 3],
@@ -82,7 +82,8 @@ def test_managed_parquet_persistence_across_connections_and_in_memory(tmp_path):
         pq_files = sorted(os.listdir(tmp_path / "datasets"))
         assert len(pq_files) >= 2
         assert all(f.endswith(".parquet") for f in pq_files)
-        assert f"v_{ver.id}.parquet" in pq_files
+        expected_pq = f"v_{ver.id}_{ver.uuid.replace('-', '').lower()}.parquet"
+        assert expected_pq in pq_files
     finally:
         s1._close()
         c1.close()
@@ -91,7 +92,7 @@ def test_managed_parquet_persistence_across_connections_and_in_memory(tmp_path):
     assert len(os.listdir(tmp_path / "datasets")) == 1
 
     # Reopen a completely new DuckDBWarehouse pointing to the same directories
-    _, _, c2, s2 = _make_duckdb_session(tmp_path)
+    _m2, _w2, c2, s2 = _make_duckdb_session(tmp_path)
     try:
         rows = (
             dc.read_dataset("persisted_ds", session=s2)
@@ -103,10 +104,10 @@ def test_managed_parquet_persistence_across_connections_and_in_memory(tmp_path):
         assert rows[1][0] == 2 and math.isnan(rows[1][2]) and rows[1][3] == []
         assert rows[2] == (3, "gamma", None, ["c"], b"xyz", {"k": 3}, t0)
 
-        # Rename dataset -> metadata-only, physical v_<id>.parquet stays invariant
+        # Rename dataset -> metadata-only, physical Parquet file stays invariant
         c2.edit_dataset("persisted_ds", new_name="renamed_ds")
         pq_after_rename = sorted(os.listdir(tmp_path / "datasets"))
-        assert pq_after_rename == [f"v_{ver.id}.parquet"]
+        assert pq_after_rename == [expected_pq]
         assert dc.read_dataset("renamed_ds", session=s2).order_by("id").to_values(
             "name"
         ) == ["alpha", "beta", "gamma"]
@@ -121,7 +122,7 @@ def test_managed_parquet_persistence_across_connections_and_in_memory(tmp_path):
     # Pure in_memory=True must create zero Parquet/checkpoint files on disk
     mem_dir = tmp_path / "in_mem"
     mem_dir.mkdir()
-    _, _, c3, s3 = _make_duckdb_session(mem_dir, in_memory=True)
+    _m3, _w3, c3, s3 = _make_duckdb_session(mem_dir, in_memory=True)
     try:
         dc.read_values(a=[1, 2, 3], session=s3).save("mem_ds")
         assert dc.read_dataset("mem_ds", session=s3).count() == 3
@@ -159,7 +160,11 @@ def test_parquet_column_pruning_through_4_level_nested_select_star(tmp_path):
                 ") l3 WHERE c0 < 10"
             )
         )
-        plan_text = "\n".join(str(r[1]) for r in plan_rows)
+        plan_text = (
+            "\n".join(str(r[1]) for r in plan_rows)
+            .replace(pq_path, "<parquet>")
+            .replace(os.path.basename(pq_path), "<parquet>")
+        )
         assert "READ_PARQUET" in plan_text
         assert "c0" in plan_text
         assert "c3" not in plan_text
@@ -429,8 +434,8 @@ def test_session_substring_dataset_name_persists(tmp_path):
         v2 = c1.get_dataset("session_stats", versions=["1.0.0"]).get_version("1.0.0")
         pq_files = os.listdir(tmp_path / "datasets")
         assert len(pq_files) >= 3
-        assert f"v_{v1.id}.parquet" in pq_files
-        assert f"v_{v2.id}.parquet" in pq_files
+        assert f"v_{v1.id}_{v1.uuid.replace('-', '').lower()}.parquet" in pq_files
+        assert f"v_{v2.id}_{v2.uuid.replace('-', '').lower()}.parquet" in pq_files
     finally:
         s1._close()
         c1.close()
@@ -1106,7 +1111,7 @@ def test_dead_pid_spill_cleanup_and_streaming_select(tmp_path):
     live_dir = tmp_dir / f"root_{os.getpid()}_12345678"
     live_dir.mkdir()
 
-    _, _, c, s = _make_duckdb_session(tmp_path)
+    _, _w, c, s = _make_duckdb_session(tmp_path)
     w_spill = DuckDBWarehouse(
         datasets_dir=str(tmp_path / "datasets"),
         checkpoints_dir=str(tmp_path / "checkpoints"),
@@ -2120,7 +2125,8 @@ def test_save_streams_directly_via_copy_without_staging_table(tmp_path, monkeypa
         )
         assert not any(t.startswith("tmp_") for t in created_tables)
         assert any(
-            sql.startswith("COPY (SELECT ") and "(FORMAT PARQUET)" in sql
+            sql.startswith("COPY (SELECT ")
+            and "(FORMAT PARQUET, COMPRESSION ZSTD)" in sql
             for sql in executed_sql
         )
         assert saved.settings(sys=True).order_by("sys.id").to_list(
@@ -2160,6 +2166,42 @@ def test_save_streams_directly_via_copy_without_staging_table(tmp_path, monkeypa
         with pytest.raises(RuntimeError, match="boom during reservation"):
             dc.read_dataset("src_ds", session=s).save("never_published")
         assert not any(fn.endswith(".tmp.parquet") for fn in os.listdir(datasets_dir))
+    finally:
+        s._close()
+        c.close()
+
+
+def test_managed_parquet_uses_zstd_and_glob_fast_path(tmp_path):
+    import pyarrow.parquet as pq
+
+    _, w, c, s = _make_duckdb_session(tmp_path)
+    try:
+        rows = [
+            "alpha\nbeta.gamma+(1)",
+            "prefix_only",
+            "only_suffix",
+            "exact_match",
+            None,
+        ]
+        # 1. rename_table path (read_values().save()) writes ZSTD Parquet
+        dc.read_values(id=[1, 2, 3, 4, 5], txt=rows, session=s).save("zstd_base")
+        # 2. copy_query_to_parquet path (filtered save()) writes ZSTD Parquet
+        dc.read_dataset("zstd_base", session=s).filter(C("id") > 0).save("zstd_copy")
+
+        for ds_name in ("zstd_base", "zstd_copy"):
+            ds = c.get_dataset(ds_name, versions=["1.0.0"])
+            pq_path = w.db.parquet_path_for_table(w.dataset_table_name(ds, "1.0.0"))
+            assert pq_path is not None
+            meta = pq.ParquetFile(pq_path).metadata
+            assert meta.row_group(0).column(0).compression == "ZSTD"
+
+        # 3. End-to-end .glob() fast paths preserve NULL, newline & regex-meta semantics
+        base = dc.read_dataset("zstd_copy", session=s)
+        assert base.filter(C("txt").glob("*beta.gamma+(1)*")).to_values("id") == [1]
+        assert base.filter(C("txt").glob("prefix_*")).to_values("id") == [2]
+        assert base.filter(C("txt").glob("*_suffix")).to_values("id") == [3]
+        assert base.filter(C("txt").glob("exact_match")).to_values("id") == [4]
+        assert sorted(base.filter(C("txt").glob("*")).to_values("id")) == [1, 2, 3, 4]
     finally:
         s._close()
         c.close()

@@ -98,10 +98,69 @@ def test_native_parquet_local_parity_and_bypass(tmp_path, test_session, monkeypa
     assert res == [(1, "a"), (2, "b"), (3, None), (4, "d"), (5, "e")]
     assert not called
 
-    # source=True with live source.index declines cleanly under require
-    with pytest.raises(NativeScanDeclined, match="source=False"):
+    # source=True with full source (file.*, index, kwargs) runs natively on DuckDB
+    def _q_full_source(session, mode):
+        return (
+            dc.read_parquet(
+                d.as_uri(),
+                source=True,
+                session=session,
+                settings={"native_scan": mode},
+            )
+            .filter(dc.C("id") >= 2)
+            .order_by("id")
+            .to_list("source", "id", "tag")
+        )
+
+    full_rows = _run_both(_q_full_source, test_session)
+    assert [(r[0].file.path, r[0].index, r[1], r[2]) for r in full_rows] == [
+        ("p1.parquet", 1, 2, "b"),
+        ("p1.parquet", 2, 3, None),
+        ("p2.parquet", 0, 4, "d"),
+        ("p2.parquet", 1, 5, "e"),
+    ]
+    called.clear()
+    _q_full_source(test_session, "require")
+    assert not called
+
+    # When warehouse does not support file_row_number (e.g. ClickHouse),
+    # source.index declines cleanly under require while source.file.* works.
+    monkeypatch.setattr(
+        test_session.catalog.warehouse, "supports_parquet_file_row_number", False
+    )
+    with pytest.raises(NativeScanDeclined, match=r"source\.index"):
         dc.read_parquet(
             d.as_uri(),
+            source=True,
+            session=test_session,
+            settings={"native_scan": "require"},
+        ).to_list("id", "source.index")
+    assert dc.read_parquet(
+        d.as_uri(),
+        source=True,
+        session=test_session,
+        settings={"native_scan": "require"},
+    ).select("id", "source.file.path").order_by("id").to_list(
+        "id", "source.file.path"
+    ) == [
+        (1, "p1.parquet"),
+        (2, "p1.parquet"),
+        (3, "p1.parquet"),
+        (4, "p2.parquet"),
+        (5, "p2.parquet"),
+    ]
+    monkeypatch.undo()
+
+    # Physical column named 'file_row_number' declines source.index cleanly
+    conflict_dir = tmp_path / "pq_frn_conflict"
+    conflict_dir.mkdir()
+    pq.write_table(
+        pa.table({"id": [1, 2], "file_row_number": [10, 20]}),
+        conflict_dir / "c.parquet",
+    )
+    with pytest.raises(NativeScanDeclined, match="file_row_number"):
+        dc.read_parquet(
+            conflict_dir.as_uri(),
             source=True,
             session=test_session,
             settings={"native_scan": "require"},
@@ -351,7 +410,7 @@ def test_native_parquet_v2_qc_regressions(tmp_path, test_session):
     from pydantic import BaseModel, ConfigDict, Field
 
     from datachain.lib.file import File
-    from datachain.query.parquet_urls import resolve_http_access
+    from datachain.lib.parquet_urls import resolve_http_access
 
     # 1. Filtered self-join on sys.id preserves row identity (auto == off)
     p = tmp_path / "self_join.parquet"
@@ -400,7 +459,7 @@ def test_native_parquet_v2_qc_regressions(tmp_path, test_session):
     nested.mkdir(parents=True)
     pq.write_table(pa.table({"x": [2]}), nested / "a.parquet")
     assert dc.read_storage(
-        nested.as_posix(), session=test_session, settings={"native_scan": "auto"}
+        str(nested), session=test_session, settings={"native_scan": "auto"}
     ).parse_tabular(
         format="parquet",
         partitioning="hive",
