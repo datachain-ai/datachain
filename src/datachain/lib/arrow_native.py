@@ -221,8 +221,7 @@ def _build_columns_and_hive(  # noqa: PLR0911
             hive_ok = hive_type_spec(sql_t) is not None and (
                 scan_cast_required(hive_pt, sql_t) is not None
                 or (
-                    isinstance(sql_t, dc_types.Boolean)
-                    and pa.types.is_integer(hive_pt)
+                    isinstance(sql_t, dc_types.Boolean) and pa.types.is_integer(hive_pt)
                 )
             )
             if not hive_ok:
@@ -287,9 +286,9 @@ def plan_native_parquet(  # noqa: PLR0911
     phys = first_physical_schema
     if full_schema is None or phys is None:
         return None, ("missing physical Parquet schema",)
-    if (full_schema.metadata or {}).get(b"huggingface") or (
-        phys.metadata or {}
-    ).get(b"huggingface"):
+    if (full_schema.metadata or {}).get(b"huggingface") or (phys.metadata or {}).get(
+        b"huggingface"
+    ):
         return None, ("HuggingFace metadata requires Python reader",)
     if has_case_collision(phys.names):
         return None, ("case-insensitive physical column collision",)

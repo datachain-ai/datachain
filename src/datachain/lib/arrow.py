@@ -1885,7 +1885,9 @@ def tabular_generator(
     try:
         if infer and ordered is None:
             ordered, null_free = file_schemas(
-                chain, _first_phys_out=first_phys, **kwargs  # type: ignore[arg-type]
+                chain,  # type: ignore[arg-type]
+                _first_phys_out=first_phys,
+                **kwargs,  # type: ignore[arg-type]
             )
         if infer:
             assert ordered is not None
@@ -1932,9 +1934,7 @@ def tabular_generator(
         output_from_types=from_types,
         prefetch_max_size=PARTIAL_READ_PREFETCH_MAX_SIZE if nrows else None,
         projectable=infer and not col_names and not column,
-        filterable=(infer or isinstance(output, dict))
-        and not col_names
-        and not column,
+        filterable=(infer or isinstance(output, dict)) and not col_names and not column,
         file_schema=file_schema,
         **kwargs,
     )

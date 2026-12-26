@@ -374,9 +374,7 @@ def try_native_parquet(  # noqa: PLR0911
     if req is not None and req.terms and plan.hive:
         files = _prune_hive_files(files, plan.hive, req.terms, table=query.table)
 
-    max_files = (
-        DEFAULT_BATCH_MAX_FILES if batch_max_files is None else batch_max_files
-    )
+    max_files = DEFAULT_BATCH_MAX_FILES if batch_max_files is None else batch_max_files
     table = _materialize_batches(
         warehouse, narrowed, files, temp_tables=temp_tables, batch_max_files=max_files
     )

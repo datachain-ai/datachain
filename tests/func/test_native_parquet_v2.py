@@ -275,18 +275,13 @@ def test_native_parquet_astra_regressions(tmp_path, test_session):
         sub.mkdir(parents=True)
         pq.write_table(pa.table({"filename": [val]}), sub / "d.parquet")
 
-    assert (
-        dc.read_parquet(
-            hroot.as_uri(),
-            source=False,
-            partitioning="hive",
-            session=test_session,
-            settings={"native_scan": "require"},
-        )
-        .order_by("p")
-        .to_list("p", "filename")
-        == [("A", "f1"), ("B", "f2")]
-    )
+    assert dc.read_parquet(
+        hroot.as_uri(),
+        source=False,
+        partitioning="hive",
+        session=test_session,
+        settings={"native_scan": "require"},
+    ).order_by("p").to_list("p", "filename") == [("A", "f1"), ("B", "f2")]
 
     # 2. Physical column containing `:colon` does not confuse SQLAlchemy bindparams
     col_f = tmp_path / "colon.parquet"
@@ -312,19 +307,12 @@ def test_native_parquet_astra_regressions(tmp_path, test_session):
     # 4. filter(...).select(...) runs natively (does not false-decline on implicit sys)
     f4 = tmp_path / "f4.parquet"
     pq.write_table(pa.table({"x": [1, 2, 3, 4], "y": [10, 20, 30, 40]}), f4)
-    assert (
-        dc.read_parquet(
-            f4.as_uri(),
-            source=False,
-            session=test_session,
-            settings={"native_scan": "require"},
-        )
-        .filter(dc.C("x") >= 2)
-        .select("x")
-        .order_by("x")
-        .to_values("x")
-        == [2, 3, 4]
-    )
+    assert dc.read_parquet(
+        f4.as_uri(),
+        source=False,
+        session=test_session,
+        settings={"native_scan": "require"},
+    ).filter(dc.C("x") >= 2).select("x").order_by("x").to_values("x") == [2, 3, 4]
 
     # 5. filter(...) followed by sys.id filter falls back safely in auto == off
     def _q_sys_after_filter(session, mode):
