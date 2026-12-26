@@ -7,8 +7,9 @@ part's rows, so a writer's committed rows are its ids up to ``max(hi)``.
 """
 
 import logging
+import sys
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Any, Self
 
 import numpy as np
@@ -36,6 +37,43 @@ def parts_columns() -> list[sa.Column]:
     return [sa.Column(name, Int64) for name in LEDGER_COLUMNS]
 
 
+_SCALAR_NUM_TYPES = frozenset({int, float, bool})
+
+
+def estimate_value_bytes(val: Any) -> int:
+    """Cheap approximate memory/wire byte estimate for batch byte budgets."""
+    t = type(val)
+    if t is int or t is float or t is bool or val is None:
+        size = 8
+    elif t is str:
+        size = 48 + len(val)
+    elif t is bytes or t is bytearray or t is memoryview:
+        size = 32 + len(val)
+    elif t is list or t is tuple:
+        if not val:
+            size = 64
+        elif set(map(type, val)) <= _SCALAR_NUM_TYPES:
+            size = 64 + 24 * len(val)
+        else:
+            size = 64 + sum(estimate_value_bytes(x) for x in val)
+    elif t is dict:
+        size = 64 + sum(
+            estimate_value_bytes(k) + estimate_value_bytes(v) for k, v in val.items()
+        )
+    elif isinstance(val, np.ndarray):
+        if val.dtype == object:
+            size = 64 + sum(estimate_value_bytes(x) for x in val.flat)
+        else:
+            size = 64 + int(val.nbytes)
+    else:
+        size = sys.getsizeof(val)
+    return size
+
+
+def estimate_row_bytes(row: Sequence[Any]) -> int:
+    return 64 + sum(estimate_value_bytes(v) for v in row)
+
+
 class Writer:
     def __init__(
         self,
@@ -58,8 +96,10 @@ class Writer:
         self.parts = parts
         self.batch_size = batch_size or warehouse.INSERT_BATCH_SIZE
         self.flush_interval = warehouse.INSERT_FLUSH_INTERVAL
+        self.max_bytes = warehouse.INSERT_MAX_BYTES
         self.rows: list[tuple] = []
         self.ledger: list[tuple] = []
+        self._buf_bytes = 0
         self.next_id = (writer_no << ID_BITS) + 1  # id of self.rows[0]
         self.part_lo = self.next_id
         self.flush_at = time.monotonic() + self.flush_interval
@@ -83,13 +123,19 @@ class Writer:
         return hi
 
     def extend(self, rows: "Iterable[tuple | pa.RecordBatch]") -> None:
-        buf, size = self.rows, self.batch_size
+        buf, size, max_bytes = self.rows, self.batch_size, self.max_bytes
         for row in rows:
             if type(row) is not tuple:
                 self.append_arrow(row)
                 continue
             buf.append(row)
-            if len(buf) >= size or time.monotonic() >= self.flush_at:
+            if max_bytes is not None:
+                self._buf_bytes += estimate_row_bytes(row)
+            if (
+                len(buf) >= size
+                or (max_bytes is not None and self._buf_bytes >= max_bytes)
+                or time.monotonic() >= self.flush_at
+            ):
                 self.flush()
 
     def append_arrow(self, batch: "pa.RecordBatch") -> None:
@@ -124,7 +170,9 @@ class Writer:
         if rows and self.assign_ids:
             hi = self._reserve_ids(len(rows))
             # a list, not an iterator: a retry after a lock error re-reads it
-            block = list(map(tuple.__add__, rows, zip(range(self.next_id, hi))))
+            block = list(
+                map(tuple.__add__, rows, zip(range(self.next_id, hi), strict=True))
+            )
         if rows or self.ledger:
             self.warehouse.insert_block(
                 self.table, self.columns, block, self.parts, self.ledger
@@ -132,6 +180,7 @@ class Writer:
         self.next_id += len(rows)
         rows.clear()
         self.ledger = []
+        self._buf_bytes = 0
         self.flush_at = time.monotonic() + self.flush_interval
 
 
@@ -143,6 +192,8 @@ __all__ = [
     "MAX_WRITER_NO",
     "Writer",
     "committed_part_keys",
+    "estimate_row_bytes",
+    "estimate_value_bytes",
     "parts_columns",
     "parts_table_name",
 ]

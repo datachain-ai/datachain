@@ -23,7 +23,6 @@ from datachain.query.dispatch import (
     get_n_workers_from_arg,
     put_into_queue,
     round_robin_batched,
-    udf_entrypoint,
 )
 
 UDF_INFO: dict[str, Any] = {
@@ -427,20 +426,6 @@ def test_worker_count_respects_cpu_quota_and_explicit_override(
     assert get_n_workers_from_arg(requested) == expected
 
 
-@pytest.mark.parametrize("injected", [False, True])
-def test_udf_entrypoint_restores_only_injected_safe_path(monkeypatch, mocker, injected):
-    monkeypatch.setenv("PYTHONSAFEPATH", "1")
-    if injected:
-        monkeypatch.setenv("_DATACHAIN_UDF_SAFE_PATH", "1")
-    else:
-        monkeypatch.delenv("_DATACHAIN_UDF_SAFE_PATH", raising=False)
-    mocker.patch("datachain.query.dispatch.load", side_effect=RuntimeError("stop"))
-    with pytest.raises(RuntimeError, match="stop"):
-        udf_entrypoint()
-    assert ("PYTHONSAFEPATH" in os.environ) is not injected
-    assert "_DATACHAIN_UDF_SAFE_PATH" not in os.environ
-
-
 @pytest.mark.xdist_group(name="tmpfile")
 @pytest.mark.parametrize(
     "parallel",
@@ -478,3 +463,295 @@ def test_prefetch_downloads_to_a_temporary_cache(
         assert not path.startswith(cache.cache_dir)
         assert not os.path.exists(path)
         assert not cache.contains(file)
+
+
+def test_batch_input_items_respects_row_and_byte_budgets():
+    from datachain.query.dispatch import batch_input_items
+
+    small_rows = [(i, i * 2) for i in range(10)]
+    assert list(
+        batch_input_items(small_rows, max_rows=4, max_bytes=10_000, is_batching=False)
+    ) == [small_rows[:4], small_rows[4:8], small_rows[8:]]
+
+    wide_rows = [(i, [float(i)] * 100) for i in range(5)]
+    batches = list(
+        batch_input_items(wide_rows, max_rows=100, max_bytes=4000, is_batching=False)
+    )
+    assert len(batches) >= 3
+    assert [r for b in batches for r in b] == wide_rows
+
+    oversized = [(0, [1.0] * 1000)]
+    assert list(
+        batch_input_items(oversized, max_rows=10, max_bytes=100, is_batching=False)
+    ) == [oversized]
+
+    partitions = [[(1, "a"), (2, "a")], [(3, "b")], [(4, "c"), (5, "c")]]
+    assert list(
+        batch_input_items(partitions, max_rows=3, max_bytes=100_000, is_batching=True)
+    ) == [partitions[:2], partitions[2:]]
+
+
+def test_output_sink_uses_prebuilt_db_free_codec_and_chunks_arrow(warehouse):
+    import pickle
+
+    import pyarrow as pa
+
+    from datachain.data_storage.writer import ID_BITS
+    from datachain.query.dispatch import OutputSink, _sql_type_key
+    from datachain.sql.types import Array, DateTime, Float, Int, String
+
+    cols = [Int(), Array(Float()), DateTime()]
+    codec = warehouse.row_codec(cols).for_encode()
+    raw = pickle.dumps(codec)
+    assert b"datachain.data_storage.sqlite" not in raw
+
+    blocks = []
+    arrow_chunks = []
+    sink = OutputSink(
+        send_block=lambda c, rows, ledger: blocks.append((c, rows, ledger)),
+        send_arrow=arrow_chunks.append,
+        row_codecs={
+            tuple(_sql_type_key(c) for c in cols): codec,
+            (_sql_type_key(String()),): warehouse.row_codec([String()]).for_encode(),
+        },
+        insert_max_bytes=50_000,
+    )
+    encoded = sink.row_codec(cols).encode((7, [1.5, 2.5], None))
+    assert encoded[:2] in ((7, [1.5, 2.5]), (7, "[1.5,2.5]"))
+
+    with sink.writer("tbl", ["x"], writer_no=2, parts=True, batch_size=2) as w:
+        w.extend([(10,), (20,), (30,)])
+        w.commit(99)
+    assert len(blocks) == 2
+    assert blocks[0][2] == []
+    assert blocks[1][2][0][0] == 99
+    assert blocks[1][2][0][1] == 2
+
+    vals = ["a", "b" * 40_000, "c" * 40_000, "d" * 40_000, "e", "f", "g"]
+    with sink.writer("tbl", ["s"], writer_no=1, parts=True, batch_size=1) as w:
+        w.append_arrow(pa.record_batch([vals], names=["s"]))
+        w.commit(42)
+    assert len(arrow_chunks) == 3
+    assert all(c.nbytes <= 50_000 for c in arrow_chunks)
+    all_rows = [
+        (sid, val)
+        for chunk in arrow_chunks
+        for sid, val in zip(
+            chunk.column("sys__id").to_pylist(),
+            chunk.column("s").to_pylist(),
+            strict=True,
+        )
+    ]
+    base = 1 << ID_BITS
+    assert all_rows == [(base + i, v) for i, v in enumerate(vals, 1)]
+
+
+def test_frame_io_strict_framing_and_size_check(monkeypatch):
+    import io
+    import struct
+
+    from datachain.query import coordinator
+
+    # Clean EOF at frame boundary returns None
+    assert coordinator._read_frame(io.BytesIO(b"")) is None
+
+    # Truncated header raises EOFError
+    with pytest.raises(EOFError, match="Truncated frame"):
+        coordinator._read_frame(io.BytesIO(b"\x01\x02"))
+
+    # Truncated body raises EOFError
+    with pytest.raises(EOFError, match="Truncated frame"):
+        coordinator._read_frame(io.BytesIO(struct.pack("<Q", 10) + b"abc"))
+
+    # Oversized frame rejected BEFORE writing anything to stream
+    monkeypatch.setattr(coordinator, "_MAX_FRAME_SIZE", 8)
+    buf = io.BytesIO()
+    with pytest.raises(ValueError, match="exceeds maximum"):
+        coordinator._write_frame(buf, b"012345678")
+    assert buf.getvalue() == b""
+
+    # Oversized frame rejected on read
+    with pytest.raises(ValueError, match="exceeds maximum"):
+        coordinator._read_frame(io.BytesIO(struct.pack("<Q", 9) + b"012345678"))
+
+
+def test_stdin_reader_distinguishes_stop_from_errors(monkeypatch, capsys):
+    import io
+    import pickle
+    import threading
+
+    from datachain.query import coordinator
+
+    exits: list[int] = []
+    exited = threading.Event()
+
+    def fake_exit(code: int) -> None:
+        exits.append(code)
+        exited.set()
+
+    monkeypatch.setattr(os, "_exit", fake_exit)
+
+    # Explicit STOP_SIGNAL + done set -> clean exit, no os._exit
+    buf = io.BytesIO()
+    coordinator._write_frame(buf, pickle.dumps((coordinator._TASK_MSG, [1, 2])))
+    coordinator._write_frame(buf, pickle.dumps((coordinator._ACK_MSG,)))
+    coordinator._write_frame(buf, pickle.dumps((STOP_SIGNAL,)))
+    buf.seek(0)
+    tq: queue_mod.Queue[Any] = queue_mod.Queue()
+    cond = threading.Condition()
+    ack_count = [0]
+    done = threading.Event()
+    done.set()
+    coordinator._start_stdin_reader(buf, tq, cond, ack_count, done)
+    assert tq.get(timeout=5.0) == [1, 2]
+    assert tq.get(timeout=5.0) is coordinator._STOP_SENTINEL
+    assert ack_count[0] == 1
+    assert exits == []
+
+    # Unexpected EOF while worker is still running -> logs & calls os._exit(1)
+    exits.clear()
+    exited.clear()
+    buf = io.BytesIO()
+    coordinator._write_frame(buf, pickle.dumps((coordinator._TASK_MSG, [1])))
+    buf.seek(0)
+    tq2: queue_mod.Queue[Any] = queue_mod.Queue()
+    coordinator._start_stdin_reader(
+        buf, tq2, threading.Condition(), [0], threading.Event()
+    )
+    assert exited.wait(timeout=5.0)
+    assert exits == [1]
+    assert "Unexpected EOF" in capsys.readouterr().err
+
+    # Corrupt pickle payload -> logs & calls os._exit(1)
+    exits.clear()
+    exited.clear()
+    buf = io.BytesIO()
+    coordinator._write_frame(buf, b"not-a-valid-pickle")
+    buf.seek(0)
+    coordinator._start_stdin_reader(
+        buf, queue_mod.Queue(), threading.Condition(), [0], threading.Event()
+    )
+    assert exited.wait(timeout=5.0)
+    assert exits == [1]
+    assert "stdin reader failed" in capsys.readouterr().err
+
+
+def test_worker_command_and_env_win32_venv_and_no_env_leak(monkeypatch):
+    from datachain.query import dispatch
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    cmd, env = dispatch._worker_command_and_env()
+    assert env is None
+    assert cmd[0] == sys.executable
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "executable", r"C:\venv\Scripts\python.exe")
+    monkeypatch.setattr(
+        sys, "_base_executable", r"C:\Python312\python.exe", raising=False
+    )
+    cmd_win, env_win = dispatch._worker_command_and_env()
+    assert cmd_win[0] == r"C:\Python312\python.exe"
+    assert env_win is not None
+    assert env_win["__PYVENV_LAUNCHER__"] == r"C:\venv\Scripts\python.exe"
+    assert "DATACHAIN_UDF_WORKER" not in env_win
+
+
+def test_serialize_worker_msg_preserves_str_and_int_enums():
+    import enum
+    import pickle
+
+    from datachain.query.dispatch import _serialize_worker_msg
+
+    class Status(enum.IntEnum):
+        OK = 7
+
+    class Color(enum.StrEnum):
+        RED = "red"
+
+    raw = _serialize_worker_msg(
+        ("BLOCK", ["s", "c", "b"], [(Status.OK, Color.RED, True)], [])
+    )
+    msg = pickle.loads(raw)  # noqa: S301
+    row = msg[2][0]
+    assert row[0] == 7
+    assert row[1] == "red"
+    assert row[1].value == "red"
+    assert row[2] is True
+
+
+def test_worker_metastore_raises_clear_datachain_error():
+    from datachain.error import DataChainError
+    from datachain.query.dispatch import _WorkerMetastore
+
+    ms = _WorkerMetastore(allows_local_storage=True)
+    assert ms.allows_local_storage is True
+    ms.close_on_exit()
+    assert getattr(ms, "__deepcopy__", None) is None
+
+    with pytest.raises(
+        DataChainError,
+        match="Metastore/dataset operations are not available inside parallel UDF",
+    ):
+        _ = ms.get_dataset
+
+
+def test_coordinator_worker_acks_after_yield_and_rejects_early_stop(warehouse):
+    from datachain.query import coordinator
+    from datachain.query.session import Session
+    from datachain.sql.types import Int
+    from datachain.utils import filtered_cloudpickle_dumps
+
+    prev_global = Session.GLOBAL_SESSION_CTX
+    prev_contexts = list(Session.SESSION_CONTEXTS)
+
+    statuses: list[str] = []
+
+    class FakeOutput:
+        @staticmethod
+        def to_udf_spec():
+            return {"x": Int()}
+
+    class FakeInner:
+        udf_kind = "map"
+        output = FakeOutput()
+
+    class EarlyStopUDF:
+        def __init__(self) -> None:
+            self.inner = FakeInner()
+            self.output = {"x": Int()}
+            self.prefetch = 0
+
+        def run(self, _fields, inputs, *_args, **_kwargs):
+            # Take only the first item and stop without exhausting inputs
+            next(iter(inputs))
+            return iter([])
+
+    tq: queue_mod.Queue[Any] = queue_mod.Queue()
+    tq.put([(1, 10), (2, 20)])
+    tq.put(coordinator._STOP_SENTINEL)
+
+    stats = WorkerStats(send_fn=lambda status, _counts: statuses.append(status))
+    spec = {
+        "udf_data": filtered_cloudpickle_dumps(EarlyStopUDF()),
+        "catalog_init": {},
+        "allows_local_storage": True,
+        "row_codecs": {
+            (coordinator._sql_type_key(Int()),): warehouse.row_codec(
+                [Int()]
+            ).for_encode()
+        },
+        "udf_fields": ["x"],
+        "cache": False,
+        "batch_size": None,
+        "table_name": "tbl",
+        "has_parts": False,
+    }
+    try:
+        with pytest.raises(RuntimeError, match="before input stream reached STOP"):
+            coordinator._run_coordinator_worker_body(
+                spec, 0, tq, stats, lambda _m: None
+            )
+    finally:
+        Session.GLOBAL_SESSION_CTX = prev_global
+        Session.SESSION_CONTEXTS[:] = prev_contexts
+    assert statuses == []

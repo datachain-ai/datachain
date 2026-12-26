@@ -1,36 +1,39 @@
 import contextlib
-import os
 import threading
 import traceback
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from itertools import chain
 from queue import Empty
-from sys import stdin
 from time import monotonic, sleep
 from typing import TYPE_CHECKING, Literal, TypeVar
 
 import multiprocess
-from cloudpickle import load, loads
+from cloudpickle import loads
 from fsspec import Callback
 from fsspec.callbacks import DEFAULT_CALLBACK
 from multiprocess.context import Process
 from multiprocess.queues import Queue as MultiprocessQueue
 
-from datachain.catalog import Catalog
+from datachain.catalog import (
+    Catalog,
+)
 from datachain.catalog.catalog import clone_catalog_with_cache
-from datachain.catalog.loader import DISTRIBUTED_IMPORT_PATH, get_udf_distributor_class
+from datachain.catalog.loader import (
+    DISTRIBUTED_IMPORT_PATH,
+    get_udf_distributor_class,
+)
 from datachain.lib.model_store import ModelStore
 from datachain.lib.udf import UdfRunError, _get_cache
 from datachain.query.batch import DEFAULT_BATCH_SIZE, Batch, Partition
-from datachain.query.dataset import (
-    get_download_callback,
-    get_generated_callback,
-    get_processed_callback,
-    process_udf_outputs,
-)
+from datachain.query.dataset import process_udf_outputs
 from datachain.query.queue import get_from_queue, put_into_queue
 from datachain.query.udf import UdfInfo
-from datachain.utils import batched, flatten, safe_closing, usable_cpu_count
+from datachain.utils import (
+    batched,
+    flatten,
+    safe_closing,
+    usable_cpu_count,
+)
 
 if TYPE_CHECKING:
     from sqlalchemy import Select, Table
@@ -57,49 +60,6 @@ def get_n_workers_from_arg(n_workers: int | None = None) -> int:
     if n_workers < 1:
         raise RuntimeError("Must use at least one worker for parallel UDF execution!")
     return n_workers
-
-
-def udf_entrypoint() -> int:
-    """Parallel processing (faster for more CPU-heavy UDFs)."""
-    if os.environ.pop("_DATACHAIN_UDF_SAFE_PATH", None):
-        os.environ.pop("PYTHONSAFEPATH", None)
-    # Load UDF info from stdin
-    udf_info: UdfInfo = load(stdin.buffer)
-
-    query = udf_info["query"]
-    if "sys__id" not in query.selected_columns:
-        raise RuntimeError("sys__id column is required in UDF query")
-
-    batching = udf_info["batching"]
-    is_generator = udf_info["is_generator"]
-
-    download_cb = get_download_callback()
-    processed_cb = get_processed_callback()
-    generated_cb = get_generated_callback(is_generator)
-
-    wh_cls, wh_args, wh_kwargs = udf_info["warehouse_clone_params"]
-    warehouse: AbstractWarehouse = wh_cls(*wh_args, **wh_kwargs)
-
-    with contextlib.closing(
-        batching(
-            warehouse.dataset_select_paginated,
-            query,
-            id_col=query.selected_columns.sys__id,
-        )
-    ) as udf_inputs:
-        try:
-            UDFDispatcher(udf_info).run_udf(
-                udf_inputs,
-                download_cb=download_cb,
-                processed_cb=processed_cb,
-                generated_cb=generated_cb,
-            )
-        finally:
-            download_cb.close()
-            processed_cb.close()
-            generated_cb.close()
-
-    return 0
 
 
 def udf_worker_entrypoint() -> int:
@@ -359,14 +319,7 @@ class UDFDispatcher:
                                 raise RuntimeError(message) from None
                         sleep(0.01)
 
-                if bytes_downloaded := result.get("bytes_downloaded"):
-                    download_cb.relative_update(bytes_downloaded)
-                if downloaded := result.get("downloaded"):
-                    download_cb.increment_file_count(downloaded)
-                if processed := result.get("processed"):
-                    processed_cb.relative_update(processed)
-                if generated := result.get("generated"):
-                    generated_cb.relative_update(generated)
+                _apply_stats(result, download_cb, processed_cb, generated_cb)
 
                 status = result["status"]
                 if status in (OK_STATUS, NOTIFY_STATUS):
@@ -464,8 +417,13 @@ def batched_by_rows(
 
 
 class WorkerStats:
-    def __init__(self, queue: MultiprocessQueue) -> None:
+    def __init__(
+        self,
+        queue: MultiprocessQueue | None = None,
+        send_fn: Callable[[str, dict[str, int]], None] | None = None,
+    ) -> None:
         self.queue = queue
+        self._send_fn = send_fn
         self.lock = threading.Lock()
         self.counts: dict[str, int] = {}
 
@@ -473,11 +431,20 @@ class WorkerStats:
         with self.lock:
             self.counts[name] = self.counts.get(name, 0) + inc
 
+    def drain(self) -> dict[str, int]:
+        with self.lock:
+            counts, self.counts = self.counts, {}
+            return counts
+
     def send(self, status: str) -> None:
         with self.lock:
             if status != NOTIFY_STATUS or self.counts:
-                put_into_queue(self.queue, {"status": status, **self.counts})
-                self.counts = {}
+                counts, self.counts = self.counts, {}
+                if self._send_fn is not None:
+                    self._send_fn(status, counts)
+                else:
+                    assert self.queue is not None
+                    put_into_queue(self.queue, {"status": status, **counts})
 
     @contextlib.contextmanager
     def track(self):
@@ -485,7 +452,8 @@ class WorkerStats:
 
         def send_updates():
             while not stopped.wait(STATS_INTERVAL_SEC):
-                self.send(NOTIFY_STATUS)
+                with contextlib.suppress(OSError):
+                    self.send(NOTIFY_STATUS)
 
         thread = threading.Thread(target=send_updates, daemon=True)
         thread.start()
@@ -494,7 +462,8 @@ class WorkerStats:
         finally:
             stopped.set()
             thread.join()
-            self.send(NOTIFY_STATUS)
+            with contextlib.suppress(OSError):
+                self.send(NOTIFY_STATUS)
 
 
 class DownloadCallback(Callback):
@@ -594,3 +563,19 @@ class UDFWorker:
                 yield from warehouse.dataset_rows_select_from_ids(
                     self.query, ids, self.is_batching
                 )
+
+
+from datachain.query.coordinator import (  # noqa: E402, F401
+    DEFAULT_INPUT_BATCH_MAX_BYTES,
+    DEFAULT_OUTPUT_BATCH_MAX_BYTES,
+    OutputSink,
+    _apply_stats,
+    _coordinator_worker_main,
+    _raise_worker_exit_error,
+    _serialize_worker_msg,
+    _sql_type_key,
+    _worker_command_and_env,
+    _WorkerMetastore,
+    batch_input_items,
+    run_coordinator_udf,
+)

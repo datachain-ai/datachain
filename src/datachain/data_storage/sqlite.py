@@ -35,10 +35,11 @@ from datachain.data_storage import AbstractDBMetastore, AbstractWarehouse
 from datachain.data_storage.codec import (
     TypeCodec,
     base_decode,
-    cast_arrow_column,
     compose,
     decode_datetime,
     decode_float,
+    encode_scalar_column,
+    encode_utc_datetime_column,
     value_codec,
 )
 from datachain.data_storage.db_engine import DatabaseEngine
@@ -862,50 +863,6 @@ def decode_sqlite(sql_type: Any) -> Callable[[Any], Any] | None:
     return decode
 
 
-_MIN_DATETIME_US = -62_135_596_800_000_000  # 0001-01-01 00:00:00
-_MAX_DATETIME_US = 253_402_300_799_999_999  # 9999-12-31 23:59:59.999999
-
-
-def _encode_datetime_column(column: Any) -> Any:
-    """An Arrow timestamp column as the text `adapt_datetime` stores; None for
-    any other column."""
-    import pyarrow as pa
-    import pyarrow.compute as pc
-
-    if pa.types.is_null(column.type):
-        return column.cast(pa.string())
-    if not pa.types.is_timestamp(column.type):
-        return None
-    # Arrow holds aware timestamps as UTC instants: without the timezone they give
-    # the naive UTC text adapt_datetime stores.
-    usts = column.cast(pa.timestamp("us"))
-    i64 = usts.view("int64")
-    bounds = pc.min_max(i64).as_py()
-    if (bounds["min"] is not None and bounds["min"] < _MIN_DATETIME_US) or (
-        bounds["max"] is not None and bounds["max"] > _MAX_DATETIME_US
-    ):
-        if not column.type.tz:
-            return None
-        i64 = pc.max_element_wise(
-            pc.min_element_wise(i64, _MAX_DATETIME_US, skip_nulls=False),
-            _MIN_DATETIME_US,
-            skip_nulls=False,
-        )
-        usts = i64.view(pa.timestamp("us"))
-    text = usts.cast(pa.string())
-    return pc.replace_substring_regex(text, pattern=r"\.000000$", replacement="")
-
-
-def _encode_scalar_column(python_type: type, column: Any) -> Any:
-    """Only accept Arrow types whose Python values this scalar codec accepts."""
-    import pyarrow as pa
-
-    target = {str: pa.string(), bytes: pa.binary(), float: pa.float64()}.get(
-        python_type, pa.int64()
-    )
-    return cast_arrow_column(python_type, target, column)
-
-
 class SQLiteWarehouse(AbstractWarehouse):
     """
     SQLite Warehouse uses SQLite3 for storing indexed data locally.
@@ -1030,7 +987,7 @@ class SQLiteWarehouse(AbstractWarehouse):
             return codec._replace(
                 kept=frozenset(),
                 encode=partial(compose, adapt_datetime, codec.encode),
-                encode_column=_encode_datetime_column,
+                encode_column=encode_utc_datetime_column,
             )
         if isinstance(sql_type, Array):
             return codec._replace(encode=partial(compose, adapt_array, codec.encode))
@@ -1042,7 +999,7 @@ class SQLiteWarehouse(AbstractWarehouse):
             float,
         ):
             return codec._replace(
-                encode_column=partial(_encode_scalar_column, kept),
+                encode_column=partial(encode_scalar_column, kept),
                 decode=_decode_nullable_float
                 if kept is float and sql_type.dc_nullable
                 else codec.decode,
