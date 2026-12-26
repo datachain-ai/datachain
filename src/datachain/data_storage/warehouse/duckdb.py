@@ -53,8 +53,8 @@ logger = logging.getLogger("datachain")
 datachain.sql.duckdb.setup()
 quote = duckdb_dialect.identifier_preparer.quote
 
-_MANAGED_VERSION_TABLE_RE = re.compile(r"^ds_v_(\d+)$")
-_VERSION_PARQUET_RE = re.compile(r"^v_(\d+)\.parquet$")
+_MANAGED_VERSION_TABLE_RE = re.compile(r"^ds_v_(\d+(?:_[0-9a-fA-F]+)?)$")
+_VERSION_PARQUET_RE = re.compile(r"^v_(\d+(?:_[0-9a-fA-F]+)?)\.parquet$")
 _ORPHAN_TMP_PARQUET_RE = re.compile(r"^\.[0-9a-f]{32}\.tmp\.parquet$")
 _SPILL_DIR_RE = re.compile(r"^root_(\d+)_[0-9a-f]{8}$")
 _ARROW_INSERT_MIN_ROWS = 16
@@ -416,108 +416,39 @@ def _rows_to_arrow_batch(
         return None
 
 
-def _read_cgroup_memory_file(path: str) -> int | None:
+def _read_cgroup_limit(path: str) -> int | None:
     try:
         with open(path, encoding="utf-8") as f:
             raw = f.read().strip()
-    except OSError:
+        limit = int(raw) if raw and raw != "max" else 0
+    except (OSError, ValueError):
         return None
-    if not raw or raw == "max":
-        return None
-    try:
-        limit = int(raw)
-    except ValueError:
-        return None
-    if limit <= 0 or limit >= _CGROUP_UNLIMITED_SENTINEL:
-        return None
-    return limit
+    return limit if 0 < limit < _CGROUP_UNLIMITED_SENTINEL else None
 
 
-def _unescape_mountinfo_path(path: str) -> str:
-    return _MOUNTINFO_OCTAL_RE.sub(lambda m: chr(int(m.group(1), 8)), path)
-
-
-def _read_proc_cgroup_paths() -> tuple[str | None, str | None]:
-    """Return ``(v2_path, v1_memory_path)`` from ``/proc/self/cgroup``."""
-    try:
-        with open(_PROC_SELF_CGROUP, encoding="utf-8") as f:
-            lines = f.read().splitlines()
-    except OSError:
-        return None, None
-    v2_path: str | None = None
-    v1_path: str | None = None
-    for line in lines:
-        parts = line.split(":", 2)
-        if len(parts) != 3:
-            continue
-        hierarchy_id, controllers, cg_path = parts
-        if hierarchy_id == "0" and controllers == "":
-            v2_path = cg_path or "/"
-        elif "memory" in controllers.split(","):
-            v1_path = cg_path or "/"
-    return v2_path, v1_path
-
-
-def _read_proc_cgroup_mounts() -> tuple[tuple[str, str] | None, tuple[str, str] | None]:
-    """Return ``(v2_mount, v1_memory_mount)`` as ``(mount_root, mount_point)``."""
-    try:
-        with open(_PROC_SELF_MOUNTINFO, encoding="utf-8") as f:
-            lines = f.read().splitlines()
-    except OSError:
-        return None, None
-    v2_mount: tuple[str, str] | None = None
-    v1_mount: tuple[str, str] | None = None
-    for line in lines:
-        left, sep, right = line.partition(" - ")
-        if not sep:
-            continue
-        left_parts, right_parts = left.split(), right.split()
-        if len(left_parts) < 5 or len(right_parts) < 3:
-            continue
-        fs_type, super_opts = right_parts[0], right_parts[2].split(",")
-        mount_root = _unescape_mountinfo_path(left_parts[3])
-        mount_point = _unescape_mountinfo_path(left_parts[4])
-        if fs_type == "cgroup2" and v2_mount is None:
-            v2_mount = (mount_root, mount_point)
-        elif fs_type == "cgroup" and "memory" in super_opts and v1_mount is None:
-            v1_mount = (mount_root, mount_point)
-    return v2_mount, v1_mount
-
-
-def _walk_cgroup_memory_limits(
+def _walk_cgroup_limits(
     cg_path: str, mount_root: str, mount_point: str, filename: str
 ) -> list[int]:
-    norm_mount_root = os.path.normpath(mount_root)
-    norm_cg_path = os.path.normpath(cg_path)
-    if norm_mount_root == "/":
-        rel = norm_cg_path.lstrip("/")
-    elif norm_cg_path == norm_mount_root:
-        rel = ""
-    elif norm_cg_path.startswith(norm_mount_root + "/"):
-        rel = norm_cg_path[len(norm_mount_root) + 1 :]
-    else:
-        rel = norm_cg_path.lstrip("/")
-
+    m_root, cg = os.path.normpath(mount_root), os.path.normpath(cg_path)
+    rel = (
+        ""
+        if cg == m_root
+        else cg[len(m_root) + 1 :]
+        if m_root != "/" and cg.startswith(m_root + "/")
+        else cg.lstrip("/")
+    )
     root_dir = os.path.normpath(mount_point)
-    cur_dir = os.path.normpath(os.path.join(root_dir, rel)) if rel else root_dir
-    try:
-        if os.path.commonpath([root_dir, cur_dir]) != root_dir:
-            cur_dir = root_dir
-    except ValueError:
-        cur_dir = root_dir
-
+    cur = os.path.normpath(os.path.join(root_dir, rel)) if rel else root_dir
+    with suppress(ValueError):
+        if os.path.commonpath([root_dir, cur]) != root_dir:
+            cur = root_dir
     limits: list[int] = []
-    cur = cur_dir
     while True:
-        if (limit := _read_cgroup_memory_file(os.path.join(cur, filename))) is not None:
-            limits.append(limit)
-        if cur == root_dir:
-            break
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            break
+        if (lim := _read_cgroup_limit(os.path.join(cur, filename))) is not None:
+            limits.append(lim)
+        if cur == root_dir or (parent := os.path.dirname(cur)) == cur:
+            return limits
         cur = parent
-    return limits
 
 
 def _detect_cgroup_memory_limit_bytes() -> int | None:
@@ -526,37 +457,57 @@ def _detect_cgroup_memory_limit_bytes() -> int | None:
     except (AttributeError, OSError, ValueError):
         host_ram = 0
 
+    paths: dict[str, str] = {}
+    with suppress(OSError):
+        with open(_PROC_SELF_CGROUP, encoding="utf-8", errors="surrogateescape") as f:
+            for line in f.read().splitlines():
+                if len(parts := line.split(":", 2)) == 3:
+                    hid, ctrls, cgp = parts
+                    if hid == "0" and ctrls == "":
+                        paths["v2"] = cgp or "/"
+                    elif "memory" in ctrls.split(","):
+                        paths["v1"] = cgp or "/"
+
+    mounts: dict[str, tuple[str, str]] = {}
+    if paths:
+        with suppress(OSError):
+            with open(
+                _PROC_SELF_MOUNTINFO, encoding="utf-8", errors="surrogateescape"
+            ) as f:
+                for line in f.read().splitlines():
+                    left, sep, right = line.partition(" - ")
+                    lp, rp = left.split(), right.split()
+                    if not sep or len(lp) < 5 or len(rp) < 3:
+                        continue
+                    pair = tuple(
+                        _MOUNTINFO_OCTAL_RE.sub(lambda m: chr(int(m.group(1), 8)), p)
+                        for p in (lp[3], lp[4])
+                    )
+                    if rp[0] == "cgroup2":
+                        mounts.setdefault("v2", pair)  # type: ignore[arg-type]
+                    elif rp[0] == "cgroup" and "memory" in rp[2].split(","):
+                        mounts.setdefault("v1", pair)  # type: ignore[arg-type]
+
     limits: list[int] = []
-    v2_path, v1_path = _read_proc_cgroup_paths()
-    if v2_path is not None or v1_path is not None:
-        v2_mount, v1_mount = _read_proc_cgroup_mounts()
-        if v2_path is not None:
-            m_root, m_point = v2_mount or ("/", os.path.dirname(_CGROUP_V2_MEMORY_MAX))
+    for ver, default_file in (
+        ("v2", _CGROUP_V2_MEMORY_MAX),
+        ("v1", _CGROUP_V1_MEMORY_LIMIT),
+    ):
+        if ver in paths:
+            m_root, m_pt = mounts.get(ver, ("/", os.path.dirname(default_file)))
             limits.extend(
-                _walk_cgroup_memory_limits(v2_path, m_root, m_point, "memory.max")
-            )
-        if v1_path is not None:
-            m_root, m_point = v1_mount or (
-                "/",
-                os.path.dirname(_CGROUP_V1_MEMORY_LIMIT),
-            )
-            limits.extend(
-                _walk_cgroup_memory_limits(
-                    v1_path, m_root, m_point, "memory.limit_in_bytes"
+                _walk_cgroup_limits(
+                    paths[ver], m_root, m_pt, os.path.basename(default_file)
                 )
             )
-
     if not limits:
-        for path in (_CGROUP_V2_MEMORY_MAX, _CGROUP_V1_MEMORY_LIMIT):
-            if (limit := _read_cgroup_memory_file(path)) is not None:
-                limits.append(limit)
-
-    if not limits:
-        return None
-    best = min(limits)
-    if host_ram > 0 and best >= host_ram:
-        return None
-    return best
+        limits = [
+            lim
+            for p in (_CGROUP_V2_MEMORY_MAX, _CGROUP_V1_MEMORY_LIMIT)
+            if (lim := _read_cgroup_limit(p)) is not None
+        ]
+    best = min(limits) if limits else None
+    return None if best is None or (host_ram > 0 and best >= host_ram) else best
 
 
 def _resolve_duckdb_memory_limit(*, in_memory: bool = False) -> str | None:
@@ -665,7 +616,7 @@ class _DuckDBRoot:
                 self._root_temp_dir = None
 
 
-_SHARED_LOCK = threading.Lock()
+_SHARED_LOCK = threading.RLock()
 _SHARED_ROOT: _DuckDBRoot | None = None
 _SHARED_REFS = 0
 
@@ -984,11 +935,10 @@ class DuckDBDatabaseEngine(DatabaseEngine):
             return True
         with self._root.lock:
             alias = self._root.attached_cps.get(run_group_id)
-            if alias and self._root.conn is not None and not self._root.closed:
-                self._ensure_open()
-                rows = self._tables_query("count(*)", " AND database_name = ?", [alias])
-                if rows and int(rows[0][0]) > 0:
-                    return True
+        if alias and self._tables_query(
+            "table_name", " AND database_name = ?", [alias]
+        ):
+            return True
         if not self.detach_checkpoint_db(run_group_id):
             return False
         cp_path = _checkpoint_db_path(cp_dir, run_group_id)
@@ -1152,7 +1102,7 @@ class DuckDBDatabaseEngine(DatabaseEngine):
         copy_sql = (
             f"COPY (SELECT {projections_sql} "  # noqa: S608
             f"FROM ({args[0]}) AS __dc_src) "
-            f"TO {sql_str_literal(tmp_pq)} (FORMAT PARQUET)"
+            f"TO {sql_str_literal(tmp_pq)} (FORMAT PARQUET, COMPRESSION ZSTD)"
         )
         with self._root.lock:
             self._execute_raw(copy_sql, args[1] if len(args) == 2 else None)
@@ -1336,7 +1286,7 @@ class DuckDBDatabaseEngine(DatabaseEngine):
         with parquet_publish_target(dst_pq) as tmp_pq:
             self.conn.execute(
                 f"COPY (SELECT * FROM {self.qualified_table_name(old_name)}) TO "  # noqa: S608
-                f"{sql_str_literal(tmp_pq)} (FORMAT PARQUET)"
+                f"{sql_str_literal(tmp_pq)} (FORMAT PARQUET, COMPRESSION ZSTD)"
             )
         src_db = self._find_table_db(old_name) or "memory"
         self.conn.execute(
@@ -1551,6 +1501,7 @@ class DuckDBWarehouse(AbstractWarehouse):
 
     supports_native_parquet: bool = True
     supports_local_parquet: bool = True
+    supports_parquet_file_row_number: bool = True
     supports_generic_http_parquet: bool = True
 
     def supports_remote_parquet(self) -> bool:
@@ -1591,7 +1542,7 @@ class DuckDBWarehouse(AbstractWarehouse):
             from datachain.utils import DataChainDir
 
             canon = os.path.realpath(db_file)
-            default_db = os.path.realpath(DataChainDir().db)
+            default_db = os.path.realpath(DataChainDir.find().db)
             if canon != default_db:
                 scoped_root = f"{canon}.duckdb_data"
                 out.setdefault("datasets_dir", os.path.join(scoped_root, "datasets"))
@@ -1623,21 +1574,34 @@ class DuckDBWarehouse(AbstractWarehouse):
         )
 
     def initialize_storage(self, metastore: "AbstractMetastore") -> None:
-        legacy_db, ds_dir = self.db.legacy_sqlite_db, self.db.datasets_dir
+        ds_dir = self.db.datasets_dir
+        if not ds_dir:
+            return
+        legacy_db = self.db.legacy_sqlite_db
+        ms_db = getattr(getattr(metastore, "db", None), "db_file", None)
         if (
-            legacy_db
-            and ds_dir
-            and os.path.isfile(legacy_db)
-            and not os.path.isfile(os.path.join(ds_dir, ".legacy_sqlite_migrated"))
+            isinstance(ms_db, str)
+            and ms_db != ":memory:"
+            and os.path.isfile(ms_db)
+            and (not legacy_db or not os.path.isfile(legacy_db))
         ):
+            legacy_db = ms_db
+        if legacy_db and os.path.isfile(legacy_db):
             from datachain.data_storage.warehouse.legacy_sqlite_migration import (
+                legacy_migration_marker_path,
                 migrate_legacy_sqlite_datasets,
             )
 
-            migrate_legacy_sqlite_datasets(metastore, self, legacy_db)
+            if not os.path.isfile(
+                legacy_migration_marker_path(ds_dir, legacy_db, metastore)
+            ):
+                migrate_legacy_sqlite_datasets(metastore, self, legacy_db)
 
     def dataset_table_name(self, dataset: DatasetRecord, version: str) -> str:
-        return f"{self.DATASET_TABLE_PREFIX}v_{dataset.get_version(version).id}"
+        dv = dataset.get_version(version)
+        uid = (dv.uuid or "").replace("-", "").lower()
+        suffix = f"{dv.id}_{uid}" if uid else str(dv.id)
+        return f"{self.DATASET_TABLE_PREFIX}v_{suffix}"
 
     def dataset_table_selectable(
         self, dataset: DatasetRecord, version: str, columns: Sequence[sa.Column]
@@ -1665,6 +1629,8 @@ class DuckDBWarehouse(AbstractWarehouse):
             )
         j2g = job_to_group or {}
         groups = [g for g in dict.fromkeys([*j2g.values(), *inactive_group_ids]) if g]
+        with self.db._root.lock:
+            pre_attached = set(self.db._root.attached_cps)
         ready = {gid for gid in groups if self.db.is_checkpoint_group_ready(gid)}
         cleanable = [
             ch for ch in checkpoints if (g := j2g.get(ch.job_id)) is None or g in ready
@@ -1682,7 +1648,7 @@ class DuckDBWarehouse(AbstractWarehouse):
         finally:
             cur_rg = self.db._current_job_and_run_group()[1]
             for gid in groups:
-                if gid != cur_rg:
+                if gid != cur_rg and gid not in pre_attached:
                     self.db.detach_checkpoint_db(gid)
             self.db.cleanup_orphan_tmp_parquets()
         return [ch for ch in cleanable if j2g.get(ch.job_id) not in failed]
@@ -1715,6 +1681,18 @@ class DuckDBWarehouse(AbstractWarehouse):
         fn, args, kwargs = db_clone_params
         return cls(db=fn(*args, **kwargs))
 
+    @staticmethod
+    def _check_case_insensitive_columns(columns: Sequence[sa.Column]) -> None:
+        seen: dict[str, str] = {}
+        for col in columns:
+            low = col.name.lower()
+            if (prev := seen.get(low)) is not None:
+                raise DataChainError(
+                    "Duplicate column name (case-insensitive): "
+                    f"{prev!r} and {col.name!r}"
+                )
+            seen[low] = col.name
+
     def create_dataset_rows_table(
         self, name: str, columns: Sequence[sa.Column] = (), if_not_exists: bool = True
     ) -> Table:
@@ -1723,6 +1701,7 @@ class DuckDBWarehouse(AbstractWarehouse):
         table = self.schema.dataset_row_cls.new_table(
             name, columns=columns, metadata=self.db.metadata
         )
+        self._check_case_insensitive_columns(list(table.columns))
         self.db.create_table(table, if_not_exists=if_not_exists)
         return table
 
@@ -1870,6 +1849,7 @@ class DuckDBWarehouse(AbstractWarehouse):
         target_cols = self.schema.dataset_row_cls.new_table(
             "__dc_stage", columns=columns
         ).columns
+        self._check_case_insensitive_columns(list(target_cols))
         selected_names = {c.name for c in query.selected_columns}
         type_compiler = self.db.dialect.type_compiler_instance
         projections: list[str] = []

@@ -6,6 +6,7 @@ Shared by DuckDB (CLI) and ClickHouse (Studio). Materializes eligible
 """
 
 import itertools
+import json
 import logging
 import os
 import re
@@ -15,23 +16,22 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote
 
-import pyarrow as pa
 import sqlalchemy as sa
 from fsspec.implementations.local import LocalFileSystem
 from sqlalchemy.sql.selectable import Select
 
 from datachain.error import DataChainError
-from datachain.lib.arrow_filter import to_arrow_filter
 from datachain.lib.arrow_native import ParquetColumn, ParquetPlan, hive_type_spec
 from datachain.lib.file import File, FileChangedError
+from datachain.lib.parquet_urls import redact_url_secrets, resolve_http_access
 from datachain.lib.settings import NATIVE_SCAN_MODES, NativeScanMode, SettingsError
-from datachain.query.parquet_urls import redact_url_secrets, resolve_http_access
 from datachain.query.pushdown import _names_sys, build_request, kept_signals
 from datachain.sql import types as dc_types
-from datachain.utils import safe_closing
+from datachain.utils import TIME_ZERO, safe_closing
 
 if TYPE_CHECKING:
-    from datachain.query.dataset import DatasetQuery, Step, StepResult
+    from datachain.lib.arrow import ArrowGenerator
+    from datachain.query.dataset import DatasetQuery, RowGenerator, Step, StepResult
 
 logger = logging.getLogger("datachain")
 
@@ -42,12 +42,25 @@ DEFAULT_BATCH_MAX_DATA_BYTES = 8 * 1024 * 1024 * 1024  # 8 GiB per batch
 _HIVE_INT_RE = re.compile(r"-?[0-9]+")
 _HIVE_NULL_MARKERS = frozenset({"__HIVE_DEFAULT_PARTITION__"})
 _DUCKDB_GLOB_CHARS = frozenset("*?[]")
+_REQUIRED_MANIFEST_FILE_COLS: tuple[str, ...] = (
+    "file__source",
+    "file__path",
+    "file__size",
+    "file__version",
+    "file__etag",
+)
 _NATIVE_SOURCE_META: dict[str, dc_types.SQLType] = {
     "file__source": dc_types.String(),
     "file__path": dc_types.String(),
     "file__size": dc_types.Int64(),
     "file__version": dc_types.String(),
     "file__etag": dc_types.String(),
+    "file__is_latest": dc_types.Boolean(),
+    "file__last_modified": dc_types.DateTime(),
+    "file__location": dc_types.JSON(),
+    "file__md5": dc_types.String(),
+    "file__is_deleted": dc_types.Boolean(),
+    "kwargs": dc_types.JSON(),
 }
 
 
@@ -164,6 +177,10 @@ def _prune_hive_files(
     if not files or not hive_cols or not terms:
         return list(files)
 
+    import pyarrow as pa
+
+    from datachain.lib.arrow_filter import to_arrow_filter
+
     hive_fields: dict[str, tuple[str, type]] = {}
     arrays: dict[str, Any] = {}
     for hc in hive_cols:
@@ -197,9 +214,10 @@ def _resolve_local_path(file: File) -> str | None:
         client.check_unchanged(file)
         path: str | None = file.get_fs_path()
     else:
-        if file._caching_enabled:
-            file.ensure_cached()
         cached = file.get_local_path()
+        if not (cached and os.path.exists(cached)) and file._caching_enabled:
+            file.ensure_cached()
+            cached = file.get_local_path()
         path = cached if cached and os.path.exists(cached) else None
     if path is not None and any(ch in path for ch in _DUCKDB_GLOB_CHARS):
         raise NativeScanDeclined(
@@ -248,32 +266,49 @@ def _iter_manifest_files(
     query: "DatasetQuery",
     temp_tables: list[str],
     allow_local: bool,
+    caching: bool = False,
     hive_terms: Sequence[Any] = (),
+    meta_cols: Sequence[tuple[str, str]] = (),
+    source_kwargs_json: str = "{}",
 ) -> Iterator[ParquetFile]:
     """Snapshot manifest into a temp table, run O(1)-RAM SQL pre-flight checks,
     and stream surviving ``ParquetFile``s in bounded pages."""
     eff_page = max(1, DEFAULT_MANIFEST_PAGE_SIZE)
     cols = {c.name for c in input_sel.selected_columns}
-    required = tuple(_NATIVE_SOURCE_META)
+    required = _REQUIRED_MANIFEST_FILE_COLS
     if not set(required) <= cols:
         raise NativeScanDeclined(("input query does not expose File columns",))
 
-    opt_cols = ("file__is_latest", "file__location", "file__is_deleted", "file__md5")
+    opt_cols = (
+        "file__is_latest",
+        "file__location",
+        "file__is_deleted",
+        "file__md5",
+        "file__last_modified",
+    )
     has_md5 = "file__md5" in cols
+    has_lm = "file__last_modified" in cols
     snap_cols = [*required, *(c for c in opt_cols if c in cols)]
     wh = query.catalog.warehouse
     raw_sub = input_sel.subquery("__dc_pq_in")
     snap_name = wh.temp_table_name()
     temp_tables.append(snap_name)
-    src = wh.create_pre_udf_table(
-        sa.select(*(raw_sub.c[n] for n in snap_cols)).select_from(raw_sub),
+    snap_q = sa.select(*(raw_sub.c[n] for n in snap_cols)).select_from(raw_sub)
+    snap_sa_cols = [sa.Column(c.name, c.type) for c in snap_q.selected_columns]
+    src = wh.create_table_from_query(
         snap_name,
+        snap_q,
+        create_fn=lambda n: wh.create_dataset_rows_table(n, columns=snap_sa_cols),
     )
     _preflight_manifest(wh, src, schemas_checked=plan.schemas_checked)
 
-    stream_cols = [*required, *(("file__md5",) if has_md5 else ()), "sys__id"]
+    stream_cols = [
+        *required,
+        *(("file__md5",) if has_md5 else ()),
+        *(("file__last_modified",) if has_lm else ()),
+        "sys__id",
+    ]
     manifest_q = sa.select(*(src.c[n] for n in stream_cols)).select_from(src)
-    caching = bool(query.ext_settings.get("cache", False))
     with safe_closing(
         wh.dataset_select_paginated(manifest_q, page_size=eff_page)
     ) as it:
@@ -281,7 +316,11 @@ def _iter_manifest_files(
             page_files: list[ParquetFile] = []
             for raw_row in page_rows:
                 source, path, size, version, etag = raw_row[:5]
-                md5 = raw_row[5] if has_md5 else ""
+                idx = 5
+                md5 = raw_row[idx] if has_md5 else ""
+                if has_md5:
+                    idx += 1
+                last_modified = raw_row[idx] if has_lm else TIME_ZERO
                 uri = f"{source}/{path}"
                 f = File(
                     source=source,
@@ -290,6 +329,7 @@ def _iter_manifest_files(
                     version=version or "",
                     etag=etag or "",
                     md5=md5 or "",
+                    last_modified=last_modified or TIME_ZERO,
                 )
                 f._set_stream(query.catalog, caching_enabled=caching)
                 hive_vals = parse_hive_values(
@@ -334,12 +374,14 @@ def _iter_manifest_files(
                 assert pf.file is not None
                 if allow_local and (local_uri := _resolve_local_path(pf.file)):
                     pf = replace(pf, uri=local_uri, is_remote=False)
-                if plan.source_col_name:
+                if meta_cols:
                     meta_vals = {
-                        f"{plan.source_col_name}__{col}": getattr(
-                            pf.file, col.removeprefix("file__")
+                        out_name: (
+                            source_kwargs_json
+                            if attr == "kwargs"
+                            else getattr(pf.file, attr)
                         )
-                        for col in _NATIVE_SOURCE_META
+                        for out_name, attr in meta_cols
                     }
                     pf = replace(pf, hive_values={**pf.hive_values, **meta_vals})
                 yield pf
@@ -349,48 +391,79 @@ def _narrow_plan(
     plan: ParquetPlan,
     effective: set[str],
     req_columns: frozenset[str] | set[str] | None,
-) -> ParquetPlan:
+    *,
+    supports_file_row_number: bool = False,
+) -> tuple[ParquetPlan, tuple[tuple[str, str], ...]]:
     """Narrow ``plan`` to ``effective`` columns; append projected
-    ``source.file.{source,path,size,version,etag}`` into ``plan.hive``."""
+    ``source.file.*`` / ``source.kwargs`` into ``plan.hive`` and map
+    ``source.index`` to ``plan.source_index_col`` when supported."""
     meta_cols: list[ParquetColumn] = []
+    meta_attrs: list[tuple[str, str]] = []
+    source_index_col: str | None = None
     if plan.source_col_name:
         src = plan.source_col_name
         src_prefix = f"{src}__"
         if any(k == src or k.startswith(src_prefix) for k in effective):
+            live_pool = effective if req_columns is None else req_columns
             live_src = [
-                c
-                for c in sorted(req_columns or ())
-                if c == src or c.startswith(src_prefix)
+                c for c in sorted(live_pool) if c == src or c.startswith(src_prefix)
             ]
-            meta_cols = [
-                ParquetColumn(c, c, _NATIVE_SOURCE_META[suffix])
-                for c in live_src
-                if (suffix := c.removeprefix(src_prefix)) in _NATIVE_SOURCE_META
-            ]
-            if not live_src or len(meta_cols) != len(live_src):
+            handled = 0
+            for c in live_src:
+                suffix = c.removeprefix(src_prefix)
+                if suffix in _NATIVE_SOURCE_META:
+                    meta_cols.append(ParquetColumn(c, c, _NATIVE_SOURCE_META[suffix]))
+                    meta_attrs.append((c, suffix.removeprefix("file__")))
+                    handled += 1
+                elif suffix == "index":
+                    if not supports_file_row_number:
+                        msg = (
+                            "source.index requires Python reader on this "
+                            "warehouse; pass source=False or .select(...) "
+                            "for native Parquet scan"
+                        )
+                        raise NativeScanDeclined((msg,))
+                    if "file_row_number" in {n.lower() for n in plan.physical_names}:
+                        msg = (
+                            "physical column 'file_row_number' conflicts "
+                            "with native source.index"
+                        )
+                        raise NativeScanDeclined((msg,))
+                    source_index_col = c
+                    handled += 1
+            if not live_src or handled != len(live_src):
                 msg = (
                     "source=True requires Python reader; pass source=False or "
                     ".select(...) for native Parquet scan"
                 )
                 raise NativeScanDeclined((msg,))
-    return replace(
-        plan,
-        columns=tuple(c for c in plan.columns if c.name in effective),
-        hive=(*(h for h in plan.hive if h.name in effective), *meta_cols),
-        source_col_name=None,
+    return (
+        replace(
+            plan,
+            columns=tuple(c for c in plan.columns if c.name in effective),
+            hive=(*(h for h in plan.hive if h.name in effective), *meta_cols),
+            source_col_name=None,
+            source_index_col=source_index_col,
+        ),
+        tuple(meta_attrs),
     )
 
 
 def _verify_unpinned_files(files: Sequence[ParquetFile]) -> None:
-    """Post-INSERT verification for unpinned remote files to close TOCTOU."""
+    """Post-INSERT verification for unpinned remote and local files to close TOCTOU."""
     checks: list[tuple[Any, File]] = []
     for pf in files:
-        if not pf.is_remote or pf.file is None:
+        if pf.file is None:
             continue
         client = (
             pf.file._catalog.get_client(pf.file.source) if pf.file._catalog else None
         )
-        if client is not None and not client._is_pinned(pf.file):
+        if client is None:
+            continue
+        if pf.is_remote:
+            if not client._is_pinned(pf.file):
+                checks.append((client, pf.file))
+        elif isinstance(client.fs, LocalFileSystem):
             checks.append((client, pf.file))
     if checks:
         with ThreadPoolExecutor(max_workers=min(16, len(checks))) as pool:
@@ -410,7 +483,7 @@ def _iter_batches(
     cur_bytes = 0
     remote_ok: bool | None = None
     url_cache: dict[str, Any] = {}
-    allow_http = bool(getattr(warehouse, "supports_generic_http_parquet", False))
+    allow_http = bool(warehouse.supports_generic_http_parquet)
 
     for pf in files:
         fsize = max(0, pf.file.size) if pf.file is not None else 0
@@ -468,7 +541,11 @@ def _materialize_batches(
     out_cols: list[sa.Column[Any]] = [
         sa.Column(c.name, c.sql_type) for c in (*plan.columns, *plan.hive)
     ]
-    table = warehouse.create_udf_table(out_cols)
+    if plan.source_index_col:
+        out_cols.append(sa.Column(plan.source_index_col, dc_types.Int64()))
+    table = warehouse.create_dataset_rows_table(
+        warehouse.temp_table_name(), columns=out_cols
+    )
     temp_tables.append(table.name)
     next_id = 1
     try:
@@ -479,7 +556,15 @@ def _materialize_batches(
                         table, plan, batch, first_id=next_id
                     )
                 except Exception as exc:
-                    _verify_unpinned_files(batch.files)
+                    try:
+                        _verify_unpinned_files(batch.files)
+                    except FileChangedError:
+                        raise
+                    except Exception as v_exc:  # noqa: BLE001
+                        logger.debug(
+                            "Ignoring verification error after native scan failure: %s",
+                            redact_url_secrets(str(v_exc)),
+                        )
                     msg = str(exc)
                     if (
                         not isinstance(exc, FileChangedError)
@@ -500,7 +585,8 @@ def _materialize_batches(
 
 
 def try_native_parquet(
-    step: "Step",
+    gen: "ArrowGenerator",
+    step: "RowGenerator",
     result: "StepResult",
     later_steps: Sequence["Step"],
     *,
@@ -510,13 +596,7 @@ def try_native_parquet(
 ) -> "StepResult | None":
     """Attempt to materialize an ``ArrowGenerator`` step via warehouse-native
     ``insert_parquet`` batches into a DataChain output table."""
-    from datachain.lib.arrow import ArrowGenerator
-    from datachain.query.dataset import RowGenerator, step_result
-
-    if not isinstance(step, RowGenerator) or not isinstance(
-        gen := step.udf.inner, ArrowGenerator
-    ):
-        return None
+    from datachain.query.dataset import step_result
 
     mode = resolve_native_scan_mode(query.ext_settings)
     if mode == "off":
@@ -538,10 +618,17 @@ def try_native_parquet(
             )
 
         outputs = dict(step.udf.output)
-        req = build_request(later_steps, outputs, table=query.table)
+        req = build_request(
+            later_steps, outputs, table=query.table, uses_sys=sys_observable
+        )
         requested = req.columns if req is not None else None
         effective = set(kept_signals(outputs, requested))
-        narrowed = _narrow_plan(plan, effective, requested)
+        narrowed, meta_cols = _narrow_plan(
+            plan,
+            effective,
+            requested,
+            supports_file_row_number=warehouse.supports_parquet_file_row_number,
+        )
         if gen.delta_key_presence or any(
             out_c != f"{plan.source_col_name}__{in_c}"
             for in_c, out_c in (gen.delta_key or ())
@@ -549,13 +636,21 @@ def try_native_parquet(
             raise NativeScanDeclined(
                 ("unverified delta_key mapping requires Python reader",)
             )
+        source_kwargs_json = (
+            json.dumps(gen._source_kwargs(), separators=(",", ":"))
+            if any(attr == "kwargs" for _, attr in meta_cols)
+            else "{}"
+        )
         file_stream = _iter_manifest_files(
             result.query_generator.select(),
             plan,
             query=query,
             temp_tables=temp_tables,
             allow_local=warehouse.supports_local_parquet,
+            caching=step.cache,
             hive_terms=req.terms if req is not None else (),
+            meta_cols=meta_cols,
+            source_kwargs_json=source_kwargs_json,
         )
         table = _materialize_batches(
             warehouse, narrowed, file_stream, temp_tables=temp_tables

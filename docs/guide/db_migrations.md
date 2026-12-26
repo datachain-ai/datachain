@@ -7,7 +7,15 @@ When using the DataChain CLI, dataset metadata (versions, schemas, jobs) is stor
 .datachain/datasets/v_<version_id>_<uuid>.parquet
 ```
 
-Unlike the SaaS version (Studio), the CLI does **not** support automatic database migrations. This means that after upgrading the DataChain CLI, the local database schema may become incompatible with the updated codebase.
+Unlike the SaaS version (Studio), the CLI does **not** support automatic metastore schema migrations. This means that after upgrading the DataChain CLI, the local database schema may become incompatible with the updated codebase.
+
+## Automatic Legacy SQLite Dataset Migration
+
+When upgrading from an older DataChain version that stored dataset rows inside `.datachain/db`, the first local run automatically migrates completed datasets and listings into `.datachain/datasets/v_<version_id>_<uuid>.parquet` (opening `.datachain/db` read-only):
+
+- Active legacy SQLite UDF checkpoints (`udf_*`) are marked `EXPIRED` and recomputed on rerun.
+- Legacy `ds_*` / `udf_*` tables are left intact in `.datachain/db` for safety, so disk usage is temporarily ~2× until you remove or recreate the legacy DB.
+- Datasets created after upgrading are not visible to older DataChain versions.
 
 ## Schema Mismatch Detection
 

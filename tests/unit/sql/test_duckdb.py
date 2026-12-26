@@ -695,3 +695,66 @@ def test_dialect_long_identifiers_not_truncated(dconn):
     )
     assert "_1" not in cleaned
     assert dconn.execute(compiled_sql).fetchall() == [("v1", "VideoMeta", 42)]
+
+
+def test_glob_fast_path_compilation_and_equivalence(dconn):
+    from datachain.lib.listing import _glob_parts
+    from datachain.sql.duckdb.base import sql_str_literal
+
+    dconn.execute("CREATE TABLE gfast (id INT, s VARCHAR)")
+    samples = [
+        (1, "hello world"),
+        (2, "line1\nfoo.bar+(1)^$\nline3"),
+        (3, "prefix_middle\nsuffix"),
+        (4, "exact"),
+        (5, ""),
+        (6, None),
+        (7, "it's a (test) [1] ? \\ path"),
+        (8, "café\nnaïve"),
+    ]
+    dconn.executemany("INSERT INTO gfast VALUES (?, ?)", samples)
+    t = sa.table("gfast", sa.column("id", Int64()), sa.column("s", String()))
+
+    def _compile(pat):
+        expr = t.c.s.op("GLOB")(sa.literal(pat))
+        return str(sa.select(expr).compile(dialect=duckdb_dialect))
+
+    assert "contains(gfast.s, 'foo')" in _compile("*foo*")
+    assert "contains(gfast.s, 'foo')" in _compile("**foo**")
+    assert "contains(gfast.s, '')" in _compile("*")
+    assert "starts_with(gfast.s, 'pre')" in _compile("pre*")
+    assert "ends_with(gfast.s, 'suf')" in _compile("*suf")
+    assert "(gfast.s = 'exact')" in _compile("exact")
+    assert "(gfast.s = '')" in _compile("")
+    # Metacharacters and interior wildcards stay on regexp_full_match
+    for slow_pat in ("*a*b*", "ex?ct", "[a-z]*", "*\\*", "*[1]*"):
+        assert "regexp_full_match(" in _compile(slow_pat)
+    assert "regexp_full_match(gfast.s, NULL)" in _compile(None)
+
+    patterns = [
+        "*foo.bar+(1)^$*",
+        "*line1\nfoo*",
+        "prefix_*",
+        "*suffix",
+        "exact",
+        "",
+        "*",
+        "**",
+        "*it's*",
+        "*café*",
+        "*a*b*",
+        "ex?ct",
+        "*[1]*",
+        "*\\*",
+    ]
+    for pat in patterns:
+        expr = t.c.s.op("GLOB")(sa.literal(pat))
+        got = _exec_expr(dconn, expr, t)
+        parts = _glob_parts(pat)
+        assert parts is not None
+        ref_sql = (
+            f"SELECT regexp_full_match(s, "  # noqa: S608
+            f"{sql_str_literal('(?s)' + '.*'.join(parts))}) FROM gfast"
+        )
+        expected = dconn.execute(ref_sql).fetchall()
+        assert got == expected, f"Mismatch for pattern {pat!r}: {got} != {expected}"

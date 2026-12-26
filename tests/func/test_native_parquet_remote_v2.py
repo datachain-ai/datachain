@@ -15,8 +15,8 @@ import sqlalchemy as sa
 from datachain.data_storage.warehouse.duckdb import DuckDBWarehouse
 from datachain.data_storage.warehouse.duckdb_parquet import ensure_httpfs
 from datachain.lib.arrow_native import ParquetColumn, ParquetPlan
+from datachain.lib.parquet_urls import redact_url_secrets, resolve_http_access
 from datachain.query.parquet import ParquetBatch, ParquetFile
-from datachain.query.parquet_urls import redact_url_secrets, resolve_http_access
 from datachain.sql import types as dc_types
 
 

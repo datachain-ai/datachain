@@ -62,35 +62,51 @@ def _make_access(
     return HttpAccess(url=norm, origin=f"{scheme}://{netloc}", headers=headers), None
 
 
-def _gcs_bearer_token(client: Any) -> str | None:
+def _utc_ts(dt: Any) -> float | None:
+    if not isinstance(dt, datetime):
+        return None
+    return (dt if dt.tzinfo else dt.replace(tzinfo=UTC)).timestamp()
+
+
+def _gcs_bearer_token(client: Any) -> tuple[str | None, float | None]:
     creds_wrap = getattr(client.fs, "credentials", None)
     creds = getattr(creds_wrap, "credentials", creds_wrap)
     if creds is None:
-        return None
-    expiry = getattr(creds, "expiry", None)
-    exp_soon = (
-        isinstance(expiry, datetime)
-        and (
-            (expiry if expiry.tzinfo else expiry.replace(tzinfo=UTC))
-            - datetime.now(UTC)
-        ).total_seconds()
-        < _MIN_TOKEN_TTL_SEC
-    )
+        return None, None
+    exp_ts = _utc_ts(getattr(creds, "expiry", None))
     if (
         not getattr(creds, "token", None)
         or getattr(creds, "expired", False)
-        or exp_soon
+        or (exp_ts is not None and exp_ts - time.time() < _MIN_TOKEN_TTL_SEC)
     ):
         try:
             from google.auth.transport.requests import Request
 
             creds.refresh(Request())
         except Exception:  # noqa: BLE001
-            return None
+            return None, None
         if getattr(creds, "expired", False):
-            return None
+            return None, None
     token = getattr(creds, "token", None)
-    return str(token) if token else None
+    if not token:
+        return None, None
+    return str(token), _utc_ts(getattr(creds, "expiry", None))
+
+
+def _gcs_can_sign_locally(fs: Any) -> bool:
+    if (getattr(fs, "storage_options", None) or {}).get("token") == "anon":
+        return True
+    creds_wrap = getattr(fs, "credentials", None)
+    creds = getattr(creds_wrap, "credentials", creds_wrap)
+    if creds is None:
+        return False
+    try:
+        from google.auth.credentials import AnonymousCredentials
+        from google.oauth2 import service_account
+
+        return isinstance(creds, (service_account.Credentials, AnonymousCredentials))
+    except ImportError:
+        return False
 
 
 def _try_signed_or_cached_token(
@@ -105,7 +121,7 @@ def _try_signed_or_cached_token(
     cache: dict[str, Any] | None,
 ) -> tuple[str | None, str | None]:
     """Return ``(signed_url, None)`` or ``(None, bearer_token)`` with per-source
-    memoization of failed signing and 10-minute Bearer token caching."""
+    memoization of failed signing and expiry-aware Bearer token caching."""
     sign_key = f"{prefix}_nosign:{file.source}"
     if allow_sign and not (cache and cache.get(sign_key)):
         with suppress(Exception):
@@ -116,9 +132,14 @@ def _try_signed_or_cached_token(
     cached = cache.get(tok_key) if cache is not None else None
     if cached and cached[1] > time.monotonic():
         return None, cached[0]
-    token = token_fn(client)
-    if token and cache is not None:
-        cache[tok_key] = (token, time.monotonic() + 600.0)
+    token, expires_at = token_fn(client)
+    ttl = (
+        min(600.0, expires_at - time.time() - 120.0)
+        if expires_at is not None
+        else 600.0
+    )
+    if token and cache is not None and ttl > 0:
+        cache[tok_key] = (token, time.monotonic() + ttl)
     return None, token
 
 
@@ -146,7 +167,9 @@ def _resolve_gcs(
         file,
         ver=ver,
         expires=expires,
-        allow_sign=endpoint == "https://storage.googleapis.com",
+        allow_sign=(
+            endpoint == "https://storage.googleapis.com" and _gcs_can_sign_locally(fs)
+        ),
         prefix="gcs",
         token_fn=_gcs_bearer_token,
         cache=cache,
@@ -181,7 +204,7 @@ def _azure_blob_url(client: Any, path: str) -> str | None:
     return None
 
 
-def _azure_bearer_token(client: Any) -> str | None:
+def _azure_bearer_token(client: Any) -> tuple[str | None, float | None]:
     scope = "https://storage.azure.com/.default"
     for attr in ("sync_credential", "credential"):
         cred = getattr(client.fs, attr, None)
@@ -195,8 +218,9 @@ def _azure_bearer_token(client: Any) -> str | None:
             if inspect.isawaitable(tok):
                 continue
             if tok and getattr(tok, "token", None):
-                return str(tok.token)
-    return None
+                exp = getattr(tok, "expires_on", None)
+                return str(tok.token), float(exp) if exp is not None else None
+    return None, None
 
 
 def _append_query(url: str, *parts: str) -> str:
@@ -219,14 +243,17 @@ def _resolve_azure(
     ver_q = f"versionid={quote(ver, safe='')}" if ver else ""
 
     if blob_url:
-        if getattr(fs, "anon", False):
+        if "sig=" in urlsplit(blob_url).query:
+            return _make_access(_append_query(blob_url, ver_q))
+        has_creds = any(
+            getattr(fs, a, None)
+            for a in ("account_key", "sas_token", "credential", "connection_string")
+        )
+        if getattr(fs, "anon", False) and not has_creds:
             hdrs = (("x-ms-version", "2020-10-02"),) if ver_q else ()
             return _make_access(_append_query(blob_url, ver_q), headers=hdrs)
         if sas := getattr(fs, "sas_token", None):
-            has_sas = "sig=" in urlsplit(blob_url).query
-            return _make_access(
-                _append_query(blob_url, "" if has_sas else str(sas), ver_q)
-            )
+            return _make_access(_append_query(blob_url, str(sas), ver_q))
 
     signed, token = _try_signed_or_cached_token(
         client,

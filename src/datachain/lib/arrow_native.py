@@ -4,11 +4,10 @@ Dialect-neutral: produces an O(columns) ``ParquetPlan`` shared by DuckDB (CLI)
 and ClickHouse (Studio). Performs zero extra I/O and stores no per-file state.
 """
 
-from collections.abc import Mapping, Sequence
+from __future__ import annotations
+
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, get_args, get_origin
-
-import pyarrow as pa
 
 from datachain.lib.data_model import is_chain_type
 from datachain.lib.signal_schema import SignalSchema
@@ -16,20 +15,24 @@ from datachain.lib.utils import normalize_col_names
 from datachain.sql import types as dc_types
 
 if TYPE_CHECKING:
-    from datachain.lib.arrow import ArrowGenerator
+    from collections.abc import Mapping, Sequence
 
-# Hive SQL types supported natively -> (Arrow type, Python kind).
-HIVE_TYPE_SPECS: tuple[tuple[type[dc_types.SQLType], pa.DataType, type], ...] = (
-    (dc_types.String, pa.string(), str),
-    (dc_types.Int64, pa.int64(), int),
-    (dc_types.Int32, pa.int64(), int),
-    (dc_types.Float64, pa.float64(), float),
-    (dc_types.Boolean, pa.bool_(), bool),
-)
+    import pyarrow as pa
+
+    from datachain.lib.arrow import ArrowGenerator
 
 
 def hive_type_spec(sql_t: dc_types.SQLType) -> tuple[pa.DataType, type] | None:
-    for cls, pa_t, py_t in HIVE_TYPE_SPECS:
+    import pyarrow as pa
+
+    specs: tuple[tuple[type[dc_types.SQLType], pa.DataType, type], ...] = (
+        (dc_types.String, pa.string(), str),
+        (dc_types.Int64, pa.int64(), int),
+        (dc_types.Int32, pa.int64(), int),
+        (dc_types.Float64, pa.float64(), float),
+        (dc_types.Boolean, pa.bool_(), bool),
+    )
+    for cls, pa_t, py_t in specs:
         if isinstance(sql_t, cls):
             return pa_t, py_t
     return None
@@ -58,6 +61,7 @@ class ParquetPlan:
     hive: tuple[ParquetColumn, ...]
     stored_rand: bool = False
     source_col_name: str | None = None
+    source_index_col: str | None = None
     schemas_checked: bool = True
     physical_names: frozenset[str] = frozenset()
     hive_enabled: bool = False
@@ -68,6 +72,8 @@ def has_case_collision(names: Sequence[str]) -> bool:
 
 
 def _is_arrow_list(pt: pa.DataType) -> bool:
+    import pyarrow as pa
+
     t = pa.types
     return t.is_list(pt) or t.is_large_list(pt) or t.is_fixed_size_list(pt)
 
@@ -75,6 +81,8 @@ def _is_arrow_list(pt: pa.DataType) -> bool:
 def scan_cast_required(pt: pa.DataType, sql_t: dc_types.SQLType) -> bool | None:  # noqa: PLR0911
     """Return ``None`` if ``pt`` cannot map cleanly to ``sql_t`` in native SQL,
     else whether an explicit SQL ``CAST`` is needed to preserve Arrow semantics."""
+    import pyarrow as pa
+
     t = pa.types
     if isinstance(sql_t, dc_types.Array):
         if not _is_arrow_list(pt):
@@ -151,21 +159,39 @@ def _overrides_init(model: Any) -> bool:
 
 
 def _check_static_eligibility(
-    gen: "ArrowGenerator", *, is_dc: bool, column: str
+    gen: ArrowGenerator, *, is_dc: bool, column: str
 ) -> tuple[str, ...]:
     from datachain.lib.arrow import _is_value_preserving_model, get_datachain_schema
 
-    reasons: list[str] = []
-    if gen.kwargs.get("format") != "parquet":
-        reasons.append(f"non-parquet format {gen.kwargs.get('format')!r} is not native")
-    if gen.nrows is not None:
-        reasons.append("nrows limit is not supported natively")
-    if column:
-        reasons.append("nested column= output is not supported natively")
-    if (part := gen.kwargs.get("partitioning")) not in (None, "hive"):
-        reasons.append(f"custom partitioning {part!r} is not supported natively")
-    if gen.kwargs.get("partition_base_dir") is not None:
-        reasons.append("partition_base_dir is not supported natively")
+    kw, part = gen.kwargs, gen.kwargs.get("partitioning")
+    reasons = [
+        msg
+        for cond, msg in (
+            (
+                kw.get("format") != "parquet",
+                f"non-parquet format {kw.get('format')!r} is not native",
+            ),
+            (gen.nrows is not None, "nrows limit is not supported natively"),
+            (bool(column), "nested column= output is not supported natively"),
+            (
+                part not in (None, "hive"),
+                f"custom partitioning {part!r} is not supported natively",
+            ),
+            (
+                kw.get("partition_base_dir") is not None,
+                "partition_base_dir is not supported natively",
+            ),
+            (
+                kw.get("schema") is not None,
+                "explicit Arrow schema is not supported natively",
+            ),
+            (
+                kw.get("hive_partitioning") is not None,
+                "explicit hive_partitioning is not supported natively",
+            ),
+        )
+        if cond
+    ]
     if is_dc and gen.input_schema is not None:
         dc_meta = get_datachain_schema(gen.input_schema)
         if dc_meta and any(
@@ -188,6 +214,8 @@ def _build_columns_and_hive(  # noqa: PLR0911
     null_free: set[str],
     positional_output: bool = False,
 ) -> tuple[list[ParquetColumn], list[ParquetColumn], tuple[str, ...]]:
+    import pyarrow as pa
+
     from datachain.lib.arrow import _user_names, unwrap_optional
 
     db_cols = SignalSchema(dict(data_out)).to_udf_spec()
@@ -270,7 +298,7 @@ def _build_columns_and_hive(  # noqa: PLR0911
 
 
 def plan_native_parquet(  # noqa: PLR0911
-    gen: "ArrowGenerator",
+    gen: ArrowGenerator,
     out: Mapping[str, Any],
     full_schema: pa.Schema | None,
     *,
@@ -283,6 +311,8 @@ def plan_native_parquet(  # noqa: PLR0911
     column: str = "",
 ) -> tuple[ParquetPlan | None, tuple[str, ...]]:
     """Build an O(columns) ``ParquetPlan`` from ``tabular_generator`` outputs."""
+    import pyarrow as pa
+
     from datachain.lib.arrow import ArrowRow, SysRand
 
     if reasons := _check_static_eligibility(gen, is_dc=is_dc, column=column):

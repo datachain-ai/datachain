@@ -10,8 +10,8 @@ from packaging.version import Version
 from sqlalchemy import Table, func
 
 from datachain.error import DataChainError
+from datachain.lib.parquet_urls import redact_url_secrets
 from datachain.lib.settings import SettingsError
-from datachain.query.parquet_urls import redact_url_secrets
 from datachain.sql import types as dc_types
 from datachain.sql.duckdb.base import DeriveSysRand, sql_str_literal
 
@@ -132,6 +132,10 @@ def _execute_with_http_headers(
             row = next(warehouse.db.execute(ins), None)
             return int(row[0]) if row and row[0] is not None else 0
     except Exception as exc:
+        if exc.__class__.__name__ == "InterruptException" or (
+            isinstance(exc, RuntimeError) and "Query interrupted" in str(exc)
+        ):
+            raise KeyboardInterrupt from exc
         if batch.is_remote:
             redacted = redact_url_secrets(str(exc))
             if redacted != str(exc):
@@ -139,6 +143,46 @@ def _execute_with_http_headers(
                     f"Remote Parquet scan failed: {redacted}"
                 ) from None
         raise
+
+
+def _build_hive_join(
+    src_q: Any,
+    uri_array: Any,
+    fn_col: str,
+    plan: "ParquetPlan",
+    batch: "ParquetBatch",
+    *,
+    need_fn: bool,
+) -> tuple[Any, list[Any]]:
+    if need_fn:
+        meta_cols_sel: list[Any] = [func.unnest(uri_array).label("__dc_meta_uri")]
+        for idx, h in enumerate(plan.hive):
+            vals = [f.hive_values[h.name] for f in batch.files]
+            bp = sa.bindparam(f"dc_h_{idx}", vals, type_=sa.types.NullType())
+            meta_cols_sel.append(
+                func.unnest(sa.cast(bp, dc_types.Array(h.sql_type))).label(h.name)
+            )
+        meta_sub = sa.select(*meta_cols_sel).subquery("__dc_pq_meta")
+        from_clause = src_q.outerjoin(
+            meta_sub, src_q.c[fn_col] == meta_sub.c["__dc_meta_uri"]
+        )
+        hive_exprs = [
+            _sql_error_if_null(
+                meta_sub.c["__dc_meta_uri"],
+                h.sql_type,
+                "Unmatched filename in native Parquet scan",
+                else_expr=meta_sub.c[h.name],
+            ).label(h.name)
+            for h in plan.hive
+        ]
+        return from_clause, hive_exprs
+    if plan.hive:
+        hvals = batch.files[0].hive_values
+        return src_q, [
+            sa.cast(sa.literal(hvals[h.name]), h.sql_type).label(h.name)
+            for h in plan.hive
+        ]
+    return src_q, []
 
 
 def insert_parquet(
@@ -169,6 +213,8 @@ def insert_parquet(
         read_cols.append(sa.column("sys.rand", dc_types.Int64()))
     if need_fn:
         read_cols.append(sa.column(fn_col, dc_types.String()))
+    if plan.source_index_col:
+        read_cols.append(sa.column("file_row_number", dc_types.Int64()))
 
     uri_array = sa.cast(
         sa.bindparam("dc_pq_uris", uris, type_=sa.types.NullType()),
@@ -177,6 +223,8 @@ def insert_parquet(
     rp_args: list[Any] = [uri_array, sa.literal_column("hive_partitioning=false")]
     if need_fn:
         rp_args.append(sa.literal_column(f"filename={sql_str_literal(fn_col)}"))
+    if plan.source_index_col:
+        rp_args.append(sa.literal_column("file_row_number=true"))
     rp_call = func.read_parquet(*rp_args)
     src_q = (
         rp_call.table_valued(*read_cols, name="__dc_pq_src")
@@ -184,28 +232,9 @@ def insert_parquet(
         else rp_call.alias("__dc_pq_src")
     )
 
-    hive_exprs: list[Any] = []
-    if need_fn:
-        pos_expr = func.list_position(uri_array, src_q.c[fn_col])
-        for idx, h in enumerate(plan.hive):
-            vals = [f.hive_values[h.name] for f in batch.files]
-            bp = sa.bindparam(f"dc_h_{idx}", vals, type_=sa.types.NullType())
-            hive_exprs.append(
-                _sql_error_if_null(
-                    pos_expr,
-                    h.sql_type,
-                    "Unmatched filename in native Parquet scan",
-                    else_expr=func.list_extract(
-                        sa.cast(bp, dc_types.Array(h.sql_type)), pos_expr
-                    ),
-                ).label(h.name)
-            )
-    elif plan.hive:
-        hvals = batch.files[0].hive_values
-        for h in plan.hive:
-            hive_exprs.append(
-                sa.cast(sa.literal(hvals[h.name]), h.sql_type).label(h.name)
-            )
+    from_clause, hive_exprs = _build_hive_join(
+        src_q, uri_array, fn_col, plan, batch, need_fn=need_fn
+    )
 
     sys_id_expr = (
         sa.cast(func.row_number().over(), dc_types.Int64()) + (first_id - 1)
@@ -215,10 +244,16 @@ def insert_parquet(
         for c in plan.columns
     ]
     inner_cols: list[Any] = [sys_id_expr, *data_exprs, *hive_exprs]
+    if plan.source_index_col:
+        inner_cols.append(
+            sa.cast(src_q.c["file_row_number"], dc_types.Int64()).label(
+                plan.source_index_col
+            )
+        )
     if plan.stored_rand:
         inner_cols.append(src_q.c["sys.rand"].label("__dc_stored_rand"))
 
-    inner = sa.select(*inner_cols).select_from(src_q).subquery("__dc_pq_id")
+    inner = sa.select(*inner_cols).select_from(from_clause).subquery("__dc_pq_id")
     rand_expr: Any = (
         _sql_error_if_null(
             inner.c["__dc_stored_rand"],
@@ -229,7 +264,11 @@ def insert_parquet(
         else DeriveSysRand(inner.c["sys__id"])
     )
 
-    out_names = [*(c.name for c in plan.columns), *(h.name for h in plan.hive)]
+    out_names = [
+        *(c.name for c in plan.columns),
+        *(h.name for h in plan.hive),
+        *((plan.source_index_col,) if plan.source_index_col else ()),
+    ]
     select_q = sa.select(
         inner.c["sys__id"],
         rand_expr.label("sys__rand"),
