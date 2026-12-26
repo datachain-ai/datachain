@@ -53,6 +53,15 @@ def _compile_datetime_diff_seconds_clickhouse(element, compiler, **kwargs):
     return f"(dateDiff('microsecond', {start_sql}, {end_sql}) / 1000000.0)"
 
 
+@compiles(_datetime_diff_seconds, "duckdb")
+def _compile_datetime_diff_seconds_duckdb(element, compiler, **kwargs):
+    end, start = element.clauses.clauses
+    kw = {**kwargs, "within_columns_clause": False}
+    end_sql = compiler.process(end, **kw)
+    start_sql = compiler.process(start, **kw)
+    return f"((epoch_us({end_sql}) - epoch_us({start_sql})) / 1000000.0)"
+
+
 def _bind_to_subquery(expr: ColumnElement, sub: sa.Subquery) -> ColumnElement:
     """Bind ColumnClause references inside ``expr`` to ``sub.c``."""
 

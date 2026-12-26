@@ -26,6 +26,23 @@ if TYPE_CHECKING:
     from datachain.lib.signal_schema import SignalSchema
 
 _CH_NULL_F64 = "CAST(NULL AS Nullable(Float64))"
+_HALF_LN_2PI = repr(0.5 * math.log(2.0 * math.pi))
+
+
+def _duckdb_log1p_sql(u: str) -> str:
+    return (
+        f"(CASE WHEN (1.0 + ({u})) = 1.0 THEN ({u}) "
+        f"WHEN ({u}) <= -1.0 THEN CAST('-inf' AS DOUBLE) "
+        f"ELSE ln(1.0 + ({u})) * (({u}) / ((1.0 + ({u})) - 1.0)) END)"
+    )
+
+
+def _duckdb_neg_expm1_sql(x: str) -> str:
+    return (
+        f"(CASE WHEN ({x}) <= -0.5 THEN 1.0 - exp({x}) "
+        f"WHEN exp({x}) = 1.0 THEN -({x}) "
+        f"ELSE ({x}) * (1.0 - exp({x})) / ln(exp({x})) END)"
+    )
 
 
 class _PassAtK(GenericFunction):
@@ -251,6 +268,158 @@ def register_sqlite_functions(conn: Any, create_fn: Any) -> None:
 # ---------------------------------------------------------------------------
 # Public DataChain Func wrappers
 # ---------------------------------------------------------------------------
+
+
+@compiles(_PassAtK, "duckdb")
+@compiles(_PassHatK, "duckdb")
+def compile_pass_k_duckdb(element, compiler, **kwargs) -> str:
+    clauses = element.clauses.clauses
+    if len(clauses) != 3:
+        raise CompileError(
+            f"{element.name} requires exactly 3 arguments ({len(clauses)} found)"
+        )
+    n, c, k = clauses
+    null_sql = "CAST(NULL AS DOUBLE)"
+    is_const_k = (
+        isinstance(k, BindParameter)
+        and isinstance(k.value, int)
+        and not isinstance(k.value, bool)
+    )
+    if is_const_k and k.value < 1:
+        return null_sql
+
+    kw = {**kwargs, "within_columns_clause": False}
+    n_raw, c_raw = compiler.process(n, **kw), compiler.process(c, **kw)
+    k_raw = str(k.value) if is_const_k else compiler.process(k, **kw)
+    is_hat = isinstance(element, _PassHatK)
+
+    use_h = "(__a.nh IS NOT NULL AND __a.ch IS NOT NULL AND __a.kh IS NOT NULL)"
+    invalid = (
+        "(__a.n IS NULL OR NOT isfinite(__a.nf) OR floor(__a.nf) != __a.nf "
+        "OR __a.c IS NULL OR NOT isfinite(__a.cf) OR floor(__a.cf) != __a.cf "
+        "OR __a.k IS NULL OR NOT isfinite(__a.kf) OR floor(__a.kf) != __a.kf "
+        f"OR CASE WHEN {use_h} THEN "
+        "(__a.kh < 1 OR __a.nh < __a.kh OR __a.ch < 0 OR __a.ch > __a.nh) "
+        "ELSE (__a.kf < 1.0 OR __a.nf < __a.kf OR __a.cf < 0.0 OR __a.cf > __a.nf) "
+        "END)"
+    )
+    if is_hat:
+        cond1 = f"(CASE WHEN {use_h} THEN __a.ch < __a.kh ELSE __a.cf < __a.kf END)"
+        val1 = "0.0"
+        cond2 = f"(CASE WHEN {use_h} THEN __a.ch = __a.nh ELSE __a.cf = __a.nf END)"
+        val2 = "1.0"
+        m_h, d_h = "__a.ch", "(__a.nh - __a.ch)"
+        m_f, d_f = "__a.cf", "(__a.nf - __a.cf)"
+    else:
+        cond1 = (
+            f"(CASE WHEN {use_h} THEN (__a.nh - __a.ch) < __a.kh "
+            "ELSE (__a.nf - __a.cf) < __a.kf END)"
+        )
+        val1 = "1.0"
+        cond2 = f"(CASE WHEN {use_h} THEN __a.ch = 0 ELSE __a.cf = 0.0 END)"
+        val2 = "0.0"
+        m_h, d_h = "(__a.nh - __a.ch)", "__a.ch"
+        m_f, d_f = "(__a.nf - __a.cf)", "__a.cf"
+
+    k1_expr = "__a.cf / greatest(1.0, __a.nf)"
+    if is_const_k and k.value == 1:
+        else_expr = k1_expr
+    else:
+        den_i = (
+            "(CASE WHEN __b.uh THEN CAST(__b.nh - __i AS DOUBLE) "
+            "ELSE (__b.nf - CAST(__i AS DOUBLE)) END)"
+        )
+        rem_i = (
+            "(CASE WHEN __b.uh THEN CAST((__b.nh - __i) - __b.num_h AS DOUBLE) "
+            "ELSE ((__b.nf - CAST(__i AS DOUBLE)) - __b.num_v) END)"
+        )
+        loop_term = (
+            "list_aggregate("
+            "list_transform(range(CAST(least(10000.0, __b.steps) AS BIGINT)), "
+            f"lambda __i: CASE WHEN __b.num_v <= 0.5 * {den_i} "
+            f"THEN {_duckdb_log1p_sql(f'-(__b.num_v) / {den_i}')} "
+            f"ELSE ln(greatest(0.0, {rem_i} / {den_i})) END), 'fsum')"
+        )
+        log_mn = (
+            "(CASE WHEN __b.dv <= __b.mv "
+            f"THEN {_duckdb_log1p_sql('-__b.dv / __b.nf')} "
+            "ELSE ln(__b.mv / __b.nf) END)"
+        )
+        log_nkn = (
+            "(CASE WHEN __b.kf <= __b.nkv "
+            f"THEN {_duckdb_log1p_sql('-__b.kf / __b.nf')} "
+            "ELSE ln(__b.nkv / __b.nf) END)"
+        )
+        stirling_small_r = (
+            f"((__b.mv + 0.5) * {log_mn} + (__b.nkv + 0.5) * {log_nkn} "
+            f"+ (__b.rv + 0.5) * ln(__b.nf) - __b.rv + {_HALF_LN_2PI} "
+            "- lgamma(__b.rv + 1.0) + 1.0 / (12.0 * __b.mv) "
+            "+ 1.0 / (12.0 * __b.nkv) - 1.0 / (12.0 * __b.nf))"
+        )
+        u_st = "((__b.kf / __b.nf) * (__b.dv / __b.rv))"
+        term1 = (
+            f"(CASE WHEN {u_st} < 1e-20 "
+            "THEN (1.0 + 0.5 / __b.rv) * (__b.kf * (__b.dv / __b.nf)) "
+            f"ELSE (__b.rv + 0.5) * {_duckdb_log1p_sql(u_st)} END)"
+        )
+        s12 = (
+            "(-((__b.kf / __b.nf) * (__b.dv / __b.mv) "
+            "* ((__b.nf / __b.nkv) / __b.rv + 1.0 / __b.nkv) / 12.0))"
+        )
+        stirling_large_r = f"({term1} + __b.kf * {log_mn} + __b.dv * {log_nkn} + {s12})"
+        stirling_lr = (
+            f"(CASE WHEN __b.rv <= 10000.0 "
+            f"THEN {stirling_small_r} ELSE {stirling_large_r} END)"
+        )
+        lr_expr = (
+            f"least(0.0, CASE WHEN __b.steps <= 10000.0 "
+            f"THEN {loop_term} ELSE {stirling_lr} END)"
+        )
+        out_expr = (
+            "least(1.0, greatest(0.0, exp(__lr)))"
+            if is_hat
+            else f"least(1.0, greatest(0.0, {_duckdb_neg_expm1_sql('__lr')}))"
+        )
+        lr_wrap = f"list_transform([{lr_expr}], lambda __lr: {out_expr})[1]"
+        b_struct = (
+            f"{{uh: {use_h}, nf: __a.nf, cf: __a.cf, kf: __a.kf, nh: __a.nh, "
+            f"mv: CASE WHEN {use_h} THEN CAST({m_h} AS DOUBLE) ELSE {m_f} END, "
+            f"dv: CASE WHEN {use_h} THEN CAST({d_h} AS DOUBLE) ELSE {d_f} END, "
+            f"nkv: CASE WHEN {use_h} THEN CAST(__a.nh - __a.kh AS DOUBLE) "
+            "ELSE (__a.nf - __a.kf) END, "
+            f"rv: CASE WHEN {use_h} THEN CAST({m_h} - __a.kh AS DOUBLE) "
+            f"ELSE ({m_f} - __a.kf) END, "
+            f"steps: CASE WHEN {use_h} THEN CAST(least(__a.kh, {d_h}) AS DOUBLE) "
+            f"ELSE least(__a.kf, {d_f}) END, "
+            f"num_h: CASE WHEN {use_h} THEN greatest(__a.kh, {d_h}) "
+            "ELSE CAST(0 AS HUGEINT) END, "
+            f"num_v: CASE WHEN {use_h} THEN CAST(greatest(__a.kh, {d_h}) AS DOUBLE) "
+            f"ELSE greatest(__a.kf, {d_f}) END}}"
+        )
+        general = f"list_transform([{b_struct}], lambda __b: {lr_wrap})[1]"
+        else_expr = (
+            general
+            if is_const_k
+            else f"(CASE WHEN __a.kf = 1.0 THEN {k1_expr} ELSE {general} END)"
+        )
+
+    body_a = (
+        f"CASE WHEN {invalid} THEN {null_sql} "
+        f"WHEN {cond1} THEN {val1} "
+        f"WHEN {cond2} THEN {val2} "
+        f"ELSE {else_expr} END"
+    )
+    a_struct = (
+        "{n: __r.n, c: __r.c, k: __r.k, "
+        "nf: CAST(__r.n AS DOUBLE), cf: CAST(__r.c AS DOUBLE), "
+        "kf: CAST(__r.k AS DOUBLE), "
+        "nh: TRY_CAST(__r.n AS HUGEINT), ch: TRY_CAST(__r.c AS HUGEINT), "
+        "kh: TRY_CAST(__r.k AS HUGEINT)}"
+    )
+    return (
+        f"list_transform([{{n: ({n_raw}), c: ({c_raw}), k: ({k_raw})}}], "
+        f"lambda __r: list_transform([{a_struct}], lambda __a: {body_a})[1])[1]"
+    )
 
 
 class _PassKFunc(Func):
