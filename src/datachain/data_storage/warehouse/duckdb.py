@@ -1294,17 +1294,30 @@ class DuckDBDatabaseEngine(DatabaseEngine):
             return int(rows[0][0])
         return None
 
-    def copy_query_to_parquet(
-        self, projections_sql: str, query: "Select", tmp_pq: str
+    def copy_query_to_file(
+        self,
+        projections_sql: str,
+        query: "Select",
+        path: str,
+        fmt: str,
+        options_sql: str = "",
     ) -> None:
         args = self.compile_to_args(query)
+        opts = f"FORMAT {fmt}, {options_sql}" if options_sql else f"FORMAT {fmt}"
         copy_sql = (
             f"COPY (SELECT {projections_sql} "  # noqa: S608
             f"FROM ({args[0]}) AS __dc_src) "
-            f"TO {sql_str_literal(tmp_pq)} (FORMAT PARQUET, COMPRESSION ZSTD)"
+            f"TO {sql_str_literal(path)} ({opts})"
         )
         with self._root.lock:
             self._execute_raw(copy_sql, args[1] if len(args) == 2 else None)
+
+    def copy_query_to_parquet(
+        self, projections_sql: str, query: "Select", tmp_pq: str
+    ) -> None:
+        self.copy_query_to_file(
+            projections_sql, query, tmp_pq, "PARQUET", "COMPRESSION ZSTD"
+        )
 
     def claim_writer_no(self, parts_table_name: str) -> int:
         with self._root.lock:
@@ -1700,6 +1713,17 @@ class DuckDBWarehouse(AbstractWarehouse):
     remote_native_scan_hint: str = (
         " (DuckDB httpfs extension could not be loaded or DATACHAIN_DUCKDB_HTTPFS=off)"
     )
+    supports_local_native_export: bool = True
+
+    def copy_query_to_file(
+        self,
+        query: "Select",
+        projections_sql: str,
+        path: str,
+        fmt: str,
+        options_sql: str = "",
+    ) -> None:
+        self.db.copy_query_to_file(projections_sql, query, path, fmt, options_sql)
 
     def supports_remote_native_scan(self) -> bool:
         from datachain.data_storage.warehouse.duckdb_parquet import ensure_httpfs

@@ -489,7 +489,22 @@ def to_csv(
     chunk_size: int,
     **kwargs: Any,
 ) -> File:
+    from datachain.lib.native_export import try_native_export_csv
+
     target = write_target(path, chain.session)
+    extra_kwargs = {
+        k: v for k, v in kwargs.items() if k not in ("delimiter", "fs_kwargs", "mode")
+    }
+    native = try_native_export_csv(
+        chain,
+        target,
+        delimiter=kwargs.get("delimiter", ","),
+        fs_kwargs=kwargs.get("fs_kwargs"),
+        mode=kwargs.get("mode", "overwrite"),
+        extra_kwargs=extra_kwargs,
+    )
+    if native is not None:
+        return native
     _, chunks = chain.to_columnar_data_with_names(chunk_size)
     return write_csv(target, chain._effective_signals_schema, chunks, **kwargs)
 

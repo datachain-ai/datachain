@@ -3472,6 +3472,13 @@ class DataChain:
         Returns:
             File: The stored file.
         """
+        from datachain.client.publish import write_target
+        from datachain.lib.native_export import try_native_export_jsonl
+
+        target = write_target(path, self.session)
+        native = try_native_export_jsonl(self, target, fs_kwargs=fs_kwargs)
+        if native is not None:
+            return native
         return self.to_json(path, fs_kwargs, include_outer_list=False)
 
     def to_database(

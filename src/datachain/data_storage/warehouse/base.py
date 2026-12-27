@@ -1431,6 +1431,18 @@ class AbstractWarehouse(ABC, Serializable):
     supported_native_formats: frozenset[str] = frozenset()
     supported_native_compressions: frozenset[str] = frozenset({"uncompressed"})
     remote_native_scan_hint: str = ""
+    supports_local_native_export: bool = False
+
+    def copy_query_to_file(
+        self,
+        query: "sa.Select",
+        projections_sql: str,
+        path: str,
+        fmt: str,
+        options_sql: str = "",
+    ) -> None:
+        """Export ``query`` directly to a local file via native SQL COPY."""
+        raise NotImplementedError
 
     def supports_remote_native_scan(self) -> bool:
         """Return True if this warehouse can read HTTPS scan URLs right now."""

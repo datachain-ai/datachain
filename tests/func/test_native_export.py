@@ -1,0 +1,441 @@
+"""Parity and edge-case tests for native DuckDB COPY export (Parquet, CSV, JSONL)."""
+
+import csv
+import datetime as dt
+import io
+import json
+import math
+
+import pyarrow.parquet as pq
+import pytest
+from pydantic import BaseModel
+
+import datachain as dc
+from datachain.lib.arrow_format import (
+    DATACHAIN_FORMAT_VERSION_PARQUET_KEY,
+    DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY,
+)
+from datachain.lib.file import File
+from datachain.lib.signal_schema import SignalSchema
+from datachain.query.parquet import NativeScanDeclined
+
+
+@pytest.fixture(autouse=True)
+def _require_native_export(test_session):
+    if not test_session.catalog.warehouse.supports_local_native_export:
+        pytest.skip("Warehouse does not support local native export")
+
+
+class _Inner(BaseModel):
+    nnn: str
+    count: int
+
+
+class _Outer(BaseModel):
+    label: str
+    fr: _Inner
+
+
+class _KeywordFields(BaseModel):
+    select: int
+    order: str
+
+
+def _same_val(a, b) -> bool:
+    if (
+        isinstance(a, float)
+        and isinstance(b, float)
+        and math.isnan(a)
+        and math.isnan(b)
+    ):
+        return True
+    if isinstance(a, (list, tuple)) and type(a) is type(b):
+        return len(a) == len(b) and all(
+            _same_val(x, y) for x, y in zip(a, b, strict=True)
+        )
+    return a == b
+
+
+def test_native_export_parquet_parity_types_nested_and_roundtrip(
+    tmp_path, test_session
+):
+    t0 = dt.datetime(2024, 1, 2, 3, 4, 5, 123456, tzinfo=dt.UTC)
+    t1 = dt.datetime(2025, 6, 7, 8, 9, 10, tzinfo=dt.UTC)
+    chain = dc.read_values(
+        id=[1, 2, 3],
+        f=[1.5, float("nan"), float("inf")],
+        opt_f=[None, -0.0, float("-inf")],
+        s=["hello", "", 'café,"\n'],
+        opt_s=[None, "x", ""],
+        b=[True, False, True],
+        opt_b=[None, True, False],
+        raw=[b"\x00\x01\xff", b"", b"abc"],
+        ts=[t0, t1, t0],
+        arr=[[1, 2], [], [3]],
+        opt_arr=[None, [], [10, 20]],
+        nested=[
+            _Outer(label="l0", fr=_Inner(nnn="a", count=1)),
+            _Outer(label="l1", fr=_Inner(nnn="b", count=2)),
+            _Outer(label="l2", fr=_Inner(nnn="c", count=3)),
+        ],
+        output={
+            "id": int,
+            "f": float,
+            "opt_f": float | None,
+            "s": str,
+            "opt_s": str | None,
+            "b": bool,
+            "opt_b": bool | None,
+            "raw": bytes,
+            "ts": dt.datetime,
+            "arr": list[int],
+            "opt_arr": list[int] | None,
+            "nested": _Outer,
+        },
+        session=test_session,
+    ).order_by("id")
+
+    p_native = tmp_path / "native.parquet"
+    p_py = tmp_path / "py.parquet"
+
+    f_native = chain.settings(native_scan="require").to_parquet(p_native)
+    chain.settings(native_scan="off").to_parquet(p_py)
+
+    assert isinstance(f_native, File)
+    assert f_native.size == p_native.stat().st_size
+
+    s_native = pq.read_schema(p_native)
+    s_py = pq.read_schema(p_py)
+    assert s_native.names == s_py.names
+    assert [f.type for f in s_native] == [f.type for f in s_py]
+    assert (
+        s_native.metadata[DATACHAIN_FORMAT_VERSION_PARQUET_KEY]
+        == s_py.metadata[DATACHAIN_FORMAT_VERSION_PARQUET_KEY]
+    )
+    assert (
+        SignalSchema.deserialize(
+            json.loads(s_native.metadata[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
+        ).values
+        == SignalSchema.deserialize(
+            json.loads(s_py.metadata[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
+        ).values
+    )
+
+    cols = [
+        "id",
+        "f",
+        "opt_f",
+        "s",
+        "opt_s",
+        "b",
+        "opt_b",
+        "raw",
+        "ts",
+        "arr",
+        "opt_arr",
+        "nested.label",
+        "nested.fr.nnn",
+        "nested.fr.count",
+    ]
+    rt_native = (
+        dc.read_parquet(p_native.as_uri(), session=test_session)
+        .order_by("id")
+        .to_list(*cols)
+    )
+    rt_py = (
+        dc.read_parquet(p_py.as_uri(), session=test_session)
+        .order_by("id")
+        .to_list(*cols)
+    )
+    assert _same_val(rt_native, rt_py)
+
+
+def test_native_export_parquet_null_downgrade_empty_uri_and_create(
+    tmp_path, test_session
+):
+    # Left outer join produces NULL in non-optional right col -> metadata marks Optional
+    left = dc.read_values(id=[1, 2], session=test_session)
+    right = dc.read_values(rid=[1], val=[10], session=test_session)
+    joined = left.merge(right, on="id", right_on="rid", inner=False).order_by("id")
+
+    p_native = tmp_path / "joined_native.parquet"
+    p_py = tmp_path / "joined_py.parquet"
+    joined.settings(native_scan="require").to_parquet(p_native.as_uri())
+    joined.settings(native_scan="off").to_parquet(p_py.as_uri())
+
+    m_native = SignalSchema.deserialize(
+        json.loads(
+            pq.read_schema(p_native).metadata[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY]
+        )
+    ).values
+    m_py = SignalSchema.deserialize(
+        json.loads(pq.read_schema(p_py).metadata[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
+    ).values
+    assert m_native == m_py
+    assert m_native["val"] == (int | None)
+
+    # Empty table (0 rows)
+    empty = left.filter(dc.C("id") < 0)
+    p_e_native = tmp_path / "empty_native.parquet"
+    p_e_py = tmp_path / "empty_py.parquet"
+    empty.settings(native_scan="require").to_parquet(p_e_native)
+    empty.settings(native_scan="off").to_parquet(p_e_py)
+    assert pq.read_table(p_e_native).num_rows == 0
+    assert pq.read_schema(p_e_native).names == pq.read_schema(p_e_py).names
+
+    # mode="create"
+    p_create = tmp_path / "create.parquet"
+    left.settings(native_scan="require").to_parquet(p_create, mode="create")
+    with pytest.raises(FileExistsError):
+        left.settings(native_scan="require").to_parquet(p_create, mode="create")
+
+
+def test_native_export_parquet_declines_cleanly(tmp_path, test_session, monkeypatch):
+    chain = dc.read_values(id=[1, 2], s=["a", "b"], session=test_session)
+
+    # BytesIO
+    with pytest.raises(NativeScanDeclined):
+        chain.settings(native_scan="require").to_parquet(io.BytesIO())
+    buf = io.BytesIO()
+    assert chain.settings(native_scan="auto").to_parquet(buf) is None
+    assert len(buf.getvalue()) > 0
+
+    # Directory target & partition_cols
+    with pytest.raises(NativeScanDeclined):
+        chain.settings(native_scan="require").to_parquet(tmp_path / "dir_out")
+    with pytest.raises(NativeScanDeclined):
+        chain.settings(native_scan="require").to_parquet(
+            tmp_path / "part_out", partition_cols=["s"]
+        )
+
+    # Extra kwargs
+    with pytest.raises(NativeScanDeclined):
+        chain.settings(native_scan="require").to_parquet(
+            tmp_path / "snappy.parquet", compression="snappy"
+        )
+    chain.settings(native_scan="auto").to_parquet(
+        tmp_path / "snappy.parquet", compression="snappy"
+    )
+
+    # Unsupported types: dict (JSON), Optional[DataModel], Union
+    dict_chain = dc.read_values(d=[{"a": 1}], session=test_session)
+    with pytest.raises(NativeScanDeclined):
+        dict_chain.settings(native_scan="require").to_parquet(tmp_path / "d.parquet")
+    dict_chain.settings(native_scan="auto").to_parquet(tmp_path / "d.parquet")
+
+    opt_model = dc.read_values(
+        m=[_Inner(nnn="a", count=1), None],
+        output={"m": _Inner | None},
+        session=test_session,
+    )
+    with pytest.raises(NativeScanDeclined):
+        opt_model.settings(native_scan="require").to_parquet(tmp_path / "m.parquet")
+    opt_model.settings(native_scan="auto").to_parquet(tmp_path / "m.parquet")
+
+    # Env var kill switch
+    monkeypatch.setenv("DATACHAIN_NATIVE_SCAN", "off")
+    chain.to_parquet(tmp_path / "env_off.parquet")
+    assert (tmp_path / "env_off.parquet").exists()
+
+
+@pytest.mark.parametrize("sep", [",", "\t", ";"])
+def test_native_export_csv_byte_for_byte_parity(tmp_path, test_session, sep):
+    chain = dc.read_values(
+        id=[1, 2, 3, 4],
+        opt_i=[10, None, -5, 0],
+        f=[1.5, 1.0, float("nan"), float("inf")],
+        opt_f=[None, -0.0, float("-inf"), 1e20],
+        s=["hello", "", 'a"b,c\nd', "café"],
+        opt_s=[None, "", "ok", "x\ty"],
+        b=[True, False, True, False],
+        opt_b=[None, True, False, None],
+        nested=[
+            _Inner(nnn="n0", count=1),
+            _Inner(nnn="n1", count=2),
+            _Inner(nnn="n2", count=3),
+            _Inner(nnn="n3", count=4),
+        ],
+        output={
+            "id": int,
+            "opt_i": int | None,
+            "f": float,
+            "opt_f": float | None,
+            "s": str,
+            "opt_s": str | None,
+            "b": bool,
+            "opt_b": bool | None,
+            "nested": _Inner,
+        },
+        session=test_session,
+    ).order_by("id")
+
+    p_native = tmp_path / "native.csv"
+    p_py = tmp_path / "py.csv"
+    f_native = chain.settings(native_scan="require").to_csv(p_native, delimiter=sep)
+    chain.settings(native_scan="off").to_csv(p_py, delimiter=sep)
+
+    assert isinstance(f_native, File)
+    assert f_native.size == p_native.stat().st_size
+    assert p_native.read_bytes() == p_py.read_bytes()
+
+
+def test_native_export_csv_all_strings_empty_sys_and_declines(tmp_path, test_session):
+    # All-string table takes single-pass FORCE_QUOTE * path
+    s_chain = dc.read_values(
+        a=["x", "", None],
+        b=["1", 'q"q', "z"],
+        output={"a": str | None, "b": str},
+        session=test_session,
+    ).order_by("b")
+    p_sn = tmp_path / "s_native.csv"
+    p_sp = tmp_path / "s_py.csv"
+    s_chain.settings(native_scan="require").to_csv(p_sn)
+    s_chain.settings(native_scan="off").to_csv(p_sp)
+    assert p_sn.read_bytes() == p_sp.read_bytes()
+
+    # Empty table (0 rows)
+    empty = s_chain.filter(dc.C("b") == "__none__")
+    p_en = tmp_path / "e_native.csv"
+    p_ep = tmp_path / "e_py.csv"
+    empty.settings(native_scan="require").to_csv(p_en)
+    empty.settings(native_scan="off").to_csv(p_ep)
+    assert p_en.read_bytes() == p_ep.read_bytes()
+
+    # sys=True
+    p_sys_n = tmp_path / "sys_native.csv"
+    p_sys_p = tmp_path / "sys_py.csv"
+    s_chain.settings(sys=True, native_scan="require").to_csv(p_sys_n)
+    s_chain.settings(sys=True, native_scan="off").to_csv(p_sys_p)
+    assert p_sys_n.read_bytes() == p_sys_p.read_bytes()
+
+    # Declines cleanly on non-default quoting, lineterminator, bytes, list, datetime
+    with pytest.raises(NativeScanDeclined):
+        s_chain.settings(native_scan="require").to_csv(
+            tmp_path / "q.csv", quoting=csv.QUOTE_ALL
+        )
+    with pytest.raises(NativeScanDeclined):
+        s_chain.settings(native_scan="require").to_csv(
+            tmp_path / "crlf.csv", lineterminator="\r\n"
+        )
+    list_chain = dc.read_values(xs=[[1, 2]], session=test_session)
+    with pytest.raises(NativeScanDeclined):
+        list_chain.settings(native_scan="require").to_csv(tmp_path / "l.csv")
+    list_chain.settings(native_scan="auto").to_csv(tmp_path / "l.csv")
+
+    # Invalid options still raise ValueError even in require mode
+    with pytest.raises(ValueError):
+        s_chain.settings(native_scan="require").to_csv(
+            tmp_path / "bad.csv", delimiter=",,"
+        )
+
+
+def test_native_export_jsonl_byte_for_byte_parity_and_roundtrip(tmp_path, test_session):
+    chain = dc.read_values(
+        id=[1, 2, 3],
+        opt_i=[10, None, -5],
+        f=[1.5, float("nan"), float("inf")],
+        s=["hello", "", 'café "quoted"\nline'],
+        opt_s=[None, "x", ""],
+        b=[True, False, True],
+        arr=[[1, 2], [], [3]],
+        opt_arr=[None, ["a", "b"], []],
+        nested=[
+            _Outer(label="l0", fr=_Inner(nnn="a", count=1)),
+            _Outer(label="l1", fr=_Inner(nnn="b", count=2)),
+            _Outer(label="l2", fr=_Inner(nnn="c", count=3)),
+        ],
+        kw=[
+            _KeywordFields(select=1, order="a"),
+            _KeywordFields(select=2, order="b"),
+            _KeywordFields(select=3, order="c"),
+        ],
+        output={
+            "id": int,
+            "opt_i": int | None,
+            "f": float,
+            "s": str,
+            "opt_s": str | None,
+            "b": bool,
+            "arr": list[int],
+            "opt_arr": list[str] | None,
+            "nested": _Outer,
+            "kw": _KeywordFields,
+        },
+        session=test_session,
+    ).order_by("id")
+
+    p_native = tmp_path / "native.jsonl"
+    p_py = tmp_path / "py.jsonl"
+    f_native = chain.settings(native_scan="require").to_jsonl(p_native)
+    chain.settings(native_scan="off").to_jsonl(p_py)
+
+    assert isinstance(f_native, File)
+    assert f_native.size == p_native.stat().st_size
+    assert p_native.read_bytes() == p_py.read_bytes()
+
+    # Empty table -> 0 bytes
+    empty = chain.filter(dc.C("id") < 0)
+    p_en = tmp_path / "e_native.jsonl"
+    p_ep = tmp_path / "e_py.jsonl"
+    empty.settings(native_scan="require").to_jsonl(p_en)
+    empty.settings(native_scan="off").to_jsonl(p_ep)
+    assert p_en.read_bytes() == p_ep.read_bytes() == b""
+
+    # Round-trip simple rows via dc.read_json(..., format="jsonl")
+    simple = dc.read_values(
+        id=[1, 2], name=["alice", "bob"], score=[1.5, 2.5], session=test_session
+    ).order_by("id")
+    p_rt = tmp_path / "rt.jsonl"
+    simple.settings(native_scan="require").to_jsonl(p_rt.as_uri())
+    assert dc.read_json(p_rt.as_uri(), format="jsonl", session=test_session).order_by(
+        "jsonl.id"
+    ).to_list("jsonl.id", "jsonl.name", "jsonl.score") == [
+        (1, "alice", 1.5),
+        (2, "bob", 2.5),
+    ]
+
+
+def test_native_export_jsonl_declines_cleanly(tmp_path, test_session):
+    # Optional DataModel -> absent must serialize as null (declined to Python)
+    opt_m = dc.read_values(
+        id=[1, 2],
+        m=[_Inner(nnn="a", count=1), None],
+        output={"id": int, "m": _Inner | None},
+        session=test_session,
+    ).order_by("id")
+    with pytest.raises(NativeScanDeclined):
+        opt_m.settings(native_scan="require").to_jsonl(tmp_path / "opt_m.jsonl")
+    p_auto = tmp_path / "opt_m_auto.jsonl"
+    p_off = tmp_path / "opt_m_off.jsonl"
+    opt_m.settings(native_scan="auto").to_jsonl(p_auto)
+    opt_m.settings(native_scan="off").to_jsonl(p_off)
+    assert p_auto.read_bytes() == p_off.read_bytes()
+
+    # datetime & dict declined cleanly
+    dt_chain = dc.read_values(
+        ts=[dt.datetime(2024, 1, 1, tzinfo=dt.UTC)], session=test_session
+    )
+    with pytest.raises(NativeScanDeclined):
+        dt_chain.settings(native_scan="require").to_jsonl(tmp_path / "dt.jsonl")
+    dt_chain.settings(native_scan="auto").to_jsonl(tmp_path / "dt.jsonl")
+
+
+def test_native_export_atomic_on_udf_failure(tmp_path, test_session):
+    chain = dc.read_values(v=[1, 2], session=test_session)
+
+    def boom(v: int) -> int:
+        if v == 2:
+            raise RuntimeError("boom")
+        return v
+
+    for ext, method in [
+        ("parquet", "to_parquet"),
+        ("csv", "to_csv"),
+        ("jsonl", "to_jsonl"),
+    ]:
+        p = tmp_path / f"keep.{ext}"
+        getattr(chain.settings(native_scan="require"), method)(p)
+        before = p.read_bytes()
+        with pytest.raises(RuntimeError, match="boom"):
+            getattr(chain.map(w=boom).settings(native_scan="require"), method)(p)
+        assert p.read_bytes() == before

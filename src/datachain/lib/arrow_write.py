@@ -756,6 +756,46 @@ def to_parquet(
         if is_dir_target(raw) and not parquet_directory(target):
             raise ValueError(f"Invalid write target: {raw!r}")
 
+    fs_kwargs = kwargs.get("fs_kwargs")
+    mode = kwargs.get("mode", "overwrite")
+    max_rows_per_file = kwargs.get("max_rows_per_file")
+    if max_rows_per_file is not None:
+        max_rows_per_file = _validate_positive_int(
+            "max_rows_per_file", max_rows_per_file
+        )
+        kwargs["max_rows_per_file"] = max_rows_per_file
+    if max_shard_bytes is not None:
+        max_shard_bytes = _validate_positive_int("max_shard_bytes", max_shard_bytes)
+        if partition_cols:
+            raise ValueError("max_shard_bytes cannot be combined with partition_cols")
+    is_dir = isinstance(target, File) and parquet_directory(target)
+    invalid_combo = (
+        (not isinstance(target, File) or not is_dir)
+        and bool(partition_cols or max_rows_per_file or max_shard_bytes)
+    ) or (is_dir and mode != "overwrite")
+    if not invalid_combo:
+        from datachain.lib.native_export import try_native_export_parquet
+
+        extra_kwargs = {
+            k: v
+            for k, v in kwargs.items()
+            if k not in ("fs_kwargs", "mode", "max_rows_per_file")
+        }
+        native = try_native_export_parquet(
+            chain,
+            target,
+            partition_cols=partition_cols,
+            fs_kwargs=fs_kwargs,
+            mode=mode,
+            max_rows_per_file=max_rows_per_file,
+            max_row_group_bytes=max_row_group_bytes,
+            max_shard_bytes=max_shard_bytes,
+            is_directory=is_dir,
+            extra_kwargs=extra_kwargs,
+        )
+        if native is not None:
+            return native
+
     def column_chunks() -> Iterator[list[list[Any]]]:
         group_bytes = max_row_group_bytes
         if group_bytes is None and max_shard_bytes is not None:
