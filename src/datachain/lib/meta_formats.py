@@ -82,12 +82,13 @@ def gen_datamodel_code(
         uid_str = str(generate_uuid()).replace("-", "")
         model_name = f"Model{format}{uid_str}"
 
-    with source_file.open() as fd:  # CSV can be larger than memory
+    open_kw = {"encoding": "utf-8"} if format == "jsonl" else {}
+    with source_file.open(**open_kw) as fd:  # CSV can be larger than memory
         if format == "csv":
             data_string += fd.readline().replace("\r", "")
             data_string += fd.readline().replace("\r", "")
         elif format == "jsonl":
-            data_string = fd.readline().replace("\r", "")
+            data_string = fd.readline().removeprefix("\ufeff").replace("\r", "")
         else:
             data_string = fd.read()  # other meta must fit into RAM
 
@@ -214,8 +215,8 @@ def read_meta(  # noqa: C901
         if format == "jsonl":
             try:
                 nrow = 0
-                with file.open() as fd:
-                    data_string = fd.readline().replace("\r", "")
+                with file.open(encoding="utf-8") as fd:
+                    data_string = fd.readline().removeprefix("\ufeff").replace("\r", "")
                     while data_string:
                         nrow = nrow + 1
                         if nrows is not None and nrow > nrows:

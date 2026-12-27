@@ -590,8 +590,9 @@ def _jsonl_model_decline_reason(model: Any) -> str | None:
 
     if not (isinstance(model, type) and issubclass(model, BaseModel)):
         return "JSONL output must be a Pydantic BaseModel"
-    if model.model_config.get("extra") == "forbid":
-        return "JSONL extra='forbid' requires Python reader"
+    extra = model.model_config.get("extra")
+    if extra in ("forbid", "allow"):
+        return f"JSONL extra={extra!r} requires Python reader"
     if (
         not _is_value_preserving_model(model, set())
         or _overrides_init(model)

@@ -272,3 +272,85 @@ def test_native_jsonl_qc_regressions_auto_vs_off(tmp_path, test_session):
             settings={"native_scan": m},
         ).count()
     )
+
+
+def test_native_jsonl_extra_allow_str_max_length_zero_and_bom(tmp_path, test_session):
+    from pydantic import ConfigDict
+
+    # 1. extra="allow" declines cleanly so __pydantic_extra__ validation is preserved
+    class _ExtraAllow(dc.DataModel):
+        model_config = ConfigDict(extra="allow")
+        id: int
+
+    ea = tmp_path / "extra_allow.jsonl"
+    ea.write_text('{"id": 1, "bonus": "x"}\n', encoding="utf-8")
+    with pytest.raises(NativeScanDeclined, match="extra='allow'"):
+        dc.read_json(
+            ea.as_uri(),
+            format="jsonl",
+            spec=_ExtraAllow,
+            schema_from=None,
+            session=test_session,
+            settings={"native_scan": "require"},
+        ).to_list("jsonl.id")
+
+    # 2. ConfigDict(str_max_length=0) must not be treated as falsy/disabled
+    class _ZeroStrMax(dc.DataModel):
+        model_config = ConfigDict(str_max_length=0)
+        id: int
+        name: str
+
+    zsm = tmp_path / "zero_str_max.jsonl"
+    zsm.write_text('{"id": 1, "name": "nonempty"}\n{"id": 2, "name": ""}\n')
+    with pytest.raises(NativeScanDeclined, match="non-value-preserving"):
+        dc.read_json(
+            zsm.as_uri(),
+            format="jsonl",
+            spec=_ZeroStrMax,
+            schema_from=None,
+            session=test_session,
+            settings={"native_scan": "require"},
+        ).to_list("jsonl.id", "jsonl.name")
+    assert dc.read_json(
+        zsm.as_uri(),
+        format="jsonl",
+        spec=_ZeroStrMax,
+        schema_from=None,
+        session=test_session,
+        settings={"native_scan": "auto"},
+    ).to_list("jsonl.id", "jsonl.name") == [(2, "")]
+
+    # 3. UTF-8 BOM-prefixed JSONL matches between native ("require") and Python ("off")
+    bom = tmp_path / "bom.jsonl"
+    bom.write_bytes(
+        b'\xef\xbb\xbf{"id": 1, "name": "alice"}\n{"id": 2, "name": "bob"}\n'
+    )
+    assert _run_both(
+        lambda s, m: (
+            dc.read_json(
+                bom.as_uri(),
+                format="jsonl",
+                spec=_Event,
+                schema_from=None,
+                session=s,
+                settings={"native_scan": m},
+            )
+            .order_by("jsonl.id")
+            .to_list("jsonl.id", "jsonl.name")
+        ),
+        test_session,
+    ) == [(1, "alice"), (2, "bob")]
+    # Also works with auto-inferred schema (gen_datamodel_code)
+    assert _run_both(
+        lambda s, m: (
+            dc.read_json(
+                bom.as_uri(),
+                format="jsonl",
+                session=s,
+                settings={"native_scan": m},
+            )
+            .order_by("jsonl.id")
+            .to_list("jsonl.id", "jsonl.name")
+        ),
+        test_session,
+    ) == [(1, "alice"), (2, "bob")]

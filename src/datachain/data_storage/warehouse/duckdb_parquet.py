@@ -148,6 +148,8 @@ def _parquet_col_expr(src_col: Any, col: Any) -> Any:
     else:
         expr = sa.type_coerce(src_col, sql_t)
     return _enforce_not_null(expr, col)
+
+
 @contextmanager
 def _http_headers(warehouse: "DuckDBWarehouse", batch: "FileScanBatch"):
     if not batch.is_remote:
