@@ -5,6 +5,7 @@ import datetime as dt
 import io
 import json
 import math
+import warnings
 from typing import Annotated
 
 import pyarrow.parquet as pq
@@ -633,3 +634,143 @@ def test_native_export_validation_order_and_csv_option_edge_cases(
         chain.settings(native_scan="require").to_csv(tmp_path / "m.csv", mode="bad")
     with pytest.raises(ValueError, match="stream target"):
         chain.settings(native_scan="require").to_parquet(io.BytesIO(), mode="create")
+
+
+class _AllOptionalModel(BaseModel):
+    a: int | None = None
+
+
+class _ReqFloatAndIntModel(BaseModel):
+    x: float
+    y: int
+
+
+class _ReqOnlyFloatModel(BaseModel):
+    x: float
+
+
+class _ExcludeIfModel(BaseModel):
+    a: int
+    b: int = Field(exclude_if=lambda v: v == 0)
+
+
+class _CustomInitModel(BaseModel):
+    a: int
+
+    def __init__(self, **data):
+        data["a"] = data["a"] + 100
+        super().__init__(**data)
+
+
+class _PostInitModel(BaseModel):
+    a: int
+
+    def model_post_init(self, context, /):
+        self.a = self.a + 10
+
+
+def test_native_export_qa_chunk_size_null_models_guards_and_collisions(
+    tmp_path, test_session
+):
+    # 1. Custom chunk_size != DEFAULT_PARQUET_CHUNK_SIZE declines to Python
+    #    and preserves row-group sizing in auto mode
+    chain5 = dc.read_values(id=[1, 2, 3, 4, 5], session=test_session).order_by("id")
+    with pytest.raises(NativeScanDeclined, match="chunk_size"):
+        chain5.settings(native_scan="require").to_parquet(
+            tmp_path / "cs_req.parquet", chunk_size=2
+        )
+    p_cs = tmp_path / "cs_auto.parquet"
+    chain5.settings(native_scan="auto").to_parquet(p_cs, chunk_size=2)
+    assert pq.ParquetFile(p_cs).num_row_groups == 3
+
+    # 2. to_jsonl all-optional model emits {"m":{"a":null}}, NOT {"m":null},
+    #    while required-field model with required float emits {"m":null}
+    opt_m = dc.read_values(
+        m=[_AllOptionalModel(a=None)],
+        output={"m": _AllOptionalModel},
+        session=test_session,
+    )
+    p_on, p_op = tmp_path / "all_opt_n.jsonl", tmp_path / "all_opt_p.jsonl"
+    opt_m.settings(native_scan="require").to_jsonl(p_on)
+    opt_m.settings(native_scan="off").to_jsonl(p_op)
+    assert p_on.read_bytes() == p_op.read_bytes() == b'{"m":{"a":null}}'
+
+    req_fl_none = dc.read_values(
+        m=[None],
+        output={"m": _ReqFloatAndIntModel},
+        session=test_session,
+    )
+    p_rfn, p_rfp = tmp_path / "req_fl_n.jsonl", tmp_path / "req_fl_p.jsonl"
+    req_fl_none.settings(native_scan="require").to_jsonl(p_rfn)
+    req_fl_none.settings(native_scan="off").to_jsonl(p_rfp)
+    assert p_rfn.read_bytes() == p_rfp.read_bytes() == b'{"m":null}'
+
+    req_fl_val = dc.read_values(
+        m=[_ReqFloatAndIntModel(x=float("nan"), y=5)],
+        output={"m": _ReqFloatAndIntModel},
+        session=test_session,
+    )
+    p_rfvn, p_rfvp = tmp_path / "req_flv_n.jsonl", tmp_path / "req_flv_p.jsonl"
+    req_fl_val.settings(native_scan="require").to_jsonl(p_rfvn)
+    req_fl_val.settings(native_scan="off").to_jsonl(p_rfvp)
+    assert p_rfvn.read_bytes() == p_rfvp.read_bytes()
+
+    only_fl = dc.read_values(
+        m=[None],
+        output={"m": _ReqOnlyFloatModel},
+        session=test_session,
+    )
+    p_ofn, p_ofp = tmp_path / "only_fl_n.jsonl", tmp_path / "only_fl_p.jsonl"
+    only_fl.settings(native_scan="require").to_jsonl(p_ofn)
+    only_fl.settings(native_scan="off").to_jsonl(p_ofp)
+    assert p_ofn.read_bytes() == p_ofp.read_bytes()
+
+    # 3. JSONL declines json_encoders, exclude_if, custom __init__, model_post_init
+    from datachain.lib.model_store import ModelStore
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+
+        class _JsonEncoderModel(BaseModel):
+            model_config = {"json_encoders": {int: lambda v: f"i:{v}"}}
+            a: int
+
+    try:
+        guard_cases = [
+            dc.read_values(m=[_JsonEncoderModel(a=1)], session=test_session),
+            dc.read_values(m=[_ExcludeIfModel(a=1, b=0)], session=test_session),
+            dc.read_values(m=[_CustomInitModel(a=1)], session=test_session),
+            dc.read_values(m=[_PostInitModel(a=1)], session=test_session),
+        ]
+        for i, c in enumerate(guard_cases):
+            with pytest.raises(NativeScanDeclined):
+                c.settings(native_scan="require").to_jsonl(
+                    tmp_path / f"g_req_{i}.jsonl"
+                )
+            pa_out = tmp_path / f"g_auto_{i}.jsonl"
+            po_out = tmp_path / f"g_off_{i}.jsonl"
+            c.settings(native_scan="auto").to_jsonl(pa_out)
+            c.settings(native_scan="off").to_jsonl(po_out)
+            assert pa_out.read_bytes() == po_out.read_bytes()
+    finally:
+        ModelStore.store.pop(ModelStore.get_name(_JsonEncoderModel), None)
+
+    # 4. Non-regular device target (e.g. /dev/null) declines natively and works in auto
+    import os
+
+    if os.path.exists("/dev/null"):
+        with pytest.raises(NativeScanDeclined, match=r"non-regular|non-writable"):
+            chain5.settings(native_scan="require").to_jsonl("/dev/null")
+        chain5.settings(native_scan="auto").to_jsonl("/dev/null")
+
+    # 5. Case-insensitive column collision declines cleanly across Parquet/CSV/JSONL
+    coll = dc.read_values(a=[1], session=test_session).mutate(A=dc.C("a") + 1)
+    for ext, method in [
+        ("parquet", "to_parquet"),
+        ("csv", "to_csv"),
+        ("jsonl", "to_jsonl"),
+    ]:
+        with pytest.raises(NativeScanDeclined, match="case-insensitive"):
+            getattr(coll.settings(native_scan="require"), method)(
+                tmp_path / f"coll.{ext}"
+            )

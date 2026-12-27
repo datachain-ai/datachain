@@ -812,6 +812,7 @@ def to_parquet(
         chain,
         target,
         partition_cols=partition_cols,
+        chunk_size=chunk_size,
         fs_kwargs=fs_kwargs,
         mode=mode,
         max_rows_per_file=max_rows_per_file,

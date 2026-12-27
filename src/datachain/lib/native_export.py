@@ -30,6 +30,7 @@ from datachain.lib.arrow_format import (
     parquet_metadata,
     parquet_schema,
 )
+from datachain.lib.arrow_native import _overrides_init, has_case_collision
 from datachain.lib.data_model import TYPE_TAG_FIELD, unwrap_optional
 from datachain.lib.file import File
 from datachain.lib.model_store import ModelStore
@@ -132,8 +133,15 @@ def _check_base_eligibility(
         raise _DeclineError("warehouse does not support local native export")
     if not isinstance(target, File):
         raise _DeclineError("target is not a File")
-    if not isinstance(target_client(target, fs_kwargs).fs, LocalFileSystem):
+    client = target_client(target, fs_kwargs)
+    if not isinstance(client.fs, LocalFileSystem):
         raise _DeclineError("target is not on the local filesystem")
+    local_path = client.fs._strip_protocol(target.get_fs_path())
+    if os.path.exists(local_path) and not os.path.isfile(local_path):
+        raise _DeclineError("non-regular local target path requires Python writer")
+    parent = os.path.dirname(os.path.abspath(local_path))
+    if os.path.exists(parent) and not os.access(parent, os.W_OK):
+        raise _DeclineError("non-writable target directory requires Python writer")
     return target
 
 
@@ -161,6 +169,8 @@ def _flat_plan(
     db_signals = signal_schema.db_signals(include_hidden=True, include_sentinels=False)
     if not db_signals or len(db_signals) != len(pa_schema):
         raise _DeclineError("schema/column mismatch for native export")
+    if has_case_collision(pa_schema.names):
+        raise _DeclineError("case-insensitive column collision requires Python writer")
     duck_types: list[str] = []
     for field in pa_schema:
         dt_sql = _arrow_to_duckdb_type(field.type, scalars, allow_lists=allow_lists)
@@ -259,6 +269,7 @@ def try_native_export_parquet(
     target: File | BinaryIO,
     *,
     partition_cols: Sequence[str] | None = None,
+    chunk_size: int | None = None,
     fs_kwargs: dict[str, Any] | None = None,
     mode: str = "overwrite",
     max_rows_per_file: int | None = None,
@@ -270,10 +281,16 @@ def try_native_export_parquet(
     """Try to export ``chain`` directly to a local Parquet file via warehouse COPY."""
 
     def _plan() -> tuple[Sequence[Any], _FlatPlan]:
+        from datachain.lib.dc.datachain import DEFAULT_PARQUET_CHUNK_SIZE
+
         if is_directory:
             raise _DeclineError("directory Parquet targets use Python writer")
         if partition_cols:
             raise _DeclineError("partition_cols requires Python writer")
+        if chunk_size is not None and chunk_size != DEFAULT_PARQUET_CHUNK_SIZE:
+            raise _DeclineError(
+                f"custom chunk_size={chunk_size} requires Python Parquet writer"
+            )
         if (
             max_rows_per_file is not None
             or max_row_group_bytes is not None
@@ -424,10 +441,14 @@ def _is_plain_pydantic_model(model: type[BaseModel]) -> bool:
     if (
         issubclass(model, RootModel)
         or not model.model_fields
+        or has_case_collision(list(model.model_fields))
         or model.model_computed_fields
         or model.model_dump is not BaseModel.model_dump
         or getattr(model, "_compat_target", None) is not None
+        or _overrides_init(model)
+        or cfg.get("allow_inf_nan") is False
         or cfg.get("extra") == "allow"
+        or cfg.get("json_encoders")
         or cfg.get("str_strip_whitespace")
         or cfg.get("str_to_lower")
         or cfg.get("str_to_upper")
@@ -436,19 +457,38 @@ def _is_plain_pydantic_model(model: type[BaseModel]) -> bool:
         or dec.field_validators
         or dec.model_validators
         or dec.root_validators
+        or getattr(dec, "validators", None)
     ):
         return False
     return all(
         not (
             info.exclude
+            or getattr(info, "exclude_if", None) is not None
             or info.metadata
             or info.alias not in (None, name)
             or info.serialization_alias not in (None, name)
             or info.validation_alias is not None
             or get_origin(info.annotation) is Annotated
+            or (not unwrap_optional(info.annotation)[1] and info.default is None)
         )
         for name, info in model.model_fields.items()
     )
+
+
+def _model_needs_null_guard(model: type[BaseModel]) -> bool:
+    """Return True if ``model`` fails validation when every leaf is at its
+    SQL NULL/default value (so Python ``row_reader`` returns ``None``)."""
+    for finfo in model.model_fields.values():
+        anno = finfo.annotation
+        if ModelStore.is_pydantic(anno):
+            sub = ModelStore.to_pydantic(anno)
+            if sub is not None and _model_needs_null_guard(sub):
+                return True
+            continue
+        inner, is_opt = unwrap_optional(anno)
+        if not is_opt and inner is not float:
+            return True
+    return False
 
 
 def _jsonl_supported(anno: Any) -> bool:
@@ -469,21 +509,29 @@ def _build_jsonl_expr(
         model = ModelStore.to_pydantic(anno)
         assert model is not None
         parts: list[str] = []
-        leaf_idents: list[str] = []
+        null_checks: list[str] = []
         for fname, finfo in model.model_fields.items():
-            sub_expr, sub_leaves = _build_jsonl_expr(
+            sub_expr, sub_checks = _build_jsonl_expr(
                 warehouse, finfo.annotation, col_iter
             )
             parts.append(f"{_quote_ident(fname)} := {sub_expr}")
-            leaf_idents.extend(sub_leaves)
+            null_checks.extend(sub_checks)
         struct_expr = f"struct_pack({', '.join(parts)})"
-        all_null = " AND ".join(f"{ident} IS NULL" for ident in leaf_idents)
-        return f"CASE WHEN {all_null} THEN NULL ELSE {struct_expr} END", leaf_idents
+        if _model_needs_null_guard(model):
+            all_null = " AND ".join(null_checks)
+            return f"CASE WHEN {all_null} THEN NULL ELSE {struct_expr} END", null_checks
+        return struct_expr, null_checks
 
     _, dt_sql = _jsonl_leaf_type(anno)
     col = next(col_iter)
     ident = f"__dc_src.{_quote_ident(col.name)}"
-    return _col_expr(warehouse, col, dt_sql), [ident]
+    inner, _ = unwrap_optional(anno)
+    null_check = (
+        f"({ident} IS NULL OR isnan(CAST({ident} AS DOUBLE)))"
+        if inner is float
+        else f"{ident} IS NULL"
+    )
+    return _col_expr(warehouse, col, dt_sql), [null_check]
 
 
 def try_native_export_jsonl(
@@ -503,6 +551,10 @@ def try_native_export_jsonl(
         )
         if not db_signals or not signal_schema.values:
             raise _DeclineError("no columns to export for native JSONL")
+        if has_case_collision(list(signal_schema.values)):
+            raise _DeclineError(
+                "case-insensitive column collision requires Python writer"
+            )
         for name, anno in signal_schema.values.items():
             if not _jsonl_supported(anno):
                 raise _DeclineError(
