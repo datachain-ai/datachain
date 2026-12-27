@@ -113,6 +113,41 @@ def ensure_httpfs(warehouse: "DuckDBWarehouse") -> bool:  # noqa: PLR0911
             return False
 
 
+def _sql_error_if_null(
+    expr: Any, sql_t: dc_types.SQLType, msg: str, *, else_expr: Any = None
+) -> Any:
+    err = sa.cast(sa.literal_column(f"error({sql_str_literal(msg)})"), sql_t)
+    return sa.case(
+        (expr.is_(None), err), else_=expr if else_expr is None else else_expr
+    )
+
+
+def _enforce_not_null(expr: Any, col: Any) -> Any:
+    if col.not_null:
+        return _sql_error_if_null(
+            expr, col.sql_type, f"NULL value in non-nullable column {col.name!r}"
+        )
+    return expr
+
+
+def _strict_expr(col: Any, ok: Any, value: Any, col_spec: Any, err_msg: str) -> Any:
+    st = col_spec.sql_type
+    parsed: Any = sa.case(
+        (ok, value),
+        (col.is_not(None), sa.cast(func.error(sa.literal(err_msg)), st)),
+    )
+    return _enforce_not_null(parsed, col_spec)
+
+
+def _parquet_col_expr(src_col: Any, col: Any) -> Any:
+    sql_t = col.sql_type
+    if isinstance(sql_t, dc_types.DateTime):
+        expr: Any = sa.cast(src_col, sa.DateTime(timezone=True))
+    elif col.needs_cast:
+        expr = sa.cast(src_col, sql_t)
+    else:
+        expr = sa.type_coerce(src_col, sql_t)
+    return _enforce_not_null(expr, col)
 @contextmanager
 def _http_headers(warehouse: "DuckDBWarehouse", batch: "FileScanBatch"):
     if not batch.is_remote:
@@ -170,30 +205,6 @@ def _execute_with_http_headers(
             if redacted != str(exc):
                 raise DataChainError(f"Remote native scan failed: {redacted}") from None
         raise
-
-
-def _sql_error_if_null(
-    expr: Any, sql_t: dc_types.SQLType, msg: str, *, else_expr: Any = None
-) -> Any:
-    err = sa.cast(sa.literal_column(f"error({sql_str_literal(msg)})"), sql_t)
-    return sa.case(
-        (expr.is_(None), err), else_=expr if else_expr is None else else_expr
-    )
-
-
-def _parquet_col_expr(src_col: Any, col: Any) -> Any:
-    sql_t = col.sql_type
-    if isinstance(sql_t, dc_types.DateTime):
-        expr: Any = sa.cast(src_col, sa.DateTime(timezone=True))
-    elif col.needs_cast:
-        expr = sa.cast(src_col, sql_t)
-    else:
-        expr = sa.type_coerce(src_col, sql_t)
-    if col.not_null:
-        return _sql_error_if_null(
-            expr, sql_t, f"NULL value in non-nullable column {col.name!r}"
-        )
-    return expr
 
 
 def _parquet_int_logical_sig(logical: str, *, max_bits: int) -> str | None:
@@ -636,6 +647,74 @@ def _csv_col_expr(col: Any, col_spec: Any) -> Any:
     raise NotImplementedError(f"Unsupported native CSV type: {st!r}")
 
 
+class _DuckJSONArray(sa.types.UserDefinedType):
+    cache_ok = True
+
+    def get_col_spec(self, **kw: Any) -> str:
+        return "JSON[]"
+
+
+def _jsonl_scalar_types(st: dc_types.SQLType) -> tuple[str, ...]:
+    if isinstance(st, dc_types.Boolean):
+        return ("BOOLEAN",)
+    if isinstance(st, dc_types.Int):
+        return ("BIGINT", "UBIGINT")
+    if isinstance(st, dc_types.Float):
+        return ("DOUBLE", "BIGINT", "UBIGINT")
+    if isinstance(st, dc_types.String):
+        return ("VARCHAR",)
+    raise NotImplementedError(f"Unsupported native JSONL scalar type: {st!r}")
+
+
+def _jsonl_col_expr(col: Any, col_spec: Any) -> Any:
+    """Strictly validate a DuckDB JSON value against ``col_spec.sql_type`` so
+    any type mismatch raises ``error()`` and falls back to Python Pydantic."""
+    st = col_spec.sql_type
+    err_msg = f"Invalid JSONL value in {col_spec.name}"
+    if isinstance(st, dc_types.Array):
+        elem_types = _jsonl_scalar_types(st.item_type)
+        types_sql = ", ".join(sql_str_literal(t) for t in elem_types)
+        elem_ok: Any = sa.literal_column(
+            f"lambda x: coalesce(json_type(x) IN ({types_sql}), false)"
+        )
+        ok_cond: Any = sa.and_(
+            func.json_type(col) == sa.literal("ARRAY"),
+            func.coalesce(
+                func.list_bool_and(
+                    func.list_transform(sa.cast(col, _DuckJSONArray()), elem_ok)
+                ),
+                sa.literal(True),
+            ),
+        )
+        val_expr: Any = sa.cast(col, st)
+    else:
+        allowed = _jsonl_scalar_types(st)
+        ok_cond = func.json_type(col).in_(allowed)
+        val_expr = (
+            func.json_extract_string(col, sa.literal("$"))
+            if isinstance(st, dc_types.String)
+            else sa.cast(col, st)
+        )
+    return _strict_expr(col, ok_cond, val_expr, col_spec, err_msg)
+
+
+def _render_opt_val(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, str):
+        return sql_str_literal(val)
+    if isinstance(val, dict):
+        pairs = ", ".join(
+            f"{sql_str_literal(k)}: {sql_str_literal(v)}" for k, v in val.items()
+        )
+        return f"{{{pairs}}}"
+    return f"[{', '.join(sql_str_literal(v) for v in val)}]"
+
+
+def _reader_opts(**opts: Any) -> list[Any]:
+    return [sa.literal_column(f"{k}={_render_opt_val(v)}") for k, v in opts.items()]
+
+
 def _build_reader_call(
     plan: "FileScanPlan",
     uri_array: Any,
@@ -645,39 +724,49 @@ def _build_reader_call(
     need_rn: bool,
     compression: str = "uncompressed",
 ) -> Any:
-    args: list[Any] = [uri_array, sa.literal_column("hive_partitioning=false")]
+    args: list[Any] = [uri_array, *_reader_opts(hive_partitioning=False)]
     if need_fn:
-        args.append(sa.literal_column(f"filename={sql_str_literal(fn_col)}"))
+        args.extend(_reader_opts(filename=fn_col))
     if plan.format == "parquet":
         if need_rn:
-            args.append(sa.literal_column("file_row_number=true"))
+            args.extend(_reader_opts(file_row_number=True))
         return func.read_parquet(*args)
 
+    text_common = {
+        "compression": compression,
+        "auto_detect": False,
+        "ignore_errors": False,
+    }
     if plan.format == "csv":
         opts = dict(plan.format_options)
-        csv_cols: tuple[str, ...] = opts["csv_columns"]
         # Read as VARCHAR so _csv_col_expr enforces strict PyArrow-compatible parsing.
-        cols_sql = ", ".join(f"{sql_str_literal(name)}: 'VARCHAR'" for name in csv_cols)
-        nulls_sql = ", ".join(sql_str_literal(v) for v in opts["nullstr"])
         args.extend(
-            [
-                sa.literal_column(f"delim={sql_str_literal(opts['delim'])}"),
-                sa.literal_column(f"header={'true' if opts['header'] else 'false'}"),
-                sa.literal_column(f"quote={sql_str_literal(opts['quote'])}"),
-                sa.literal_column(f"escape={sql_str_literal(opts['escape'])}"),
-                sa.literal_column(f"columns={{{cols_sql}}}"),
-                sa.literal_column(f"nullstr=[{nulls_sql}]"),
-                sa.literal_column(
-                    "allow_quoted_nulls="
-                    f"{'true' if opts['allow_quoted_nulls'] else 'false'}"
-                ),
-                sa.literal_column(f"compression={sql_str_literal(compression)}"),
-                sa.literal_column("auto_detect=false"),
-                sa.literal_column("strict_mode=true"),
-                sa.literal_column("ignore_errors=false"),
-            ]
+            _reader_opts(
+                delim=opts["delim"],
+                header=opts["header"],
+                quote=opts["quote"],
+                escape=opts["escape"],
+                columns=dict.fromkeys(opts["csv_columns"], "VARCHAR"),
+                nullstr=opts["nullstr"],
+                allow_quoted_nulls=opts["allow_quoted_nulls"],
+                strict_mode=True,
+                **text_common,
+            )
         )
         return func.read_csv(*args)
+
+    if plan.format == "jsonl":
+        # Read as JSON so _jsonl_col_expr enforces strict JSON type validation.
+        all_names = [c.physical_name for c in (*plan.columns, *plan.validate_only)]
+        args.extend(
+            _reader_opts(
+                format="newline_delimited",
+                records=True,
+                columns=dict.fromkeys(all_names, "JSON"),
+                **text_common,
+            )
+        )
+        return func.read_json(*args)
 
     raise NotImplementedError(f"Unsupported native scan format: {plan.format!r}")
 
@@ -699,18 +788,14 @@ def insert_native_files(
     need_fn = len(batch.files) > 1 and (bool(plan.hive) or bool(plan.source_index_col))
     supports_rn = plan.format == "parquet"
     need_rn = supports_rn and (need_fn or bool(plan.source_index_col))
-    fn_col = (
-        _unique_name("__dc_fn", {n.lower() for n in plan.physical_names})
-        if need_fn
-        else "__dc_fn"
-    )
+    fn_col = _unique_name("__dc_fn", {n.lower() for n in plan.physical_names})
 
     read_cols: list[sa.ColumnClause[Any]] = [
         sa.column(
             c.physical_name,
-            dc_types.String() if plan.format == "csv" else c.sql_type,
+            dc_types.String() if plan.format in ("csv", "jsonl") else c.sql_type,
         )
-        for c in plan.columns
+        for c in (*plan.columns, *plan.validate_only)
     ]
     if plan.stored_rand:
         read_cols.append(sa.column("sys.rand", dc_types.Int64()))
@@ -787,7 +872,13 @@ def insert_native_files(
             sys_id_expr = (sa.cast(rn_over, dc_types.Int64()) + (first_id - 1)).label(
                 "sys__id"
             )
-        col_fn = _csv_col_expr if plan.format == "csv" else _parquet_col_expr
+        col_fn = (
+            _csv_col_expr
+            if plan.format == "csv"
+            else _jsonl_col_expr
+            if plan.format == "jsonl"
+            else _parquet_col_expr
+        )
         data_exprs = [
             col_fn(scan_src.c[c.physical_name], c).label(c.name) for c in plan.columns
         ]
@@ -814,7 +905,14 @@ def insert_native_files(
         if plan.stored_rand:
             inner_cols.append(scan_src.c["sys.rand"].label("__dc_stored_rand"))
 
-        inner = sa.select(*inner_cols).select_from(from_clause).subquery("__dc_pq_id")
+        inner_stmt = sa.select(*inner_cols).select_from(from_clause)
+        if plan.validate_only:
+            val_preds: list[Any] = []
+            for c in plan.validate_only:
+                v_expr = col_fn(src_q.c[c.physical_name], c)
+                val_preds.append(sa.or_(v_expr.is_(None), v_expr.is_not(None)))
+            inner_stmt = inner_stmt.where(sa.and_(*val_preds))
+        inner = inner_stmt.subquery("__dc_pq_id")
         rand_expr: Any = (
             _sql_error_if_null(
                 inner.c["__dc_stored_rand"],

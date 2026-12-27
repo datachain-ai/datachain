@@ -558,16 +558,18 @@ def _iter_manifest_files(
                     idx += 1
                 last_modified = raw_row[idx] if has_lm else TIME_ZERO
                 compression = "uncompressed"
-                if plan.format == "csv":
+                if plan.format in ("csv", "jsonl"):
                     detected = _detect_text_compression(path)
                     if (
                         detected is None
                         or detected not in wh.supported_native_compressions
                     ):
                         safe_p = redact_url_secrets(path)
-                        raise NativeScanDeclined(
-                            (f"compressed CSV {safe_p!r} requires Python",)
+                        msg = (
+                            f"compressed {plan.format.upper()} {safe_p!r} "
+                            "requires Python"
                         )
+                        raise NativeScanDeclined((msg,))
                     compression = detected
                 uri = f"{source}/{path}"
                 f = File(
@@ -695,9 +697,16 @@ def _narrow_plan(
                     f".select(...) for native {plan.format} scan"
                 )
                 raise NativeScanDeclined((msg,))
+    kept_cols = tuple(c for c in plan.columns if c.name in effective)
+    validate_only = (
+        (*plan.validate_only, *(c for c in plan.columns if c.name not in effective))
+        if plan.format == "jsonl"
+        else plan.validate_only
+    )
     narrowed = replace(
         plan,
-        columns=tuple(c for c in plan.columns if c.name in effective),
+        columns=kept_cols,
+        validate_only=validate_only,
         hive=(*(h for h in plan.hive if h.name in effective), *meta_cols),
         source_col_name=None,
         source_index_col=source_index_col,

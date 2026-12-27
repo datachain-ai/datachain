@@ -24,13 +24,70 @@ if TYPE_CHECKING:
 
 
 class _ReadJson(Generator):
-    def __init__(self, parse: Callable, prefetch_max_size: int | None):
+    def __init__(
+        self,
+        parse: Callable,
+        prefetch_max_size: int | None,
+        *,
+        format: str | None = "json",
+        jmespath: str | None = None,
+        nrows: int | None = None,
+    ):
         super().__init__()
         # The function's signature gives the step its params and output.
         self.process = parse  # type: ignore[method-assign]
         self.parse = parse  # a narrowed read wraps it
         self.prefetch_max_size = prefetch_max_size
         self._schema_hash: str | None = None
+        self._full_model: type[BaseModel] | None = None
+        self._format = format
+        self._jmespath = jmespath
+        self._nrows = nrows
+
+    def try_native_apply(
+        self,
+        step,
+        result,
+        later_steps,
+        *,
+        query,
+        temp_tables,
+        sys_observable=False,
+    ):
+        if (
+            self._format != "jsonl"
+            or self.output is None
+            or len(self.output.values) != 1
+        ):
+            return None
+        from datachain.lib.arrow_native import plan_native_jsonl
+        from datachain.query.parquet import (
+            execute_native_file_scan,
+            resolve_native_scan_mode,
+        )
+
+        if resolve_native_scan_mode(query.ext_settings) == "off":
+            return None
+
+        [(col_name, model)] = self.output.values.items()
+        plan, reasons = plan_native_jsonl(
+            col_name,
+            self._full_model or model,
+            jmespath=self._jmespath,
+            nrows=self._nrows,
+        )
+        return execute_native_file_scan(
+            plan,
+            reasons,
+            step,
+            result,
+            later_steps,
+            query=query,
+            temp_tables=temp_tables,
+            sys_observable=sys_observable,
+            delta_key=self.delta_key,
+            delta_key_presence=self.delta_key_presence,
+        )
 
     def hash(self, include_body: bool = True) -> str:
         # A narrowed read wraps self.parse and narrows self.output, so keep the
@@ -66,6 +123,7 @@ class _ReadJson(Generator):
             return None
         projected = copy.copy(self)
         projected._schema_hash = self._schema_hash or self.output.hash()
+        projected._full_model = self._full_model or model
         # a partial model keeps the full one registered under its own name
         projected.output = self.output.to_partial(*(f"{column}.{f}" for f in kept))
         narrow = projected.output.values[column]
@@ -148,4 +206,5 @@ def read_json(
     # JSON is parsed whole, so only JSONL with nrows reads part of a file.
     partial = nrows and format == "jsonl"
     max_size = PARTIAL_READ_PREFETCH_MAX_SIZE if partial else None
-    return chain.gen(params={"file": File}, **{column: _ReadJson(parse, max_size)})  # type: ignore[arg-type]
+    gen = _ReadJson(parse, max_size, format=format, jmespath=jmespath, nrows=nrows)
+    return chain.gen(params={"file": File}, **{column: gen})  # type: ignore[arg-type]

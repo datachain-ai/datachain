@@ -1,0 +1,274 @@
+"""Parity and edge-case tests for native JSONL ingestion."""
+
+import gzip
+import json
+
+import pytest
+
+import datachain as dc
+from datachain.query.parquet import NativeScanDeclined
+
+
+@pytest.fixture(autouse=True)
+def _require_native_jsonl(test_session):
+    if "jsonl" not in test_session.catalog.warehouse.supported_native_formats:
+        pytest.skip("Warehouse does not support native JSONL ingestion")
+
+
+class _Event(dc.DataModel):
+    id: int
+    name: str | None = None
+    score: float | None = None
+    active: bool | None = None
+    tags: list[str] | None = None
+
+
+def _run_both(fn, session):
+    native = fn(session, "require")
+    py = fn(session, "off")
+    assert native == py
+    return native
+
+
+def test_native_jsonl_basic_types_lists_nulls_and_projection(tmp_path, test_session):
+    rows_a = [
+        {"id": 1, "name": "alice", "score": 1.5, "active": True, "tags": ["a", "b"]},
+        {"id": 2, "name": None, "score": 2.25, "active": False, "tags": []},
+    ]
+    rows_b = [
+        {"id": 3, "extra_ignored": 999},
+        {"id": 4, "name": "café", "score": 4.0, "active": True, "tags": ["x"]},
+    ]
+    (tmp_path / "a.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in rows_a) + "\n", encoding="utf-8"
+    )
+    (tmp_path / "b.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in rows_b) + "\n", encoding="utf-8"
+    )
+
+    def _q(session, mode):
+        return (
+            dc.read_json(
+                tmp_path.as_uri(),
+                format="jsonl",
+                spec=_Event,
+                session=session,
+                settings={"native_scan": mode},
+            )
+            .order_by("jsonl.id")
+            .to_list(
+                "jsonl.id",
+                "jsonl.name",
+                "jsonl.score",
+                "jsonl.active",
+                "jsonl.tags",
+            )
+        )
+
+    assert _run_both(_q, test_session) == [
+        (1, "alice", 1.5, True, ["a", "b"]),
+        (2, None, 2.25, False, []),
+        (3, None, None, None, None),
+        (4, "café", 4.0, True, ["x"]),
+    ]
+
+    # Projection pushdown reads only selected fields
+    def _q_proj(session, mode):
+        return (
+            dc.read_json(
+                tmp_path.as_uri(),
+                format="jsonl",
+                spec=_Event,
+                session=session,
+                settings={"native_scan": mode},
+            )
+            .select("jsonl.id", "jsonl.name")
+            .order_by("jsonl.id")
+            .to_list("jsonl.id", "jsonl.name")
+        )
+
+    assert _run_both(_q_proj, test_session) == [
+        (1, "alice"),
+        (2, None),
+        (3, None),
+        (4, "café"),
+    ]
+
+    # Auto-inferred schema (schema_from="auto", no explicit spec) also runs natively
+    clean = tmp_path / "clean.jsonl"
+    clean.write_text(
+        '{"id": 1, "name": "alice", "score": 1.5, "active": true}\n'
+        '{"id": 2, "name": "bob", "score": 2.25, "active": false}\n',
+        encoding="utf-8",
+    )
+
+    def _q_auto(session, mode):
+        return (
+            dc.read_json(
+                clean.as_uri(),
+                format="jsonl",
+                session=session,
+                settings={"native_scan": mode},
+            )
+            .order_by("jsonl.id")
+            .to_list("jsonl.id", "jsonl.name", "jsonl.score", "jsonl.active")
+        )
+
+    assert _run_both(_q_auto, test_session) == [
+        (1, "alice", 1.5, True),
+        (2, "bob", 2.25, False),
+    ]
+
+
+def test_native_jsonl_declines_cleanly_on_jmespath_bad_rows_and_compressed(
+    tmp_path, test_session
+):
+    p = tmp_path / "ok.jsonl"
+    p.write_text('{"id": 1, "name": "a"}\n{"id": 2, "name": "b"}\n', encoding="utf-8")
+
+    # 1. jmespath declines cleanly
+    with pytest.raises(NativeScanDeclined, match="jmespath"):
+        dc.read_json(
+            p.as_uri(),
+            format="jsonl",
+            spec=_Event,
+            jmespath="@",
+            session=test_session,
+            settings={"native_scan": "require"},
+        ).to_list("jsonl.id")
+
+    # 2. format="json" (non-jsonl) succeeds even under native_scan="require"
+    pj = tmp_path / "single.json"
+    pj.write_text('{"id": 7, "name": "ok"}', encoding="utf-8")
+    assert dc.read_json(
+        pj.as_uri(),
+        format="json",
+        spec=_Event,
+        session=test_session,
+        settings={"native_scan": "require"},
+    ).to_list("json.id", "json.name") == [(7, "ok")]
+
+    # 3. Type mismatch / bad row declines cleanly under require
+    bad = tmp_path / "bad.jsonl"
+    bad.write_text('{"id": 1}\n{"id": "not_int"}\n', encoding="utf-8")
+    with pytest.raises(NativeScanDeclined):
+        dc.read_json(
+            bad.as_uri(),
+            format="jsonl",
+            spec=_Event,
+            session=test_session,
+            settings={"native_scan": "require"},
+        ).to_list("jsonl.id")
+
+    # 4. Compressed .jsonl.gz declines cleanly
+    gz = tmp_path / "c.jsonl.gz"
+    gz.write_bytes(gzip.compress(b'{"id": 1, "name": "z"}\n'))
+    with pytest.raises(NativeScanDeclined, match="compressed JSONL"):
+        dc.read_json(
+            gz.as_uri(),
+            format="jsonl",
+            spec=_Event,
+            schema_from=None,
+            session=test_session,
+            settings={"native_scan": "require"},
+        ).to_list("jsonl.id")
+
+
+def test_native_jsonl_qc_regressions_auto_vs_off(tmp_path, test_session):
+    def _assert_auto_matches_off(fn):
+        assert fn(test_session, "auto") == fn(test_session, "off")
+
+    # 1. Count-only query still validates rows (does not bypass via _narrow_plan)
+    bad = tmp_path / "bad_count.jsonl"
+    bad.write_text('{"id": 1, "name": "a"}\n{"id": "BAD", "name": "b"}\n')
+    _assert_auto_matches_off(
+        lambda s, m: dc.read_json(
+            bad.as_uri(),
+            format="jsonl",
+            spec=_Event,
+            schema_from=None,
+            session=s,
+            settings={"native_scan": m},
+        ).count()
+    )
+
+    # 2. Required-but-nullable field (no default) rejects missing keys
+    class _ReqNullable(dc.DataModel):
+        id: int
+        name: str | None
+
+    rn = tmp_path / "req_nullable.jsonl"
+    rn.write_text('{"id": 1}\n{"id": 2, "name": null}\n{"id": 3, "name": "ok"}\n')
+    _assert_auto_matches_off(
+        lambda s, m: (
+            dc.read_json(
+                rn.as_uri(),
+                format="jsonl",
+                spec=_ReqNullable,
+                schema_from=None,
+                session=s,
+                settings={"native_scan": m},
+            )
+            .order_by("jsonl.id")
+            .to_list("jsonl.id", "jsonl.name")
+        )
+    )
+
+    # 3. Custom model_validate_json is not bypassed
+    class _CustomValidate(dc.DataModel):
+        id: int
+
+        @classmethod
+        def model_validate_json(cls, json_data, **kwargs):
+            obj = super().model_validate_json(json_data, **kwargs)
+            obj.id += 10
+            return obj
+
+    cv = tmp_path / "custom_validate.jsonl"
+    cv.write_text('{"id": 1}\n')
+    _assert_auto_matches_off(
+        lambda s, m: dc.read_json(
+            cv.as_uri(),
+            format="jsonl",
+            spec=_CustomValidate,
+            schema_from=None,
+            session=s,
+            settings={"native_scan": m},
+        ).to_list("jsonl.id")
+    )
+
+    # 4. Non-object lines (scalar, array, top-level null) match Python
+    class _AllOpt(dc.DataModel):
+        id: int | None = None
+
+    non_obj = tmp_path / "non_obj.jsonl"
+    non_obj.write_text('{"id": 1}\nnull\n123\n[1, 2]\n{"id": 2}\n')
+    for spec_cls in (_Event, _AllOpt):
+        _assert_auto_matches_off(
+            lambda s, m, sc=spec_cls: dc.read_json(
+                non_obj.as_uri(),
+                format="jsonl",
+                spec=sc,
+                schema_from=None,
+                session=s,
+                settings={"native_scan": m},
+            ).to_list("jsonl.id")
+        )
+
+    # 5. Dotted column= declines cleanly without crashing in both auto and off
+    class _IdOnly(dc.DataModel):
+        id: int
+
+    ok = tmp_path / "dotted.jsonl"
+    ok.write_text('{"id": 7}\n')
+    _assert_auto_matches_off(
+        lambda s, m: dc.read_json(
+            ok.as_uri(),
+            format="jsonl",
+            spec=_IdOnly,
+            schema_from=None,
+            column="foo.bar",
+            session=s,
+            settings={"native_scan": m},
+        ).count()
+    )
