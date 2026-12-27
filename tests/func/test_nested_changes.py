@@ -147,8 +147,11 @@ def test_empty_playlist_differs_from_missing_playlist(test_session):
         output={"playlist": Playlist | None},
         session=test_session,
     )
-    changes = after.diff(before, on="playlist", status_col="change")
-    assert sorted(changes.to_values("change")) == ["A", "D"]
+    changes = after.diff(before, on="playlist", status_col="change").order_by("change")
+    assert changes.to_list("change", "playlist") == [
+        ("A", Playlist(tracks=[])),
+        ("D", None),
+    ]
 
 
 def test_required_empty_playlist_differs_from_optional_missing_playlist(test_session):
@@ -160,5 +163,8 @@ def test_required_empty_playlist_differs_from_optional_missing_playlist(test_ses
         output={"playlist": Playlist},
         session=test_session,
     )
-    changes = after.diff(before, on="playlist", status_col="change")
-    assert sorted(changes.to_values("change")) == ["A", "D"]
+    changes = after.diff(before, on="playlist", status_col="change").order_by("change")
+    assert changes.to_list("change", "playlist") == [
+        ("A", Playlist(tracks=[])),
+        ("D", None),
+    ]

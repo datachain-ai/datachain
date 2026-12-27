@@ -1109,8 +1109,25 @@ def test_multi_output_subclass_flattening_does_not_corrupt_neighbors(test_sessio
                 "m", "n"
             )
 
-    with pytest.raises((ValueError, DataChainParamsError)):
+    with pytest.raises(ValueError, match="3 fields, expected 2"):
         base_i.map(
             lambda i: _BadRow(a=i, b=2, c=3),
             output={"m": _Base, "n": int},
         ).to_list("m", "n")
+
+
+def test_arm_name_wins_over_a_field_of_the_same_name(test_session):
+    class Left(DataModel):
+        value: int
+
+    class Right(DataModel):
+        Left: str
+
+    chain = dc.read_values(
+        id=[1, 2],
+        v=[Left(value=5), Right(Left="f")],
+        output={"id": int, "v": Left | Right},
+        session=test_session,
+    ).order_by("id")
+    assert chain.to_values("v.Left") == [Left(value=5), None]
+    assert chain.to_values("v.Right.Left") == [None, "f"]

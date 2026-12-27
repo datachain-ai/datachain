@@ -5,6 +5,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from PIL import Image
+from pydantic import create_model
 
 import datachain as dc
 from datachain import C, File
@@ -356,13 +357,18 @@ def test_map_unused_wide_column(benchmark, test_session):
     assert benchmark(run) == NUM_JSON_OBJECTS
 
 
-def test_flat_multi_operand_mutate_schema_plan(benchmark, test_session):
-    chain = dc.read_values(x=[1, 2], session=test_session)
-    expr = C("x")
-    for _ in range(4095):
-        expr = expr + C("x")
+def test_diff_on_one_field_of_a_wide_model(benchmark, test_session):
+    fields = {f"f{i}": (str, "x" * 20) for i in range(60)}
+    wide_cls = create_model("Wide", __base__=dc.DataModel, id=(int, ...), **fields)
+
+    def save(name, ids):
+        rows = [wide_cls(id=i) for i in ids]
+        return dc.read_values(w=rows, session=test_session).save(name)
+
+    old = save("bench_wide_old", range(NUM_FILES))
+    new = save("bench_wide_new", range(10, NUM_FILES + 10))
 
     def run():
-        return chain.mutate(total=expr).schema["total"]
+        return new.diff(old, on="w.id", modified=False).count()
 
-    assert benchmark(run) is int
+    assert benchmark(run) == 20

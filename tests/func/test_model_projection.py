@@ -9,7 +9,6 @@ from pydantic import BaseModel
 import datachain as dc
 from datachain import C, DataModel
 from datachain.lib.udf import UdfError
-from tests.utils import skip_if_not_sqlite
 
 
 class Point(DataModel):
@@ -75,7 +74,6 @@ def test_select_position_from_optional_fix(test_session):
     assert set(unique.to_values("position.x")) == {4, None}
 
 
-@skip_if_not_sqlite
 def test_save_stops_with_missing_destinations(test_session):
     class Destination(DataModel):
         city: str
@@ -104,7 +102,6 @@ class Event(DataModel):
     status: Success | Failure | None = None
 
 
-@skip_if_not_sqlite
 def test_save_event_statuses(test_session):
     batches = dc.read_values(
         events=[[Event(status="ok"), Event(status="timeout"), Event()]],

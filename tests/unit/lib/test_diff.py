@@ -446,14 +446,23 @@ def test_diff_additional_column_on_right(test_session):
     )
 
 
-def test_diff_missing_on(test_session):
+@pytest.mark.parametrize("on", [None, []])
+def test_diff_missing_on(test_session, on):
     ds1 = dc.read_values(id=[1, 2, 4], session=test_session)
     ds2 = dc.read_values(id=[1, 2, 4], session=test_session)
 
     with pytest.raises(ValueError) as exc_info:
-        ds1.diff(ds2, on=None)  # type: ignore[arg-type]
+        ds1.diff(ds2, on=on)
 
     assert str(exc_info.value) == "'on' must be specified"
+
+
+def test_diff_int_key_rejects_deleted_rows_with_float_key(test_session):
+    new = dc.read_values(id=[1, 2], session=test_session)
+    old = dc.read_values(id=[1.0, 2.5], session=test_session)
+
+    with pytest.raises(DatasetMergeError, match="need keys of the same type"):
+        new.diff(old, on="id")
 
 
 def test_diff_right_on_wrong_length(test_session):
@@ -977,6 +986,15 @@ class Num(BaseModel):
     n: int
 
 
+@pytest.mark.parametrize("old_ids", (["1", "x"], [True, False]))
+def test_diff_with_deleted_rows_rejects_keys_of_different_types(test_session, old_ids):
+    new = dc.read_values(id=[1, 2], session=test_session)
+    old = dc.read_values(id=old_ids, session=test_session)
+
+    with pytest.raises(DatasetMergeError, match="keys of the same type"):
+        new.diff(old, on="id")
+
+
 @pytest.mark.parametrize("compare", (["num", "checksum"], ["checksum", "num"]))
 def test_diff_compare_rejects_missing_column_in_any_order(test_session, compare):
     left = dc.read_values(id=[1], num=[1], checksum=["a"], session=test_session)
@@ -1309,14 +1327,12 @@ def test_diff_optional_nested_keys_restoration_and_absence(test_session):
         output={"id": int, "k": _OptWrap},
         session=test_session,
     )
-    rows = l_req.diff(r_opt, on="k", same=True, status_col="st").to_list(
-        "st", "k.inner.x"
-    )
-    assert sorted(rows, key=lambda r: (r[0], r[1] is None, r[1] or 0)) == [
-        ("A", 2),
-        ("D", None),
-        ("S", 1),
-    ]
+    k_diff = l_req.diff(r_opt, on="k", same=True, status_col="st")
+    expected_x = {"A": 2, "D": None, "S": 1}
+    assert dict(k_diff.to_list("st", "k.inner.x")) == expected_x
+    assert {
+        st: k.inner and k.inner.x for st, k in k_diff.to_list("st", "k")
+    } == expected_x
 
     # Required left scalar field paired with nullable right key field widens and
     # survives persist + save/reload cleanly (for both required and optional parents).
@@ -1352,10 +1368,11 @@ def test_diff_optional_nested_keys_restoration_and_absence(test_session):
             return (r[0], r[1] is not None, r[1] or 0, r[2] is not None, r[2] or 0)
 
         def _extract(chain: dc.DataChain) -> list[tuple]:
+            rows: list[tuple] = chain.to_list("st", "k")
             return sorted(
                 (
                     (st, None if k is None else k.x, None if k is None else k.y)
-                    for st, k in chain.to_list("st", "k")
+                    for st, k in rows
                 ),
                 key=_row_key,
             )

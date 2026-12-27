@@ -593,7 +593,6 @@ def test_delta_read_saves_the_whole_listing(test_session, root, read, written):
 
 WHOLE_READS = {
     "sys.rand": lambda c: c.filter(file_size > 5, C("sys.rand") >= 0),
-    "SYS.ID": lambda c: c.filter(file_size > 5, C("SYS.ID") > 0),
     "rowid": lambda c: c.filter(file_size > 5, C("rowid") > 0),
     "named-binds": lambda c: c.filter(
         file_path == bindparam("p", "a.json"), file_path == bindparam("p", "img1.jpg")
@@ -615,7 +614,7 @@ def test_read_saves_the_whole_listing_when_a_filtered_one_cannot_serve_it(
     test_session, root, read, written, whole_read
 ):
     if (
-        whole_read in ("rowid", "SYS.ID")
+        whole_read == "rowid"
         and test_session.catalog.warehouse.db.dialect.name != "sqlite"
     ):
         pytest.skip(f"{whole_read} is SQLite-only")

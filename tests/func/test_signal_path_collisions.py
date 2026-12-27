@@ -586,14 +586,13 @@ def test_mutate_overwrites_top_level_double_underscore_column(
 
 def test_group_by_partition_and_auto_name_collisions(test_session):
     chain = dc.read_values(x=[1, 1, 2], z=["a", "a", "bb"], session=test_session)
-    with pytest.raises(DataChainColumnError, match="k"):
-        chain.group_by(
-            n=func.count(),
-            partition_by=[
-                func.string.length("z").label("k"),
-                func.cast("x", int).label("k"),
-            ],
-        )
+    length = func.string.length("z")
+    for cols in (
+        [length.label("k"), func.cast("x", int).label("k")],
+        ["x", length.label("x")],
+    ):
+        with pytest.raises(DataChainColumnError, match="duplicate partition_by column"):
+            chain.group_by(n=func.count(), partition_by=cols)
     with pytest.raises(DataChainColumnError, match="conflicts with aggregation"):
         chain.group_by(x=func.count(), partition_by="x")
 
@@ -828,6 +827,19 @@ def test_diff_status_col_rejects_case_insensitive_collision(test_session):
     c2 = dc.read_values(a=[1, 2], v=[10, 99], session=test_session)
     with pytest.raises(DataChainColumnError):
         c1.diff(c2, on="a", status_col="A", same=True)
+
+
+def test_names_differing_only_by_case_are_rejected_everywhere(test_session):
+    # Product choice: case-only leaf collisions are rejected on all backends so
+    # schemas stay portable between DuckDB and ClickHouse.
+    chain = dc.read_values(t=[1, 2], session=test_session)
+    with pytest.raises(DataChainColumnError, match="same export column as 't'"):
+        chain.mutate(T=C("t") * 10)
+
+
+def test_model_and_scalar_differing_only_by_case_keep_their_own_values(test_session):
+    chain = dc.read_values(m=[Inner(x=1)], M=[7], session=test_session)
+    assert chain.mutate(k=C("M") + 1).to_list("m.x", "M", "k") == [(1, 7, 8)]
 
 
 def _make_inner(id: int) -> Inner:

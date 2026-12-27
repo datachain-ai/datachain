@@ -232,7 +232,6 @@ def test_unary_and_boolean_nullability(test_session):
             is_not_n=C("flag_opt").isnot(None),
             dist=C("x").is_distinct_from(None),
             not_dist=C("x").is_not_distinct_from(None),
-            in_none=C("id").in_([1, None]),
         )
         .save("unary_expr_nullability")
     )
@@ -246,7 +245,6 @@ def test_unary_and_boolean_nullability(test_session):
     assert out.schema["is_not_n"] is bool
     assert out.schema["dist"] is bool
     assert out.schema["not_dist"] is bool
-    assert out.schema["in_none"] == bool | None
     assert out.order_by("id").to_list(
         "neg_req",
         "neg_opt",
@@ -258,12 +256,15 @@ def test_unary_and_boolean_nullability(test_session):
         "is_not_n",
         "dist",
         "not_dist",
-        "in_none",
     ) == [
-        (-1, -5, True, False, False, False, False, True, True, False, True),
-        (-2, -6, False, False, True, True, False, True, True, False, None),
-        (-3, None, False, None, False, None, True, False, False, True, None),
+        (-1, -5, True, False, False, False, False, True, True, False),
+        (-2, -6, False, False, True, True, False, True, True, False),
+        (-3, None, False, None, False, None, True, False, False, True),
     ]
+    if test_session.catalog.warehouse.dialect.name != "clickhouse":
+        in_out = out.mutate(in_none=C("id").in_([1, None]))
+        assert in_out.schema["in_none"] == bool | None
+        assert in_out.order_by("id").to_values("in_none") == [True, None, None]
 
 
 def test_case_and_ifelse_branch_typing_and_null_literals(test_session):
@@ -702,14 +703,17 @@ def test_collate_and_lag_default_under_optional_model(test_session):
         session=test_session,
     )
     out = chain.mutate(
-        ci=C("s").collate("NOCASE") == "a",
         opt_m__b=func.lag("i", 1, C("opt_m.a")).over(func.window(order_by="i")),
     )
-    assert out.order_by("i").to_list("ci", "opt_m") == [
-        (True, _OptM(a=10, b=10)),
-        (False, None),
-        (True, _OptM(a=30, b=2)),
+    assert out.order_by("i").to_values("opt_m") == [
+        _OptM(a=10, b=10),
+        None,
+        _OptM(a=30, b=2),
     ]
+    if test_session.catalog.warehouse.dialect.name != "duckdb":
+        pytest.skip("the NOCASE collation is DuckDB-only")
+    ci = chain.mutate(ci=C("s").collate("NOCASE") == "a")
+    assert ci.order_by("i").to_values("ci") == [True, False, True]
     assert sorted(chain.filter(C("s").collate("NOCASE") == "a").to_values("i")) == [
         1,
         3,

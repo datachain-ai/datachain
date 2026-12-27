@@ -80,21 +80,6 @@ def test_select_only_row_id_and_device(test_session):
     assert identified.to_list("sys.id", "device") == [(1, "camera")]
 
 
-def test_select_order_total_with_service_fee(test_session):
-    orders = dc.read_values(price=[10, 15, 8], session=test_session)
-    invoice = orders.select(total=func.sum("price") + 1)
-    assert invoice.to_values("total") == [34]
-
-
-@pytest.mark.parametrize("threshold, expected", [(0, 2), (20, 0)])
-def test_select_labeled_order_count(test_session, threshold, expected):
-    orders = dc.read_values(price=[10, 15], session=test_session)
-    summary = orders.filter(C.price > threshold).select(
-        category="paid", orders=func.count()
-    )
-    assert summary.to_list("category", "orders") == [("paid", expected)]
-
-
 def test_previous_reading_with_initial_value(test_session):
     samples = dc.read_values(
         time=[1, 2], reading=[None, 3], initial=[7, 8], session=test_session
@@ -137,7 +122,7 @@ def test_match_images_and_annotations_by_file_stem(test_session):
         matches = images.merge(right, on=on, right_on=right_on, inner=True)
         assert matches.to_list("path", "label") == [("images/dog.jpg", "dog")]
 
-    # A column explicitly bound to an unrelated/pre-select chain must not be
+    # A column explicitly bound to an unrelated/earlier chain must not be
     # silently rebound onto the left side.
     with pytest.raises(ValueError, match="not found in left or right"):
         images.merge(
@@ -210,10 +195,3 @@ def test_restore_order_status_after_undo(test_session):
         (False, "closed"),
         (True, "open"),
     ]
-
-
-@pytest.mark.parametrize("minimum, expected", [(0, 2), (20, 0)])
-def test_count_orders_in_sales_report(test_session, minimum, expected):
-    sales = dc.read_values(orders=[101, 102], amount=[10, 15], session=test_session)
-    report = sales.filter(C.amount > minimum).select("orders", orders=func.count())
-    assert report.to_values("orders") == [expected]

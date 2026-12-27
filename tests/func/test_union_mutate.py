@@ -1,6 +1,7 @@
 """User-scenario tests for ``mutate()`` over unions, optionals, and strict types."""
 
 import pytest
+import sqlalchemy as sa
 from pydantic import Field
 
 import datachain as dc
@@ -481,22 +482,13 @@ def test_mutate_rejects_unwindowed_aggregate_and_nullable_div_mod_into_required_
         )
 
 
-def test_mutate_nested_leaf_from_top_level_preserves_source_and_allows_reuse(
-    test_session,
-):
-    class _Pair(DataModel):
-        a: str
-        b: str | None = None
-
+def test_window_over_optional_model_stays_nullable_in_nested_mutate(test_session):
     chain = dc.read_values(
         id=[1, 2],
-        p=[_Pair(a="old1"), _Pair(a="old2")],
-        src=["x", "y"],
+        foo=[None, _Foo(a=2)],
+        output={"id": int, "foo": _Foo | None},
         session=test_session,
     )
-    updated = chain.mutate(p__a=C("src"), p__b=C("src")).order_by("id")
-    assert "src" in updated.schema
-    assert updated.to_list("id", "src", "p") == [
-        (1, "x", _Pair(a="x", b="x")),
-        (2, "y", _Pair(a="y", b="y")),
-    ]
+    running = sa.func.max(C("foo.a"), type_=sa.Integer).over(order_by=C("id"))
+    with pytest.raises(ValueError, match="nested column type"):
+        chain.mutate(foo__a=running)

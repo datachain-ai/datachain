@@ -196,6 +196,20 @@ def test_delta_validates_key_arity_and_duplicate_result_keys(test_session):
         )
 
 
+def test_delta_keyed_by_a_model_and_its_own_field(test_session):
+    keys = [DeltaKey(a=1, b="x"), DeltaKey(a=2, b="y"), DeltaKey(a=3, b="z")]
+    for values in ([10, 20], [10, 25, 30]):
+        res = _save_delta_version(
+            test_session,
+            "delta_model_and_field_src",
+            "delta_model_and_field_dst",
+            {"k": keys[: len(values)], "n": values},
+            {"delta_on": ["k", "k.a"]},
+            lambda c: c,
+        )
+        assert res.order_by("k.a").to_values("n") == values
+
+
 def test_delta_optional_model_scalar_key_handles_none_rows(test_session):
     def extract(meta: _Meta | None) -> int | None:
         return meta.id if meta is not None else None
@@ -362,3 +376,14 @@ def test_delta_rejects_case_insensitive_key_mutation_and_names_flat_map(test_ses
     )
     with pytest.raises(DataChainParamsError, match=r"flat_map\(\) can't change"):
         fm_src.flat_map(lambda id: [id + 100], output={"rid": int}).save("delta_ci_fm")
+    with pytest.raises(DataChainParamsError, match="delta key"):
+        fm_src.mutate(rid=C("id")).gen(lambda rid: [rid + 1], output={"rid": int}).save(
+            "delta_ci_gen"
+        )
+
+
+def test_mutate_after_dropping_nested_delta_key_rejected(test_session):
+    dc.read_values(id=[1], box=[_Box(x=1)], session=test_session).save("boxes")
+    chain = dc.read_dataset("boxes", delta=True, delta_on="box.x", session=test_session)
+    with pytest.raises(DataChainParamsError, match="delta key"):
+        chain.select("id").mutate(box__x=C("id") + 1)

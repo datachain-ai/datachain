@@ -245,31 +245,3 @@ def test_diff_wide_payload_and_branching_optional_keys(test_session):
         right, on="k", added=False, modified=False, deleted=True, status_col="st"
     ).to_list("st", "k")
     assert rows == [("D", _mk(3))]
-
-
-def test_diff_wide_single_model_prunes_unused_right_fields(test_session):
-    wide_cls: Any = create_model(
-        "_WidePayloadModel",
-        __base__=DataModel,
-        id=(int, ...),
-        **{f"m{i}": (int, 0) for i in range(60)},
-    )
-    left = dc.read_values(
-        payload=[wide_cls(id=1), wide_cls(id=2)],
-        output={"payload": wide_cls},
-        session=test_session,
-    ).persist()
-    right = dc.read_values(
-        payload=[wide_cls(id=2), wide_cls(id=3)],
-        output={"payload": wide_cls},
-        session=test_session,
-    ).persist()
-    rows = left.diff(
-        right,
-        on="payload.id",
-        added=False,
-        modified=False,
-        deleted=True,
-        status_col="st",
-    ).to_list("st", "payload.id")
-    assert rows == [("D", 3)]

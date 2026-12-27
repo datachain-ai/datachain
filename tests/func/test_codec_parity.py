@@ -333,6 +333,38 @@ def test_model_dict_key_check_edge_cases():
         assert encoded.column(0).to_pylist() == [rc.encode((early,))[0], None]
 
 
+class _Base(dc.DataModel):
+    x: int
+
+
+class _Derived(_Base):
+    y: int
+
+
+@pytest.mark.parametrize("value", (3, _Base(x=3)))
+def test_udf_returning_another_type_than_its_model_output_names_both(
+    test_session, value
+):
+    chain = dc.read_values(k=[1], session=test_session)
+    with pytest.raises(UdfError, match=r"'out'.*Expected _Derived, got"):
+        chain.map(out=lambda k: value, output=_Derived).to_list()
+
+
+def test_read_values_rejects_items_of_another_model(test_session):
+    for items in ([_Base(x=1), _Derived(x=2, y=3)], [_Derived(x=2, y=3), _Base(x=1)]):
+        with pytest.raises(DataChainParamsError, match="Expected model value of type"):
+            dc.read_values(item=items, session=test_session).to_list()
+
+
+def test_read_values_cuts_subclass_to_the_declared_model(test_session):
+    chain = dc.read_values(
+        item=[_Base(x=1), _Derived(x=2, y=3)],
+        output={"item": _Base},
+        session=test_session,
+    )
+    assert sorted(chain.to_values("item.x")) == [1, 2]
+
+
 def test_read_records_rejects_unknown_keys(test_session):
     with pytest.raises(DataChainParamsError, match="Unexpected keys in record: typo"):
         dc.read_records([{"x": 1, "typo": 2}], schema={"x": int}, session=test_session)
@@ -340,7 +372,7 @@ def test_read_records_rejects_unknown_keys(test_session):
     class Pt(BaseModel):
         x: int
 
-    with pytest.raises(UdfError, match="pt__x"):
+    with pytest.raises(UdfError, match=r"'pt'.*Expected Pt, got"):
         dc.read_values(k=[1], session=test_session).map(
             pt=lambda k: {"x": k}, output=Pt
         ).to_list()

@@ -422,10 +422,6 @@ def test_to_storage_rejects_cached_files_differing_only_by_inherited_md5(
     f2 = VideoFile(
         source="s3://bucket", path="dir/item.bin", version="v1", etag="same", md5="m2"
     )
-    catalog = test_session.catalog
-    for f, data in ((f1, b"one"), (f2, b"two")):
-        f._set_stream(catalog, caching_enabled=True)
-        catalog.cache.store_data(f, data)
 
     files = [f2, f1] if reverse else [f1, f2]
     chain = dc.read_values(
@@ -509,3 +505,12 @@ def test_export_unversioned_file_before_and_after_checksum(test_session, tmp_pat
     output = tmp_path / "out"
     files.to_storage(output, placement="filepath")
     assert (output / "report.txt").read_bytes() == b"test"
+
+
+@pytest.mark.parametrize("placement", ["filepath", "fullpath"])
+def test_to_storage_rejects_two_etags_of_one_path(test_session, tmp_path, placement):
+    files = [File(source="s3://b", path="a.txt", etag=etag) for etag in ("e1", "e2")]
+    chain = dc.read_values(file=files, session=test_session)
+    with pytest.raises(ValueError, match="same destination path"):
+        chain.to_storage(tmp_path / "out", placement=placement)
+    assert not (tmp_path / "out").exists()

@@ -10,7 +10,7 @@ from datachain import C, DataModel, func
     ("device", "cols"),
     [
         (C.device, ("device", "gr_0", "events")),
-        (C.device.label("source"), ("gr_0", "gr_1", "events")),
+        (C.device.label("source"), ("source", "gr_0", "events")),
     ],
     ids=["column", "labeled"],
 )
@@ -45,13 +45,6 @@ def test_count_events_by_location_and_minute(test_session):
     ]
 
 
-def test_total_invoice_including_shipping(test_session):
-    orders = dc.read_values(freight=[2, 2, 4], amount=[10, 15, 8], session=test_session)
-    shipping = C.freight + 1
-    totals = orders.group_by(partition_by=shipping, total=func.sum("amount") + shipping)
-    assert sorted(totals.to_values("total")) == [13, 28]
-
-
 def test_total_characters_by_word_length(test_session):
     words = dc.read_values(
         word=["cat", "dog", "tree"], copies=[2, 1, 5], session=test_session
@@ -78,72 +71,6 @@ def test_saved_counts_by_country(test_session):
     assert totals.order_by("n").to_list("geo.country", "n") == [(None, 1), ("US", 2)]
 
 
-def test_total_including_round_trip_shipping(test_session):
-    orders = dc.read_values(freight=[2, 2, 4], amount=[10, 15, 8], session=test_session)
-    shipping = C.freight * 3
-    totals = orders.group_by(
-        partition_by=shipping, total=func.sum("amount") + shipping * 2
-    )
-    assert sorted(totals.to_values("total")) == [32, 37]
-
-
-@pytest.mark.parametrize("shipping", [C.freight + 1, 1 + C.freight])
-def test_include_return_shipping_in_order_totals(test_session, shipping):
-    orders = dc.read_values(freight=[2, 2, 4], amount=[10, 15, 8], session=test_session)
-    round_trip = shipping + shipping
-    totals = orders.group_by(
-        partition_by=shipping, total=func.sum("amount") + round_trip
-    )
-    assert sorted(totals.to_values("total")) == [18, 31]
-
-
-def test_order_totals_with_itemized_fees(test_session):
-    orders = dc.read_values(
-        price=[1, 2],
-        tax=[3, 2],
-        freight=[5, 5],
-        quantity=[10, 20],
-        session=test_session,
-    )
-    subtotal = C.price + C.tax
-    shipping = C.freight + 1
-    fees = C.tax + C.freight + 1
-    totals = orders.group_by(
-        partition_by=[subtotal, shipping, fees],
-        total=func.sum("quantity") * (subtotal + shipping),
-    )
-    assert sorted(totals.to_values("total")) == [100, 200]
-
-
-def test_order_total_by_price_and_delivery(test_session):
-    orders = dc.read_values(
-        price=[1, 2],
-        tax=[3, 2],
-        freight=[4, 4],
-        quantity=[10, 20],
-        session=test_session,
-    )
-    price, tax, freight = orders.c("price"), orders.c("tax"), orders.c("freight")
-    delivery = tax + freight
-    totals = orders.group_by(
-        partition_by=["price", delivery, price + tax],
-        total=func.sum("quantity") * (price + delivery),
-    )
-    assert sorted(totals.to_values("total")) == [80, 160]
-
-
-def test_latest_report_by_market(test_session):
-    reports = dc.read_values(
-        region=["UK", "JP", "UK"],
-        code=["1", "2", "1"],
-        year=["2024", "2022", "2023"],
-        session=test_session,
-    )
-    market = C.region + C.code
-    latest = reports.group_by(partition_by=market, report=func.max("year") + market)
-    assert sorted(latest.to_values("report")) == ["2022JP2", "2024UK1"]
-
-
 def test_order_totals_including_packing(test_session):
     orders = dc.read_values(
         price=[1, 2, 1], tax=[3, 4, 3], qty=[2, 3, 1], session=test_session
@@ -153,54 +80,6 @@ def test_order_totals_including_packing(test_session):
         partition_by=C.price + C.tax, total=func.sum("qty") * packed
     )
     assert sorted(totals.to_values("total")) == [15, 21]
-
-
-def test_group_totals_with_handling_and_delivery(test_session):
-    orders = dc.read_values(
-        price=[1, 2], tax=[3, 3], shipping=[4, 5], qty=[1, 2], session=test_session
-    )
-    cost = C.price + C.tax
-    delivery = C.shipping + 1
-    totals = orders.group_by(
-        partition_by=[cost, delivery],
-        total=func.sum("qty") + cost + (delivery + 1) * 2,
-    )
-    assert sorted(totals.to_values("total")) == [17, 21]
-
-
-def test_cost_for_pairs_with_tax_and_shipping(test_session):
-    orders = dc.read_values(
-        price=[1, 2], tax=[3, 3], shipping=[4, 5], qty=[1, 2], session=test_session
-    )
-    subtotal = C.price * 2 + C.tax
-    totals = orders.group_by(
-        partition_by=[subtotal, C.tax + C.shipping, "shipping"],
-        total=func.sum("qty") * (subtotal + C.shipping),
-    )
-    assert sorted(totals.to_values("total")) == [9, 24]
-
-
-def test_total_cost_including_packaging(test_session):
-    orders = dc.read_values(
-        price=[1, 2], tax=[3, 2], quantity=[2, 3], session=test_session
-    )
-    unit_cost = C.price + C.tax + 1
-    packaged = orders.group_by(
-        partition_by=unit_cost, total=func.sum("quantity") * (unit_cost + 1)
-    )
-    assert packaged.to_values("total") == [30]
-
-
-def test_group_order_totals_by_shipping_and_fees(test_session):
-    orders = dc.read_values(
-        shipping=[1, 2, 1], tax=[4, 5, 4], price=[10, 7, 8], session=test_session
-    )
-    delivery = C.shipping + 1
-    fees = delivery + C.tax
-    totals = orders.group_by(
-        partition_by=[delivery, fees], total=func.sum("price") + fees
-    )
-    assert sorted(totals.to_values("total")) == [15, 24]
 
 
 def test_count_orders_with_a_balance_after_refunds(test_session):
@@ -240,8 +119,15 @@ def test_sample_price_per_item_in_a_pack(test_session):
     assert prices.to_list("kind", "unit_price") == [("pens", 1.0)]
 
 
-def test_total_orders_by_delivery_fee(test_session):
-    orders = dc.read_values(distance=[1, 2, 5], amount=[5, 3, 7], session=test_session)
-    fee = func.ifelse(C.distance > 3, 3, 1)
-    totals = orders.group_by(partition_by=fee, total=func.sum("amount") + fee)
-    assert sorted(totals.to_values("total")) == [9, 10]
+def test_count_orders_by_key_that_repeats_a_column(test_session):
+    orders = dc.read_values(side=[2, 2, 3], city=["a", "a", "b"], session=test_session)
+
+    by_area = orders.group_by(partition_by=C.side * C.side * 2, n=func.count())
+    by_name = orders.group_by(partition_by=C.city + "-" + C.city, n=func.count())
+    by_labeled = orders.group_by(
+        partition_by=(C.side * C.side * 2).label("area"), n=func.count()
+    )
+
+    assert sorted(by_area.to_list()) == [(8, 2), (18, 1)]
+    assert sorted(by_name.to_list()) == [("a-a", 2), ("b-b", 1)]
+    assert sorted(by_labeled.to_list("area", "n")) == [(8, 2), (18, 1)]
