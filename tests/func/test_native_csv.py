@@ -338,3 +338,64 @@ def test_native_csv_p0_p1_regressions(tmp_path, test_session):
             session=test_session,
             settings={"native_scan": "require"},
         ).to_list("id", "x")
+
+
+def test_native_csv_leading_blank_line_float_whitespace_and_pii_redaction(
+    tmp_path, test_session
+):
+    # 1. Leading blank line before CSV header (plain and UTF-8 BOM) declines to Python
+    for fname, raw in (
+        ("lead_blank.csv", b"\nname,city\nann,NYC\n"),
+        ("lead_blank_bom.csv", b"\xef\xbb\xbf\r\nname,city\nann,NYC\n"),
+    ):
+        p = tmp_path / fname
+        p.write_bytes(raw)
+        with pytest.raises(
+            NativeScanDeclined, match="leading blank line before CSV header"
+        ):
+            dc.read_csv(
+                p.as_uri(),
+                source=False,
+                session=test_session,
+                settings={"native_scan": "require"},
+            ).to_list("name", "city")
+        assert dc.read_csv(
+            p.as_uri(),
+            source=False,
+            session=test_session,
+            settings={"native_scan": "auto"},
+        ).to_list("name", "city") == [("ann", "NYC")]
+
+    # 2. Quoted "\n3.0\n" float token is rejected natively (matches PyArrow)
+    pad = "x" * 100
+    nl_flt = tmp_path / "nl_flt.csv"
+    nl_flt.write_text(
+        "id,f,pad\n" + f"1,1.5,{pad}\n" * 11_000 + f'2,"\n3.0\n",{pad}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(NativeScanDeclined, match="local native csv scan failed"):
+        dc.read_csv(
+            nl_flt.as_uri(),
+            source=False,
+            session=test_session,
+            settings={"native_scan": "require"},
+        ).to_list("id", "f")
+
+    # 3. Malformed CSV row PII content must NOT leak into NativeScanDeclined
+    pii_marker = "PII_ROW_MARKER_999_88_7777"
+    pii_csv = tmp_path / "pii_malformed.csv"
+    pii_csv.write_text(
+        "id,note,pad\n"
+        + f"1,ok,{pad}\n" * 11_000
+        + f"2,{pii_marker},extra_unexpected_col,{pad}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(NativeScanDeclined) as exc_info:
+        dc.read_csv(
+            pii_csv.as_uri(),
+            source=False,
+            session=test_session,
+            settings={"native_scan": "require"},
+        ).to_list("id", "note")
+    assert pii_marker not in str(exc_info.value)
+    assert "local native csv scan failed:" in str(exc_info.value)

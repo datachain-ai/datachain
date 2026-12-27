@@ -567,6 +567,9 @@ def _build_hive_join(
 _CSV_TRUE_LITS = ("1", "True", "TRUE", "true")
 _CSV_FALSE_LITS = ("0", "False", "FALSE", "false")
 _CSV_INT_RE = r"-?[0-9]+|0[xX][0-9a-fA-F]+"
+_CSV_FLOAT_RE = (
+    r"[+-]?(([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?|(?i:inf(inity)?|nan))"
+)
 
 
 def _csv_col_expr(col: Any, col_spec: Any) -> Any:
@@ -588,7 +591,9 @@ def _csv_col_expr(col: Any, col_spec: Any) -> Any:
         )
     elif isinstance(st, dc_types.Float):
         check = (
-            sa.not_(func.contains(col, sa.literal("_"))),
+            func.regexp_full_match(
+                func.trim(col, sa.literal(" \t")), sa.literal(_CSV_FLOAT_RE)
+            ),
             sa.cast(col, st),
             f"Invalid CSV float in {col_spec.name}",
         )

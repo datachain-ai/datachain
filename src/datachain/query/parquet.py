@@ -82,6 +82,27 @@ _CSV_COMPRESSED_SUFFIXES = (
 )
 
 
+def _check_csv_leading_blank(file: File, local_uri: str | None) -> None:
+    """Decline native CSV when a file begins with a blank line (after optional BOM)."""
+    if local_uri is not None:
+        try:
+            with open(local_uri, "rb") as f:
+                head = f.read(4)
+        except OSError:
+            return
+    else:
+        try:
+            assert file._catalog is not None
+            client = file._catalog.get_client(file.source)
+            head = client.fs.cat_file(file.get_fs_path(), start=0, end=4)
+        except Exception:  # noqa: BLE001
+            raise NativeScanDeclined(("unable to inspect remote CSV header",)) from None
+    if head.removeprefix(b"\xef\xbb\xbf")[:1] in (b"\r", b"\n"):
+        raise NativeScanDeclined(
+            ("leading blank line before CSV header requires Python",)
+        )
+
+
 class NativeScanDeclined(DataChainError):  # noqa: N818
     """Raised when ``native_scan='require'`` and a file scan cannot run natively."""
 
@@ -369,6 +390,9 @@ def _iter_manifest_files(
         "sys__id",
     ]
     manifest_q = sa.select(*(src.c[n] for n in stream_cols)).select_from(src)
+    csv_header = plan.format == "csv" and bool(
+        dict(plan.format_options).get("header", False)
+    )
     with safe_closing(
         wh.dataset_select_paginated(manifest_q, page_size=eff_page)
     ) as it:
@@ -439,7 +463,10 @@ def _iter_manifest_files(
                         list(pool.map(lambda f: f.ensure_cached(), to_cache))
             for pf in page_files:
                 assert pf.file is not None
-                if allow_local and (local_uri := _resolve_local_path(pf.file)):
+                local_uri = _resolve_local_path(pf.file) if allow_local else None
+                if csv_header:
+                    _check_csv_leading_blank(pf.file, local_uri)
+                if local_uri:
                     pf = replace(pf, uri=local_uri, is_remote=False)
                 if meta_cols:
                     meta_vals = {
@@ -641,15 +668,22 @@ def _materialize_batches(
                             redact_url_secrets(str(v_exc)),
                         )
                     msg = str(exc)
-                    if (
-                        not isinstance(exc, FileChangedError)
-                        and "NULL value in non-nullable" not in msg
-                        and "NULL sys.rand" not in msg
+                    if not isinstance(exc, FileChangedError) and (
+                        plan.format != "parquet"
+                        or (
+                            "NULL value in non-nullable" not in msg
+                            and "NULL sys.rand" not in msg
+                        )
                     ):
                         kind = "remote" if batch.is_remote else "local"
+                        reason = (
+                            f"{kind} native {plan.format} scan failed: "
+                            f"{type(exc).__name__}"
+                            if plan.format in ("csv", "jsonl")
+                            else f"{kind} native scan failed: {redact_url_secrets(msg)}"
+                        )
                         raise NativeScanDeclined(
-                            (f"{kind} native scan failed: {redact_url_secrets(msg)}",),
-                            runtime_failure=True,
+                            (reason,), runtime_failure=True
                         ) from None
                     raise
                 else:
