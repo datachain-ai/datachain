@@ -5,12 +5,21 @@ import datetime as dt
 import io
 import json
 import math
+from typing import Annotated
 
 import pyarrow.parquet as pq
 import pytest
-from pydantic import BaseModel
+from pydantic import (
+    BaseModel,
+    Field,
+    PlainSerializer,
+    RootModel,
+    computed_field,
+    field_validator,
+)
 
 import datachain as dc
+from datachain import func
 from datachain.lib.arrow_format import (
     DATACHAIN_FORMAT_VERSION_PARQUET_KEY,
     DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY,
@@ -439,3 +448,179 @@ def test_native_export_atomic_on_udf_failure(tmp_path, test_session):
         with pytest.raises(RuntimeError, match="boom"):
             getattr(chain.map(w=boom).settings(native_scan="require"), method)(p)
         assert p.read_bytes() == before
+
+
+class _ExcludedFieldModel(BaseModel):
+    a: int
+    hidden_val: str = Field(exclude=True)
+
+
+class _ComputedFieldModel(BaseModel):
+    a: int
+
+    @computed_field
+    @property
+    def dbl(self) -> int:
+        return self.a * 2
+
+
+class _ValidatedModel(BaseModel):
+    s: str
+
+    @field_validator("s")
+    @classmethod
+    def _upper(cls, v: str) -> str:
+        return v.upper()
+
+
+class _AnnotatedSerModel(BaseModel):
+    n: Annotated[int, PlainSerializer(lambda x: f"#{x}", return_type=str)]
+
+
+class _CustomDumpModel(BaseModel):
+    a: int
+
+    def model_dump(self, **kwargs):
+        return {"z": self.a}
+
+
+class _StrRoot(RootModel[str]):
+    pass
+
+
+def test_native_export_parquet_null_rewrite_hive_and_glob_paths(tmp_path, test_session):
+    chain = dc.read_values(
+        year=[1, None],
+        xs=[[1], []],
+        output={"year": int, "xs": list[int]},
+        session=test_session,
+    ).order_by("year")
+
+    # Hive-style directory name must NOT inject or overwrite columns during rewrite.
+    hive_dir = tmp_path / "year=2026"
+    hive_dir.mkdir()
+    p_hive_n = hive_dir / "native.parquet"
+    p_hive_p = hive_dir / "py.parquet"
+    chain.settings(native_scan="require").to_parquet(p_hive_n)
+    chain.settings(native_scan="off").to_parquet(p_hive_p)
+
+    assert pq.read_table(p_hive_n).to_pydict() == pq.read_table(p_hive_p).to_pydict()
+    assert pq.read_table(p_hive_n).column("year").to_pylist() == [1, None]
+    m_n = SignalSchema.deserialize(
+        json.loads(
+            pq.read_schema(p_hive_n).metadata[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY]
+        )
+    ).values
+    assert m_n == {"year": int | None, "xs": list[int]}
+
+    # Glob metacharacters in path must NOT break read_parquet during rewrite.
+    glob_dir = tmp_path / "runs[ab]"
+    glob_dir.mkdir()
+    p_glob = glob_dir / "out.parquet"
+    chain.settings(native_scan="require").to_parquet(p_glob)
+    assert pq.read_table(p_glob).column("year").to_pylist() == [1, None]
+
+
+def test_native_export_jsonl_pydantic_customizations_and_null_model(
+    tmp_path, test_session
+):
+    cases = [
+        dc.read_values(
+            m=[_ExcludedFieldModel(a=1, hidden_val="pw")], session=test_session
+        ),
+        dc.read_values(m=[_ComputedFieldModel(a=2)], session=test_session),
+        dc.read_values(m=[_ValidatedModel(s="abc")], session=test_session),
+        dc.read_values(m=[_AnnotatedSerModel(n=3)], session=test_session),
+        dc.read_values(m=[_CustomDumpModel(a=4)], session=test_session),
+        dc.read_values(m=[_StrRoot("hi")], session=test_session),
+    ]
+    for i, c in enumerate(cases):
+        with pytest.raises(NativeScanDeclined):
+            c.settings(native_scan="require").to_jsonl(tmp_path / f"req_{i}.jsonl")
+        p_auto = tmp_path / f"auto_{i}.jsonl"
+        p_off = tmp_path / f"off_{i}.jsonl"
+        c.settings(native_scan="auto").to_jsonl(p_auto)
+        c.settings(native_scan="off").to_jsonl(p_off)
+        assert p_auto.read_bytes() == p_off.read_bytes()
+
+    # Non-optional DataModel holding all-NULL row -> {"m":null}
+    null_m = dc.read_values(m=[None], output={"m": _Inner}, session=test_session)
+    p_mn = tmp_path / "null_m_native.jsonl"
+    p_mp = tmp_path / "null_m_py.jsonl"
+    null_m.settings(native_scan="require").to_jsonl(p_mn)
+    null_m.settings(native_scan="off").to_jsonl(p_mp)
+    assert p_mn.read_bytes() == p_mp.read_bytes() == b'{"m":null}'
+
+
+def test_native_export_null_float_default_and_hugeint_parity(tmp_path, test_session):
+    # func.avg on empty filtered group -> SQL NULL decoded as NaN by RowCodec
+    avg_chain = (
+        dc.read_values(x=[1.0], session=test_session)
+        .filter(dc.C("x") < 0)
+        .group_by(y=func.avg("x"))
+    )
+    for ext, method in [
+        ("parquet", "to_parquet"),
+        ("csv", "to_csv"),
+        ("jsonl", "to_jsonl"),
+    ]:
+        pn = tmp_path / f"avg_n.{ext}"
+        pp = tmp_path / f"avg_p.{ext}"
+        getattr(avg_chain.settings(native_scan="require"), method)(pn)
+        getattr(avg_chain.settings(native_scan="off"), method)(pp)
+        if ext == "parquet":
+            assert _same_val(
+                pq.read_table(pn).column("y").to_pylist(),
+                pq.read_table(pp).column("y").to_pylist(),
+            )
+            assert math.isnan(pq.read_table(pn).column("y").to_pylist()[0])
+        else:
+            assert pn.read_bytes() == pp.read_bytes()
+
+    # SUM(BIGINT) producing HUGEINT >= 2**63 in JSONL
+    sum_chain = dc.read_values(x=[2**62, 2**62], session=test_session).group_by(
+        y=func.sum("x")
+    )
+    p_sn = tmp_path / "sum_n.jsonl"
+    p_sp = tmp_path / "sum_p.jsonl"
+    sum_chain.settings(native_scan="require").to_jsonl(p_sn)
+    sum_chain.settings(native_scan="off").to_jsonl(p_sp)
+    assert p_sn.read_bytes() == p_sp.read_bytes() == b'{"y":9223372036854775808}'
+
+
+def test_native_export_validation_order_and_csv_option_edge_cases(
+    tmp_path, test_session
+):
+    chain = dc.read_values(x=[1, -2], session=test_session).order_by("x")
+
+    # delimiter=None normalizes to ","
+    p_dn = tmp_path / "delim_none_n.csv"
+    p_dp = tmp_path / "delim_none_p.csv"
+    chain.settings(native_scan="require").to_csv(p_dn, delimiter=None)
+    chain.settings(native_scan="off").to_csv(p_dp, delimiter=None)
+    assert p_dn.read_bytes() == p_dp.read_bytes()
+
+    # save=None does not error when native_scan="off"
+    chain.settings(native_scan="off").to_csv(tmp_path / "save_none.csv", save=None)
+
+    # Unsafe delimiter "-" declines cleanly
+    with pytest.raises(NativeScanDeclined):
+        chain.settings(native_scan="require").to_csv(
+            tmp_path / "dash.csv", delimiter="-"
+        )
+
+    # Validation errors always raise ValueError (never NativeScanDeclined)
+    with pytest.raises(ValueError, match="chunk_size"):
+        chain.settings(native_scan="require").to_parquet(
+            tmp_path / "c0.parquet", chunk_size=0
+        )
+    with pytest.raises(ValueError, match="chunk_size"):
+        chain.settings(native_scan="require").to_csv(tmp_path / "c0.csv", chunk_size=0)
+    with pytest.raises(ValueError, match="Unsupported write mode"):
+        chain.settings(native_scan="require").to_parquet(
+            tmp_path / "m.parquet", mode="bad"
+        )
+    with pytest.raises(ValueError, match="Unsupported write mode"):
+        chain.settings(native_scan="require").to_csv(tmp_path / "m.csv", mode="bad")
+    with pytest.raises(ValueError, match="stream target"):
+        chain.settings(native_scan="require").to_parquet(io.BytesIO(), mode="create")

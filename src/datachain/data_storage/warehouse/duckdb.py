@@ -1296,8 +1296,8 @@ class DuckDBDatabaseEngine(DatabaseEngine):
 
     def copy_query_to_file(
         self,
-        projections_sql: str,
         query: "Select",
+        projections_sql: str,
         path: str,
         fmt: str,
         options_sql: str = "",
@@ -1316,7 +1316,7 @@ class DuckDBDatabaseEngine(DatabaseEngine):
         self, projections_sql: str, query: "Select", tmp_pq: str
     ) -> None:
         self.copy_query_to_file(
-            projections_sql, query, tmp_pq, "PARQUET", "COMPRESSION ZSTD"
+            query, projections_sql, tmp_pq, "PARQUET", "COMPRESSION ZSTD"
         )
 
     def claim_writer_no(self, parts_table_name: str) -> int:
@@ -1723,7 +1723,7 @@ class DuckDBWarehouse(AbstractWarehouse):
         fmt: str,
         options_sql: str = "",
     ) -> None:
-        self.db.copy_query_to_file(projections_sql, query, path, fmt, options_sql)
+        self.db.copy_query_to_file(query, projections_sql, path, fmt, options_sql)
 
     def supports_remote_native_scan(self) -> bool:
         from datachain.data_storage.warehouse.duckdb_parquet import ensure_httpfs

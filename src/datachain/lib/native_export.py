@@ -2,16 +2,19 @@
 
 import base64
 import csv
+import datetime as dt
+import math
 import os
 import shutil
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
-from typing import TYPE_CHECKING, Any, BinaryIO, get_args, get_origin
+from typing import TYPE_CHECKING, Annotated, Any, BinaryIO, get_args, get_origin
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import sqlalchemy as sa
 from fsspec.implementations.local import LocalFileSystem
+from pydantic import BaseModel, RootModel
 
 from datachain.client.publish import staged_file, target_client
 from datachain.lib.arrow_format import (
@@ -27,7 +30,6 @@ from datachain.lib.signal_schema import SignalSchema
 from datachain.query.parquet import NativeScanDeclined, resolve_native_scan_mode
 
 if TYPE_CHECKING:
-    from pydantic import BaseModel
     from sqlalchemy.sql.selectable import Select
 
     from datachain.lib.dc.datachain import DataChain
@@ -48,12 +50,15 @@ _CSV_SCALAR_SQL: dict[pa.DataType, str] = {
     pa.bool_(): "BOOLEAN",
 }
 
-_JSONL_SCALAR_SQL: dict[type, str] = {
-    int: "BIGINT",
+_JSONL_SCALAR_SQL: dict[type, str | None] = {
+    int: None,  # Keep native integer width (supports HUGEINT/UBIGINT >= 2**63).
     float: "DOUBLE",
     str: "VARCHAR",
     bool: "BOOLEAN",
 }
+
+# Delimiters that can appear inside numbers/booleans or conflict with CSV quoting.
+_CSV_UNSAFE_DELIMITERS = frozenset({'"', "\\", "-", "+", ".", "e", "E", "t", "f"})
 
 
 class _DeclineError(Exception):
@@ -66,6 +71,53 @@ def _quote_ident(name: str) -> str:
 
 def _sql_str(val: str) -> str:
     return "'" + val.replace("'", "''") + "'"
+
+
+def _escape_glob_sql(path: str) -> str:
+    """Escape DuckDB read_parquet glob metacharacters (*, ?, [) and SQL quotes."""
+    escaped = path.replace("[", "[[]").replace("*", "[*]").replace("?", "[?]")
+    return _sql_str(escaped)
+
+
+def _sql_default_literal(default: Any, duck_type: str | None) -> str | None:
+    res: str | None = None
+    if isinstance(default, bool):
+        res = "TRUE" if default else "FALSE"
+    elif isinstance(default, int):
+        res = str(default)
+    elif isinstance(default, float):
+        if math.isnan(default):
+            res = "CAST('nan' AS DOUBLE)"
+        elif math.isinf(default):
+            res = "CAST('inf' AS DOUBLE)" if default > 0 else "CAST('-inf' AS DOUBLE)"
+        else:
+            res = f"CAST({default!r} AS DOUBLE)"
+    elif isinstance(default, str):
+        res = _sql_str(default)
+    elif isinstance(default, bytes):
+        res = f"from_hex({_sql_str(default.hex())})"
+    elif isinstance(default, dt.datetime):
+        iso = default.astimezone(dt.UTC).strftime("%Y-%m-%d %H:%M:%S.%f+00")
+        res = f"TIMESTAMPTZ {_sql_str(iso)}"
+    elif isinstance(default, list) and not default and duck_type is not None:
+        res = f"CAST([] AS {duck_type})"
+    return res
+
+
+def _col_expr(
+    warehouse: Any, col: Any, duck_type: str | None, *, cast_expr: bool = True
+) -> str:
+    ident = f"__dc_src.{_quote_ident(col.name)}"
+    expr = f"CAST({ident} AS {duck_type})" if (cast_expr and duck_type) else ident
+    default = warehouse.column_default(col.type)
+    if default is not None:
+        sql_def = _sql_default_literal(default, duck_type)
+        if sql_def is None:
+            raise _DeclineError(
+                f"column {col.name!r} default {default!r} is not supported natively"
+            )
+        return f"COALESCE({expr}, {sql_def})"
+    return expr
 
 
 def _arrow_to_duckdb_type(
@@ -92,11 +144,8 @@ def _check_base_eligibility(
     chain: "DataChain",
     target: File | BinaryIO,
     fs_kwargs: dict[str, Any] | None,
-) -> str | None:
-    """Return native mode ('auto'/'require'), None when 'off', or raise."""
-    mode = resolve_native_scan_mode(chain._query.ext_settings)
-    if mode == "off":
-        return None
+) -> None:
+    """Validate warehouse and local-file target, or raise _DeclineError."""
     warehouse = chain.session.catalog.warehouse
     if not getattr(warehouse, "supports_local_native_export", False):
         raise _DeclineError("warehouse does not support local native export")
@@ -105,7 +154,6 @@ def _check_base_eligibility(
     client = target_client(target, fs_kwargs)
     if not isinstance(client.fs, LocalFileSystem):
         raise _DeclineError("target is not on the local filesystem")
-    return mode
 
 
 @contextmanager
@@ -132,31 +180,34 @@ def _parquet_kv_options_sql(pa_schema: pa.Schema, marked: SignalSchema) -> str:
     return f"COMPRESSION ZSTD, KV_METADATA {{{kv_items}}}"
 
 
-def _actual_null_free_from_parquet(path: str, pa_schema: pa.Schema) -> set[str]:
+def _actual_null_free_from_parquet(
+    path: str, pa_schema: pa.Schema, check_names: set[str]
+) -> set[str]:
     pf = pq.ParquetFile(path)
     meta = pf.metadata
     if meta.num_row_groups == 0:
         return set(pa_schema.names)
-    null_free: set[str] = set()
+    null_free: set[str] = set(pa_schema.names) - check_names
     for idx, field in enumerate(pa_schema):
+        if field.name not in check_names:
+            continue
         is_list = isinstance(field.type, pa.ListType)
         has_nulls = False
-        needs_exact_check = False
         for rg_idx in range(meta.num_row_groups):
             stats = meta.row_group(rg_idx).column(idx).statistics
             if stats is None or not stats.has_null_count:
-                needs_exact_check = True
-                break
-            if stats.null_count > 0:
-                if is_list:
-                    # Parquet list null_count includes empty lists and null elements.
-                    needs_exact_check = True
+                if pf.read_row_group(rg_idx, columns=[field.name]).column(0).null_count:
+                    has_nulls = True
                     break
-                has_nulls = True
-                break
-        if needs_exact_check:
-            col = pq.read_table(path, columns=[field.name]).column(0)
-            has_nulls = col.null_count > 0
+                continue
+            if stats.null_count > 0:
+                if not is_list:
+                    has_nulls = True
+                    break
+                # Parquet list null_count includes empty lists and null elements.
+                if pf.read_row_group(rg_idx, columns=[field.name]).column(0).null_count:
+                    has_nulls = True
+                    break
         if not has_nulls:
             null_free.add(field.name)
     return null_free
@@ -195,12 +246,12 @@ def _resolve_parquet_plan(
         raise _DeclineError("schema/column mismatch for native Parquet export")
     duck_types: list[str] = []
     for field in pa_schema:
-        dt = _arrow_to_duckdb_type(field.type, _PARQUET_SCALAR_SQL)
-        if dt is None:
+        dt_sql = _arrow_to_duckdb_type(field.type, _PARQUET_SCALAR_SQL)
+        if dt_sql is None:
             raise _DeclineError(
                 f"column {field.name!r} type {field.type} is not supported natively"
             )
-        duck_types.append(dt)
+        duck_types.append(dt_sql)
     return signal_schema, pa_schema, db_signals, duck_types
 
 
@@ -233,56 +284,62 @@ def try_native_export_parquet(
             is_directory=is_directory,
             extra_kwargs=extra_kwargs,
         )
+        warehouse = chain.session.catalog.warehouse
+        optimistic_marked = SignalSchema(
+            optional_unless_null_free(signal_schema.values, set(pa_schema.names))
+        )
+        downgradeable = {
+            name
+            for name, anno in signal_schema.values.items()
+            if not ModelStore.is_pydantic(anno) and not unwrap_optional(anno)[1]
+        } & set(pa_schema.names)
+        options_sql = _parquet_kv_options_sql(pa_schema, optimistic_marked)
+
+        committed: list[File] = []
+        with (
+            staged_file(target, fs_kwargs, mode=mode, committed=committed) as staged,
+            _export_select_query(chain, db_signals) as query,
+        ):
+            selected = list(query.selected_columns)
+            if len(selected) != len(pa_schema):
+                raise _DeclineError("selected column count mismatch")
+            projections = ", ".join(
+                f"{_col_expr(warehouse, col, dt_sql)} AS {_quote_ident(f.name)}"
+                for col, f, dt_sql in zip(selected, pa_schema, duck_types, strict=True)
+            )
+            warehouse.copy_query_to_file(
+                query, projections, staged, "PARQUET", options_sql
+            )
+
+            if downgradeable:
+                actual_nf = _actual_null_free_from_parquet(
+                    staged, pa_schema, downgradeable
+                )
+                actual_marked = SignalSchema(
+                    optional_unless_null_free(signal_schema.values, actual_nf)
+                )
+                if actual_marked.serialize() != optimistic_marked.serialize():
+                    rewritten = staged + ".rewrite.parquet"
+                    new_opts = _parquet_kv_options_sql(pa_schema, actual_marked)
+                    col_list = ", ".join(_quote_ident(f.name) for f in pa_schema)
+                    src_expr = (
+                        f"{col_list} FROM read_parquet("
+                        f"{_escape_glob_sql(staged)}, hive_partitioning=false)"
+                    )
+                    rewrite_q: sa.Select[Any] = sa.select(sa.literal_column(src_expr))
+                    try:
+                        warehouse.copy_query_to_file(
+                            rewrite_q, col_list, rewritten, "PARQUET", new_opts
+                        )
+                        os.replace(rewritten, staged)
+                    except BaseException:
+                        with suppress(OSError):
+                            os.unlink(rewritten)
+                        raise
     except _DeclineError as exc:
         if native_mode == "require":
             raise NativeScanDeclined([str(exc)]) from None
         return None
-
-    warehouse = chain.session.catalog.warehouse
-    optimistic_marked = SignalSchema(
-        optional_unless_null_free(signal_schema.values, set(pa_schema.names))
-    )
-    could_have_null_downgrade = (
-        optional_unless_null_free(signal_schema.values, ()) != optimistic_marked.values
-    )
-    options_sql = _parquet_kv_options_sql(pa_schema, optimistic_marked)
-
-    committed: list[File] = []
-    with (
-        _export_select_query(chain, db_signals) as query,
-        staged_file(target, fs_kwargs, mode=mode, committed=committed) as staged,
-    ):
-        selected = list(query.selected_columns)
-        if len(selected) != len(pa_schema):
-            if native_mode == "require":
-                raise NativeScanDeclined(["selected column count mismatch"])
-            return None
-        projections = ", ".join(
-            f"CAST(__dc_src.{_quote_ident(col.name)} AS {dt}) AS {_quote_ident(f.name)}"
-            for col, f, dt in zip(selected, pa_schema, duck_types, strict=True)
-        )
-        warehouse.copy_query_to_file(query, projections, staged, "PARQUET", options_sql)
-
-        if could_have_null_downgrade:
-            actual_nf = _actual_null_free_from_parquet(staged, pa_schema)
-            actual_marked = SignalSchema(
-                optional_unless_null_free(signal_schema.values, actual_nf)
-            )
-            if actual_marked.serialize() != optimistic_marked.serialize():
-                rewritten = staged + ".rewrite.parquet"
-                new_opts = _parquet_kv_options_sql(pa_schema, actual_marked)
-                rewrite_q: sa.Select[Any] = sa.select(
-                    sa.literal_column(f"* FROM read_parquet({_sql_str(staged)})")
-                )
-                try:
-                    warehouse.copy_query_to_file(
-                        rewrite_q, "*", rewritten, "PARQUET", new_opts
-                    )
-                    os.replace(rewritten, staged)
-                except BaseException:
-                    with suppress(OSError):
-                        os.unlink(rewritten)
-                    raise
 
     return committed[0]
 
@@ -291,8 +348,11 @@ def _resolve_csv_plan(
     chain: "DataChain",
     *,
     delimiter: str,
+    save: Any,
     kw: dict[str, Any],
 ) -> tuple[pa.Schema, Sequence[Any], list[str], list[str]]:
+    if save is not None:
+        raise _DeclineError("save= requires Python CSV writer")
     quoting = kw.get("quoting", csv.QUOTE_MINIMAL)
     lineterminator = kw.get("lineterminator", "\n")
     if quoting != csv.QUOTE_MINIMAL:
@@ -301,7 +361,7 @@ def _resolve_csv_plan(
         raise _DeclineError(
             f"lineterminator={lineterminator!r} requires Python CSV writer"
         )
-    if delimiter in ('"', "\\"):
+    if delimiter in _CSV_UNSAFE_DELIMITERS or delimiter.isdigit():
         raise _DeclineError(f"delimiter={delimiter!r} requires Python CSV writer")
 
     signal_schema = chain._effective_signals_schema
@@ -316,12 +376,12 @@ def _resolve_csv_plan(
     duck_types: list[str] = []
     quoted_cols: list[str] = []
     for field in pa_schema:
-        dt = _CSV_SCALAR_SQL.get(field.type)
-        if dt is None:
+        dt_sql = _CSV_SCALAR_SQL.get(field.type)
+        if dt_sql is None:
             raise _DeclineError(
                 f"column {field.name!r} type {field.type} is unsupported natively"
             )
-        duck_types.append(dt)
+        duck_types.append(dt_sql)
         if field.type in (pa.string(), pa.float64()):
             quoted_cols.append(field.name)
     return pa_schema, db_signals, duck_types, quoted_cols
@@ -331,9 +391,10 @@ def try_native_export_csv(
     chain: "DataChain",
     target: File,
     *,
-    delimiter: str = ",",
+    delimiter: str | None = ",",
     fs_kwargs: dict[str, Any] | None = None,
     mode: str = "overwrite",
+    save: Any = None,
     extra_kwargs: dict[str, Any] | None = None,
 ) -> File | None:
     """Try to export ``chain`` directly to a local CSV file via warehouse COPY."""
@@ -341,7 +402,10 @@ def try_native_export_csv(
 
     kw = dict(extra_kwargs or {})
     # Validate options first so invalid kwargs raise identical ValueError.
-    csv_write_options(delimiter, dict(kw))
+    parsed_opts = csv_write_options(delimiter, dict(kw))
+    delim = parsed_opts.delimiter
+    if mode not in ("overwrite", "create"):
+        raise ValueError(f"Unsupported write mode: {mode!r}")
 
     native_mode = resolve_native_scan_mode(chain._query.ext_settings)
     if native_mode == "off":
@@ -349,104 +413,135 @@ def try_native_export_csv(
     try:
         _check_base_eligibility(chain, target, fs_kwargs)
         pa_schema, db_signals, duck_types, quoted_cols = _resolve_csv_plan(
-            chain, delimiter=delimiter, kw=kw
+            chain, delimiter=delim, save=save, kw=kw
         )
+        warehouse = chain.session.catalog.warehouse
+        committed: list[File] = []
+        with (
+            staged_file(target, fs_kwargs, mode=mode, committed=committed) as staged,
+            _export_select_query(chain, db_signals) as query,
+        ):
+            selected = list(query.selected_columns)
+            if len(selected) != len(pa_schema):
+                raise _DeclineError("selected column count mismatch")
+            projections = ", ".join(
+                f"{_col_expr(warehouse, col, dt_sql)} AS {_quote_ident(f.name)}"
+                for col, f, dt_sql in zip(selected, pa_schema, duck_types, strict=True)
+            )
+            delim_sql = _sql_str(delim)
+            if len(quoted_cols) == len(pa_schema):
+                opts = f"HEADER true, DELIMITER {delim_sql}, FORCE_QUOTE *"
+                warehouse.copy_query_to_file(query, projections, staged, "CSV", opts)
+            else:
+                fq = (
+                    f", FORCE_QUOTE ({', '.join(_quote_ident(c) for c in quoted_cols)})"
+                    if quoted_cols
+                    else ""
+                )
+                opts = f"HEADER false, DELIMITER {delim_sql}{fq}"
+                body_path = staged + ".body"
+                try:
+                    warehouse.copy_query_to_file(
+                        query, projections, body_path, "CSV", opts
+                    )
+                    header_line = (
+                        delim.join(_quote_ident(f.name) for f in pa_schema) + "\n"
+                    ).encode("utf-8")
+                    with open(staged, "wb") as dst, open(body_path, "rb") as src:
+                        dst.write(header_line)
+                        shutil.copyfileobj(src, dst, 4 << 20)
+                finally:
+                    with suppress(OSError):
+                        os.unlink(body_path)
     except _DeclineError as exc:
         if native_mode == "require":
             raise NativeScanDeclined([str(exc)]) from None
         return None
 
-    warehouse = chain.session.catalog.warehouse
-    committed: list[File] = []
-    with (
-        _export_select_query(chain, db_signals) as query,
-        staged_file(target, fs_kwargs, mode=mode, committed=committed) as staged,
-    ):
-        selected = list(query.selected_columns)
-        if len(selected) != len(pa_schema):
-            if native_mode == "require":
-                raise NativeScanDeclined(["selected column count mismatch"])
-            return None
-        projections = ", ".join(
-            f"CAST(__dc_src.{_quote_ident(col.name)} AS {dt}) AS {_quote_ident(f.name)}"
-            for col, f, dt in zip(selected, pa_schema, duck_types, strict=True)
-        )
-        delim_sql = _sql_str(delimiter)
-        if len(quoted_cols) == len(pa_schema):
-            opts = f"HEADER true, DELIMITER {delim_sql}, FORCE_QUOTE *"
-            warehouse.copy_query_to_file(query, projections, staged, "CSV", opts)
-        else:
-            fq = (
-                f", FORCE_QUOTE ({', '.join(_quote_ident(c) for c in quoted_cols)})"
-                if quoted_cols
-                else ""
-            )
-            opts = f"HEADER false, DELIMITER {delim_sql}{fq}"
-            body_path = staged + ".body"
-            try:
-                warehouse.copy_query_to_file(query, projections, body_path, "CSV", opts)
-                header_line = (
-                    delimiter.join(_quote_ident(f.name) for f in pa_schema) + "\n"
-                ).encode("utf-8")
-                with open(staged, "wb") as dst, open(body_path, "rb") as src:
-                    dst.write(header_line)
-                    shutil.copyfileobj(src, dst, 4 << 20)
-            finally:
-                with suppress(OSError):
-                    os.unlink(body_path)
-
     return committed[0]
 
 
-def _jsonl_duckdb_type(anno: Any) -> str | None:
+def _jsonl_duckdb_type(anno: Any) -> tuple[bool, str | None]:
+    """Return ``(supported, cast_type_or_None)`` for a JSONL leaf annotation."""
+    if get_origin(anno) is Annotated:
+        return False, None
     inner, _ = unwrap_optional(anno)
-    if (sql_t := _JSONL_SCALAR_SQL.get(inner)) is not None:
-        return sql_t
+    if get_origin(inner) is Annotated:
+        return False, None
+    if inner in _JSONL_SCALAR_SQL:
+        return True, _JSONL_SCALAR_SQL[inner]
     if get_origin(inner) is list:
         args = get_args(inner)
-        if len(args) == 1 and (elem := _jsonl_duckdb_type(args[0])) is not None:
-            return f"{elem}[]"
-    return None
+        if len(args) == 1:
+            ok, elem = _jsonl_duckdb_type(args[0])
+            if ok:
+                return True, f"{elem}[]" if elem is not None else None
+    return False, None
 
 
-def _is_plain_pydantic_model(model: type["BaseModel"]) -> bool:
+def _is_plain_pydantic_model(model: type[BaseModel]) -> bool:
     cfg, dec = model.model_config, model.__pydantic_decorators__
     if (
-        not model.model_fields
+        issubclass(model, RootModel)
+        or not model.model_fields
+        or model.model_computed_fields
+        or model.model_dump is not BaseModel.model_dump
+        or getattr(model, "_compat_target", None) is not None
         or cfg.get("extra") == "allow"
+        or cfg.get("str_strip_whitespace")
+        or cfg.get("str_to_lower")
+        or cfg.get("str_to_upper")
         or dec.field_serializers
         or dec.model_serializers
+        or dec.field_validators
+        or dec.model_validators
+        or dec.root_validators
     ):
         return False
     for name, info in model.model_fields.items():
-        if info.serialization_alias not in (None, name) or (
-            cfg.get("serialize_by_alias") and info.alias not in (None, name)
+        if (
+            info.exclude
+            or info.metadata
+            or info.alias not in (None, name)
+            or info.serialization_alias not in (None, name)
+            or info.validation_alias is not None
+            or get_origin(info.annotation) is Annotated
         ):
             return False
     return True
 
 
-def _build_jsonl_expr(anno: Any, col_iter: Iterator[Any]) -> str | None:
-    # Non-optional Pydantic DataModel -> struct_pack(...)
+def _build_jsonl_expr(
+    warehouse: Any | None, anno: Any, col_iter: Iterator[Any]
+) -> tuple[str, list[str]] | None:
+    """Return ``(sql_expr, leaf_col_idents)`` or ``None`` if unsupported."""
     if ModelStore.is_pydantic(anno):
         model = ModelStore.to_pydantic(anno)
         if model is None or not _is_plain_pydantic_model(model):
             return None
         parts: list[str] = []
+        leaf_idents: list[str] = []
         for fname, finfo in model.model_fields.items():
-            sub_expr = _build_jsonl_expr(finfo.annotation, col_iter)
-            if sub_expr is None:
+            sub = _build_jsonl_expr(warehouse, finfo.annotation, col_iter)
+            if sub is None:
                 return None
+            sub_expr, sub_leaves = sub
             parts.append(f"{_quote_ident(fname)} := {sub_expr}")
-        return f"struct_pack({', '.join(parts)})"
+            leaf_idents.extend(sub_leaves)
+        struct_expr = f"struct_pack({', '.join(parts)})"
+        all_null = " AND ".join(f"{ident} IS NULL" for ident in leaf_idents)
+        return f"CASE WHEN {all_null} THEN NULL ELSE {struct_expr} END", leaf_idents
 
-    dt = _jsonl_duckdb_type(anno)
-    if dt is None:
+    ok, dt_sql = _jsonl_duckdb_type(anno)
+    if not ok or (col := next(col_iter, None)) is None:
         return None
-    col = next(col_iter, None)
-    if col is None:
-        return None
-    return f"CAST(__dc_src.{_quote_ident(col.name)} AS {dt})"
+    ident = f"__dc_src.{_quote_ident(col.name)}"
+    expr = (
+        ident
+        if warehouse is None
+        else _col_expr(warehouse, col, dt_sql, cast_expr=dt_sql is not None)
+    )
+    return expr, [ident]
 
 
 def _resolve_jsonl_plan(
@@ -461,7 +556,7 @@ def _resolve_jsonl_plan(
     dummy_cols = [type("_Col", (), {"name": str(s)})() for s in db_signals]
     dummy_iter = iter(dummy_cols)
     for name, anno in signal_schema.values.items():
-        if _build_jsonl_expr(anno, dummy_iter) is None:
+        if _build_jsonl_expr(None, anno, dummy_iter) is None:
             raise _DeclineError(
                 f"column {name!r} type {anno!r} is not supported natively for JSONL"
             )
@@ -483,41 +578,38 @@ def try_native_export_jsonl(
     try:
         _check_base_eligibility(chain, target, fs_kwargs)
         signal_schema, db_signals = _resolve_jsonl_plan(chain)
+        warehouse = chain.session.catalog.warehouse
+        committed: list[File] = []
+        with (
+            staged_file(
+                target, fs_kwargs, mode="overwrite", committed=committed
+            ) as staged,
+            _export_select_query(chain, db_signals) as query,
+        ):
+            selected = list(query.selected_columns)
+            if len(selected) != len(db_signals):
+                raise _DeclineError("selected column count mismatch")
+            col_iter = iter(selected)
+            exprs: list[str] = []
+            for name, anno in signal_schema.values.items():
+                built = _build_jsonl_expr(warehouse, anno, col_iter)
+                if built is None:
+                    raise _DeclineError(
+                        f"failed building JSONL projection for {name!r}"
+                    )
+                exprs.append(f"{built[0]} AS {_quote_ident(name)}")
+            warehouse.copy_query_to_file(query, ", ".join(exprs), staged, "JSON")
+
+            # Match Python _write_json_stream (no trailing newline on non-empty output).
+            size = os.path.getsize(staged)
+            if size > 0:
+                with open(staged, "rb") as f:
+                    f.seek(size - 1)
+                    if f.read(1) == b"\n":
+                        os.truncate(staged, size - 1)
     except _DeclineError as exc:
         if native_mode == "require":
             raise NativeScanDeclined([str(exc)]) from None
         return None
-
-    warehouse = chain.session.catalog.warehouse
-    committed: list[File] = []
-    with (
-        _export_select_query(chain, db_signals) as query,
-        staged_file(target, fs_kwargs, mode="overwrite", committed=committed) as staged,
-    ):
-        selected = list(query.selected_columns)
-        if len(selected) != len(db_signals):
-            if native_mode == "require":
-                raise NativeScanDeclined(["selected column count mismatch"])
-            return None
-        col_iter = iter(selected)
-        exprs: list[str] = []
-        for name, anno in signal_schema.values.items():
-            expr = _build_jsonl_expr(anno, col_iter)
-            if expr is None:
-                if native_mode == "require":
-                    raise NativeScanDeclined(
-                        [f"failed building JSONL projection for {name!r}"]
-                    )
-                return None
-            exprs.append(f"{expr} AS {_quote_ident(name)}")
-        warehouse.copy_query_to_file(query, ", ".join(exprs), staged, "JSON")
-
-        # Match Python _write_json_stream (no trailing newline on non-empty output).
-        size = os.path.getsize(staged)
-        if size > 0:
-            with open(staged, "rb") as f:
-                f.seek(size - 1)
-                if f.read(1) == b"\n":
-                    os.truncate(staged, size - 1)
 
     return committed[0]

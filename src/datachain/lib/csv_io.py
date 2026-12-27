@@ -490,10 +490,14 @@ def to_csv(
     **kwargs: Any,
 ) -> File:
     from datachain.lib.native_export import try_native_export_csv
+    from datachain.utils import _validate_positive_int
 
+    _validate_positive_int("chunk_size", chunk_size)
     target = write_target(path, chain.session)
     extra_kwargs = {
-        k: v for k, v in kwargs.items() if k not in ("delimiter", "fs_kwargs", "mode")
+        k: v
+        for k, v in kwargs.items()
+        if k not in ("delimiter", "fs_kwargs", "mode", "save")
     }
     native = try_native_export_csv(
         chain,
@@ -501,6 +505,7 @@ def to_csv(
         delimiter=kwargs.get("delimiter", ","),
         fs_kwargs=kwargs.get("fs_kwargs"),
         mode=kwargs.get("mode", "overwrite"),
+        save=kwargs.get("save"),
         extra_kwargs=extra_kwargs,
     )
     if native is not None:

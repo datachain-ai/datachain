@@ -759,6 +759,7 @@ def to_parquet(
     fs_kwargs = kwargs.get("fs_kwargs")
     mode = kwargs.get("mode", "overwrite")
     max_rows_per_file = kwargs.get("max_rows_per_file")
+    _validate_positive_int("chunk_size", chunk_size)
     if max_rows_per_file is not None:
         max_rows_per_file = _validate_positive_int(
             "max_rows_per_file", max_rows_per_file
@@ -768,6 +769,10 @@ def to_parquet(
         max_shard_bytes = _validate_positive_int("max_shard_bytes", max_shard_bytes)
         if partition_cols:
             raise ValueError("max_shard_bytes cannot be combined with partition_cols")
+    if mode not in ("overwrite", "create"):
+        raise ValueError(f"Unsupported write mode: {mode!r}")
+    if not isinstance(target, File) and mode != "overwrite":
+        raise ValueError("A stream target requires mode='overwrite'")
     is_dir = isinstance(target, File) and parquet_directory(target)
     invalid_combo = (
         (not isinstance(target, File) or not is_dir)
