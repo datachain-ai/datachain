@@ -1312,13 +1312,6 @@ class DuckDBDatabaseEngine(DatabaseEngine):
         with self._root.lock:
             self._execute_raw(copy_sql, args[1] if len(args) == 2 else None)
 
-    def copy_query_to_parquet(
-        self, projections_sql: str, query: "Select", tmp_pq: str
-    ) -> None:
-        self.copy_query_to_file(
-            query, projections_sql, tmp_pq, "PARQUET", "COMPRESSION ZSTD"
-        )
-
     def claim_writer_no(self, parts_table_name: str) -> int:
         with self._root.lock:
             ref = self.qualified_table_name(parts_table_name)
@@ -2226,7 +2219,9 @@ class DuckDBWarehouse(AbstractWarehouse):
         os.makedirs(datasets_dir, exist_ok=True)
         tmp_pq = _tmp_parquet_path(datasets_dir)
         try:
-            self.db.copy_query_to_parquet(", ".join(projections), query, tmp_pq)
+            self.db.copy_query_to_file(
+                query, ", ".join(projections), tmp_pq, "PARQUET", "COMPRESSION ZSTD"
+            )
         except BaseException:
             with suppress(OSError):
                 os.unlink(tmp_pq)

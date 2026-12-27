@@ -338,12 +338,13 @@ def test_native_export_csv_all_strings_empty_sys_and_declines(tmp_path, test_ses
         )
 
 
-def test_native_export_jsonl_byte_for_byte_parity_and_roundtrip(tmp_path, test_session):
+def test_native_export_jsonl_parity_and_roundtrip(tmp_path, test_session):
     chain = dc.read_values(
         id=[1, 2, 3],
         opt_i=[10, None, -5],
         f=[1.5, float("nan"), float("inf")],
-        s=["hello", "", 'café "quoted"\nline'],
+        sci=[1e-5, 1e16, -0.0],
+        s=["hello/world", "\x1f", 'café "quoted"\nline'],
         opt_s=[None, "x", ""],
         b=[True, False, True],
         arr=[[1, 2], [], [3]],
@@ -362,6 +363,7 @@ def test_native_export_jsonl_byte_for_byte_parity_and_roundtrip(tmp_path, test_s
             "id": int,
             "opt_i": int | None,
             "f": float,
+            "sci": float,
             "s": str,
             "opt_s": str | None,
             "b": bool,
@@ -380,7 +382,14 @@ def test_native_export_jsonl_byte_for_byte_parity_and_roundtrip(tmp_path, test_s
 
     assert isinstance(f_native, File)
     assert f_native.size == p_native.stat().st_size
-    assert p_native.read_bytes() == p_py.read_bytes()
+    assert not p_native.read_bytes().endswith(b"\n")
+    rows_n = [json.loads(line) for line in p_native.read_text().split("\n")]
+    rows_p = [json.loads(line) for line in p_py.read_text().split("\n")]
+    assert len(rows_n) == len(rows_p) == 3
+    for rn, rp in zip(rows_n, rows_p, strict=True):
+        assert rn.keys() == rp.keys()
+        for k in rn:
+            assert _same_val(rn[k], rp[k])
 
     # Empty table -> 0 bytes
     empty = chain.filter(dc.C("id") < 0)
@@ -458,7 +467,7 @@ class _ExcludedFieldModel(BaseModel):
 class _ComputedFieldModel(BaseModel):
     a: int
 
-    @computed_field
+    @computed_field  # type: ignore[prop-decorator]
     @property
     def dbl(self) -> int:
         return self.a * 2

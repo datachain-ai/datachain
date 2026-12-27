@@ -732,6 +732,38 @@ def parquet_directory(target: File) -> bool:
     return not ext
 
 
+def _validate_parquet_args(
+    target: File | BinaryIO,
+    *,
+    partition_cols: Sequence[str] | None,
+    mode: str,
+    max_rows_per_file: int | None,
+    max_shard_bytes: int | None,
+) -> tuple[bool, int | None, int | None]:
+    if max_rows_per_file is not None:
+        max_rows_per_file = _validate_positive_int(
+            "max_rows_per_file", max_rows_per_file
+        )
+    if max_shard_bytes is not None:
+        max_shard_bytes = _validate_positive_int("max_shard_bytes", max_shard_bytes)
+        if partition_cols:
+            raise ValueError("max_shard_bytes cannot be combined with partition_cols")
+    is_dir = isinstance(target, File) and parquet_directory(target)
+    if not is_dir:
+        if partition_cols or max_rows_per_file or max_shard_bytes:
+            raise ValueError(
+                "partition_cols, max_rows_per_file and max_shard_bytes require "
+                "a directory target without a .parquet or .pq extension"
+            )
+        if not isinstance(target, File) and mode != "overwrite":
+            raise ValueError("A stream target requires mode='overwrite'")
+    elif mode != "overwrite":
+        raise ValueError("A directory target requires mode='overwrite'")
+    if mode not in ("overwrite", "create"):
+        raise ValueError(f"Unsupported write mode: {mode!r}")
+    return is_dir, max_rows_per_file, max_shard_bytes
+
+
 def to_parquet(
     chain: "DataChain",
     path: str | os.PathLike[str] | BinaryIO,
@@ -743,6 +775,7 @@ def to_parquet(
     max_shard_bytes: int | None,
     **kwargs: Any,
 ) -> File | list[File] | None:
+    _validate_positive_int("chunk_size", chunk_size)
     if max_row_group_bytes is not None:
         max_row_group_bytes = _validate_positive_int(
             "max_row_group_bytes", max_row_group_bytes
@@ -758,48 +791,37 @@ def to_parquet(
 
     fs_kwargs = kwargs.get("fs_kwargs")
     mode = kwargs.get("mode", "overwrite")
-    max_rows_per_file = kwargs.get("max_rows_per_file")
-    _validate_positive_int("chunk_size", chunk_size)
+    is_dir, max_rows_per_file, max_shard_bytes = _validate_parquet_args(
+        target,
+        partition_cols=partition_cols,
+        mode=mode,
+        max_rows_per_file=kwargs.get("max_rows_per_file"),
+        max_shard_bytes=max_shard_bytes,
+    )
     if max_rows_per_file is not None:
-        max_rows_per_file = _validate_positive_int(
-            "max_rows_per_file", max_rows_per_file
-        )
         kwargs["max_rows_per_file"] = max_rows_per_file
-    if max_shard_bytes is not None:
-        max_shard_bytes = _validate_positive_int("max_shard_bytes", max_shard_bytes)
-        if partition_cols:
-            raise ValueError("max_shard_bytes cannot be combined with partition_cols")
-    if mode not in ("overwrite", "create"):
-        raise ValueError(f"Unsupported write mode: {mode!r}")
-    if not isinstance(target, File) and mode != "overwrite":
-        raise ValueError("A stream target requires mode='overwrite'")
-    is_dir = isinstance(target, File) and parquet_directory(target)
-    invalid_combo = (
-        (not isinstance(target, File) or not is_dir)
-        and bool(partition_cols or max_rows_per_file or max_shard_bytes)
-    ) or (is_dir and mode != "overwrite")
-    if not invalid_combo:
-        from datachain.lib.native_export import try_native_export_parquet
 
-        extra_kwargs = {
-            k: v
-            for k, v in kwargs.items()
-            if k not in ("fs_kwargs", "mode", "max_rows_per_file")
-        }
-        native = try_native_export_parquet(
-            chain,
-            target,
-            partition_cols=partition_cols,
-            fs_kwargs=fs_kwargs,
-            mode=mode,
-            max_rows_per_file=max_rows_per_file,
-            max_row_group_bytes=max_row_group_bytes,
-            max_shard_bytes=max_shard_bytes,
-            is_directory=is_dir,
-            extra_kwargs=extra_kwargs,
-        )
-        if native is not None:
-            return native
+    from datachain.lib.native_export import try_native_export_parquet
+
+    extra_kwargs = {
+        k: v
+        for k, v in kwargs.items()
+        if k not in ("fs_kwargs", "mode", "max_rows_per_file")
+    }
+    native = try_native_export_parquet(
+        chain,
+        target,
+        partition_cols=partition_cols,
+        fs_kwargs=fs_kwargs,
+        mode=mode,
+        max_rows_per_file=max_rows_per_file,
+        max_row_group_bytes=max_row_group_bytes,
+        max_shard_bytes=max_shard_bytes,
+        is_directory=is_dir,
+        extra_kwargs=extra_kwargs,
+    )
+    if native is not None:
+        return native
 
     def column_chunks() -> Iterator[list[list[Any]]]:
         group_bytes = max_row_group_bytes
@@ -834,26 +856,19 @@ def write_parquet(
 ) -> File | list[File] | None:
     """Write the signals' columns to Parquet, typed by the signals. The signal
     schema each file stores marks optional each signal the file holds a null for."""
-    if max_rows_per_file is not None:
-        max_rows_per_file = _validate_positive_int(
-            "max_rows_per_file", max_rows_per_file
-        )
-    if max_shard_bytes is not None:
-        max_shard_bytes = _validate_positive_int("max_shard_bytes", max_shard_bytes)
-        if partition_cols:
-            raise ValueError("max_shard_bytes cannot be combined with partition_cols")
-    if not isinstance(target, File) or not parquet_directory(target):
-        if partition_cols or max_rows_per_file or max_shard_bytes:
-            raise ValueError(
-                "partition_cols, max_rows_per_file and max_shard_bytes require "
-                "a directory target without a .parquet or .pq extension"
-            )
+    is_dir, max_rows_per_file, max_shard_bytes = _validate_parquet_args(
+        target,
+        partition_cols=partition_cols,
+        mode=mode,
+        max_rows_per_file=max_rows_per_file,
+        max_shard_bytes=max_shard_bytes,
+    )
+    if not is_dir:
         return write_single_file(
             target, signal_schema, column_chunks,
             fs_kwargs=fs_kwargs, mode=mode, **kwargs,
         )  # fmt: skip
-    if mode != "overwrite":
-        raise ValueError("A directory target requires mode='overwrite'")
+    assert isinstance(target, File)
     if not partition_cols:
         limit = max_rows_per_file or _DEFAULT_MAX_ROWS_PER_FILE
         return _write_parquet_shards(
