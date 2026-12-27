@@ -1962,7 +1962,7 @@ def tabular_generator(
         file_schema=file_schema,
         **kwargs,
     )
-    from datachain.lib.arrow_native import plan_native_parquet
+    from datachain.lib.arrow_native import plan_native_files
 
     full_schema = schema or file_schema or (ordered[0] if ordered else None)
     schemas_checked = ordered is not None or uniform_schema
@@ -1975,7 +1975,7 @@ def tabular_generator(
             ("delta with explicit output requires uniform_schema=True",),
         )
     else:
-        gen.native_plan, gen.native_decline_reasons = plan_native_parquet(
+        gen.native_plan, gen.native_decline_reasons = plan_native_files(
             gen,
             out,
             full_schema,
@@ -1985,6 +1985,7 @@ def tabular_generator(
             uniform=uniform,
             schemas_checked=schemas_checked,
             all_schemas_verified=all_schemas_verified,
+            uniform_schema=uniform_schema,
             null_free=null_free,
             positional_output=bool(col_names),
             column=column,

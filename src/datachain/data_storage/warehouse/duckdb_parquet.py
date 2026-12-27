@@ -445,6 +445,13 @@ def _parquet_file_row_offsets(
     return offsets
 
 
+def _unique_name(base: str, used_lower: set[str]) -> str:
+    name = base
+    while name.lower() in used_lower:
+        name += "_"
+    return name
+
+
 def _build_hive_join(
     src_q: Any,
     uri_array: Any,
@@ -461,9 +468,7 @@ def _build_hive_join(
             # Map-index lookup stays inside the projection pipeline (no Hash Join),
             # preserving read_parquet's exact file + row order with O(1) RAM.
             used_src = {c.name.lower() for c in src_q.c} | used_hive
-            idx_col = "__dc_meta_idx"
-            while idx_col.lower() in used_src:
-                idx_col += "_"
+            idx_col = _unique_name("__dc_meta_idx", used_src)
             idx_bp = sa.bindparam(
                 "dc_pq_idxs",
                 list(range(1, len(batch.files) + 1)),
@@ -508,13 +513,8 @@ def _build_hive_join(
                 )
             return src_indexed, src_indexed, hive_exprs, None, row_offset_expr
 
-        meta_uri_col = "__dc_meta_uri"
-        while meta_uri_col.lower() in used_hive:
-            meta_uri_col += "_"
-        used_meta = used_hive | {meta_uri_col.lower()}
-        ord_col = "__dc_meta_ord"
-        while ord_col.lower() in used_meta:
-            ord_col += "_"
+        meta_uri_col = _unique_name("__dc_meta_uri", used_hive)
+        ord_col = _unique_name("__dc_meta_ord", used_hive | {meta_uri_col.lower()})
         ord_bp = sa.bindparam(
             "dc_pq_ords",
             list(range(len(batch.files))),
@@ -564,6 +564,95 @@ def _build_hive_join(
     return src_q, src_q, [], None, None
 
 
+_CSV_TRUE_LITS = ("1", "True", "TRUE", "true")
+_CSV_FALSE_LITS = ("0", "False", "FALSE", "false")
+_CSV_INT_RE = r"-?[0-9]+|0[xX][0-9a-fA-F]+"
+
+
+def _csv_col_expr(col: Any, col_spec: Any) -> Any:
+    """Strictly parse a VARCHAR CSV token into ``col_spec.sql_type``, raising
+    a DuckDB ``error()`` on tokens that PyArrow would reject."""
+    st = col_spec.sql_type
+    check: tuple[Any, Any, str] | None = None
+    if isinstance(st, dc_types.Boolean):
+        check = (
+            col.in_(_CSV_TRUE_LITS + _CSV_FALSE_LITS),
+            col.in_(_CSV_TRUE_LITS),
+            f"Invalid CSV boolean in {col_spec.name}",
+        )
+    elif isinstance(st, dc_types.Int):
+        check = (
+            func.regexp_full_match(func.trim(col), sa.literal(_CSV_INT_RE)),
+            sa.cast(col, st),
+            f"Invalid CSV integer in {col_spec.name}",
+        )
+    elif isinstance(st, dc_types.Float):
+        check = (
+            sa.not_(func.contains(col, sa.literal("_"))),
+            sa.cast(col, st),
+            f"Invalid CSV float in {col_spec.name}",
+        )
+    if check is not None:
+        ok_cond, val_expr, err_msg = check
+        parsed: Any = sa.case(
+            (ok_cond, val_expr),
+            (col.is_not(None), sa.cast(func.error(sa.literal(err_msg)), st)),
+            else_=sa.cast(sa.null(), st),
+        )
+    else:
+        parsed = col
+    if col_spec.not_null:
+        return _sql_error_if_null(
+            parsed, st, f"NULL value in non-nullable column {col_spec.name}"
+        )
+    return parsed
+
+
+def _build_reader_call(
+    plan: "FileScanPlan",
+    uri_array: Any,
+    fn_col: str,
+    *,
+    need_fn: bool,
+    need_rn: bool,
+) -> Any:
+    args: list[Any] = [uri_array, sa.literal_column("hive_partitioning=false")]
+    if need_fn:
+        args.append(sa.literal_column(f"filename={sql_str_literal(fn_col)}"))
+    if plan.format == "parquet":
+        if need_rn:
+            args.append(sa.literal_column("file_row_number=true"))
+        return func.read_parquet(*args)
+
+    if plan.format == "csv":
+        opts = dict(plan.format_options)
+        csv_cols: tuple[str, ...] = opts["csv_columns"]
+        # Read as VARCHAR so _csv_col_expr enforces strict PyArrow-compatible parsing.
+        cols_sql = ", ".join(f"{sql_str_literal(name)}: 'VARCHAR'" for name in csv_cols)
+        nulls_sql = ", ".join(sql_str_literal(v) for v in opts["nullstr"])
+        args.extend(
+            [
+                sa.literal_column(f"delim={sql_str_literal(opts['delim'])}"),
+                sa.literal_column(f"header={'true' if opts['header'] else 'false'}"),
+                sa.literal_column(f"quote={sql_str_literal(opts['quote'])}"),
+                sa.literal_column(f"escape={sql_str_literal(opts['escape'])}"),
+                sa.literal_column(f"columns={{{cols_sql}}}"),
+                sa.literal_column(f"nullstr=[{nulls_sql}]"),
+                sa.literal_column(
+                    "allow_quoted_nulls="
+                    f"{'true' if opts['allow_quoted_nulls'] else 'false'}"
+                ),
+                sa.literal_column("compression='uncompressed'"),
+                sa.literal_column("auto_detect=false"),
+                sa.literal_column("strict_mode=true"),
+                sa.literal_column("ignore_errors=false"),
+            ]
+        )
+        return func.read_csv(*args)
+
+    raise NotImplementedError(f"Unsupported native scan format: {plan.format!r}")
+
+
 def insert_native_files(
     warehouse: "DuckDBWarehouse",
     table: Table,
@@ -576,20 +665,23 @@ def insert_native_files(
     ``INSERT INTO ... SELECT ... FROM read_<format>(...)``."""
     if not batch.files:
         return 0
-    if plan.format != "parquet":
-        raise NotImplementedError(f"Unsupported native scan format: {plan.format!r}")
 
     uris = [f.uri for f in batch.files]
     need_fn = len(batch.files) > 1 and (bool(plan.hive) or bool(plan.source_index_col))
-    need_rn = need_fn or bool(plan.source_index_col)
-    fn_col = "__dc_fn"
-    if need_fn:
-        used_phys = {n.lower() for n in plan.physical_names}
-        while fn_col.lower() in used_phys:
-            fn_col += "_"
+    supports_rn = plan.format == "parquet"
+    need_rn = supports_rn and (need_fn or bool(plan.source_index_col))
+    fn_col = (
+        _unique_name("__dc_fn", {n.lower() for n in plan.physical_names})
+        if need_fn
+        else "__dc_fn"
+    )
 
     read_cols: list[sa.ColumnClause[Any]] = [
-        sa.column(c.physical_name, c.sql_type) for c in plan.columns
+        sa.column(
+            c.physical_name,
+            dc_types.String() if plan.format == "csv" else c.sql_type,
+        )
+        for c in plan.columns
     ]
     if plan.stored_rand:
         read_cols.append(sa.column("sys.rand", dc_types.Int64()))
@@ -602,17 +694,30 @@ def insert_native_files(
         sa.bindparam("dc_pq_uris", uris, type_=sa.types.NullType()),
         dc_types.Array(dc_types.String()),
     )
-    rp_args: list[Any] = [uri_array, sa.literal_column("hive_partitioning=false")]
-    if need_fn:
-        rp_args.append(sa.literal_column(f"filename={sql_str_literal(fn_col)}"))
-    if need_rn:
-        rp_args.append(sa.literal_column("file_row_number=true"))
-    rp_call = func.read_parquet(*rp_args)
-    src_q = (
+    rp_call = _build_reader_call(
+        plan, uri_array, fn_col, need_fn=need_fn, need_rn=need_rn
+    )
+    raw_src: Any = (
         rp_call.table_valued(*read_cols, name="__dc_pq_src")
         if read_cols
         else rp_call.alias("__dc_pq_src")
     )
+
+    # For readers without file_row_number (CSV), assign a scan-order tie-breaker
+    # BEFORE joining metadata so intra-file row order stays deterministic.
+    tie_name = "file_row_number"
+    if need_fn and not need_rn:
+        tie_name = _unique_name("__dc_scan_ord", {c.name.lower() for c in read_cols})
+        src_q: Any = (
+            sa.select(
+                *(raw_src.c[c.name] for c in read_cols),
+                func.row_number().over().label(tie_name),
+            )
+            .select_from(raw_src)
+            .subquery("__dc_pq_src_ord")
+        )
+    else:
+        src_q = raw_src
 
     def _build_ins(row_offsets: Sequence[int] | None) -> Any:
         from_clause, scan_src, hive_exprs, ord_expr, row_offset_expr = _build_hive_join(
@@ -625,7 +730,7 @@ def insert_native_files(
             row_offsets=row_offsets,
         )
 
-        # Preserve manifest file order + file-relative row order when joining
+        # Preserve manifest file order + intra-file row order when joining
         # metadata so sys__id / sys__rand stay identical with and without source=True.
         # Use footer row offsets + file_row_number when available (O(1) RAM, no sort).
         if row_offset_expr is not None:
@@ -641,18 +746,16 @@ def insert_native_files(
             ).label("sys__id")
         else:
             rn_over = (
-                func.row_number().over(
-                    order_by=[ord_expr, scan_src.c["file_row_number"]]
-                )
+                func.row_number().over(order_by=[ord_expr, scan_src.c[tie_name]])
                 if ord_expr is not None
                 else func.row_number().over()
             )
             sys_id_expr = (sa.cast(rn_over, dc_types.Int64()) + (first_id - 1)).label(
                 "sys__id"
             )
+        col_fn = _csv_col_expr if plan.format == "csv" else _parquet_col_expr
         data_exprs = [
-            _parquet_col_expr(scan_src.c[c.physical_name], c).label(c.name)
-            for c in plan.columns
+            col_fn(scan_src.c[c.physical_name], c).label(c.name) for c in plan.columns
         ]
         inner_cols: list[Any] = [sys_id_expr, *data_exprs, *hive_exprs]
         if plan.source_index_col:
@@ -690,11 +793,15 @@ def insert_native_files(
             ["sys__id", "sys__rand", *out_names], select_q
         )
 
-    verify_args = None if plan.all_schemas_verified else (uri_array, len(uris), plan)
+    verify_args = (
+        (uri_array, len(uris), plan)
+        if plan.format == "parquet" and not plan.all_schemas_verified
+        else None
+    )
     return _execute_with_http_headers(
         warehouse,
         _build_ins,
         batch,
         verify_args=verify_args,
-        compute_row_offsets=need_fn,
+        compute_row_offsets=need_rn and need_fn,
     )

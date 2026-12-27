@@ -1693,7 +1693,7 @@ class DuckDBWarehouse(AbstractWarehouse):
     supports_local_native_scan: bool = True
     supports_native_file_row_number: bool = True
     supports_generic_http_native_scan: bool = True
-    supported_native_formats: frozenset[str] = frozenset({"parquet"})
+    supported_native_formats: frozenset[str] = frozenset({"parquet", "csv"})
     remote_native_scan_hint: str = (
         " (DuckDB httpfs extension could not be loaded or DATACHAIN_DUCKDB_HTTPFS=off)"
     )

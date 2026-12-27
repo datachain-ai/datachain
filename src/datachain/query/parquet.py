@@ -67,16 +67,31 @@ _NATIVE_SOURCE_META: dict[str, dc_types.SQLType] = {
 }
 
 
+_CSV_COMPRESSED_SUFFIXES = (
+    ".gz",
+    ".gzip",
+    ".bz2",
+    ".zst",
+    ".zstd",
+    ".lz4",
+    ".xz",
+    ".br",
+    ".brotli",
+    ".snappy",
+    ".zip",
+)
+
+
 class NativeScanDeclined(DataChainError):  # noqa: N818
-    """Raised when ``native_scan='require'`` and a Parquet scan cannot run natively."""
+    """Raised when ``native_scan='require'`` and a file scan cannot run natively."""
 
     def __init__(
         self, reasons: Sequence[str], *, runtime_failure: bool = False
     ) -> None:
-        self.reasons = tuple(reasons) or ("not eligible for native Parquet scan",)
+        self.reasons = tuple(reasons) or ("not eligible for native file scan",)
         self.runtime_failure = runtime_failure
         super().__init__(
-            "Native Parquet scan required but declined: " + "; ".join(self.reasons)
+            "Native scan required but declined: " + "; ".join(self.reasons)
         )
 
 
@@ -366,6 +381,13 @@ def _iter_manifest_files(
                 if has_md5:
                     idx += 1
                 last_modified = raw_row[idx] if has_lm else TIME_ZERO
+                if plan.format == "csv" and path.lower().endswith(
+                    _CSV_COMPRESSED_SUFFIXES
+                ):
+                    safe_p = redact_url_secrets(path)
+                    raise NativeScanDeclined(
+                        (f"compressed CSV {safe_p!r} requires Python",)
+                    )
                 uri = f"{source}/{path}"
                 f = File(
                     source=source,
@@ -698,7 +720,9 @@ def execute_native_file_scan(
             plan,
             effective,
             requested,
-            supports_file_row_number=warehouse.supports_native_file_row_number,
+            supports_file_row_number=(
+                warehouse.supports_native_file_row_number and plan.format == "parquet"
+            ),
         )
         if delta_key_presence or any(
             out_c != f"{plan.source_col_name}__{in_c}"
@@ -764,7 +788,10 @@ def try_native_file_scan(
 ) -> "StepResult | None":
     """Attempt to materialize an ``ArrowGenerator`` step via warehouse-native
     ``insert_native_files`` batches into a DataChain output table."""
-    if gen.kwargs.get("format") != "parquet":
+    from datachain.lib.arrow_native import _is_csv_format
+
+    fmt = gen.kwargs.get("format")
+    if fmt != "parquet" and not _is_csv_format(fmt):
         return None
     return execute_native_file_scan(
         gen.native_plan,
