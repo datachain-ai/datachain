@@ -1638,7 +1638,13 @@ class DuckDBWarehouse(AbstractWarehouse):
 
     supports_native_scan: bool = True
     supports_local_native_scan: bool = True
+    supports_generic_http_native_scan: bool = True
     supported_native_formats: frozenset[str] = frozenset({"parquet"})
+
+    def supports_remote_native_scan(self) -> bool:
+        from datachain.data_storage.warehouse.duckdb_parquet import ensure_httpfs
+
+        return ensure_httpfs(self)
 
     def insert_native_files(
         self,

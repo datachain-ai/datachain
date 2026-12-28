@@ -1411,7 +1411,12 @@ class AbstractWarehouse(ABC, Serializable):
 
     supports_native_scan: bool = False
     supports_local_native_scan: bool = False
+    supports_generic_http_native_scan: bool = False
     supported_native_formats: frozenset[str] = frozenset()
+
+    def supports_remote_native_scan(self) -> bool:
+        """Return True if this warehouse can read HTTPS scan URLs right now."""
+        return False
 
     def insert_native_files(
         self,
