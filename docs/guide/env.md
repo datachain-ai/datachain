@@ -7,7 +7,7 @@ List of environment variables used to configure DataChain behavior.
 DataChain keeps its local state, configuration and downloaded-file cache in a `.datachain` directory:
 
 - `.datachain/db` – SQLite metastore (dataset versions, schemas, jobs).
-- `.datachain/datasets/v_<version_id>_<uuid>.parquet` – immutable ZSTD Parquet files for saved dataset versions (queried lazily by in-memory DuckDB).
+- `.datachain/datasets/v_<version_id>_<uuid>.parquet` – immutable standard Parquet files (ZSTD-compressed for smaller disk size, readable by DuckDB, Polars, Pandas, and PyArrow) for saved dataset versions, queried lazily by in-memory DuckDB.
 - `.datachain/checkpoints/<hash>.duckdb` – local UDF checkpoints (when used).
 
 Inside a Git repository, it uses the nearest `.datachain` with a `db` or `config` file between the current directory and the repository root. If none exists, it creates `.datachain` at the repository root. Outside Git, it uses the current directory. Worktrees and submodules follow the same rule. A Git repository in your home directory follows this rule too: subdirectories share its state unless they have their own `.datachain` with a `db` or `config` file, or their own Git repository.

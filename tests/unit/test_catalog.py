@@ -66,6 +66,18 @@ def test_fix_arrow_table_converts_optional_datetime():
     legacy_out = fetcher._fix_arrow_table(pa.table({"sys__id": [1], "v": [42]}))
     assert legacy_out.column_names == ["v"]
 
+    # User column named "id" is NOT exempted from required-column validation
+    from datachain.error import DataChainError
+
+    fetcher.schema = {"sys__id": Int, "sys__rand": Int, "id": Int}
+    with pytest.raises(DataChainError, match="missing required columns: id"):
+        fetcher._fix_arrow_table(pa.table({"sys__id": [1]}))
+
+    # Legacy Studio schema with "id" (no "sys__id") and export "sys__id" still works
+    fetcher.schema = {"id": Int, "sys__rand": Int, "v": Int}
+    legacy_out = fetcher._fix_arrow_table(pa.table({"sys__id": [1], "v": [42]}))
+    assert legacy_out.column_names == ["v"]
+
 
 def test_mixed_warehouse_and_external_versions_complete_move_and_remove(
     test_session, mocker
