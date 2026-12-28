@@ -908,6 +908,20 @@ def test_native_export_parquet_file_source_and_nested_json_models(
     assert ss.values["top_meta"] == (dict | None)
 
 
+def _staging_dirs(tmp_root: str) -> list[str]:
+    import os
+
+    if not os.path.isdir(tmp_root):
+        return []
+    return [d for d in os.listdir(tmp_root) if d.startswith(".datachain-staging-")]
+
+
+def _norm_schema(schema: dict) -> dict:
+    return {
+        k: (v.to_dict() if not isinstance(v, type) else v) for k, v in schema.items()
+    }
+
+
 @pytest.mark.parametrize(
     "cloud_type,version_aware", [("s3", True), ("s3", False)], indirect=True
 )
@@ -931,11 +945,6 @@ def test_native_export_remote_s3_emulator_parity_and_cleanup(
 
     tmp_root = session.catalog.cache.tmp_dir
 
-    def _staging_dirs():
-        if not os.path.isdir(tmp_root):
-            return []
-        return [d for d in os.listdir(tmp_root) if d.startswith(".datachain-staging-")]
-
     for ext, method in [
         ("parquet", "to_parquet"),
         ("csv", "to_csv"),
@@ -943,12 +952,12 @@ def test_native_export_remote_s3_emulator_parity_and_cleanup(
     ]:
         uri_n = f"{ctc.src_uri}/native_out.{ext}"
         uri_p = f"{ctc.src_uri}/py_out.{ext}"
-        before_dirs = _staging_dirs()
+        before_dirs = _staging_dirs(tmp_root)
         f_n = getattr(chain.settings(native_scan="require"), method)(
             uri_n, fs_kwargs={}
         )
         f_p = getattr(chain.settings(native_scan="off"), method)(uri_p, fs_kwargs={})
-        assert _staging_dirs() == before_dirs
+        assert _staging_dirs(tmp_root) == before_dirs
 
         assert isinstance(f_n, File) and isinstance(f_p, File)
         assert f_n.source == f_p.source
@@ -987,12 +996,12 @@ def test_native_export_remote_s3_emulator_parity_and_cleanup(
         return id
 
     fail_uri = f"{ctc.src_uri}/never_created.parquet"
-    before_dirs = _staging_dirs()
+    before_dirs = _staging_dirs(tmp_root)
     with pytest.raises(RuntimeError, match="remote boom"):
         chain.map(x=boom).settings(native_scan="require").to_parquet(fail_uri)
     client = session.catalog.get_client(ctc.src_uri)
     assert not client.fs.exists(f"{client.name}/never_created.parquet")
-    assert _staging_dirs() == before_dirs
+    assert _staging_dirs(tmp_root) == before_dirs
 
     # Missing remote staging dir declines cleanly so to_jsonl falls back to streaming
     orig_tmp = client.cache.odb.tmp_dir
@@ -1005,3 +1014,260 @@ def test_native_export_remote_s3_emulator_parity_and_cleanup(
         assert isinstance(f_j, File) and f_j.size > 0
     finally:
         client.cache.odb.tmp_dir = orig_tmp
+
+
+def test_native_save_to_parquet_full_parity(tmp_path, test_session, mocker):
+    """save(..., to=...) uses native DuckDB COPY TO and matches Python path 100%
+    for preview, num_objects, size, feature_schema, File/DataModel/JSON, empty
+    datasets, directory targets, and dc.read_dataset() round-trip."""
+    from datachain.lib import arrow_write
+
+    src_dir = tmp_path / "files"
+    src_dir.mkdir()
+    (src_dir / "a.txt").write_bytes(b"hello")
+    (src_dir / "b.txt").write_bytes(b"world!!")
+
+    # Rich chain with File, nested DataModel, JSON, lists, bytes, NaN, and NULLs.
+    def enrich(file: File):
+        is_a = file.path.endswith("a.txt")
+        return (
+            1 if is_a else 2,
+            10 if is_a else None,
+            1.5 if is_a else float("nan"),
+            ["x", "y"] if is_a else [],
+            b"\x00\x01" if is_a else b"ok",
+            {"k": 1} if is_a else None,
+            _Inner(nnn=file.path, count=1 if is_a else 2),
+        )
+
+    chain = (
+        dc.read_storage(src_dir.as_uri(), session=test_session)
+        .order_by("file.path")
+        .map(
+            enrich,
+            params=["file"],
+            output={
+                "id": int,
+                "opt_i": int | None,
+                "score": float,
+                "tags": list[str],
+                "raw": bytes,
+                "meta": dict | None,
+                "box": _Inner,
+            },
+        )
+        .order_by("id")
+    )
+
+    copy_spy = mocker.spy(test_session.catalog.warehouse, "copy_query_to_file")
+    py_spy = mocker.spy(arrow_write, "write_single_file")
+
+    p_native = tmp_path / "saved_native.parquet"
+    p_py = tmp_path / "saved_py.parquet"
+    ds_n = chain.settings(native_scan="require").save("sv_native", to=p_native)
+    assert copy_spy.call_count >= 1
+    assert py_spy.call_count == 0
+
+    ds_p = chain.settings(native_scan="off").save("sv_py", to=p_py)
+    assert py_spy.call_count == 1
+
+    cat = test_session.catalog
+    v_n = cat.get_dataset(
+        "sv_native", versions=["1.0.0"], include_preview=True
+    ).get_version("1.0.0")
+    v_p = cat.get_dataset(
+        "sv_py", versions=["1.0.0"], include_preview=True
+    ).get_version("1.0.0")
+
+    assert v_n.num_objects == v_p.num_objects == 2
+    assert v_n.size == v_p.size == len(b"hello") + len(b"world!!")
+    assert v_n.feature_schema == v_p.feature_schema
+    assert _norm_schema(v_n.schema) == _norm_schema(v_p.schema)
+    assert v_n.preview is not None and v_p.preview is not None
+    assert len(v_n.preview) == len(v_p.preview) == 2
+    for rn, rp in zip(v_n.preview, v_p.preview, strict=True):
+        assert rn.keys() == rp.keys()
+        for k in rn:
+            assert _same_val(rn[k], rp[k]), (
+                f"preview mismatch on {k}: {rn[k]!r} != {rp[k]!r}"
+            )
+
+    _assert_parquet_parity(p_native, p_py, test_session)
+    rt_n = (
+        dc.read_dataset("sv_native", session=test_session)
+        .settings(sys=True)
+        .order_by("sys.id")
+    )
+    rt_p = (
+        dc.read_dataset("sv_py", session=test_session)
+        .settings(sys=True)
+        .order_by("sys.id")
+    )
+    assert _same_val(rt_n.to_list(), rt_p.to_list())
+    assert ds_n.version == ds_p.version == "1.0.0"
+
+    # Empty dataset (0 rows)
+    empty = chain.filter(dc.C("id") < 0)
+    empty.settings(native_scan="require").save(
+        "sv_empty_n", to=tmp_path / "empty_n.parquet"
+    )
+    empty.settings(native_scan="off").save(
+        "sv_empty_p", to=tmp_path / "empty_p.parquet"
+    )
+    ve_n = cat.get_dataset(
+        "sv_empty_n", versions=["1.0.0"], include_preview=True
+    ).get_version("1.0.0")
+    ve_p = cat.get_dataset(
+        "sv_empty_p", versions=["1.0.0"], include_preview=True
+    ).get_version("1.0.0")
+    assert (ve_n.num_objects, ve_n.size, ve_n.preview, ve_n.feature_schema) == (
+        ve_p.num_objects,
+        ve_p.size,
+        ve_p.preview,
+        ve_p.feature_schema,
+    )
+    assert dc.read_dataset("sv_empty_n", session=test_session).count() == 0
+
+    # Directory target (single file per version) uses native COPY TO
+    runs_dir = tmp_path / "runs"
+    py_spy.reset_mock()
+    copy_spy.reset_mock()
+    ds_dir = (
+        dc.read_values(x=[10, 20], session=test_session)
+        .order_by("x")
+        .settings(native_scan="require")
+        .save("sv_dir", to=runs_dir)
+    )
+    assert copy_spy.call_count >= 1
+    assert py_spy.call_count == 0
+    assert (runs_dir / "1.0.0.parquet").is_file()
+    assert ds_dir.order_by("x").to_values("x") == [10, 20]
+
+
+def test_native_save_to_parquet_null_free_required_leaves_and_declines(
+    tmp_path, test_session
+):
+    """null_free rewrite, required nested DataModel null validation, and declines."""
+    cat = test_session.catalog
+    left = dc.read_values(id=[1, 2], session=test_session)
+    right = dc.read_values(id=[1], val=[42], session=test_session)
+    joined = left.merge(right, on="id", inner=False).order_by("id")
+    jn = joined.settings(native_scan="require").save(
+        "sv_null_n", to=tmp_path / "null_n.parquet"
+    )
+    jp = joined.settings(native_scan="off").save(
+        "sv_null_p", to=tmp_path / "null_p.parquet"
+    )
+    vn_null = cat.get_dataset(
+        "sv_null_n", versions=["1.0.0"], include_preview=True
+    ).get_version("1.0.0")
+    vp_null = cat.get_dataset(
+        "sv_null_p", versions=["1.0.0"], include_preview=True
+    ).get_version("1.0.0")
+    assert vn_null.feature_schema == vp_null.feature_schema
+    assert vn_null.preview == vp_null.preview
+    assert jn.order_by("id").to_list("id", "val") == jp.order_by("id").to_list(
+        "id", "val"
+    )
+
+    # Required nested DataModel leaf holding NULL raises ValueError before publish
+    import pyarrow as pa
+
+    src_box = dc.read_values(
+        id=[1, 2],
+        box=[_Inner(nnn="a", count=1), _Inner(nnn="b", count=2)],
+        session=test_session,
+    ).save("sv_box_src")
+    tbl_name = cat.warehouse.dataset_table_name(src_box.dataset, src_box.version)
+    pq_path = cat.warehouse.db.parquet_path_for_table(tbl_name)
+    assert pq_path is not None
+    t_box = pq.read_table(pq_path)
+    idx_nnn = t_box.schema.get_field_index("box__nnn")
+    pq.write_table(
+        t_box.set_column(idx_nnn, "box__nnn", pa.array(["a", None], type=pa.string())),
+        pq_path,
+    )
+    bad_nested = dc.read_dataset("sv_box_src", session=test_session).order_by("id")
+    bad_path = tmp_path / "bad_nested.parquet"
+    with pytest.raises(ValueError, match=r"holds None in box\.nnn"):
+        bad_nested.settings(native_scan="require").save("sv_bad_nested", to=bad_path)
+    assert not bad_path.exists()
+    with pytest.raises(ValueError, match=r"holds None in box\.nnn"):
+        bad_nested.settings(native_scan="off").save("sv_bad_nested_py", to=bad_path)
+    assert not bad_path.exists()
+
+    # Declines cleanly on multi-file options, custom chunk_size, and optional models
+    simple = dc.read_values(k=[1, 2], v=["a", "b"], session=test_session)
+    with pytest.raises(NativeScanDeclined):
+        simple.settings(native_scan="require").save(
+            "sv_decl_part", to=tmp_path / "p_runs", partition_cols=["k"]
+        )
+    with pytest.raises(NativeScanDeclined):
+        simple.settings(native_scan="require").save(
+            "sv_decl_chunk", to=tmp_path / "c.parquet", chunk_size=1
+        )
+    opt_model = dc.read_values(
+        id=[1, 2],
+        box=[_Inner(nnn="a", count=1), None],
+        output={"id": int, "box": _Inner | None},
+        session=test_session,
+    )
+    with pytest.raises(NativeScanDeclined):
+        opt_model.settings(native_scan="require").save(
+            "sv_decl_opt", to=tmp_path / "opt.parquet"
+        )
+    assert (
+        opt_model.settings(native_scan="auto")
+        .save("sv_decl_opt_auto", to=tmp_path / "opt_auto.parquet")
+        .count()
+        == 2
+    )
+
+
+@pytest.mark.parametrize(
+    "cloud_type,version_aware", [("s3", True), ("s3", False)], indirect=True
+)
+def test_native_save_to_s3_emulator_parity(cloud_test_catalog_upload, version_aware):
+    """Native save(..., to='s3://...') matches Python path for preview, stats,
+    schema, and dc.read_dataset round-trip with zero leaked staging dirs."""
+    ctc = cloud_test_catalog_upload
+    session, cat = ctc.session, ctc.catalog
+    chain = dc.read_values(
+        id=[1, 2, 3],
+        name=["alice", "bob", None],
+        score=[1.5, float("nan"), 3.25],
+        output={"id": int, "name": str | None, "score": float},
+        session=session,
+    ).order_by("id")
+
+    tmp_root = session.catalog.cache.tmp_dir
+    before_dirs = _staging_dirs(tmp_root)
+    uri_n = f"{ctc.src_uri}/save_native.parquet"
+    uri_p = f"{ctc.src_uri}/save_py.parquet"
+    chain.settings(native_scan="require").save("s3_sv_n", to=uri_n)
+    chain.settings(native_scan="off").save("s3_sv_p", to=uri_p)
+    assert _staging_dirs(tmp_root) == before_dirs
+
+    v_n = cat.get_dataset(
+        "s3_sv_n", versions=["1.0.0"], include_preview=True
+    ).get_version("1.0.0")
+    v_p = cat.get_dataset(
+        "s3_sv_p", versions=["1.0.0"], include_preview=True
+    ).get_version("1.0.0")
+
+    assert (
+        v_n.num_objects,
+        v_n.size,
+        v_n.feature_schema,
+        _norm_schema(v_n.schema),
+    ) == (
+        v_p.num_objects,
+        v_p.size,
+        v_p.feature_schema,
+        _norm_schema(v_p.schema),
+    )
+    assert _same_val(v_n.preview, v_p.preview)
+    assert _same_val(
+        dc.read_dataset("s3_sv_n", session=session).order_by("id").to_list(),
+        dc.read_dataset("s3_sv_p", session=session).order_by("id").to_list(),
+    )

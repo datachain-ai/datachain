@@ -24,6 +24,7 @@ from fsspec.implementations.local import LocalFileSystem
 from pydantic import BaseModel, RootModel
 
 from datachain.client.publish import staged_file, target_client
+from datachain.dataset import DATASET_PREVIEW_ROWS
 from datachain.lib.arrow_format import (
     PARQUET_FORMAT_VERSION,
     optional_unless_null_free,
@@ -31,18 +32,20 @@ from datachain.lib.arrow_format import (
     parquet_schema,
 )
 from datachain.lib.arrow_native import _overrides_init, has_case_collision
+from datachain.lib.arrow_write import _required_nested_leaves
 from datachain.lib.data_model import TYPE_TAG_FIELD, unwrap_optional
 from datachain.lib.file import File
 from datachain.lib.model_store import ModelStore
 from datachain.lib.signal_schema import SignalSchema
 from datachain.query.parquet import NativeScanDeclined, resolve_native_scan_mode
 from datachain.sql import types as dc_types
-from datachain.sql.duckdb.base import sql_str_literal
+from datachain.sql.duckdb.base import DeriveSysRand, sql_str_literal
 
 if TYPE_CHECKING:
     from sqlalchemy.sql.selectable import Select
 
     from datachain.lib.dc.datachain import DataChain
+    from datachain.lib.external import ExternalDatasetWrite
 
 _PARQUET_SCALAR_SQL: dict[pa.DataType, str] = {
     pa.int64(): "BIGINT",
@@ -80,6 +83,13 @@ class _FlatPlan(NamedTuple):
     pa_schema: pa.Schema
     db_signals: Sequence[Any]
     duck_types: list[str]
+
+
+class NativeSaveResult(NamedTuple):
+    file: File
+    num_objects: int
+    size: int
+    preview: list[dict[str, Any]]
 
 
 def _quote_ident(name: str) -> str:
@@ -164,13 +174,12 @@ def _export_select_query(
 
 
 def _flat_plan(
-    chain: "DataChain",
+    signal_schema: SignalSchema,
     scalars: dict[pa.DataType, str],
     *,
     allow_lists: bool,
     allow_json: bool = False,
 ) -> _FlatPlan:
-    signal_schema = chain._effective_signals_schema
     if _has_sentinel_columns(signal_schema):
         raise _DeclineError("union or optional DataModel columns use Python writer")
     pa_schema = parquet_schema(signal_schema, include_sentinels=False)
@@ -212,6 +221,29 @@ def _flat_projections(warehouse: Any, query: "Select", plan: _FlatPlan) -> str:
     )
 
 
+def _resolve_native_plan(
+    chain: "DataChain",
+    target: File | BinaryIO,
+    fs_kwargs: dict[str, Any] | None,
+    plan_fn: Callable[[], Any],
+) -> Any:
+    native_mode = resolve_native_scan_mode(chain._query.ext_settings)
+    if native_mode == "off":
+        return None
+    try:
+        if not chain.session.catalog.warehouse.supports_local_native_export:
+            raise _DeclineError("warehouse does not support local native export")
+        if not isinstance(target, File):
+            raise _DeclineError("target is not a File")
+        result = plan_fn()
+        _check_target_fs(target, fs_kwargs)
+    except _DeclineError as exc:
+        if native_mode == "require":
+            raise NativeScanDeclined([str(exc)]) from None
+        return None
+    return result
+
+
 def _run_native(
     chain: "DataChain",
     target: File | BinaryIO,
@@ -221,20 +253,11 @@ def _run_native(
     plan_fn: Callable[[], tuple[Sequence[Any], Any]],
     write_fn: Callable[[Any, "Select", str], None],
 ) -> File | None:
-    native_mode = resolve_native_scan_mode(chain._query.ext_settings)
-    if native_mode == "off":
+    resolved = _resolve_native_plan(chain, target, fs_kwargs, plan_fn)
+    if resolved is None:
         return None
-    try:
-        if not chain.session.catalog.warehouse.supports_local_native_export:
-            raise _DeclineError("warehouse does not support local native export")
-        if not isinstance(target, File):
-            raise _DeclineError("target is not a File")
-        db_signals, plan = plan_fn()
-        _check_target_fs(target, fs_kwargs)
-    except _DeclineError as exc:
-        if native_mode == "require":
-            raise NativeScanDeclined([str(exc)]) from None
-        return None
+    assert isinstance(target, File)
+    db_signals, plan = resolved
 
     committed: list[File] = []
     with (
@@ -259,9 +282,8 @@ def _parquet_kv_options_sql(pa_schema: pa.Schema, marked: SignalSchema) -> str:
 
 
 def _actual_null_free_from_parquet(
-    path: str, pa_schema: pa.Schema, check_names: set[str]
+    pf: pq.ParquetFile, pa_schema: pa.Schema, check_names: set[str]
 ) -> set[str]:
-    pf = pq.ParquetFile(path)
     meta = pf.metadata
     if meta.num_row_groups == 0:
         return set(pa_schema.names)
@@ -287,6 +309,210 @@ def _actual_null_free_from_parquet(
         if not has_nulls:
             null_free.add(field.name)
     return null_free
+
+
+def _write_parquet_staged(
+    warehouse: Any,
+    plan: _FlatPlan,
+    query: "Select",
+    projections: str,
+    staged: str,
+    *,
+    target_for_required_check: File | None = None,
+) -> tuple[SignalSchema, int]:
+    """Run Parquet COPY TO ``staged``, validate required nested leaves, and
+    rewrite KV metadata if any non-optional top-level scalar contains nulls."""
+    optimistic_marked = SignalSchema(
+        optional_unless_null_free(plan.signal_schema.values, set(plan.pa_schema.names))
+    )
+    downgradeable = {
+        name
+        for name, anno in plan.signal_schema.values.items()
+        if not ModelStore.is_pydantic(anno) and not unwrap_optional(anno)[1]
+    } & set(plan.pa_schema.names)
+    required_leaves = (
+        [
+            leaf
+            for leaf in _required_nested_leaves(plan.signal_schema)
+            if not leaf.optional
+        ]
+        if target_for_required_check is not None
+        else []
+    )
+    check_names = downgradeable | {leaf.column for leaf in required_leaves}
+
+    warehouse.copy_query_to_file(
+        query,
+        projections,
+        staged,
+        "PARQUET",
+        _parquet_kv_options_sql(plan.pa_schema, optimistic_marked),
+    )
+    with pq.ParquetFile(staged) as pf:
+        num_rows = pf.metadata.num_rows
+        if not check_names or num_rows == 0:
+            return optimistic_marked, num_rows
+        actual_nf = _actual_null_free_from_parquet(pf, plan.pa_schema, check_names)
+    if target_for_required_check is not None:
+        for leaf in required_leaves:
+            if leaf.column not in actual_nf:
+                raise ValueError(
+                    f"'{target_for_required_check.path}' holds None in {leaf.column}"
+                )
+
+    actual_marked = SignalSchema(
+        optional_unless_null_free(plan.signal_schema.values, actual_nf)
+    )
+    if actual_marked.serialize() == optimistic_marked.serialize():
+        return actual_marked, num_rows
+
+    rewritten = staged + ".rewrite.parquet"
+    col_list = ", ".join(_quote_ident(f.name) for f in plan.pa_schema)
+    src_expr = (
+        f"{col_list} FROM read_parquet("
+        f"{_escape_glob_sql(staged)}, hive_partitioning=false)"
+    )
+    rewrite_q: sa.Select[Any] = sa.select(sa.literal_column(src_expr))
+    warehouse.copy_query_to_file(
+        rewrite_q,
+        col_list,
+        rewritten,
+        "PARQUET",
+        _parquet_kv_options_sql(plan.pa_schema, actual_marked),
+    )
+    os.replace(rewritten, staged)
+    return actual_marked, num_rows
+
+
+def plan_native_save_parquet(
+    chain: "DataChain",
+    export_schema: SignalSchema,
+    check_target: File,
+    *,
+    multi_file: bool,
+    chunk_size: int,
+) -> _FlatPlan | None:
+    """Validate eligibility for native DuckDB COPY TO in ``save(..., to=...)``."""
+    from datachain.lib.dc.datachain import DEFAULT_PARQUET_CHUNK_SIZE
+
+    def _plan() -> _FlatPlan:
+        if multi_file:
+            raise _DeclineError("multi-file Parquet save requires Python writer")
+        if chunk_size != DEFAULT_PARQUET_CHUNK_SIZE:
+            raise _DeclineError(
+                f"custom chunk_size={chunk_size} requires Python Parquet writer"
+            )
+        return _flat_plan(
+            export_schema, _PARQUET_SCALAR_SQL, allow_lists=True, allow_json=True
+        )
+
+    return _resolve_native_plan(chain, check_target, None, _plan)
+
+
+def _save_projections(warehouse: Any, query: "Select", plan: _FlatPlan) -> str:
+    col_by_name = {c.name: c for c in query.selected_columns}
+    derived_rand = str(
+        DeriveSysRand(sa.literal_column("row_number() OVER ()")).compile(
+            dialect=warehouse.db.dialect
+        )
+    )
+    rand_expr = (
+        f'COALESCE(CAST(__dc_src."sys__rand" AS BIGINT), {derived_rand})'
+        if "sys__rand" in col_by_name
+        else derived_rand
+    )
+    parts = [
+        'CAST(row_number() OVER () AS BIGINT) AS "sys.id"',
+        f'{rand_expr} AS "sys.rand"',
+    ]
+    for db_name, field, dt_sql in zip(
+        plan.db_signals[2:], list(plan.pa_schema)[2:], plan.duck_types[2:], strict=True
+    ):
+        parts.append(
+            f"{_col_expr(warehouse, col_by_name[db_name], dt_sql)} "
+            f"AS {_quote_ident(field.name)}"
+        )
+    return ", ".join(parts)
+
+
+def _staged_save_stats(
+    warehouse: Any,
+    plan: _FlatPlan,
+    col_by_name: dict[str, Any],
+    staged: str,
+    num_rows: int,
+) -> tuple[int, list[dict[str, Any]]]:
+    if num_rows == 0:
+        return 0, []
+    staged_lit = _escape_glob_sql(staged)
+    size_cols = [
+        col
+        for signal in plan.signal_schema.get_signals(File)
+        if (col := f"{signal}.size") in plan.pa_schema.names
+        and pa.types.is_integer(plan.pa_schema.field(col).type)
+    ]
+    if size_cols:
+        sum_expr = " + ".join(
+            f"COALESCE(SUM(CAST({_quote_ident(c)} AS HUGEINT)), 0)" for c in size_cols
+        )
+        row = next(
+            warehouse.db.execute_str(
+                f"SELECT {sum_expr} FROM read_parquet("  # noqa: S608
+                f"{staged_lit}, hive_partitioning=false)"
+            ),
+            (0,),
+        )
+        total_size = int(row[0] or 0)
+    else:
+        total_size = 0
+
+    preview_cols_sql = ", ".join(_quote_ident(f.name) for f in plan.pa_schema)
+    raw_preview = list(
+        warehouse.db.execute_str(
+            f"SELECT {preview_cols_sql} FROM read_parquet("  # noqa: S608
+            f"{staged_lit}, hive_partitioning=false) LIMIT {DATASET_PREVIEW_ROWS}"
+        )
+    )
+    preview_sa_cols = [
+        sa.Column("sys__id", dc_types.Int64()),
+        sa.Column("sys__rand", dc_types.Int64()),
+        *(col_by_name[name] for name in plan.db_signals[2:]),
+    ]
+    codec = warehouse.row_codec(preview_sa_cols)
+    preview = [
+        dict(zip(plan.db_signals, decoded, strict=True))
+        for decoded in codec.decode_rows(raw_preview)
+    ]
+    return total_size, preview
+
+
+def write_native_save_parquet(
+    warehouse: Any,
+    plan: _FlatPlan,
+    select_query: "Select",
+    target: File,
+    save: "ExternalDatasetWrite",
+) -> NativeSaveResult:
+    """Write a single external Parquet dataset version natively via DuckDB COPY."""
+    col_by_name = {c.name: c for c in select_query.selected_columns}
+    projections = _save_projections(warehouse, select_query, plan)
+    committed: list[File] = []
+    with staged_file(
+        target, None, mode="create", save=save, committed=committed
+    ) as staged:
+        marked, num_rows = _write_parquet_staged(
+            warehouse,
+            plan,
+            select_query,
+            projections,
+            staged,
+            target_for_required_check=target,
+        )
+        save.signal_schema = marked
+        total_size, preview = _staged_save_stats(
+            warehouse, plan, col_by_name, staged, num_rows
+        )
+    return NativeSaveResult(committed[0], num_rows, total_size, preview)
 
 
 def try_native_export_parquet(
@@ -326,56 +552,23 @@ def try_native_export_parquet(
             raise _DeclineError(
                 f"extra Parquet options {sorted(extra_kwargs)!r} require Python writer"
             )
-        p = _flat_plan(chain, _PARQUET_SCALAR_SQL, allow_lists=True, allow_json=True)
+        p = _flat_plan(
+            chain._effective_signals_schema,
+            _PARQUET_SCALAR_SQL,
+            allow_lists=True,
+            allow_json=True,
+        )
         return p.db_signals, p
 
     def _write(plan: _FlatPlan, query: "Select", staged: str) -> None:
         warehouse = chain.session.catalog.warehouse
-        optimistic_marked = SignalSchema(
-            optional_unless_null_free(
-                plan.signal_schema.values, set(plan.pa_schema.names)
-            )
-        )
-        downgradeable = {
-            name
-            for name, anno in plan.signal_schema.values.items()
-            if not ModelStore.is_pydantic(anno) and not unwrap_optional(anno)[1]
-        } & set(plan.pa_schema.names)
-
-        warehouse.copy_query_to_file(
+        _write_parquet_staged(
+            warehouse,
+            plan,
             query,
             _flat_projections(warehouse, query, plan),
             staged,
-            "PARQUET",
-            _parquet_kv_options_sql(plan.pa_schema, optimistic_marked),
         )
-        if not downgradeable:
-            return
-
-        actual_nf = _actual_null_free_from_parquet(
-            staged, plan.pa_schema, downgradeable
-        )
-        actual_marked = SignalSchema(
-            optional_unless_null_free(plan.signal_schema.values, actual_nf)
-        )
-        if actual_marked.serialize() == optimistic_marked.serialize():
-            return
-
-        rewritten = staged + ".rewrite.parquet"
-        col_list = ", ".join(_quote_ident(f.name) for f in plan.pa_schema)
-        src_expr = (
-            f"{col_list} FROM read_parquet("
-            f"{_escape_glob_sql(staged)}, hive_partitioning=false)"
-        )
-        rewrite_q: sa.Select[Any] = sa.select(sa.literal_column(src_expr))
-        warehouse.copy_query_to_file(
-            rewrite_q,
-            col_list,
-            rewritten,
-            "PARQUET",
-            _parquet_kv_options_sql(plan.pa_schema, actual_marked),
-        )
-        os.replace(rewritten, staged)
 
     return _run_native(
         chain, target, fs_kwargs=fs_kwargs, mode=mode, plan_fn=_plan, write_fn=_write
@@ -410,7 +603,9 @@ def try_native_export_csv(
             raise _DeclineError(f"lineterminator={eol!r} requires Python CSV writer")
         if delim in _CSV_UNSAFE_DELIMITERS or delim.isdigit():
             raise _DeclineError(f"delimiter={delim!r} requires Python CSV writer")
-        p = _flat_plan(chain, _CSV_SCALAR_SQL, allow_lists=False)
+        p = _flat_plan(
+            chain._effective_signals_schema, _CSV_SCALAR_SQL, allow_lists=False
+        )
         return p.db_signals, p
 
     def _write(plan: _FlatPlan, query: "Select", staged: str) -> None:
