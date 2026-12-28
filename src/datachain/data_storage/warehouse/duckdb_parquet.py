@@ -787,11 +787,24 @@ def insert_native_files(
         ]
         inner_cols: list[Any] = [sys_id_expr, *data_exprs, *hive_exprs]
         if plan.source_index_col:
-            inner_cols.append(
-                sa.cast(scan_src.c["file_row_number"], dc_types.Int64()).label(
-                    plan.source_index_col
+            if supports_rn:
+                idx_expr: Any = sa.cast(scan_src.c["file_row_number"], dc_types.Int64())
+            elif ord_expr is not None:
+                idx_expr = _sql_error_if_null(
+                    ord_expr,
+                    dc_types.Int64(),
+                    "Unmatched filename in native scan",
+                    else_expr=sa.cast(
+                        func.row_number().over(
+                            partition_by=[ord_expr], order_by=[scan_src.c[tie_name]]
+                        ),
+                        dc_types.Int64(),
+                    )
+                    - 1,
                 )
-            )
+            else:
+                idx_expr = sa.cast(func.row_number().over(), dc_types.Int64()) - 1
+            inner_cols.append(idx_expr.label(plan.source_index_col))
         if plan.stored_rand:
             inner_cols.append(scan_src.c["sys.rand"].label("__dc_stored_rand"))
 
@@ -816,11 +829,12 @@ def insert_native_files(
             rand_expr.label("sys__rand"),
             *(inner.c[n] for n in out_names),
         ).select_from(inner)
+        if not supports_rn and plan.source_index_col and ord_expr is not None:
+            select_q = select_q.order_by(inner.c["sys__id"])
 
         return table.insert().from_select(
             ["sys__id", "sys__rand", *out_names], select_q
         )
-
     verify_args = (
         (uri_array, len(uris), plan)
         if plan.format == "parquet" and not plan.all_schemas_verified

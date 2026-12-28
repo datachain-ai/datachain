@@ -163,24 +163,32 @@ def test_native_csv_declines_cleanly_on_unsupported_options_and_malformed(
         settings={"native_scan": "auto"},
     ).to_values("a") == ["x", None, "y"]
 
-    # 2. source.index is declined cleanly on CSV (no file_row_number in read_csv)
-    basic = tmp_path / "basic.csv"
-    basic.write_text("id,v\n1,a\n2,b\n", encoding="utf-8")
-    with pytest.raises(NativeScanDeclined):
-        dc.read_csv(
-            basic.as_uri(),
-            source=True,
-            session=test_session,
-            settings={"native_scan": "require"},
-        ).to_list("id", "source.index")
-    assert sorted(
-        dc.read_csv(
-            basic.as_uri(),
-            source=True,
-            session=test_session,
-            settings={"native_scan": "auto"},
-        ).to_list("id", "source.index")
-    ) == [(1, 0), (2, 1)]
+    # 2. source.index works natively on CSV (both single-file and multi-file)
+    basic = tmp_path / "basic"
+    basic.mkdir()
+    (basic / "a.csv").write_text("id,v\n1,a\n2,b\n", encoding="utf-8")
+    (basic / "b.csv").write_text("id,v\n3,c\n4,d\n5,e\n", encoding="utf-8")
+
+    def _q_idx(session, mode):
+        rows = (
+            dc.read_csv(
+                basic.as_uri(),
+                source=True,
+                session=session,
+                settings={"native_scan": mode},
+            )
+            .order_by("id")
+            .to_list("id", "source.index", "source.file.path")
+        )
+        return [(r[0], r[1], Path(r[2]).name) for r in rows]
+
+    assert _run_both(_q_idx, test_session) == [
+        (1, 0, "a.csv"),
+        (2, 1, "a.csv"),
+        (3, 0, "b.csv"),
+        (4, 1, "b.csv"),
+        (5, 2, "b.csv"),
+    ]
 
 
 def test_native_csv_p0_p1_regressions(tmp_path, test_session):
@@ -659,3 +667,367 @@ def test_native_csv_file_row_number_col_and_unprojected_output_validation(
             session=test_session,
             settings={"native_scan": "require"},
         ).select("id").to_list("id")
+
+
+def test_read_csv_uniform_schema_o1_discovery_and_native_parity(
+    tmp_path, test_session, monkeypatch
+):
+    """uniform_schema=True inspects only 1 CSV file during schema discovery (O(1))
+    and runs natively with full parity against native_scan='off'."""
+    import datachain.lib.arrow as arrow_mod
+
+    n_files = 12
+    for i in range(n_files):
+        (tmp_path / f"part_{i:02d}.csv").write_text(
+            f"id,name,score\n{i * 2},u{i}_a,{i + 0.5}\n{i * 2 + 1},u{i}_b,{i + 1.5}\n",
+            encoding="utf-8",
+        )
+
+    opened: list[str] = []
+    orig_file_dataset = arrow_mod.file_dataset
+
+    def spy_file_dataset(file, *args, **kwargs):
+        opened.append(file.path)
+        return orig_file_dataset(file, *args, **kwargs)
+
+    monkeypatch.setattr(arrow_mod, "file_dataset", spy_file_dataset)
+
+    # Default uniform_schema=False opens all N files during schema discovery.
+    _ = dc.read_csv(tmp_path.as_uri(), source=False, session=test_session)
+    assert len(opened) == n_files
+
+    # uniform_schema=True opens ONLY 1 file during schema discovery.
+    opened.clear()
+    chain_req = dc.read_csv(
+        tmp_path.as_uri(),
+        source=False,
+        uniform_schema=True,
+        session=test_session,
+        settings={"native_scan": "require"},
+    )
+    assert len(opened) == 1
+    native_rows = chain_req.order_by("id").to_list("id", "name", "score")
+    assert len(opened) == 1  # Native scan never falls back to PyArrow.
+
+    py_rows = (
+        dc.read_csv(
+            tmp_path.as_uri(),
+            source=False,
+            uniform_schema=True,
+            session=test_session,
+            settings={"native_scan": "off"},
+        )
+        .order_by("id")
+        .to_list("id", "name", "score")
+    )
+    assert native_rows == py_rows
+    assert len(native_rows) == n_files * 2
+
+    # source=True (including source.index and source.file.path) runs natively
+    def _q_src(session, mode):
+        rows = (
+            dc.read_csv(
+                tmp_path.as_uri(),
+                source=True,
+                uniform_schema=True,
+                session=session,
+                settings={"native_scan": mode},
+            )
+            .order_by("id")
+            .to_list("id", "source.index", "source.file.path")
+        )
+        return [(r[0], r[1], Path(r[2]).name) for r in rows]
+
+    src_rows = _run_both(_q_src, test_session)
+    assert len(src_rows) == n_files * 2
+    assert all(r[1] in (0, 1) for r in src_rows)
+
+
+def test_read_csv_uniform_schema_header_and_type_mismatches(tmp_path, test_session):
+    """Mismatched headers/order/types across files never corrupt data under
+    uniform_schema=True: native scan declines cleanly and auto matches Python."""
+    import pyarrow as pa
+
+    # 1. Swapped header order (a,b vs b,a) must NOT bind positionally!
+    swapped = tmp_path / "swapped"
+    swapped.mkdir()
+    (swapped / "1.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    (swapped / "2.csv").write_text("b,a\n20,10\n", encoding="utf-8")
+
+    with pytest.raises(NativeScanDeclined, match="CSV header mismatch"):
+        dc.read_csv(
+            swapped.as_uri(),
+            source=False,
+            uniform_schema=True,
+            session=test_session,
+            settings={"native_scan": "require"},
+        ).to_list("a", "b")
+
+    auto_rows = (
+        dc.read_csv(
+            swapped.as_uri(),
+            source=False,
+            uniform_schema=True,
+            session=test_session,
+            settings={"native_scan": "auto"},
+        )
+        .order_by("a")
+        .to_list("a", "b")
+    )
+    py_rows = (
+        dc.read_csv(
+            swapped.as_uri(),
+            source=False,
+            uniform_schema=True,
+            session=test_session,
+            settings={"native_scan": "off"},
+        )
+        .order_by("a")
+        .to_list("a", "b")
+    )
+    assert auto_rows == py_rows == [(1, 2), (10, 20)]
+
+    # 2. Different header names (a,b vs x,y) decline and match Python
+    diff_names = tmp_path / "diff_names"
+    diff_names.mkdir()
+    (diff_names / "1.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    (diff_names / "2.csv").write_text("x,y\n10,20\n", encoding="utf-8")
+
+    with pytest.raises(NativeScanDeclined, match="CSV header mismatch"):
+        dc.read_csv(
+            diff_names.as_uri(),
+            source=False,
+            uniform_schema=True,
+            session=test_session,
+            settings={"native_scan": "require"},
+        ).to_list("a", "b")
+    assert dc.read_csv(
+        diff_names.as_uri(),
+        source=False,
+        uniform_schema=True,
+        session=test_session,
+        settings={"native_scan": "auto"},
+    ).order_by("a").to_list("a", "b") == dc.read_csv(
+        diff_names.as_uri(),
+        source=False,
+        uniform_schema=True,
+        session=test_session,
+        settings={"native_scan": "off"},
+    ).order_by("a").to_list("a", "b")
+
+    # 3. Quoted identical header and header-only file (with newline) succeed natively
+    good = tmp_path / "good"
+    good.mkdir()
+    (good / "1.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    (good / "2.csv").write_text('"a","b"\n3,4\n', encoding="utf-8")
+    (good / "3.csv").write_text("a,b\n", encoding="utf-8")
+
+    def _q_good(session, mode):
+        return (
+            dc.read_csv(
+                good.as_uri(),
+                source=False,
+                uniform_schema=True,
+                session=session,
+                settings={"native_scan": mode},
+            )
+            .order_by("a")
+            .to_list("a", "b")
+        )
+
+    assert _run_both(_q_good, test_session) == [(1, 2), (3, 4)]
+
+    # 4. Type mismatch in file 2 (float 1.5 in int column) declines cleanly
+    bad_type = tmp_path / "bad_type"
+    bad_type.mkdir()
+    (bad_type / "1.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    (bad_type / "2.csv").write_text("a,b\n1.5,4\n", encoding="utf-8")
+
+    with pytest.raises(NativeScanDeclined, match="local native csv scan failed"):
+        dc.read_csv(
+            bad_type.as_uri(),
+            source=False,
+            uniform_schema=True,
+            session=test_session,
+            settings={"native_scan": "require"},
+        ).to_list("a", "b")
+
+    # 5. Header-only without newline and empty file decline and match PyArrow error
+    for sub_name, content in (("no_nl", "a,b"), ("empty", "")):
+        sub = tmp_path / sub_name
+        sub.mkdir()
+        (sub / "1.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+        (sub / "2.csv").write_text(content, encoding="utf-8")
+        with pytest.raises(NativeScanDeclined):
+            dc.read_csv(
+                sub.as_uri(),
+                source=False,
+                uniform_schema=True,
+                session=test_session,
+                settings={"native_scan": "require"},
+            ).to_list("a", "b")
+        with pytest.raises(pa.ArrowInvalid):
+            dc.read_csv(
+                sub.as_uri(),
+                source=False,
+                uniform_schema=True,
+                session=test_session,
+                settings={"native_scan": "auto"},
+            ).to_list("a", "b")
+
+
+def test_read_csv_uniform_schema_no_header_and_custom_options(tmp_path, test_session):
+    """header=False, explicit output, and custom delimiter/quote work natively
+    with uniform_schema=True across multiple files."""
+    import pyarrow as pa
+
+    nohdr = tmp_path / "nohdr"
+    nohdr.mkdir()
+    (nohdr / "1.csv").write_text("1;alice\n2;bob\n", encoding="utf-8")
+    (nohdr / "2.csv").write_text("3;carol\n4;dave\n", encoding="utf-8")
+
+    def _q_nohdr(session, mode):
+        return (
+            dc.read_csv(
+                nohdr.as_uri(),
+                delimiter=";",
+                header=False,
+                output={"id": int, "name": str},
+                source=False,
+                uniform_schema=True,
+                session=session,
+                settings={"native_scan": mode},
+            )
+            .order_by("id")
+            .to_list("id", "name")
+        )
+
+    assert _run_both(_q_nohdr, test_session) == [
+        (1, "alice"),
+        (2, "bob"),
+        (3, "carol"),
+        (4, "dave"),
+    ]
+
+    # Empty file under header=False + uniform_schema=True declines to Python
+    (nohdr / "3.csv").write_text("", encoding="utf-8")
+    with pytest.raises(NativeScanDeclined, match="empty CSV file"):
+        dc.read_csv(
+            nohdr.as_uri(),
+            delimiter=";",
+            header=False,
+            output={"id": int, "name": str},
+            source=False,
+            uniform_schema=True,
+            update=True,
+            session=test_session,
+            settings={"native_scan": "require"},
+        ).to_list("id", "name")
+    with pytest.raises(pa.ArrowInvalid):
+        dc.read_csv(
+            nohdr.as_uri(),
+            delimiter=";",
+            header=False,
+            output={"id": int, "name": str},
+            source=False,
+            uniform_schema=True,
+            update=True,
+            session=test_session,
+            settings={"native_scan": "auto"},
+        ).to_list("id", "name")
+
+    # Custom single-quote header and unquoted header
+    qdir = tmp_path / "squote"
+    qdir.mkdir()
+    (qdir / "1.csv").write_text("'a';'b'\n1;'x'\n", encoding="utf-8")
+    (qdir / "2.csv").write_text("a;b\n2;'y'\n", encoding="utf-8")
+
+    def _q_sq(session, mode):
+        return (
+            dc.read_csv(
+                qdir.as_uri(),
+                delimiter=";",
+                parse_options={"quote_char": "'"},
+                source=False,
+                uniform_schema=True,
+                session=session,
+                settings={"native_scan": mode},
+            )
+            .order_by("a")
+            .to_list("a", "b")
+        )
+
+    assert _run_both(_q_sq, test_session) == [(1, "x"), (2, "y")]
+
+    # BOM-only 3-byte file under header=False + uniform_schema=True declines to Python
+    bom_dir = tmp_path / "bom_nohdr"
+    bom_dir.mkdir()
+    (bom_dir / "1.csv").write_text("1,x\n", encoding="utf-8")
+    (bom_dir / "2.csv").write_bytes(b"\xef\xbb\xbf")
+    with pytest.raises(NativeScanDeclined, match="empty CSV file"):
+        dc.read_csv(
+            bom_dir.as_uri(),
+            header=False,
+            output={"a": int, "b": str},
+            source=False,
+            uniform_schema=True,
+            session=test_session,
+            settings={"native_scan": "require"},
+        ).to_list("a", "b")
+    with pytest.raises(pa.ArrowInvalid):
+        dc.read_csv(
+            bom_dir.as_uri(),
+            header=False,
+            output={"a": int, "b": str},
+            source=False,
+            uniform_schema=True,
+            session=test_session,
+            settings={"native_scan": "auto"},
+        ).to_list("a", "b")
+
+    # Delimiter appearing in STR_NA_VALUES declines cleanly at planning time
+    dash_csv = tmp_path / "dash.csv"
+    dash_csv.write_text("a-b\n1-2\n", encoding="utf-8")
+    with pytest.raises(NativeScanDeclined, match="conflicts with null_values"):
+        dc.read_csv(
+            dash_csv.as_uri(),
+            delimiter="-",
+            source=False,
+            session=test_session,
+            settings={"native_scan": "require"},
+        ).to_list("a", "b")
+
+    # Multi-file CSV source=True preserves sys.id / intra-file row order on limit()
+    ord_dir = tmp_path / "multi_ord"
+    ord_dir.mkdir()
+    for fi in range(3):
+        (ord_dir / f"f{fi}.csv").write_text(
+            "a,b\n" + "".join(f"{fi * 5000 + r},{r}\n" for r in range(5000)),
+            encoding="utf-8",
+        )
+    nat_first5 = (
+        dc.read_csv(
+            ord_dir.as_uri(),
+            source=True,
+            uniform_schema=True,
+            session=test_session,
+            settings={"native_scan": "require"},
+        )
+        .settings(sys=True)
+        .limit(5)
+        .to_list("sys.id", "source.index", "a")
+    )
+    py_first5 = (
+        dc.read_csv(
+            ord_dir.as_uri(),
+            source=True,
+            uniform_schema=True,
+            session=test_session,
+            settings={"native_scan": "off"},
+        )
+        .settings(sys=True)
+        .limit(5)
+        .to_list("sys.id", "source.index", "a")
+    )
+    assert nat_first5 == py_first5
+    assert [(r[0], r[1]) for r in nat_first5] == [(i + 1, i) for i in range(5)]

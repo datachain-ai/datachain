@@ -1985,7 +1985,6 @@ def tabular_generator(
             uniform=uniform,
             schemas_checked=schemas_checked,
             all_schemas_verified=all_schemas_verified,
-            uniform_schema=uniform_schema,
             null_free=null_free,
             positional_output=bool(col_names),
             column=column,

@@ -278,6 +278,10 @@ def _extract_csv_options(
                 f"CSV encoding {ro.encoding!r} requires Python reader",
             ),
             (
+                any(po.delimiter in s for s in co.null_values),
+                f"CSV delimiter {po.delimiter!r} conflicts with null_values",
+            ),
+            (
                 bool(
                     not co.strings_can_be_null
                     or not co.null_values
@@ -473,7 +477,6 @@ def plan_native_files(  # noqa: PLR0911
     uniform: bool = True,
     schemas_checked: bool = True,
     all_schemas_verified: bool | None = None,
-    uniform_schema: bool = False,
     null_free: set[str] | None = None,
     positional_output: bool = False,
     column: str = "",
@@ -502,8 +505,6 @@ def plan_native_files(  # noqa: PLR0911
     fmt_kind = "csv" if _is_csv_format(fmt) else "parquet"
     fmt_opts: tuple[tuple[str, Any], ...] = ()
     if fmt_kind == "csv":
-        if uniform_schema:
-            return None, ("CSV uniform_schema=True requires Python header binding",)
         fmt_opts, csv_err = _extract_csv_options(
             fmt, phys, gen_parse_options=gen.parse_options
         )

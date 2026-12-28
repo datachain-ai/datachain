@@ -25,6 +25,8 @@ def read_csv(
     settings: dict | None = None,
     column_types: dict[str, "str | ArrowDataType"] | None = None,
     parse_options: dict[str, str | bool | Callable] | None = None,
+    *,
+    uniform_schema: bool = False,
     **kwargs,
 ) -> "DataChain":
     """Generate chain from CSV files.
@@ -44,6 +46,11 @@ def read_csv(
         source: Whether to include info about the source file. It is named
             "source", or the first free "cN_source" if that name is taken.
         nrows: Optional row limit per file.
+        uniform_schema: Assume all CSV files share the same column names, order,
+            and types, inspecting only the first file during schema discovery
+            (O(1) instead of O(N), for 100k+ files). Each file's header and row
+            values are still verified before/during native ingestion; incompatible
+            files fall back to the Python reader.
         session: Session to use for the chain.
         settings: Settings to use for the chain.
         column_types: CSV parsing types keyed by input name, before normalization
@@ -123,6 +130,7 @@ def read_csv(
         model_name=model_name,
         source=source,
         nrows=nrows,
+        uniform_schema=uniform_schema,
         format=format,
         parse_options=parse_options,
     )

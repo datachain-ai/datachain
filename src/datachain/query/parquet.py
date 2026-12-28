@@ -6,6 +6,7 @@ Shared by DuckDB (CLI) and ClickHouse (Studio). Materializes eligible
 """
 
 import contextvars
+import csv
 import itertools
 import json
 import logging
@@ -15,6 +16,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote
 
@@ -82,41 +84,135 @@ _CSV_COMPRESSED_SUFFIXES = (
 )
 
 
-def _check_csv_leading_blank(pf: "FileScanFile") -> None:
-    """Decline native CSV when a file begins with a blank line (after optional BOM)."""
+_CSV_HEADER_MAX_BYTES = 65536
+
+
+def _parse_csv_header_line(
+    raw: bytes,
+    *,
+    delim: str,
+    quote: str,
+) -> tuple[str, ...]:
+    nl = raw.find(b"\n")
+    cr = raw.find(b"\r")
+    if nl == -1 and cr == -1:
+        raise NativeScanDeclined(
+            ("CSV header missing newline or too long requires Python",)
+        )
+    end = nl if cr == -1 else (cr if nl == -1 else min(nl, cr))
+    if end == cr and raw[cr : cr + 2] != b"\r\n":
+        raise NativeScanDeclined(("CSV CR-only line ending requires Python",))
+    try:
+        line = raw[:end].decode("utf-8")
+    except UnicodeDecodeError:
+        raise NativeScanDeclined(
+            ("non-UTF-8 CSV header requires Python reader",)
+        ) from None
+    if not quote:
+        return tuple(line.split(delim))
+    if line.count(quote) % 2 != 0:
+        raise NativeScanDeclined(
+            ("multiline or unclosed quoted CSV header requires Python",)
+        )
+    try:
+        parsed = next(
+            csv.reader(
+                [line],
+                delimiter=delim,
+                quotechar=quote,
+                doublequote=True,
+                strict=True,
+            ),
+            [],
+        )
+    except csv.Error:
+        raise NativeScanDeclined(
+            ("malformed CSV header requires Python reader",)
+        ) from None
+    return tuple(parsed)
+
+
+def _read_csv_prefix(pf: "FileScanFile", read_len: int) -> bytes:
     try:
         if not pf.is_remote:
             with open(pf.uri, "rb") as f:
-                head = f.read(4)
-        else:
-            assert pf.file is not None and pf.file._catalog is not None
-            client = pf.file._catalog.get_client(pf.file.source)
-            head = client.fs.cat_file(
-                client._path_with_version(pf.file.get_fs_path(), pf.file.version),
-                start=0,
-                end=4,
-                **client._version_kwargs(pf.file.version),
-            )
+                return f.read(read_len)
+        assert pf.file is not None and pf.file._catalog is not None
+        client = pf.file._catalog.get_client(pf.file.source)
+        end = min(pf.file.size, read_len) if pf.file.size > 0 else read_len
+        return client.fs.cat_file(
+            client._path_with_version(pf.file.get_fs_path(), pf.file.version),
+            start=0,
+            end=end,
+            **client._version_kwargs(pf.file.version),
+        )
     except Exception:  # noqa: BLE001
         kind = "remote" if pf.is_remote else "local"
         raise NativeScanDeclined((f"unable to inspect {kind} CSV header",)) from None
-    if head.removeprefix(b"\xef\xbb\xbf")[:1] in (b"\r", b"\n"):
+
+
+def _check_csv_file_header(
+    pf: "FileScanFile",
+    *,
+    expected_header: tuple[str, ...] | None = None,
+    delim: str = ",",
+    quote: str = '"',
+) -> None:
+    """Decline native CSV on leading blank lines or (when unverified) mismatched
+    header columns."""
+    read_len = _CSV_HEADER_MAX_BYTES if expected_header is not None else 4
+    head = _read_csv_prefix(pf, read_len)
+    body = head.removeprefix(b"\xef\xbb\xbf")
+    if body[:1] in (b"\r", b"\n"):
         raise NativeScanDeclined(
             ("leading blank line before CSV header requires Python",)
         )
+    if expected_header is not None:
+        parsed = _parse_csv_header_line(body, delim=delim, quote=quote)
+        if parsed != expected_header:
+            raise NativeScanDeclined(
+                ("CSV header mismatch across files requires Python reader",)
+            )
 
 
-def _check_csv_headers(files: Sequence["FileScanFile"]) -> None:
-    remote = [pf for pf in files if pf.is_remote]
+def _check_csv_bom_only(pf: "FileScanFile") -> None:
+    if _read_csv_prefix(pf, 3) == b"\xef\xbb\xbf":
+        raise NativeScanDeclined(("empty CSV file requires Python reader",))
+
+
+def _check_csv_headers(files: Sequence["FileScanFile"], plan: FileScanPlan) -> None:
+    csv_opts = dict(plan.format_options)
+    has_header = bool(csv_opts.get("header", False))
+    if not has_header and plan.all_schemas_verified:
+        return
+    if any(pf.file is not None and pf.file.size == 0 for pf in files):
+        raise NativeScanDeclined(("empty CSV file requires Python reader",))
+    if has_header:
+        expected_header = (
+            tuple(csv_opts["csv_columns"])
+            if not plan.all_schemas_verified and "csv_columns" in csv_opts
+            else None
+        )
+        check: Any = partial(
+            _check_csv_file_header,
+            expected_header=expected_header,
+            delim=str(csv_opts.get("delim", ",")),
+            quote=str(csv_opts.get("quote", '"')),
+        )
+        probe_files: Sequence[FileScanFile] = files
+    else:
+        check = _check_csv_bom_only
+        probe_files = [pf for pf in files if pf.file is not None and pf.file.size == 3]
+    remote = [pf for pf in probe_files if pf.is_remote]
     if len(remote) > 1:
         with ThreadPoolExecutor(max_workers=min(16, len(remote))) as pool:
-            list(pool.map(_check_csv_leading_blank, remote))
+            list(pool.map(check, remote))
     else:
         for pf in remote:
-            _check_csv_leading_blank(pf)
-    for pf in files:
+            check(pf)
+    for pf in probe_files:
         if not pf.is_remote:
-            _check_csv_leading_blank(pf)
+            check(pf)
 
 
 class NativeScanDeclined(DataChainError):  # noqa: N818
@@ -406,9 +502,6 @@ def _iter_manifest_files(
         "sys__id",
     ]
     manifest_q = sa.select(*(src.c[n] for n in stream_cols)).select_from(src)
-    csv_header = plan.format == "csv" and bool(
-        dict(plan.format_options).get("header", False)
-    )
     with safe_closing(
         wh.dataset_select_paginated(manifest_q, page_size=eff_page)
     ) as it:
@@ -484,8 +577,8 @@ def _iter_manifest_files(
                     else pf
                     for pf in page_files
                 ]
-            if csv_header:
-                _check_csv_headers(page_files)
+            if plan.format == "csv":
+                _check_csv_headers(page_files, plan)
             for pf in page_files:
                 assert pf.file is not None
                 if meta_cols:
@@ -537,7 +630,9 @@ def _narrow_plan(
                             f"for native {plan.format} scan"
                         )
                         raise NativeScanDeclined((msg,))
-                    if "file_row_number" in {n.lower() for n in plan.physical_names}:
+                    if plan.format == "parquet" and "file_row_number" in {
+                        n.lower() for n in plan.physical_names
+                    }:
                         msg = (
                             "physical column 'file_row_number' conflicts "
                             "with native source.index"
@@ -560,6 +655,7 @@ def _narrow_plan(
     )
     if (
         supports_file_row_number
+        and narrowed.format == "parquet"
         and narrowed.hive
         and "file_row_number" in {n.lower() for n in narrowed.physical_names}
     ):
@@ -780,7 +876,8 @@ def execute_native_file_scan(
             effective,
             requested,
             supports_file_row_number=(
-                warehouse.supports_native_file_row_number and plan.format == "parquet"
+                warehouse.supports_native_file_row_number
+                and plan.format in ("parquet", "csv")
             ),
         )
         if delta_key_presence or any(
