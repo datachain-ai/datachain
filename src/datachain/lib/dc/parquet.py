@@ -21,6 +21,8 @@ def read_parquet(
     source: bool = True,
     session: Session | None = None,
     settings: dict | None = None,
+    *,
+    uniform_schema: bool = False,
     **kwargs: Any,
 ) -> "DataChain":
     """Generate chain from Parquet files.
@@ -37,6 +39,11 @@ def read_parquet(
         model_name: Generated model name.
         source: Whether to include info about the source file. It is named
             "source", or the first free "cN_source" if that name is taken.
+        uniform_schema: Assume all Parquet files share the same physical schema
+            and Hive partition types, reading only the first file's footer during
+            schema discovery (O(1) instead of O(N), for 100k+ files). Each file's
+            Parquet footer types are still verified before native ingestion;
+            incompatible schemas fall back to the Python reader.
         session: Session to use for the chain.
         settings: Settings to use for the chain.
         kwargs: Parameters to pass to `read_storage`. A directory or glob is
@@ -66,6 +73,7 @@ def read_parquet(
         column=column,
         model_name=model_name,
         source=source,
+        uniform_schema=uniform_schema,
         format="parquet",
         partitioning=partitioning,
     )

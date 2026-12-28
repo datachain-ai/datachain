@@ -3223,6 +3223,8 @@ class DataChain:
         model_name: str = "",
         source: bool = True,
         nrows: int | None = None,
+        *,
+        uniform_schema: bool = False,
         **kwargs: Any,
     ) -> "Self":
         """Generate chain from a list of tabular files.
@@ -3238,6 +3240,9 @@ class DataChain:
             source: Whether to include info about the source file. It is named
                 "source", or the first free "cN_source" if that name is taken.
             nrows: Optional row limit per file.
+            uniform_schema: Assume all Parquet files share the same physical schema
+                and Hive partition types, reading only the first file's footer during
+                schema discovery (O(1) instead of O(N), for 100k+ files).
             kwargs: Parameters to pass to pyarrow.dataset.dataset.
 
         Example:
@@ -3283,7 +3288,14 @@ class DataChain:
             raise DatasetPrepareError(self.name, "no files to parse.")
 
         gen, out = tabular_generator(
-            self, output, column, model_name, source, nrows, **kwargs
+            self,
+            output,
+            column,
+            model_name,
+            source,
+            nrows,
+            uniform_schema=uniform_schema,
+            **kwargs,
         )
         return self.gen(gen, params="file", output=out)  # type: ignore[arg-type]
 

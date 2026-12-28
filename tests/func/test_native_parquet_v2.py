@@ -411,9 +411,8 @@ def test_resolve_local_path_rejects_glob_metacharacters(tmp_path, test_session):
             _catalog=fake_catalog,
             get_fs_path=lambda p=bad_path: p,
         )
-        resolved, reason = _resolve_local_path(fake_file)  # type: ignore[arg-type]
-        assert resolved is None
-        assert reason is not None and "glob metacharacters" in reason
+        with pytest.raises(NativeScanDeclined, match="glob metacharacters"):
+            _resolve_local_path(fake_file)  # type: ignore[arg-type]
 
 
 def test_verify_parquet_batch_schemas_catches_type_mismatch(tmp_path, test_session):
