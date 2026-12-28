@@ -248,7 +248,8 @@ def _extract_csv_options(
         msg
         for cond, msg in (
             (
-                getattr(gen_parse_options, "invalid_row_handler", None) is not None,
+                getattr(gen_parse_options, "invalid_row_handler", None) is not None
+                or getattr(po, "invalid_row_handler", None) is not None,
                 "CSV invalid_row_handler requires Python reader",
             ),
             (

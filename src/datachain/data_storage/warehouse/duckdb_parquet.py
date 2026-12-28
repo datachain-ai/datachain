@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import sqlalchemy as sa
 from sqlalchemy import Table, func
+from sqlalchemy.ext.compiler import compiles
 
 from datachain.error import DataChainError
 from datachain.lib.parquet_urls import redact_url_secrets
@@ -566,51 +567,73 @@ def _build_hive_join(
 
 _CSV_TRUE_LITS = ("1", "True", "TRUE", "true")
 _CSV_FALSE_LITS = ("0", "False", "FALSE", "false")
-_CSV_INT_RE = r"-?[0-9]+|0[xX][0-9a-fA-F]+"
-_CSV_FLOAT_RE = (
-    r"[+-]?(([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?|(?i:inf(inity)?|nan))"
-)
+_CSV_BAD_WS = ("\n", "\r", "\x0b", "\x0c")
+_CSV_BAD_FLOAT_CHARS = ("_", "+-", *_CSV_BAD_WS)
+_CSV_BAD_INT_CHARS = (".", "+", "_", *_CSV_BAD_WS)
+_CSV_BAD_DEC_CHARS = ("e", "E", "b", "B", "x", "X")
+
+
+class _TryCast(sa.Cast):
+    inherit_cache = True
+
+
+@compiles(_TryCast)
+@compiles(_TryCast, "duckdb")
+def _compile_try_cast(element: _TryCast, compiler: Any, **kw: Any) -> str:
+    clause_kw = {**kw, "within_columns_clause": False}
+    return (
+        f"TRY_CAST({compiler.process(element.clause, **clause_kw)} "
+        f"AS {compiler.visit_typeclause(element.typeclause, **kw)})"
+    )
+
+
+def _no_chars(col: Any, chars: tuple[str, ...]) -> Any:
+    return sa.and_(*(sa.not_(func.contains(col, sa.literal(ch))) for ch in chars))
 
 
 def _csv_col_expr(col: Any, col_spec: Any) -> Any:
     """Strictly parse a VARCHAR CSV token into ``col_spec.sql_type``, raising
     a DuckDB ``error()`` on tokens that PyArrow would reject."""
     st = col_spec.sql_type
-    check: tuple[Any, Any, str] | None = None
+    null_msg = f"NULL value in non-nullable column {col_spec.name}"
+    if isinstance(st, dc_types.String):
+        return _sql_error_if_null(col, st, null_msg) if col_spec.not_null else col
+
+    def _err(msg: str) -> Any:
+        return sa.cast(func.error(sa.literal(msg)), st)
+
+    null_val = _err(null_msg) if col_spec.not_null else sa.cast(sa.null(), st)
     if isinstance(st, dc_types.Boolean):
-        check = (
-            col.in_(_CSV_TRUE_LITS + _CSV_FALSE_LITS),
-            col.in_(_CSV_TRUE_LITS),
-            f"Invalid CSV boolean in {col_spec.name}",
+        return sa.case(
+            (col.in_(_CSV_TRUE_LITS), sa.literal(True)),
+            (col.in_(_CSV_FALSE_LITS), sa.literal(False)),
+            (col.is_not(None), _err(f"Invalid CSV boolean in {col_spec.name}")),
+            else_=null_val,
         )
-    elif isinstance(st, dc_types.Int):
-        check = (
-            func.regexp_full_match(func.trim(col), sa.literal(_CSV_INT_RE)),
-            sa.cast(col, st),
-            f"Invalid CSV integer in {col_spec.name}",
+    if type(st) in (dc_types.Int, dc_types.Int64):
+        tried = _TryCast(col, st)
+        trimmed = func.trim(col, sa.literal(" \t"))
+        is_hex = sa.and_(
+            func.length(trimmed) <= 18,
+            func.left(trimmed, 2).in_(("0x", "0X")),
         )
-    elif isinstance(st, dc_types.Float):
-        check = (
-            func.regexp_full_match(
-                func.trim(col, sa.literal(" \t")), sa.literal(_CSV_FLOAT_RE)
-            ),
-            sa.cast(col, st),
-            f"Invalid CSV float in {col_spec.name}",
+        slow_ok = sa.and_(
+            _no_chars(col, _CSV_BAD_INT_CHARS),
+            sa.or_(_no_chars(col, _CSV_BAD_DEC_CHARS), is_hex),
         )
-    if check is not None:
-        ok_cond, val_expr, err_msg = check
-        parsed: Any = sa.case(
-            (ok_cond, val_expr),
-            (col.is_not(None), sa.cast(func.error(sa.literal(err_msg)), st)),
-            else_=sa.cast(sa.null(), st),
+        return sa.case(
+            (sa.cast(tried, dc_types.String()) == col, tried),
+            (col.is_(None), null_val),
+            (slow_ok, sa.cast(trimmed, st)),
+            else_=_err(f"Invalid CSV integer in {col_spec.name}"),
         )
-    else:
-        parsed = col
-    if col_spec.not_null:
-        return _sql_error_if_null(
-            parsed, st, f"NULL value in non-nullable column {col_spec.name}"
+    if type(st) in (dc_types.Float, dc_types.Float64):
+        return sa.case(
+            (col.is_(None), null_val),
+            (_no_chars(col, _CSV_BAD_FLOAT_CHARS), sa.cast(col, st)),
+            else_=_err(f"Invalid CSV float in {col_spec.name}"),
         )
-    return parsed
+    raise NotImplementedError(f"Unsupported native CSV type: {st!r}")
 
 
 def _build_reader_call(

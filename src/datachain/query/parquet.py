@@ -82,25 +82,41 @@ _CSV_COMPRESSED_SUFFIXES = (
 )
 
 
-def _check_csv_leading_blank(file: File, local_uri: str | None) -> None:
+def _check_csv_leading_blank(pf: "FileScanFile") -> None:
     """Decline native CSV when a file begins with a blank line (after optional BOM)."""
-    if local_uri is not None:
-        try:
-            with open(local_uri, "rb") as f:
+    try:
+        if not pf.is_remote:
+            with open(pf.uri, "rb") as f:
                 head = f.read(4)
-        except OSError:
-            return
-    else:
-        try:
-            assert file._catalog is not None
-            client = file._catalog.get_client(file.source)
-            head = client.fs.cat_file(file.get_fs_path(), start=0, end=4)
-        except Exception:  # noqa: BLE001
-            raise NativeScanDeclined(("unable to inspect remote CSV header",)) from None
+        else:
+            assert pf.file is not None and pf.file._catalog is not None
+            client = pf.file._catalog.get_client(pf.file.source)
+            head = client.fs.cat_file(
+                client._path_with_version(pf.file.get_fs_path(), pf.file.version),
+                start=0,
+                end=4,
+                **client._version_kwargs(pf.file.version),
+            )
+    except Exception:  # noqa: BLE001
+        kind = "remote" if pf.is_remote else "local"
+        raise NativeScanDeclined((f"unable to inspect {kind} CSV header",)) from None
     if head.removeprefix(b"\xef\xbb\xbf")[:1] in (b"\r", b"\n"):
         raise NativeScanDeclined(
             ("leading blank line before CSV header requires Python",)
         )
+
+
+def _check_csv_headers(files: Sequence["FileScanFile"]) -> None:
+    remote = [pf for pf in files if pf.is_remote]
+    if len(remote) > 1:
+        with ThreadPoolExecutor(max_workers=min(16, len(remote))) as pool:
+            list(pool.map(_check_csv_leading_blank, remote))
+    else:
+        for pf in remote:
+            _check_csv_leading_blank(pf)
+    for pf in files:
+        if not pf.is_remote:
+            _check_csv_leading_blank(pf)
 
 
 class NativeScanDeclined(DataChainError):  # noqa: N818
@@ -461,13 +477,17 @@ def _iter_manifest_files(
                 if to_cache:
                     with ThreadPoolExecutor(max_workers=min(16, len(to_cache))) as pool:
                         list(pool.map(lambda f: f.ensure_cached(), to_cache))
+            if allow_local:
+                page_files = [
+                    replace(pf, uri=lu, is_remote=False)
+                    if pf.file is not None and (lu := _resolve_local_path(pf.file))
+                    else pf
+                    for pf in page_files
+                ]
+            if csv_header:
+                _check_csv_headers(page_files)
             for pf in page_files:
                 assert pf.file is not None
-                local_uri = _resolve_local_path(pf.file) if allow_local else None
-                if csv_header:
-                    _check_csv_leading_blank(pf.file, local_uri)
-                if local_uri:
-                    pf = replace(pf, uri=local_uri, is_remote=False)
                 if meta_cols:
                     meta_vals = {
                         out_name: (
@@ -538,9 +558,11 @@ def _narrow_plan(
         source_col_name=None,
         source_index_col=source_index_col,
     )
-    if narrowed.hive and "file_row_number" in {
-        n.lower() for n in narrowed.physical_names
-    }:
+    if (
+        supports_file_row_number
+        and narrowed.hive
+        and "file_row_number" in {n.lower() for n in narrowed.physical_names}
+    ):
         msg = (
             "physical column 'file_row_number' conflicts with native Hive/metadata scan"
         )
@@ -717,6 +739,7 @@ def execute_native_file_scan(
     delta_key: Sequence[tuple[str, str]] | None = None,
     delta_key_presence: Any = None,
     source_kwargs: Mapping[str, Any] | None = None,
+    projectable: bool = True,
 ) -> "StepResult | None":
     """Shared orchestrator for warehouse-native file scans (Parquet, CSV, JSONL)."""
     from datachain.query.dataset import step_result
@@ -750,6 +773,8 @@ def execute_native_file_scan(
         )
         requested = req.columns if req is not None else None
         effective = set(kept_signals(outputs, requested))
+        if not projectable and plan.format == "csv":
+            effective |= {c.name for c in plan.columns}
         narrowed, meta_cols = _narrow_plan(
             plan,
             effective,
@@ -840,4 +865,5 @@ def try_native_file_scan(
         delta_key=gen.delta_key,
         delta_key_presence=gen.delta_key_presence,
         source_kwargs=gen._source_kwargs(),
+        projectable=gen.projectable,
     )

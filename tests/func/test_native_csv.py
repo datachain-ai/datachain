@@ -399,3 +399,263 @@ def test_native_csv_leading_blank_line_float_whitespace_and_pii_redaction(
         ).to_list("id", "note")
     assert pii_marker not in str(exc_info.value)
     assert "local native csv scan failed:" in str(exc_info.value)
+
+
+def test_native_csv_fast_parse_int_and_float_parity(tmp_path, test_session):
+    import math
+
+    # 1. Valid tricky INT tokens (canonical, leading zeros, -0, space/tab, hex)
+    valid_ints = [
+        "0",
+        "1",
+        "-1",
+        "9223372036854775807",
+        "-9223372036854775808",
+        "00",
+        "01",
+        "-0",
+        " 42 ",
+        "\t42\t",
+        " -7 ",
+        "0x10",
+        "0X10",
+        "0x1e",
+        "0x1E",
+        "0xb1",
+        "0xB1",
+        " 0x1e ",
+        "\t0X1B\t",
+        "0x0000000000000001",
+        "0x7fffffffffffffff",
+        "",
+        "NA",
+        "NULL",
+    ]
+    int_csv = tmp_path / "valid_ints.csv"
+    int_csv.write_text(
+        "id,x\n" + "".join(f"{i},{tok}\n" for i, tok in enumerate(valid_ints)),
+        encoding="utf-8",
+    )
+
+    def _q_int(session, mode):
+        return (
+            dc.read_csv(
+                int_csv.as_uri(),
+                column_types={"id": "int64", "x": "int64"},
+                source=False,
+                session=session,
+                settings={"native_scan": mode},
+            )
+            .order_by("id")
+            .to_list("id", "x")
+        )
+
+    int_rows = _run_both(_q_int, test_session)
+    assert len(int_rows) == len(valid_ints)
+    assert int_rows[13] == (13, 30)  # 0x1e
+
+    # 2. Unsigned 64-bit hex wrap declines natively and falls back cleanly in auto
+    wrap_csv = tmp_path / "wrap_hex.csv"
+    wrap_csv.write_text("id,x\n1,0x8000000000000000\n", encoding="utf-8")
+    with pytest.raises(NativeScanDeclined):
+        dc.read_csv(
+            wrap_csv.as_uri(),
+            column_types={"id": "int64", "x": "int64"},
+            source=False,
+            session=test_session,
+            settings={"native_scan": "require"},
+        ).to_list("id", "x")
+    assert dc.read_csv(
+        wrap_csv.as_uri(),
+        column_types={"id": "int64", "x": "int64"},
+        source=False,
+        session=test_session,
+        settings={"native_scan": "auto"},
+    ).to_list("id", "x") == [(1, -9223372036854775808)]
+
+    # 3. Valid tricky FLOAT tokens (scientific, inf, nan, space/tab, nulls)
+    valid_flts = [
+        "0",
+        "-0.0",
+        "+1.5",
+        ".5",
+        "1.",
+        "1e5",
+        "1.5E-3",
+        " 1.5 ",
+        "\t2.5\t",
+        "inf",
+        "-inf",
+        "+inf",
+        "infinity",
+        "-infinity",
+        "NAN",
+        "+nan",
+        "",
+        "nan",
+        "NaN",
+        "NULL",
+    ]
+    flt_csv = tmp_path / "valid_flts.csv"
+    flt_csv.write_text(
+        "id,x\n" + "".join(f"{i},{tok}\n" for i, tok in enumerate(valid_flts)),
+        encoding="utf-8",
+    )
+
+    def _q_flt(session, mode):
+        rows = (
+            dc.read_csv(
+                flt_csv.as_uri(),
+                column_types={"id": "int64", "x": "float64"},
+                source=False,
+                session=session,
+                settings={"native_scan": mode},
+            )
+            .order_by("id")
+            .to_list("id", "x")
+        )
+        return [
+            (i, "NaN" if isinstance(v, float) and math.isnan(v) else v) for i, v in rows
+        ]
+
+    _run_both(_q_flt, test_session)
+
+
+def test_native_csv_rejects_invalid_int_and_float_tokens(tmp_path, test_session):
+    """Every token PyArrow rejects past the schema-inference block must be
+    rejected natively by DuckDB (never silently rounded or coerced)."""
+    import io
+
+    import pyarrow as pa
+    import pyarrow.csv as pcsv
+
+    invalid_ints = [
+        "1.0",
+        "1.5",
+        "1.9",
+        ".5",
+        "1.",
+        "1e5",
+        "1E5",
+        "1e0",
+        "1e-2",
+        "+1",
+        "+0",
+        "1_000",
+        "0x1_0",
+        "0b10",
+        "0B10",
+        "0o10",
+        "0x00000000000000001",
+        "0X00000000000000001",
+        "-0x10",
+        "+0x10",
+        "0x",
+        "\n42",
+        "42\n",
+        "\r42",
+        "\x0b42",
+        "\x0c42",
+        "9223372036854775808",
+        "-9223372036854775809",
+        "abc",
+        " ",
+    ]
+    invalid_floats = [
+        "1_000",
+        "1_000.5",
+        "1.5_0",
+        "1e1_0",
+        "+-0",
+        "+-1",
+        "+-1.5",
+        " +-1.5 ",
+        "+-inf",
+        "+-nan",
+        "-+1.5",
+        "++1.5",
+        "--1.5",
+        "\n1.5",
+        "1.5\n",
+        "\r1.5",
+        "\x0b1.5",
+        "\x0c1.5",
+        " \n1.5 ",
+        "0x1p2",
+        "0x10",
+        "abc",
+        " ",
+    ]
+    pad = "x" * 100
+    for kind, col_t, pa_t, ok_val, tokens in (
+        ("int", "int64", pa.int64(), "10", invalid_ints),
+        ("flt", "float64", pa.float64(), "1.5", invalid_floats),
+    ):
+        prefix = "id,x,p\n" + f"1,{ok_val},{pad}\n" * 11_000
+        for idx, tok in enumerate(tokens):
+            cell = (
+                '"' + tok.replace('"', '""') + '"'
+                if any(c in tok for c in '",\n\r')
+                else tok
+            )
+            # Confirm two-sided parity: PyArrow itself rejects every token.
+            with pytest.raises(pa.ArrowInvalid):
+                pcsv.read_csv(
+                    io.BytesIO(f"id,x\n1,{cell}\n".encode()),
+                    convert_options=pcsv.ConvertOptions(
+                        column_types={"id": pa.int64(), "x": pa_t}
+                    ),
+                )
+            p = tmp_path / f"bad_{kind}_{idx}.csv"
+            p.write_text(f"{prefix}2,{cell},{pad}\n", encoding="utf-8")
+            with pytest.raises(
+                NativeScanDeclined, match="local native csv scan failed:"
+            ):
+                dc.read_csv(
+                    p.as_uri(),
+                    column_types={"id": "int64", "x": col_t, "p": "string"},
+                    source=False,
+                    session=test_session,
+                    settings={"native_scan": "require"},
+                ).to_list("id", "x")
+            p.unlink()
+
+
+def test_native_csv_file_row_number_col_and_unprojected_output_validation(
+    tmp_path, test_session
+):
+    # 1. Physical column named 'file_row_number' works natively with source=True on CSV
+    frn = tmp_path / "frn.csv"
+    frn.write_text("file_row_number,v\n10,a\n20,b\n", encoding="utf-8")
+
+    def _q_frn(session, mode):
+        rows = (
+            dc.read_csv(
+                frn.as_uri(),
+                source=True,
+                session=session,
+                settings={"native_scan": mode},
+            )
+            .select("file_row_number", "source.file.path")
+            .order_by("file_row_number")
+            .to_list("file_row_number", "source.file.path")
+        )
+        return [(r[0], Path(r[1]).name) for r in rows]
+
+    assert _run_both(_q_frn, test_session) == [(10, "frn.csv"), (20, "frn.csv")]
+
+    # 2. Explicit output= (projectable=False) still validates projected-out columns
+    pad = "x" * 100
+    bad_unproj = tmp_path / "bad_unproj.csv"
+    bad_unproj.write_text(
+        "id,bad_int,p\n" + f"1,10,{pad}\n" * 11_000 + f"2,NOT_AN_INT,{pad}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(NativeScanDeclined, match="local native csv scan failed:"):
+        dc.read_csv(
+            bad_unproj.as_uri(),
+            output={"id": int | None, "bad_int": int | None, "p": str | None},
+            source=False,
+            session=test_session,
+            settings={"native_scan": "require"},
+        ).select("id").to_list("id")
