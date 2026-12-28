@@ -33,6 +33,8 @@ def garbage_collect(catalog: "Catalog", checkpoint_ttl: int | None = None):
     else:
         print("  No outdated checkpoints to clean up.")
 
+    catalog.warehouse.cleanup_orphan_files()
+
 
 def completion(shell: str) -> str:
     from datachain.cli import get_parser

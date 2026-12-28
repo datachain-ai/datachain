@@ -43,9 +43,9 @@ def test_map_with_custom_batch_size(test_session, warehouse):
         return value * 2
 
     with patch.object(
-        warehouse.db,
-        attribute="executemany",
-        wraps=warehouse.db.executemany,
+        warehouse,
+        attribute="insert_block",
+        wraps=warehouse.insert_block,
     ) as mock_executemany:
         chain = (
             dc.read_values(value=list(range(100)), session=test_session)
@@ -90,9 +90,9 @@ def test_gen_with_custom_batch_size(test_session, warehouse):
         yield value + 100
 
     with patch.object(
-        warehouse.db,
-        attribute="executemany",
-        wraps=warehouse.db.executemany,
+        warehouse,
+        attribute="insert_block",
+        wraps=warehouse.insert_block,
     ) as mock_executemany:
         chain = (
             dc.read_values(value=list(range(50)), session=test_session)
@@ -215,9 +215,9 @@ def test_small_batch_size_memory_pattern(test_session, warehouse):
         return value
 
     with patch.object(
-        warehouse.db,
-        attribute="executemany",
-        wraps=warehouse.db.executemany,
+        warehouse,
+        attribute="insert_block",
+        wraps=warehouse.insert_block,
     ) as mock_executemany:
         dc.read_values(value=list(range(50)), session=test_session).settings(
             batch_size=5
@@ -233,9 +233,9 @@ def test_large_batch_size_memory_pattern(test_session, warehouse):
         return value
 
     with patch.object(
-        warehouse.db,
-        attribute="executemany",
-        wraps=warehouse.db.executemany,
+        warehouse,
+        attribute="insert_block",
+        wraps=warehouse.insert_block,
     ) as mock_executemany:
         dc.read_values(value=list(range(50)), session=test_session).settings(
             batch_size=50

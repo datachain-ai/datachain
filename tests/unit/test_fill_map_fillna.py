@@ -1218,7 +1218,7 @@ def test_fill_map_rejects_flattened_column_and_root_conflicts(test_session):
 
 
 @skip_if_not_sqlite
-def test_fillna_chained_float_evaluates_sqlite_expression_once_per_row(test_session):
+def test_fillna_chained_float_evaluates_expression_once_per_row(test_session):
     from datachain.sql.types import Float
 
     calls = 0
@@ -1228,7 +1228,11 @@ def test_fillna_chained_float_evaluates_sqlite_expression_once_per_row(test_sess
         calls += 1
         return val
 
-    test_session.catalog.warehouse.db.db.create_function("counted", 1, counted)
+    db = test_session.catalog.warehouse.db
+    db._ensure_open()
+    db.conn.create_function(
+        "counted", counted, ["DOUBLE"], "DOUBLE", null_handling="special"
+    )
     chain = dc.read_values(
         id=[1, 2, 3],
         v=[1.0, None, 3.0],

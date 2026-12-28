@@ -268,3 +268,12 @@ def test_evals_pass_k_with_where_and_sibling_refs(test_session):
         assert r["ph2"] == (None if ph2 is None else pytest.approx(ph2))
         assert r["ph2_inline"] == (None if ph2 is None else pytest.approx(ph2))
         assert r["gap"] == (None if gap is None else pytest.approx(gap))
+
+
+def test_evals_pass_k_zero_keeps_aggregate_cardinality(test_session):
+    trials = dc.read_values(passed=[1, 0, 1, 1], session=test_session)
+    rows = trials.group_by(
+        p0=evals.pass_at_k(func.count(), func.sum("passed"), 0),
+        ph0=evals.pass_hat_k(func.count(), func.sum("passed"), 0),
+    ).to_list("p0", "ph0")
+    assert rows == [(None, None)]

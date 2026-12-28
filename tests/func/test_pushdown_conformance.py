@@ -290,7 +290,7 @@ def test_pushdown_conformance_sys_id(source_kind, tmp_dir, catalog):
 
 def test_pushdown_conformance_mixed_case_query_column(source_kind, tmp_dir, catalog):
     run = lambda c: _rows(c.filter(C("MIXVAL") == 20), "id", "mixval")  # noqa: E731
-    if catalog.warehouse.db.dialect.name == "sqlite":
+    if catalog.warehouse.db.dialect.name in ("sqlite", "duckdb"):
         _assert_matches(source_kind, tmp_dir, catalog, run)
     else:
         pat = (

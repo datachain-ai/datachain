@@ -695,7 +695,6 @@ def test_tabular_load_uses_native_arrow(tmp_path, test_session_tmpfile, format, 
         ] == frame.head(3).to_dict("records")
 
 
-@skip_if_not_sqlite  # includes SQLite's PRAGMA integrity_check
 def test_read_parquet_with_parallel_keeps_every_row(tmp_path, test_session_tmpfile):
     for i in range(8):
         pq.write_table(
@@ -708,8 +707,6 @@ def test_read_parquet_with_parallel_keeps_every_row(tmp_path, test_session_tmpfi
         settings={"parallel": 2},
     ).save("parallel_arrow")
     assert result.order_by("n").to_values("n") == list(range(1600))
-    db = test_session_tmpfile.catalog.warehouse.db
-    assert db.execute_str("PRAGMA integrity_check").fetchall() == [("ok",)]
 
 
 @pytest.mark.parametrize("prefetch_max_size", [1, 8 * 1024 * 1024])

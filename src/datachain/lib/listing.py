@@ -421,8 +421,7 @@ class PathFilter:
                 regex = _pattern_regex(value, atomic=False)
                 if regex is None:
                     return false()
-                atomic = _pattern_regex(value, atomic=True)
-                return _PatternMatch(path, f"^{regex}$", _inline(f"^{atomic}\\Z"))
+                return _PatternMatch(path, f"^{regex}$")
             return pathfunc.parent(path) == value
 
         steps = [or_(*(cond(*c) for c in self.any_of))] if self.any_of else []
@@ -567,8 +566,7 @@ def _inline(value: str) -> "BindParameter":
 
 
 class _PatternMatch(FunctionElement):
-    """Whether a path matches a regex, given in RE2's form and in the one that
-    Python's ``re`` matches in linear time: SQLite's REGEXP is Python's."""
+    """Whether a path matches an RE2-compatible regular expression."""
 
     name = "pattern_match"
     type = Boolean()
@@ -579,7 +577,7 @@ class _PatternMatch(FunctionElement):
 def _compile_pattern_match_default(element, compiler, **kwargs):
     dialect_name = getattr(compiler.dialect, "name", "unknown")
     if dialect_name == "default":
-        path, regex, _ = element.clauses.clauses
+        path, regex = element.clauses.clauses
         return (
             f"pattern_match({compiler.process(path, **kwargs)}, "
             f"{compiler.process(regex, **kwargs)})"
@@ -591,19 +589,13 @@ def _compile_pattern_match_default(element, compiler, **kwargs):
 
 @compiles(_PatternMatch, "clickhouse")
 def _compile_pattern_match_clickhouse(element, compiler, **kwargs):
-    path, regex, _ = element.clauses.clauses
-    return compiler.process(path.op("REGEXP", is_comparison=True)(regex), **kwargs)
-
-
-@compiles(_PatternMatch, "sqlite")
-def _compile_pattern_match_sqlite(element, compiler, **kwargs):
-    path, _, regex = element.clauses.clauses
+    path, regex = element.clauses.clauses
     return compiler.process(path.op("REGEXP", is_comparison=True)(regex), **kwargs)
 
 
 @compiles(_PatternMatch, "duckdb")
 def _compile_pattern_match_duckdb(element, compiler, **kwargs):
-    path, regex = element.clauses.clauses[:2]
+    path, regex = element.clauses.clauses
     kw = {**kwargs, "within_columns_clause": False}
     return (
         f"regexp_matches({compiler.process(path, **kw)}, "

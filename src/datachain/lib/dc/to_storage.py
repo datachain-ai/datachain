@@ -525,20 +525,49 @@ def _check_to_storage_collisions(
         | (sqlalchemy.func.min(etg) != sqlalchemy.func.max(etg))
     )
     if placement == "fullpath":
-        dest_src = sqlalchemy.case((src.like("file://%"), ""), else_=src)
-        collision_stmt = (
-            sqlalchemy.select(sqlalchemy.func.min(src), pth)
+        clean_pth = stringfunc.regexp_replace(pth, "^/+", "")
+        netloc = sqlalchemy.case(
+            (
+                sqlalchemy.and_(
+                    src.contains("://"),
+                    ~sqlalchemy.func.lower(src).like("file://%"),
+                ),
+                stringfunc.regexp_replace(
+                    stringfunc.regexp_replace(src, "^[^:]+://", ""),
+                    "/.*$",
+                    "",
+                ),
+            ),
+            else_="",
+        )
+        dest_suffix = sqlalchemy.case(
+            (netloc != "", sqlalchemy.func.concat(netloc, "/", clean_pth)),
+            else_=clean_pth,
+        )
+        sub = (
+            sqlalchemy.select(
+                dest_suffix.label("dest_suffix"),
+                src.label("src"),
+                ver.label("ver"),
+                etg.label("etg"),
+            )
             .where(*where)
-            .group_by(dest_src, pth)
-            .having(diff_obj)
+            .subquery()
+        )
+        sub_diff_obj = (
+            (sqlalchemy.func.min(sub.c.src) != sqlalchemy.func.max(sub.c.src))
+            | (sqlalchemy.func.min(sub.c.ver) != sqlalchemy.func.max(sub.c.ver))
+            | (sqlalchemy.func.min(sub.c.etg) != sqlalchemy.func.max(sub.c.etg))
+        )
+        collision_stmt = (
+            sqlalchemy.select(sub.c.dest_suffix)
+            .group_by(sub.c.dest_suffix)
+            .having(sub_diff_obj)
             .limit(1)
         )
         if (row := next(iter(warehouse.execute(collision_stmt)), None)) is not None:
-            dest = File(source=row[0] or "", path=row[1])._get_destination_suffix(
-                placement
-            )
             raise ValueError(
-                f"Multiple files map to the same destination path: '{dest}'"
+                f"Multiple files map to the same destination path: '{row[0]}'"
             )
     else:
         collision_stmt = (

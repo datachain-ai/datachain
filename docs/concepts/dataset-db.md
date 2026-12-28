@@ -4,7 +4,7 @@ title: Dataset DB
 
 # Dataset DB
 
-The Dataset DB is DataChain's dataset registry and typed-record warehouse: a high-performance database (SQLite locally, ClickHouse in Studio) with a Python-native API on top. Datasets replace tables, Pydantic schemas replace SQL DDL, Python operations replace SQL queries. Without a persistent registry and store, every session re-derives from raw bytes; with it, agents and people build new conclusions on top of prior conclusions.
+The Dataset DB is DataChain's dataset registry and typed-record warehouse: a high-performance database (SQLite metastore + in-memory DuckDB over Parquet files locally, ClickHouse in Studio) with a Python-native API on top. Datasets replace tables, Pydantic schemas replace SQL DDL, Python operations replace SQL queries. Without a persistent registry and store, every session re-derives from raw bytes; with it, agents and people build new conclusions on top of prior conclusions.
 
 The **registry** (names, versions, schemas, provenance) tracks *every* dataset — whether its rows live in the Dataset DB (`save("name")`) or in your own Parquet, Lance, or CSV files (`save("name", to=...)` / `register_dataset()`). Storing rows directly in the Dataset DB is an optimization for repeated querying and centralized team collaboration; storing rows in your own files gives you open-format ownership and zero lock-in.
 
@@ -38,7 +38,7 @@ The Dataset DB is not a catalog that someone maintains. It is what happens when 
 
 ## Queryable at Warehouse Speed
 
-For DB-backed datasets (`save("name")`), filter, join, `group_by`, `order_by`, and similarity search run directly inside the columnar SQL backend (SQLite locally, ClickHouse in Studio) at sub-second latency over millions of per-file records, two orders of magnitude below the cost of re-running the producing pipeline:
+For DB-backed datasets (`save("name")`), filter, join, `group_by`, `order_by`, and similarity search run directly inside the columnar SQL backend (in-memory DuckDB over Parquet files locally, ClickHouse in Studio) at sub-second latency over millions of per-file records, two orders of magnitude below the cost of re-running the producing pipeline:
 
 ```python
 import datachain as dc

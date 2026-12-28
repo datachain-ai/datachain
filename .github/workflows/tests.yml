@@ -208,6 +208,10 @@ jobs:
           files: coverage.xml
           flags: datachain
 
+      - name: Run DuckDB minimum-version smoke tests
+        if: matrix.os == 'ubuntu-latest' && matrix.pyv == '3.14' && matrix.shard == 2
+        run: nox -s duckdb_min-${{ matrix.pyv }}
+
       - name: Build package
         if: matrix.os == 'ubuntu-latest' && matrix.pyv == '3.14' && matrix.shard == 1
         run: nox -s build

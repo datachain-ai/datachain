@@ -141,9 +141,6 @@ def _describe_ro_warehouse(warehouse: Any) -> tuple[str, Any] | None:
                 "legacy_sqlite_db": getattr(db, "legacy_sqlite_db", None),
             },
         )
-    db_file = getattr(db, "db_file", None)
-    if isinstance(db_file, str) and db_file and db_file != ":memory:":
-        return ("sqlite", db_file)
     return None
 
 
@@ -275,14 +272,6 @@ class _ReadOnlyWorkerWarehouse:
                 legacy_sqlite_db=payload["legacy_sqlite_db"],
                 read_only=True,
             )
-        elif kind == "sqlite":
-            from datachain.data_storage.sqlite import (
-                SQLiteDatabaseEngine,
-                SQLiteWarehouse,
-            )
-
-            db = SQLiteDatabaseEngine.from_db_file(payload, read_only=True)
-            self._real = SQLiteWarehouse(db=db)
         else:
             raise DataChainError(f"Unsupported worker warehouse spec: {kind!r}")
         return self._real

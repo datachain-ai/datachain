@@ -40,11 +40,6 @@ def test_dataset_select_paginated_dataset_larger_than_batch_size(test_session):
     assert set(values) == set(db_values)
 
 
-def row_inserts(executemany) -> int:
-    """executemany calls that insert rows, not the writer's ledger rows."""
-    return sum("_parts" not in call.args[0] for call in executemany.call_args_list)
-
-
 def test_dataset_insert_batch_size(test_session, warehouse, ignore_checkpoints):
     def udf_map(value: int) -> int:
         return value + 100
@@ -53,22 +48,27 @@ def test_dataset_insert_batch_size(test_session, warehouse, ignore_checkpoints):
         yield value
         yield value + 100
 
-    with patch.object(
-        warehouse.db,
-        attribute="executemany",
-        wraps=warehouse.db.executemany,
-    ) as mock_executemany:
+    wh_cls = type(warehouse)
+    orig_insert_block = wh_cls.insert_block
+    row_insert_calls = 0
+
+    def track_insert_block(self, table, columns, rows, parts=None, ledger=()):
+        nonlocal row_insert_calls
+        if rows:
+            row_insert_calls += 1
+        return orig_insert_block(self, table, columns, rows, parts=parts, ledger=ledger)
+
+    with patch.object(wh_cls, "insert_block", track_insert_block):
         dc.read_values(value=list(range(100)), session=test_session).save("values")
-        # 1 for read_values gen() output, 1 for save
-        # Note: processed_table no longer exists (sys__input_id is in output table now)
-        assert row_inserts(mock_executemany) == 2
-        mock_executemany.reset_mock()
+        # 1 for seed row, 1 for read_values gen() output
+        assert row_insert_calls == 2
+        row_insert_calls = 0
 
         # Mapper
 
         dc.read_dataset("values", session=test_session).map(x2=udf_map).save("large")
-        assert row_inserts(mock_executemany) == 1
-        mock_executemany.reset_mock()
+        assert row_insert_calls == 1
+        row_insert_calls = 0
 
         chain = (
             dc.read_dataset("values", session=test_session)
@@ -76,16 +76,16 @@ def test_dataset_insert_batch_size(test_session, warehouse, ignore_checkpoints):
             .map(x2=udf_map)
             .save("large")
         )
-        assert row_inserts(mock_executemany) == 10
-        mock_executemany.reset_mock()
+        assert row_insert_calls == 10
+        row_insert_calls = 0
         assert set(chain.to_values("x2")) == set(range(100, 200))
 
         # Generator
 
         dc.read_dataset("values", session=test_session).gen(x2=udf_gen).save("large")
         # Only 1 call for gen() output (processed_table no longer exists)
-        assert row_inserts(mock_executemany) == 1
-        mock_executemany.reset_mock()
+        assert row_insert_calls == 1
+        row_insert_calls = 0
 
         chain = (
             dc.read_dataset("values", session=test_session)
@@ -94,8 +94,8 @@ def test_dataset_insert_batch_size(test_session, warehouse, ignore_checkpoints):
             .save("large")
         )
         # Only 20 for outputs (processed_table no longer exists)
-        assert row_inserts(mock_executemany) == 20
-        mock_executemany.reset_mock()
+        assert row_insert_calls == 20
+        row_insert_calls = 0
         assert set(chain.to_values("x2")) == set(range(200))
 
 

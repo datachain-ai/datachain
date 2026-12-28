@@ -27,7 +27,7 @@ from datachain.data_storage.codec import (
     encode_json,
     value_codec,
 )
-from datachain.data_storage.sqlite import SQLiteWarehouse
+from datachain.data_storage.duckdb import DuckDBWarehouse
 from datachain.lib.udf import JsonSerializationError, UdfError
 from datachain.lib.utils import DataChainParamsError
 from datachain.sql.types import JSON, Array, DateTime, Float, SQLType
@@ -325,7 +325,7 @@ def test_model_dict_key_check_edge_cases():
         '{"a":"bytes","(1, \'x\')":"tuple"}'
     ]
 
-    with SQLiteWarehouse(in_memory=True) as wh:
+    with DuckDBWarehouse(in_memory=True) as wh:
         rc = wh.row_codec([SQLType.as_nullable(DateTime())])
         early = datetime(1, 1, 1, 0, 0, tzinfo=timezone(timedelta(hours=1)))
         batch = pa.record_batch({"dt": [early, None]})

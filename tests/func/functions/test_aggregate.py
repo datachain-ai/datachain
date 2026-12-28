@@ -8,7 +8,6 @@ import datachain as dc
 from datachain import func
 from datachain.lib.data_model import unwrap_optional
 from datachain.lib.utils import DataChainParamsError
-from tests.utils import skip_if_not_sqlite
 
 
 def test_aggregate_avg(test_session):
@@ -329,20 +328,6 @@ def test_aggregate_arg_max_min_preserves_array_type(test_session):
     assert dict(ds.map(pl=_py_len).to_list("grp", "pl")) == {"a": 2, "all_null": 0}
 
 
-# SQLite dynamic typing allows mixed int/str values in one column.
-@skip_if_not_sqlite
-def test_aggregate_arg_max_min_mixed_type_ordering(test_session):
-    ord_expr = sa.case((dc.C("id") == 1, dc.C("num")), else_=dc.C("txt"))
-    ds = dc.read_values(
-        id=[1, 2],
-        val=["num_row", "str_row"],
-        num=[100, 0],
-        txt=["0", "2"],
-        session=test_session,
-    ).group_by(best=func.arg_max("val", ord_expr), worst=func.arg_min("val", ord_expr))
-    assert ds.to_records() == [{"best": "str_row", "worst": "num_row"}]
-
-
 def test_aggregate_arg_max_and_count_distinct_disallow_complex_object(test_session):
     class Rec(dc.DataModel):
         i: int
@@ -493,52 +478,6 @@ def test_aggregate_stddev_and_welford_stability(test_session):
         .group_by(samp=func.stddev("val"), pop=func.stddev("val", pop=True))
     )
     assert empty.to_records() == [{"samp": None, "pop": None}]
-
-
-# SQLite rescales values >1e150; ClickHouse stddevSampStable overflows (x - mean)^2.
-@skip_if_not_sqlite
-def test_aggregate_stddev_extreme_magnitudes_sqlite(test_session):
-    pairs = [
-        ("huge", 1e308),
-        ("huge", -1e308),
-        ("cross_big", 0.0),
-        ("cross_big", 1e150),
-        ("cross_big", -1e150),
-        ("cross_big", 1e151),
-        ("cross_small", 0.0),
-        ("cross_small", 9.9e-151),
-        ("cross_small", -9.9e-151),
-        ("cross_small", 9.9e-151),
-        ("cross_small", -9.9e-151),
-        ("cross_small", 1e-150),
-    ]
-    grp, val = (list(x) for x in zip(*pairs, strict=True))
-    ds = dc.read_values(grp=grp, val=val, session=test_session).group_by(
-        samp=func.stddev("val"), pop=func.stddev("val", pop=True), partition_by="grp"
-    )
-    rows = {r["grp"]: (r["samp"], r["pop"]) for r in ds.to_records()}
-    assert rows["huge"] == (
-        pytest.approx(math.sqrt(2.0) * 1e308),
-        pytest.approx(1e308),
-    )
-    big_mean = 1e151 / 4.0
-    big_var_sum = (
-        big_mean**2
-        + (1e150 - big_mean) ** 2
-        + (-1e150 - big_mean) ** 2
-        + (1e151 - big_mean) ** 2
-    )
-    assert rows["cross_big"] == (
-        pytest.approx(math.sqrt(big_var_sum / 3.0)),
-        pytest.approx(math.sqrt(big_var_sum / 4.0)),
-    )
-    small_vals = [0.0, 0.99, -0.99, 0.99, -0.99, 1.0]
-    small_mean = sum(small_vals) / len(small_vals)
-    small_var_sum = sum((x - small_mean) ** 2 for x in small_vals)
-    assert rows["cross_small"] == (
-        pytest.approx(math.sqrt(small_var_sum / 5.0) * 1e-150, rel=1e-4, abs=0),
-        pytest.approx(math.sqrt(small_var_sum / 6.0) * 1e-150, rel=1e-4, abs=0),
-    )
 
 
 def test_aggregate_where_all_ten_aggregates_and_empty_groups(test_session):

@@ -16,6 +16,7 @@ from sqlalchemy.sql import elements as sa_el
 from sqlalchemy.sql import operators as sa_op
 from sqlalchemy.sql.visitors import iterate
 
+from datachain import json as datachain_json
 from datachain.lib.data_model import unwrap_optional
 from datachain.lib.settings import Settings
 from datachain.lib.signal_schema import SignalSchema
@@ -24,6 +25,7 @@ from datachain.lib.utils import assert_unique_export_columns
 from datachain.query import sql_filter as sf
 from datachain.query.pushdown import Narrowed, ReadRequest, kept_signals
 from datachain.query.schema import DEFAULT_DELIMITER, ColumnMeta
+from datachain.sql.types import Array
 from datachain.utils import batched
 
 logger = logging.getLogger("datachain")
@@ -31,6 +33,24 @@ DEFAULT_DATABASE_BATCH_SIZE = 10_000
 _SELECT_RE = re.compile(r"\s*select\b", re.IGNORECASE)
 _MAX_PUSHED_BINDS = 100
 _BIND_TYPES: dict[type, Any] = {int: BigInteger, bool: Boolean, str: String}
+
+
+class _SQLiteArrayDDL(sqlalchemy.types.UserDefinedType):
+    cache_ok = True
+
+    def get_col_spec(self, **kw: Any) -> str:
+        return "ARRAY"
+
+
+class _SQLiteArrayType(sqlalchemy.types.TypeDecorator):
+    impl = _SQLiteArrayDDL
+    cache_ok = True
+
+    def process_bind_param(self, value: Any, dialect: Any) -> Any:
+        if value is None:
+            return None
+        return datachain_json.dumps(value, ensure_ascii=False, serialize_numpy=True)
+
 
 if TYPE_CHECKING:
     import sqlalchemy.orm  # noqa: TC004
@@ -153,8 +173,19 @@ def to_database(
     )
 
     with _connect(connection) as conn:
+        table_columns = (
+            [
+                sqlalchemy.Column(
+                    c.name,
+                    _SQLiteArrayType() if isinstance(c.type, Array) else c.type,
+                )
+                for c in columns
+            ]
+            if conn.engine.name == "sqlite"
+            else columns
+        )
         metadata = sqlalchemy.MetaData()
-        table = sqlalchemy.Table(table_name, metadata, *columns)
+        table = sqlalchemy.Table(table_name, metadata, *table_columns)
 
         table_existed_before = False
         total_rows_affected = 0
