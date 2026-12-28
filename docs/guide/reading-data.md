@@ -64,6 +64,12 @@ data = dc.read_lance("s3://bucket/table.lance")
 data = dc.read_lance("s3://bucket/shards/*.lance")
 ```
 
+### Direct Parquet ingestion
+
+When eligible, `dc.read_parquet()` ingests Parquet files directly into the SQL warehouse (in-memory DuckDB locally, ClickHouse in Studio) without streaming rows through Python. Projection, Hive partition pruning, `source=True`, and `delta=True` work on this path; unsupported shapes (such as heterogeneous schemas or HuggingFace metadata) fall back transparently to the Python reader.
+
+- **Control:** Override per chain with `.settings(native_scan="auto" | "off" | "require")` or via `DATACHAIN_NATIVE_SCAN` (see [Environment Variables](env.md#duckdb-and-parquet)).
+
 Timestamps are read as Python `datetime`, which holds microseconds. Digits beyond microseconds are dropped, for example in the nanosecond timestamps that pandas 2 writes to Parquet by default.
 
 JMESPath is powerful for real-world JSON formats like COCO, where images, annotations, and categories live under different top-level keys. Each `read_json()` call with a different `jmespath` extracts one array, and you merge them together on shared IDs.

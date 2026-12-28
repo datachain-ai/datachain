@@ -1,7 +1,10 @@
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 from datachain.lib.utils import DataChainParamsError
+
+NativeScanMode = Literal["auto", "off", "require"]
+NATIVE_SCAN_MODES: frozenset[str] = frozenset({"auto", "off", "require"})
 
 DEFAULT_CACHE = False
 DEFAULT_PREFETCH = 2
@@ -17,7 +20,8 @@ class SettingsError(DataChainParamsError):
 
 
 class Settings:
-    """Settings for datachain."""
+    """Execution settings for a DataChain (caching, prefetch, parallelism, LLM,
+    and `native_scan` mode for direct Parquet ingestion)."""
 
     _cache: bool | None
     _prefetch: int | None
@@ -31,6 +35,7 @@ class Settings:
     _ephemeral: bool | None
     _llm: str | None
     _llm_params: LLMParams | None
+    _native_scan: NativeScanMode | None
 
     def __init__(  # noqa: C901, PLR0912, PLR0915
         self,
@@ -46,6 +51,7 @@ class Settings:
         llm: str | None = None,
         llm_params: LLMParams | None = None,
         prefetch_bytes: int | None = None,
+        native_scan: NativeScanMode | None = None,
     ) -> None:
         if cache is None:
             self._cache = None
@@ -196,6 +202,16 @@ class Settings:
                 dict(llm_params) if isinstance(llm_params, dict) else llm_params
             )
 
+        if native_scan is None:
+            self._native_scan = None
+        else:
+            if not isinstance(native_scan, str) or native_scan not in NATIVE_SCAN_MODES:
+                raise SettingsError(
+                    f"'native_scan' must be one of {sorted(NATIVE_SCAN_MODES)}, "
+                    f"got {native_scan!r}"
+                )
+            self._native_scan = native_scan  # type: ignore[assignment]
+
     @property
     def cache(self) -> bool:
         return self._cache if self._cache is not None else DEFAULT_CACHE
@@ -248,6 +264,18 @@ class Settings:
     def llm_params(self) -> LLMParams | None:
         return self._llm_params
 
+    @property
+    def native_scan(self) -> NativeScanMode | None:
+        return self._native_scan
+
+    def to_ext_dict(self) -> dict[str, Any]:
+        """Return settings for query execution, including query-only options
+        such as `native_scan`."""
+        res = self.to_dict()
+        if self._native_scan is not None:
+            res["native_scan"] = self._native_scan
+        return res
+
     def to_dict(self) -> dict[str, Any]:
         res: dict[str, Any] = {}
         if self._cache is not None:
@@ -297,3 +325,5 @@ class Settings:
             self._llm = settings._llm
         if settings._llm_params is not None:
             self._llm_params = settings._llm_params
+        if settings._native_scan is not None:
+            self._native_scan = settings._native_scan
