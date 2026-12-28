@@ -1894,6 +1894,7 @@ def tabular_generator(
     schemas: list[pa.Schema] | None = None,
     name: str | None = None,
     schemas_null_free: set[str] | None = None,
+    uniform_schema: bool = False,
     **kwargs: Any,
 ) -> tuple[ArrowGenerator, dict[str, Any]]:
     kwargs.setdefault("format", "lance")
@@ -1908,8 +1909,9 @@ def tabular_generator(
         if infer and ordered is None:
             ordered, null_free = file_schemas(
                 chain,  # type: ignore[arg-type]
+                sample_one=uniform_schema,
                 _first_phys_out=first_phys,
-                **kwargs,  # type: ignore[arg-type]
+                **kwargs,
             )
         if infer:
             assert ordered is not None
@@ -1963,7 +1965,8 @@ def tabular_generator(
     from datachain.lib.arrow_native import plan_native_parquet
 
     full_schema = schema or file_schema or (ordered[0] if ordered else None)
-    schemas_checked = ordered is not None
+    schemas_checked = ordered is not None or uniform_schema
+    all_schemas_verified = ordered is not None and not uniform_schema
     uniform = ordered is None or all(s.equals(ordered[0]) for s in ordered[1:])
     gen.native_plan, gen.native_decline_reasons = plan_native_parquet(
         gen,
@@ -1974,7 +1977,7 @@ def tabular_generator(
         or (full_schema is not None and is_written_by_datachain(full_schema)),
         uniform=uniform,
         schemas_checked=schemas_checked,
-        all_schemas_verified=schemas_checked,
+        all_schemas_verified=all_schemas_verified,
         null_free=null_free,
         positional_output=bool(col_names),
         column=column,
@@ -2230,18 +2233,29 @@ def _extract_first_physical_schema(ds: Any) -> pa.Schema | None:
 def file_schemas(
     chain: "DataChain",
     *,
+    sample_one: bool = False,
     _first_phys_out: list[pa.Schema | None] | None = None,
     **kwargs,
 ) -> tuple[list[pa.Schema], set[str]]:
     """Return the schema of each file in the chain, by path, so the first file
     gives the saved DataChain schema, as in `read_columns`, and the signals and
-    columns no file written by DataChain holds a null in."""
-    files: list[File] = chain.order_by("file.path").to_values("file")  # type: ignore[assignment]
+    columns no file written by DataChain holds a null in.
+
+    When ``sample_one=True``, only the first file (by path) is inspected for O(1)
+    footer discovery; ``null_free`` is cleared since unsampled files may contain
+    nulls.
+    """
+    q = chain.order_by("file.path")
+    if sample_one:
+        q = q.limit(1)
+    files: list[File] = q.to_values("file")  # type: ignore[assignment]
     schemas, null_free, _ = schemas_from_files(
         files, _first_phys_out=_first_phys_out, **kwargs
     )
     for file, schema in zip(files, schemas, strict=True):
         check_file_schema(file, schema)
+    if sample_one:
+        null_free = set()
     return schemas, null_free
 
 
