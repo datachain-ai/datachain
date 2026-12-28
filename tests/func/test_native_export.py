@@ -59,6 +59,8 @@ def _same_val(a, b) -> bool:
         and math.isnan(b)
     ):
         return True
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_same_val(a[k], b[k]) for k in a)
     if isinstance(a, (list, tuple)) and type(a) is type(b):
         return len(a) == len(b) and all(
             _same_val(x, y) for x, y in zip(a, b, strict=True)
@@ -227,11 +229,13 @@ def test_native_export_parquet_declines_cleanly(tmp_path, test_session, monkeypa
         tmp_path / "snappy.parquet", compression="snappy"
     )
 
-    # Unsupported types: dict (JSON), Optional[DataModel], Union
-    dict_chain = dc.read_values(d=[{"a": 1}], session=test_session)
+    # Unsupported types: list[dict] (Array(JSON)), Optional[DataModel], Union
+    list_dict_chain = dc.read_values(ld=[[{"a": 1}]], session=test_session)
     with pytest.raises(NativeScanDeclined):
-        dict_chain.settings(native_scan="require").to_parquet(tmp_path / "d.parquet")
-    dict_chain.settings(native_scan="auto").to_parquet(tmp_path / "d.parquet")
+        list_dict_chain.settings(native_scan="require").to_parquet(
+            tmp_path / "ld.parquet"
+        )
+    list_dict_chain.settings(native_scan="auto").to_parquet(tmp_path / "ld.parquet")
 
     opt_model = dc.read_values(
         m=[_Inner(nnn="a", count=1), None],
@@ -774,3 +778,230 @@ def test_native_export_qa_chunk_size_null_models_guards_and_collisions(
             getattr(coll.settings(native_scan="require"), method)(
                 tmp_path / f"coll.{ext}"
             )
+
+
+class _NestedMeta(BaseModel):
+    tag: str
+    score: float | None = None
+    extra: dict | None = None
+
+
+class _RecordWithMeta(BaseModel):
+    name: str
+    meta: _NestedMeta
+    tags: list[str]
+    ts: dt.datetime | None = None
+
+
+def _assert_parquet_parity(p_native, p_py, session):
+    s_n = pq.read_schema(p_native)
+    s_p = pq.read_schema(p_py)
+    assert s_n.names == s_p.names
+    assert [f.type for f in s_n] == [f.type for f in s_p]
+    assert (
+        s_n.metadata[DATACHAIN_FORMAT_VERSION_PARQUET_KEY]
+        == s_p.metadata[DATACHAIN_FORMAT_VERSION_PARQUET_KEY]
+    )
+    ss_n = SignalSchema.deserialize(
+        json.loads(s_n.metadata[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
+    )
+    ss_p = SignalSchema.deserialize(
+        json.loads(s_p.metadata[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
+    )
+    assert ss_n.values == ss_p.values
+
+    t_n = pq.read_table(p_native)
+    t_p = pq.read_table(p_py)
+    assert t_n.num_rows == t_p.num_rows
+    for col in s_n.names:
+        v_n = t_n.column(col).to_pylist()
+        v_p = t_p.column(col).to_pylist()
+        if str(s_n.field(col).type) == "extension<arrow.json>":
+            assert [None if x is None else json.loads(x) for x in v_n] == [
+                None if x is None else json.loads(x) for x in v_p
+            ]
+        else:
+            assert _same_val(v_n, v_p)
+
+    # Also verify dc.read_parquet round-trip preserves identical SignalSchema
+    c_n = dc.read_parquet(p_native.as_uri(), source=False, session=session)
+    c_p = dc.read_parquet(p_py.as_uri(), source=False, session=session)
+    assert c_n._effective_signals_schema.values == c_p._effective_signals_schema.values
+
+
+def test_native_export_parquet_file_source_and_nested_json_models(
+    tmp_path, test_session
+):
+    """Native to_parquet supports File, ArrowRow (default source=True from
+    read_csv / read_parquet), dict/JSON columns, and deeply nested DataModels."""
+    # 1. dc.read_csv(dir).to_parquet(...) with default source=True
+    csv_dir = tmp_path / "csv_in"
+    csv_dir.mkdir()
+    (csv_dir / "a.csv").write_text("id,name\n1,alice\n2,bob\n", encoding="utf-8")
+    (csv_dir / "b.csv").write_text("id,name\n3,carol\n", encoding="utf-8")
+
+    csv_chain = dc.read_csv(csv_dir.as_uri(), session=test_session).order_by("id")
+    p_csv_n = tmp_path / "csv_src_native.parquet"
+    p_csv_p = tmp_path / "csv_src_py.parquet"
+    csv_chain.settings(native_scan="require").to_parquet(p_csv_n)
+    csv_chain.settings(native_scan="off").to_parquet(p_csv_p)
+    _assert_parquet_parity(p_csv_n, p_csv_p, test_session)
+
+    # 2. dc.read_parquet(in).to_parquet(out) with default source=True
+    pq_in = tmp_path / "pq_in.parquet"
+    dc.read_values(id=[10, 20], v=["x", "y"], session=test_session).order_by(
+        "id"
+    ).to_parquet(pq_in)
+    pq_chain = dc.read_parquet(pq_in.as_uri(), session=test_session).order_by("id")
+    p_pq_n = tmp_path / "pq_src_native.parquet"
+    p_pq_p = tmp_path / "pq_src_py.parquet"
+    pq_chain.settings(native_scan="require").to_parquet(p_pq_n)
+    pq_chain.settings(native_scan="off").to_parquet(p_pq_p)
+    _assert_parquet_parity(p_pq_n, p_pq_p, test_session)
+
+    # 3. dc.read_storage(dir).to_parquet(out) with File column
+    st_chain = dc.read_storage(csv_dir.as_uri(), session=test_session).order_by(
+        "file.path"
+    )
+    p_st_n = tmp_path / "storage_native.parquet"
+    p_st_p = tmp_path / "storage_py.parquet"
+    st_chain.settings(native_scan="require").to_parquet(p_st_n)
+    st_chain.settings(native_scan="off").to_parquet(p_st_p)
+    _assert_parquet_parity(p_st_n, p_st_p, test_session)
+
+    # 4. Nested DataModel (Optional scalar + JSON) and top-level dict null downgrade
+    t0 = dt.datetime(2025, 3, 4, 5, 6, 7, tzinfo=dt.UTC)
+    nested_chain = dc.read_values(
+        id=[1, 2],
+        rec=[
+            _RecordWithMeta(
+                name="r1",
+                meta=_NestedMeta(
+                    tag="t1", score=1.25, extra={"k": [1, None], "u": "ü"}
+                ),
+                tags=["a", "b"],
+                ts=t0,
+            ),
+            _RecordWithMeta(
+                name="r2",
+                meta=_NestedMeta(tag="t2", score=None, extra=None),
+                tags=[],
+                ts=None,
+            ),
+        ],
+        top_meta=[{"ok": True}, None],
+        output={
+            "id": int,
+            "rec": _RecordWithMeta,
+            "top_meta": dict,  # non-optional -> must downgrade to Optional[dict]
+        },
+        session=test_session,
+    ).order_by("id")
+    p_nm_n = tmp_path / "nested_meta_native.parquet"
+    p_nm_p = tmp_path / "nested_meta_py.parquet"
+    nested_chain.settings(native_scan="require").to_parquet(p_nm_n)
+    nested_chain.settings(native_scan="off").to_parquet(p_nm_p)
+    _assert_parquet_parity(p_nm_n, p_nm_p, test_session)
+    ss = SignalSchema.deserialize(
+        json.loads(pq.read_schema(p_nm_n).metadata[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
+    )
+    assert ss.values["top_meta"] == (dict | None)
+
+
+@pytest.mark.parametrize(
+    "cloud_type,version_aware", [("s3", True), ("s3", False)], indirect=True
+)
+def test_native_export_remote_s3_emulator_parity_and_cleanup(
+    cloud_test_catalog_upload, version_aware
+):
+    """Native to_parquet / to_csv / to_jsonl upload cleanly to local S3 emulator
+    with File metadata parity, mode='create' conflict checks, fs_kwargs, and
+    zero leaked staging directories on success or failure."""
+    import os
+
+    ctc = cloud_test_catalog_upload
+    session = ctc.session
+    chain = dc.read_values(
+        id=[1, 2, 3],
+        name=["alice", "bob", None],
+        score=[1.5, float("nan"), 3.25],
+        output={"id": int, "name": str | None, "score": float},
+        session=session,
+    ).order_by("id")
+
+    tmp_root = session.catalog.cache.tmp_dir
+
+    def _staging_dirs():
+        if not os.path.isdir(tmp_root):
+            return []
+        return [d for d in os.listdir(tmp_root) if d.startswith(".datachain-staging-")]
+
+    for ext, method in [
+        ("parquet", "to_parquet"),
+        ("csv", "to_csv"),
+        ("jsonl", "to_jsonl"),
+    ]:
+        uri_n = f"{ctc.src_uri}/native_out.{ext}"
+        uri_p = f"{ctc.src_uri}/py_out.{ext}"
+        before_dirs = _staging_dirs()
+        f_n = getattr(chain.settings(native_scan="require"), method)(
+            uri_n, fs_kwargs={}
+        )
+        f_p = getattr(chain.settings(native_scan="off"), method)(uri_p, fs_kwargs={})
+        assert _staging_dirs() == before_dirs
+
+        assert isinstance(f_n, File) and isinstance(f_p, File)
+        assert f_n.source == f_p.source
+        assert f_n.etag and bool(f_n.version) is version_aware
+        raw_n = f_n.read_bytes()
+        raw_p = f_p.read_bytes()
+        assert f_n.size == len(raw_n)
+        if ext == "parquet":
+            t_n = pq.read_table(io.BytesIO(raw_n))
+            t_p = pq.read_table(io.BytesIO(raw_p))
+            assert t_n.schema.names == t_p.schema.names
+            assert _same_val(t_n.to_pydict(), t_p.to_pydict())
+            assert dc.read_parquet(uri_n, source=False, session=session).order_by(
+                "id"
+            ).to_list("id", "name") == [(1, "alice"), (2, "bob"), (3, None)]
+        else:
+            assert f_n.size == f_p.size
+            assert raw_n == raw_p
+
+    # mode="create" succeeds once and raises FileExistsError on conflict
+    create_uri = f"{ctc.src_uri}/create_once.parquet"
+    f_c = chain.settings(native_scan="require").to_parquet(create_uri, mode="create")
+    assert isinstance(f_c, File) and f_c.size > 0
+    with pytest.raises(FileExistsError):
+        chain.settings(native_scan="require").to_parquet(create_uri, mode="create")
+    # mode="overwrite" succeeds over existing object
+    f_ow = chain.settings(native_scan="require").to_parquet(
+        create_uri, mode="overwrite"
+    )
+    assert isinstance(f_ow, File) and f_ow.size > 0
+
+    # On UDF failure mid-export: no remote object uploaded and no leaked staging dir
+    def boom(id: int) -> int:
+        if id == 2:
+            raise RuntimeError("remote boom")
+        return id
+
+    fail_uri = f"{ctc.src_uri}/never_created.parquet"
+    before_dirs = _staging_dirs()
+    with pytest.raises(RuntimeError, match="remote boom"):
+        chain.map(x=boom).settings(native_scan="require").to_parquet(fail_uri)
+    client = session.catalog.get_client(ctc.src_uri)
+    assert not client.fs.exists(f"{client.name}/never_created.parquet")
+    assert _staging_dirs() == before_dirs
+
+    # Missing remote staging dir declines cleanly so to_jsonl falls back to streaming
+    orig_tmp = client.cache.odb.tmp_dir
+    client.cache.odb.tmp_dir = os.path.join(tmp_root, "nonexistent-staging-dir")
+    try:
+        j_uri = f"{ctc.src_uri}/fallback_stream.jsonl"
+        with pytest.raises(NativeScanDeclined, match="remote staging directory"):
+            chain.settings(native_scan="require").to_jsonl(j_uri)
+        f_j = chain.settings(native_scan="auto").to_jsonl(j_uri)
+        assert isinstance(f_j, File) and f_j.size > 0
+    finally:
+        client.cache.odb.tmp_dir = orig_tmp

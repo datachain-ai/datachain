@@ -36,6 +36,7 @@ from datachain.lib.file import File
 from datachain.lib.model_store import ModelStore
 from datachain.lib.signal_schema import SignalSchema
 from datachain.query.parquet import NativeScanDeclined, resolve_native_scan_mode
+from datachain.sql import types as dc_types
 from datachain.sql.duckdb.base import sql_str_literal
 
 if TYPE_CHECKING:
@@ -94,6 +95,13 @@ def _escape_glob_sql(path: str) -> str:
 
 def _col_expr(warehouse: Any, col: Any, duck_type: str | None) -> str:
     ident = f"__dc_src.{_quote_ident(col.name)}"
+    if duck_type == "JSON":
+        return (
+            f"CASE WHEN {ident} IS NULL THEN NULL "
+            f"WHEN CAST({ident} AS VARCHAR) = '' THEN CAST('{{}}' AS JSON) "
+            f"WHEN json_type(CAST({ident} AS JSON)) = 'NULL' THEN NULL "
+            f"ELSE CAST({ident} AS JSON) END"
+        )
     expr = f"CAST({ident} AS {duck_type})" if duck_type else ident
     default = warehouse.column_default(col.type)
     if isinstance(default, float) and math.isnan(default):
@@ -123,26 +131,25 @@ def _has_sentinel_columns(signal_schema: SignalSchema) -> bool:
     )
 
 
-def _check_base_eligibility(
-    chain: "DataChain",
-    target: File | BinaryIO,
+def _check_target_fs(
+    target: File,
     fs_kwargs: dict[str, Any] | None,
-) -> File:
-    """Validate warehouse and local-file target, or raise _DeclineError."""
-    if not chain.session.catalog.warehouse.supports_local_native_export:
-        raise _DeclineError("warehouse does not support local native export")
-    if not isinstance(target, File):
-        raise _DeclineError("target is not a File")
+) -> None:
+    """Validate local-file target or remote local-staging preconditions."""
     client = target_client(target, fs_kwargs)
     if not isinstance(client.fs, LocalFileSystem):
-        raise _DeclineError("target is not on the local filesystem")
+        staging = client.cache.tmp_dir
+        if not os.path.isdir(staging) or not os.access(staging, os.W_OK):
+            raise _DeclineError(
+                "non-writable remote staging directory requires Python writer"
+            )
+        return
     local_path = client.fs._strip_protocol(target.get_fs_path())
     if os.path.exists(local_path) and not os.path.isfile(local_path):
         raise _DeclineError("non-regular local target path requires Python writer")
     parent = os.path.dirname(os.path.abspath(local_path))
     if os.path.exists(parent) and not os.access(parent, os.W_OK):
         raise _DeclineError("non-writable target directory requires Python writer")
-    return target
 
 
 @contextmanager
@@ -161,6 +168,7 @@ def _flat_plan(
     scalars: dict[pa.DataType, str],
     *,
     allow_lists: bool,
+    allow_json: bool = False,
 ) -> _FlatPlan:
     signal_schema = chain._effective_signals_schema
     if _has_sentinel_columns(signal_schema):
@@ -171,9 +179,22 @@ def _flat_plan(
         raise _DeclineError("schema/column mismatch for native export")
     if has_case_collision(pa_schema.names):
         raise _DeclineError("case-insensitive column collision requires Python writer")
+    udf_spec = (
+        signal_schema.to_udf_spec()
+        if allow_json and any(isinstance(f.type, pa.JsonType) for f in pa_schema)
+        else {}
+    )
     duck_types: list[str] = []
-    for field in pa_schema:
-        dt_sql = _arrow_to_duckdb_type(field.type, scalars, allow_lists=allow_lists)
+    for db_name, field in zip(db_signals, pa_schema, strict=True):
+        if allow_json and isinstance(field.type, pa.JsonType):
+            sql_t = udf_spec.get(db_name) if isinstance(db_name, str) else None
+            dt_sql = (
+                "JSON"
+                if sql_t is dc_types.JSON or isinstance(sql_t, dc_types.JSON)
+                else None
+            )
+        else:
+            dt_sql = _arrow_to_duckdb_type(field.type, scalars, allow_lists=allow_lists)
         if dt_sql is None:
             raise _DeclineError(
                 f"column {field.name!r} type {field.type} is unsupported natively"
@@ -204,8 +225,12 @@ def _run_native(
     if native_mode == "off":
         return None
     try:
-        local_target = _check_base_eligibility(chain, target, fs_kwargs)
+        if not chain.session.catalog.warehouse.supports_local_native_export:
+            raise _DeclineError("warehouse does not support local native export")
+        if not isinstance(target, File):
+            raise _DeclineError("target is not a File")
         db_signals, plan = plan_fn()
+        _check_target_fs(target, fs_kwargs)
     except _DeclineError as exc:
         if native_mode == "require":
             raise NativeScanDeclined([str(exc)]) from None
@@ -213,7 +238,7 @@ def _run_native(
 
     committed: list[File] = []
     with (
-        staged_file(local_target, fs_kwargs, mode=mode, committed=committed) as staged,
+        staged_file(target, fs_kwargs, mode=mode, committed=committed) as staged,
         _export_select_query(chain, db_signals) as query,
     ):
         write_fn(plan, query, staged)
@@ -301,7 +326,7 @@ def try_native_export_parquet(
             raise _DeclineError(
                 f"extra Parquet options {sorted(extra_kwargs)!r} require Python writer"
             )
-        p = _flat_plan(chain, _PARQUET_SCALAR_SQL, allow_lists=True)
+        p = _flat_plan(chain, _PARQUET_SCALAR_SQL, allow_lists=True, allow_json=True)
         return p.db_signals, p
 
     def _write(plan: _FlatPlan, query: "Select", staged: str) -> None:
