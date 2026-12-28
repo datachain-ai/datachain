@@ -1523,6 +1523,7 @@ class DuckDBWarehouse(AbstractWarehouse):
 
     supports_native_scan: bool = True
     supports_local_native_scan: bool = True
+    supports_native_file_row_number: bool = True
     supports_generic_http_native_scan: bool = True
     supported_native_formats: frozenset[str] = frozenset({"parquet"})
 

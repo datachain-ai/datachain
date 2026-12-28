@@ -98,14 +98,73 @@ def test_native_parquet_local_parity_and_bypass(tmp_path, test_session, monkeypa
     assert res == [(1, "a"), (2, "b"), (3, None), (4, "d"), (5, "e")]
     assert not called
 
-    # source=True without projecting out source declines cleanly under require
-    with pytest.raises(NativeScanDeclined, match="source=False"):
+    # source=True with full source (file.*, index, kwargs) runs natively on DuckDB
+    def _q_full_source(session, mode):
+        return (
+            dc.read_parquet(
+                d.as_uri(),
+                source=True,
+                session=session,
+                settings={"native_scan": mode},
+            )
+            .filter(dc.C("id") >= 2)
+            .order_by("id")
+            .to_list("source", "id", "tag")
+        )
+
+    full_rows = _run_both(_q_full_source, test_session)
+    assert [(r[0].file.path, r[0].index, r[1], r[2]) for r in full_rows] == [
+        ("p1.parquet", 1, 2, "b"),
+        ("p1.parquet", 2, 3, None),
+        ("p2.parquet", 0, 4, "d"),
+        ("p2.parquet", 1, 5, "e"),
+    ]
+    called.clear()
+    _q_full_source(test_session, "require")
+    assert not called
+
+    # When warehouse does not support file_row_number (e.g. ClickHouse),
+    # source.index declines cleanly under require while source.file.* works.
+    monkeypatch.setattr(
+        test_session.catalog.warehouse, "supports_native_file_row_number", False
+    )
+    with pytest.raises(NativeScanDeclined, match=r"source\.index"):
         dc.read_parquet(
             d.as_uri(),
             source=True,
             session=test_session,
             settings={"native_scan": "require"},
-        ).to_list("id", "source.file.path")
+        ).to_list("id", "source.index")
+    assert dc.read_parquet(
+        d.as_uri(),
+        source=True,
+        session=test_session,
+        settings={"native_scan": "require"},
+    ).select("id", "source.file.path").order_by("id").to_list(
+        "id", "source.file.path"
+    ) == [
+        (1, "p1.parquet"),
+        (2, "p1.parquet"),
+        (3, "p1.parquet"),
+        (4, "p2.parquet"),
+        (5, "p2.parquet"),
+    ]
+    monkeypatch.undo()
+
+    # Physical column named 'file_row_number' declines source.index cleanly
+    conflict_dir = tmp_path / "pq_frn_conflict"
+    conflict_dir.mkdir()
+    pq.write_table(
+        pa.table({"id": [1, 2], "file_row_number": [10, 20]}),
+        conflict_dir / "c.parquet",
+    )
+    with pytest.raises(NativeScanDeclined, match="file_row_number"):
+        dc.read_parquet(
+            conflict_dir.as_uri(),
+            source=True,
+            session=test_session,
+            settings={"native_scan": "require"},
+        ).to_list("id", "source.index")
 
 
 def test_native_parquet_hive_pruning_and_multi_batch(
@@ -347,6 +406,207 @@ def test_native_parquet_astra_regressions(tmp_path, test_session):
     ).to_values("x") == [99]
 
 
+def test_native_parquet_v2_qc_regressions(tmp_path, test_session):
+    from pydantic import BaseModel, ConfigDict, Field
+
+    from datachain.lib.file import File
+    from datachain.lib.parquet_urls import resolve_http_access
+
+    # 1. Filtered self-join on sys.id preserves row identity (auto == off)
+    p = tmp_path / "self_join.parquet"
+    pq.write_table(pa.table({"x": [0, 1], "a": [1, 2]}), p)
+    for mode in ("off", "auto"):
+        c = dc.read_parquet(
+            p.as_uri(),
+            session=test_session,
+            settings={"native_scan": mode, "prefetch": 0},
+        ).filter(dc.C("x") >= 1)
+        assert c.select("x").merge(c, on="sys.id", inner=True).to_list(
+            "x", "right_x"
+        ) == [(1, 1)]
+
+    # 2. Pydantic Field(alias=...) and allow_inf_nan=False fall back safely
+    class Swapped(BaseModel):
+        x: int | None = Field(alias="a")
+        a: int | None = Field(alias="x")
+
+    assert dc.read_parquet(
+        p.as_uri(),
+        source=False,
+        output=Swapped,
+        session=test_session,
+        settings={"native_scan": "auto"},
+    ).to_list("x", "a") == [(1, 0), (2, 1)]
+
+    p_inf = tmp_path / "inf.parquet"
+    pq.write_table(pa.table({"f": [1.0, float("inf")]}), p_inf)
+
+    class Finite(BaseModel):
+        model_config = ConfigDict(allow_inf_nan=False)
+        f: float | None
+
+    with pytest.raises(Exception, match=r"(?i)finite|validation"):
+        dc.read_parquet(
+            p_inf.as_uri(),
+            source=False,
+            output=Finite,
+            session=test_session,
+            settings={"native_scan": "auto"},
+        ).to_list("f")
+
+    # 3. partition_base_dir falls back to PyArrow Hive extraction
+    nested = tmp_path / "p=1" / "base" / "p=2"
+    nested.mkdir(parents=True)
+    pq.write_table(pa.table({"x": [2]}), nested / "a.parquet")
+    assert dc.read_storage(
+        str(nested), session=test_session, settings={"native_scan": "auto"}
+    ).parse_tabular(
+        format="parquet",
+        partitioning="hive",
+        partition_base_dir=(tmp_path / "p=1" / "base").as_posix(),
+        source=False,
+    ).to_list("x", "p") == [(2, 2)]
+
+    # 4. Ambiguous-key rejection redacts query secrets
+    f = File(source="https://example.com", path="a.parquet?sig=SECRET_TOK")
+    f._set_stream(test_session.catalog, caching_enabled=False)
+    _, err = resolve_http_access(f)
+    assert err is not None and "SECRET_TOK" not in err and "<REDACTED>" in err
+
+
+def test_native_parquet_release_audit_regressions(tmp_path, test_session):
+    from datachain.query.parquet import parse_hive_value
+    from datachain.sql import types as dc_types
+
+    # 1. Source metadata join preserves deterministic row identity across row groups
+    rg_dir = tmp_path / "rg_order"
+    rg_dir.mkdir()
+    pq.write_table(
+        pa.table({"x": list(range(5000))}),
+        rg_dir / "a.parquet",
+        row_group_size=1666,
+    )
+    pq.write_table(
+        pa.table({"x": list(range(5000, 10000))}),
+        rg_dir / "b.parquet",
+        row_group_size=1666,
+    )
+    c_no_src = (
+        dc.read_parquet(
+            rg_dir.as_uri(),
+            source=False,
+            uniform_schema=True,
+            session=test_session,
+            settings={"native_scan": "require"},
+        )
+        .settings(sys=True)
+        .order_by("sys.id")
+        .to_list("sys.id", "x")
+    )
+    c_with_src = (
+        dc.read_parquet(
+            rg_dir.as_uri(),
+            source=True,
+            uniform_schema=True,
+            session=test_session,
+            settings={"native_scan": "require"},
+        )
+        .settings(sys=True)
+        .order_by("sys.id")
+        .select("sys.id", "x", "source.file.path")
+        .to_list("sys.id", "x")
+    )
+    assert c_with_src == c_no_src
+
+    # 2. Strict UTF-8 decoding in Hive values declines malformed %FF
+    ok, _ = parse_hive_value("%FF", dc_types.String())
+    assert ok is False
+
+    # 3. Non-parquet CSV read succeeds even with native_scan='require'
+    csv_path = tmp_path / "sample.csv"
+    csv_path.write_text("a,b\n1,hello\n2,world\n", encoding="utf-8")
+    assert (
+        dc.read_csv(
+            csv_path.as_uri(),
+            source=False,
+            session=test_session,
+            settings={"native_scan": "require"},
+        )
+        .order_by("a")
+        .to_list("a", "b")
+    ) == [(1, "hello"), (2, "world")]
+
+
+def test_native_parquet_post_insert_file_changed_and_hive_row_number_and_md5(
+    tmp_path, test_session, monkeypatch
+):
+    from datachain.lib.file import File, FileChangedError
+    from datachain.query import parquet as pq_mod
+    from datachain.query.parquet import NativeScanDeclined
+
+    # 1. FileChangedError raised during post-insert verification must propagate
+    #    (not be caught by OSError and turned into NativeScanDeclined).
+    p = tmp_path / "post_changed.parquet"
+    pq.write_table(pa.table({"x": [1, 2, 3]}), p)
+
+    def _boom_verify(_files):
+        raise FileChangedError("file://", "post_changed.parquet", "changed mid-read")
+
+    monkeypatch.setattr(pq_mod, "_verify_unpinned_files", _boom_verify)
+    with pytest.raises(FileChangedError, match="changed mid-read"):
+        dc.read_parquet(
+            p.as_uri(),
+            source=False,
+            session=test_session,
+            settings={"native_scan": "auto"},
+        ).to_list("x")
+    monkeypatch.undo()
+
+    # 2. Physical 'file_row_number' column with Hive partitioning declines up front
+    hive_dir = tmp_path / "hive_frn" / "part=a"
+    hive_dir.mkdir(parents=True)
+    pq.write_table(
+        pa.table({"file_row_number": [10, 20], "v": [1, 2]}), hive_dir / "f.parquet"
+    )
+    with pytest.raises(NativeScanDeclined, match="file_row_number"):
+        dc.read_parquet(
+            (tmp_path / "hive_frn").as_uri(),
+            source=False,
+            partitioning="hive",
+            session=test_session,
+            settings={"native_scan": "require"},
+        ).to_list("file_row_number", "part", "v")
+    # In auto mode it falls back cleanly to Python reader
+    assert (
+        dc.read_parquet(
+            (tmp_path / "hive_frn").as_uri(),
+            source=False,
+            partitioning="hive",
+            session=test_session,
+            settings={"native_scan": "auto"},
+        )
+        .order_by("file_row_number")
+        .to_list("file_row_number", "part", "v")
+    ) == [(10, "a", 1), (20, "a", 2)]
+
+    # 3. Custom File subclass overriding md5 with a non-str type works natively
+    class CustomMd5File(File):
+        md5: int = 0  # type: ignore[assignment]
+
+    p2 = tmp_path / "custom_md5.parquet"
+    pq.write_table(pa.table({"x": [7, 8]}), p2)
+    f_obj = CustomMd5File.at(p2.as_uri(), session=test_session)
+    f_obj.md5 = 42
+    files_chain = dc.read_values(file=[f_obj], session=test_session)
+    res = (
+        files_chain.settings(native_scan="require")
+        .parse_tabular(format="parquet", source=False)
+        .order_by("x")
+        .to_values("x")
+    )
+    assert res == [7, 8]
+
+
 def test_resolve_local_path_rejects_glob_metacharacters(tmp_path, test_session):
     """Paths containing `*`, `?`, or `[` must NOT expand as DuckDB globs.
 
@@ -365,18 +625,15 @@ def test_resolve_local_path_rejects_glob_metacharacters(tmp_path, test_session):
         dc.C("file.path").like("%q[1]%")
     )
 
-    # Under native_scan='require', glob metacharacters must be declined.
     with pytest.raises(NativeScanDeclined, match="glob metacharacters"):
         listed.settings(native_scan="require").parse_tabular(
             format="parquet", source=False
         ).to_values("x")
 
-    # Under native_scan='auto', fallback reads the exact literal file (42, NOT 999).
     assert listed.settings(native_scan="auto").parse_tabular(
         format="parquet", source=False
     ).to_values("x") == [42]
 
-    # Also verify `*` and `?` metacharacters are rejected by _resolve_local_path.
     for bad_dir in ("star*dir", "quest?dir"):
         d = tmp_path / bad_dir
         d.mkdir()
