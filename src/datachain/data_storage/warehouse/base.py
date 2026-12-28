@@ -18,7 +18,12 @@ from datachain.client import Client
 from datachain.data_storage.codec import RowCodec, TypeCodec, value_codec
 from datachain.data_storage.schema import PARTITION_COLUMN_ID
 from datachain.data_storage.serializer import Serializable
-from datachain.data_storage.writer import ID_BITS, MAX_ID, Writer, parts_columns
+from datachain.data_storage.warehouse.writer import (
+    ID_BITS,
+    MAX_ID,
+    Writer,
+    parts_columns,
+)
 from datachain.dataset import DatasetRecord, StorageURI
 from datachain.error import TableRenameError
 from datachain.lib.file import File
