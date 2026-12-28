@@ -1,11 +1,17 @@
 """DuckDB implementation of ``AbstractWarehouse.insert_native_files``."""
 
+import logging
+import os
 from collections.abc import Sequence
+from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING, Any
 
 import sqlalchemy as sa
 from sqlalchemy import Table, func
 
+from datachain.error import DataChainError
+from datachain.lib.parquet_urls import redact_url_secrets
+from datachain.lib.settings import SettingsError
 from datachain.sql import types as dc_types
 from datachain.sql.duckdb.base import DeriveSysRand, sql_str_literal
 
@@ -13,6 +19,105 @@ if TYPE_CHECKING:
     from datachain.data_storage.warehouse.duckdb import DuckDBWarehouse
     from datachain.lib.arrow_native import FileScanPlan
     from datachain.query.parquet import FileScanBatch
+
+logger = logging.getLogger("datachain")
+
+HTTPFS_ENV_VAR = "DATACHAIN_DUCKDB_HTTPFS"
+_HTTPFS_MODES = frozenset({"auto", "off", "install"})
+_HTTP_SECRET_NAME = "__dc_http_hdr"  # noqa: S105
+
+
+def ensure_httpfs(warehouse: "DuckDBWarehouse") -> bool:  # noqa: PLR0911
+    """Ensure DuckDB's ``httpfs`` extension is loaded without implicit downloads."""
+    raw = os.environ.get(HTTPFS_ENV_VAR)
+    mode = raw.strip().lower() if raw else "auto"
+    if mode not in _HTTPFS_MODES:
+        raise SettingsError(
+            f"{HTTPFS_ENV_VAR} must be one of {sorted(_HTTPFS_MODES)}, got {raw!r}"
+        )
+    if mode == "off":
+        return False
+    db = warehouse.db
+    with db._root.lock:
+        db._ensure_open()
+        conn = db._root.conn
+        try:
+            row = conn.execute(
+                "SELECT installed, loaded FROM duckdb_extensions() "
+                "WHERE extension_name = 'httpfs'"
+            ).fetchone()
+            if not row:
+                return False
+            installed, loaded = bool(row[0]), bool(row[1])
+            if loaded:
+                return True
+            if installed:
+                conn.execute("LOAD httpfs")
+                return True
+            if mode == "install":
+                conn.execute("INSTALL httpfs; LOAD httpfs")
+                return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to prepare DuckDB httpfs: %s", exc)
+            return False
+        return False
+
+
+@contextmanager
+def _http_headers(warehouse: "DuckDBWarehouse", batch: "FileScanBatch"):
+    if not batch.is_remote:
+        yield
+        return
+    with warehouse.db._root.lock:
+        if not (batch.headers and batch.origin):
+            yield
+            return
+        hdr_pairs = ", ".join(
+            f"{sql_str_literal(k)}: {sql_str_literal(v)}" for k, v in batch.headers
+        )
+        ddl = (
+            f"CREATE OR REPLACE TEMPORARY SECRET {_HTTP_SECRET_NAME} ("
+            f"TYPE HTTP, SCOPE {sql_str_literal(f'{batch.origin}/')}, "
+            f"EXTRA_HTTP_HEADERS MAP {{{hdr_pairs}}})"
+        )
+        warehouse.db.execute_str(ddl)
+        try:
+            yield
+        finally:
+            with suppress(Exception):
+                warehouse.db.execute_str(
+                    f"DROP TEMPORARY SECRET IF EXISTS {_HTTP_SECRET_NAME}"
+                )
+
+
+def _execute_with_http_headers(
+    warehouse: "DuckDBWarehouse",
+    ins: Any,
+    batch: "FileScanBatch",
+    *,
+    verify_args: tuple[Any, int, "FileScanPlan"] | None = None,
+) -> int:
+    try:
+        with _http_headers(warehouse, batch):
+            if verify_args is not None:
+                uri_array, expected_count, plan = verify_args
+                _verify_parquet_batch_schemas(
+                    warehouse, uri_array, expected_count, plan
+                )
+            row = next(warehouse.db.execute(ins), None)
+            return int(row[0]) if row and row[0] is not None else 0
+    except Exception as exc:
+        if exc.__class__.__name__ == "InterruptException" or (
+            isinstance(exc, RuntimeError) and "Query interrupted" in str(exc)
+        ):
+            raise KeyboardInterrupt from exc
+        if batch.is_remote:
+            redacted = redact_url_secrets(str(exc))
+            if redacted != str(exc):
+                raise DataChainError(
+                    f"Remote Parquet scan failed: {redacted}"
+                ) from None
+        raise
 
 
 def _sql_error_if_null(
@@ -265,9 +370,6 @@ def insert_native_files(
         dc_types.Array(dc_types.String()),
     )
 
-    if not plan.all_schemas_verified:
-        _verify_parquet_batch_schemas(warehouse, uri_array, len(uris), plan)
-
     need_fn = len(batch.files) > 1 and bool(plan.hive)
     fn_col = "__dc_fn"
     if need_fn:
@@ -353,5 +455,5 @@ def insert_native_files(
     ).select_from(inner)
 
     ins = table.insert().from_select(["sys__id", "sys__rand", *out_names], select_q)
-    row = next(warehouse.db.execute(ins), None)
-    return int(row[0]) if row and row[0] is not None else 0
+    verify_args = None if plan.all_schemas_verified else (uri_array, len(uris), plan)
+    return _execute_with_http_headers(warehouse, ins, batch, verify_args=verify_args)

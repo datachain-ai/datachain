@@ -21,6 +21,7 @@ from datachain.error import DataChainError
 from datachain.lib.arrow_filter import to_arrow_filter
 from datachain.lib.arrow_native import FileScanColumn, FileScanPlan, hive_type_spec
 from datachain.lib.file import File
+from datachain.lib.parquet_urls import resolve_http_access
 from datachain.lib.settings import NATIVE_SCAN_MODES, NativeScanMode, SettingsError
 from datachain.query.pushdown import _names_sys, build_request, kept_signals
 from datachain.sql import types as dc_types
@@ -34,6 +35,7 @@ logger = logging.getLogger("datachain")
 
 NATIVE_SCAN_ENV_VAR = "DATACHAIN_NATIVE_SCAN"
 DEFAULT_BATCH_MAX_FILES = 1000
+DEFAULT_BATCH_MAX_DATA_BYTES = 50 * 1024 * 1024 * 1024  # 50 GiB per batch
 _HIVE_NULL_MARKERS = frozenset({"__HIVE_DEFAULT_PARTITION__"})
 _DUCKDB_GLOB_CHARS = frozenset("*?[]")
 
@@ -70,6 +72,8 @@ class FileScanFile:
 
     uri: str = field(repr=False)
     hive_values: Mapping[str, Any] = field(default_factory=dict)
+    file: File | None = field(default=None, repr=False)
+    is_remote: bool = False
 
 
 @dataclass(frozen=True)
@@ -165,7 +169,9 @@ def _prune_hive_files(
 
 
 def _resolve_local_path(file: File) -> tuple[str | None, str | None]:
-    """Return verified local/cached path for ``file``, or ``(None, reason)``."""
+    """Return ``(local_path, None)`` for local/cached files, ``(None, None)``
+    if the file must be read remotely over HTTPS, or ``(None, error)`` on a
+    hard decline (e.g. glob metacharacters in local path)."""
     client = file._catalog.get_client(file.source) if file._catalog else None
     if client is None:
         return None, "missing storage client"
@@ -180,16 +186,18 @@ def _resolve_local_path(file: File) -> tuple[str | None, str | None]:
         if any(ch in cached for ch in _DUCKDB_GLOB_CHARS):
             return None, f"cached path contains glob metacharacters: {cached!r}"
         return cached, None
-    return None, f"remote Parquet file {file.source}/{file.path} requires HTTPS"
+    return None, None
 
 
-def _extract_local_files(
+def _extract_manifest_files(
     input_sel: Select,
     plan: FileScanPlan,
     *,
     query: "DatasetQuery",
+    allow_local: bool,
 ) -> list[FileScanFile]:
-    """Read file rows from ``input_sel`` (preserving order) and resolve local paths."""
+    """Read file rows from ``input_sel`` (preserving order) and resolve local paths
+    or defer remote files for on-the-fly HTTPS signing per batch."""
     cols = {c.name for c in input_sel.selected_columns}
     required = (
         "file__source",
@@ -214,7 +222,7 @@ def _extract_local_files(
             ("multi-file explicit output requires verified uniform schemas",)
         )
 
-    seen_uris: set[str] = set()
+    seen_keys: set[str] = set()
     out: list[FileScanFile] = []
     for raw_row in rows:
         row = dict(zip(select_names, raw_row, strict=True))
@@ -239,12 +247,6 @@ def _extract_local_files(
         f._set_stream(
             query.catalog, caching_enabled=bool(query.ext_settings.get("cache", False))
         )
-        uri, err = _resolve_local_path(f)
-        if err is not None or uri is None:
-            raise NativeScanDeclined((err or "unresolved local file",))
-        if uri in seen_uris:
-            raise NativeScanDeclined(("duplicate file URI in input manifest",))
-        seen_uris.add(uri)
         hive_vals = parse_hive_values(
             f"{source}/{path}", plan.hive, physical_names=plan.physical_names
         )
@@ -252,7 +254,24 @@ def _extract_local_files(
             raise NativeScanDeclined(
                 (f"missing or conflicting Hive values for {path!r}",)
             )
-        out.append(FileScanFile(uri=uri, hive_values=hive_vals))
+        local_uri: str | None = None
+        if allow_local:
+            local_uri, err = _resolve_local_path(f)
+            if err is not None:
+                raise NativeScanDeclined((err,))
+
+        key = local_uri if local_uri is not None else f"{source}/{path}"
+        if key in seen_keys:
+            raise NativeScanDeclined(("duplicate file URI in input manifest",))
+        seen_keys.add(key)
+        out.append(
+            FileScanFile(
+                uri=key,
+                hive_values=hive_vals,
+                file=f,
+                is_remote=local_uri is None,
+            )
+        )
     return out
 
 
@@ -277,27 +296,100 @@ def _narrow_plan(plan: FileScanPlan, effective: set[str]) -> FileScanPlan:
     )
 
 
+def _verify_unpinned_files(files: Sequence[FileScanFile]) -> None:
+    """Post-INSERT verification for unpinned remote files to close TOCTOU."""
+    for pf in files:
+        if not pf.is_remote or pf.file is None:
+            continue
+        client = (
+            pf.file._catalog.get_client(pf.file.source) if pf.file._catalog else None
+        )
+        if client is not None and not client._is_pinned(pf.file):
+            client.check_unchanged(pf.file)
+
+
+def _iter_batches(
+    files: Sequence[FileScanFile],
+    *,
+    max_files: int,
+    max_bytes: int,
+    allow_generic_http: bool,
+):
+    """Yield ``FileScanBatch`` lazily, signing remote URLs per batch and
+    enforcing count, byte, origin, and header boundaries."""
+    cur_files: list[FileScanFile] = []
+    cur_key: tuple[bool, str, tuple[tuple[str, str], ...]] | None = None
+    cur_bytes = 0
+    url_cache: dict[str, Any] = {}
+
+    for pf in files:
+        fsize = max(0, pf.file.size) if pf.file is not None else 0
+        if cur_files and (
+            len(cur_files) >= max_files
+            or (cur_bytes > 0 and cur_bytes + fsize > max_bytes)
+        ):
+            assert cur_key is not None
+            yield FileScanBatch(tuple(cur_files), cur_key[2], cur_key[1], cur_key[0])
+            cur_files, cur_key, cur_bytes = [], None, 0
+
+        if pf.is_remote:
+            assert pf.file is not None
+            access, err = resolve_http_access(
+                pf.file, allow_generic_http=allow_generic_http, cache=url_cache
+            )
+            if err is not None or access is None:
+                raise NativeScanDeclined((err or "failed to resolve HTTPS access",))
+            key = (True, access.origin, access.headers)
+            resolved = replace(pf, uri=access.url)
+        else:
+            key = (False, "", ())
+            resolved = pf
+
+        if cur_files and key != cur_key:
+            assert cur_key is not None
+            yield FileScanBatch(tuple(cur_files), cur_key[2], cur_key[1], cur_key[0])
+            cur_files, cur_bytes = [], 0
+
+        cur_key = key
+        cur_files.append(resolved)
+        cur_bytes += fsize
+
+    if cur_files and cur_key is not None:
+        yield FileScanBatch(tuple(cur_files), cur_key[2], cur_key[1], cur_key[0])
+
+
 def _materialize_batches(
     warehouse: Any,
     plan: FileScanPlan,
     files: Sequence[FileScanFile],
     *,
     temp_tables: list[str],
-    batch_max_files: int,
+    batch_max_files: int = DEFAULT_BATCH_MAX_FILES,
+    batch_max_bytes: int = DEFAULT_BATCH_MAX_DATA_BYTES,
 ) -> sa.Table:
+    """Sign remote URLs lazily right before each ``insert_native_files`` batch,
+    bounded by both ``batch_max_files`` and ``batch_max_bytes`` (50 GiB)."""
     out_cols: list[sa.Column[Any]] = [
         sa.Column(c.name, c.sql_type) for c in (*plan.columns, *plan.hive)
     ]
     table = warehouse.create_udf_table(out_cols)
     temp_tables.append(table.name)
+    next_id = 1
     try:
-        next_id = 1
-        step_size = max(1, batch_max_files)
-        for start in range(0, len(files), step_size):
-            batch = FileScanBatch(files=tuple(files[start : start + step_size]))
-            next_id += warehouse.insert_native_files(
-                table, plan, batch, first_id=next_id
-            )
+        for batch in _iter_batches(
+            files,
+            max_files=max(1, batch_max_files),
+            max_bytes=batch_max_bytes,
+            allow_generic_http=warehouse.supports_generic_http_native_scan,
+        ):
+            try:
+                next_id += warehouse.insert_native_files(
+                    table, plan, batch, first_id=next_id
+                )
+            except Exception:
+                _verify_unpinned_files(batch.files)
+                raise
+            _verify_unpinned_files(batch.files)
     except Exception:
         warehouse.drop_table(table)
         if table.name in temp_tables:
@@ -360,10 +452,23 @@ def execute_native_file_scan(
         narrowed = _narrow_plan(plan, effective)
 
         input_sel = result.query_generator.select()
-        files = _extract_local_files(input_sel, plan, query=query)
+        files = _extract_manifest_files(
+            input_sel,
+            plan,
+            query=query,
+            allow_local=warehouse.supports_local_native_scan,
+        )
 
         if req is not None and req.terms and plan.hive:
             files = _prune_hive_files(files, plan.hive, req.terms, table=query.table)
+
+        if (
+            any(f.is_remote for f in files)
+            and not warehouse.supports_remote_native_scan()
+        ):
+            raise NativeScanDeclined(
+                ("warehouse remote HTTPS file reader is unavailable",)
+            )
 
         max_files = (
             DEFAULT_BATCH_MAX_FILES if batch_max_files is None else batch_max_files
