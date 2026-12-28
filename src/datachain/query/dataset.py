@@ -305,6 +305,18 @@ class Step(ABC):
         """Names of the input columns this step reads, or None if unknown."""
         return None
 
+    def try_native_apply(
+        self,
+        result: "StepResult",
+        later_steps: Sequence["Step"],
+        *,
+        query: "DatasetQuery",
+        temp_tables: list[str],
+        sys_observable: bool = False,
+    ) -> "StepResult | None":
+        """Optional polymorphic fast-path for warehouse-native step execution."""
+        return None
+
     @abstractmethod
     def apply(
         self,
@@ -2147,6 +2159,24 @@ class RowGenerator(UDFStep):
     def _step_type(self) -> CheckpointStepType:
         return CheckpointStepType.UDF_GEN
 
+    def try_native_apply(
+        self,
+        result: "StepResult",
+        later_steps: Sequence["Step"],
+        *,
+        query: "DatasetQuery",
+        temp_tables: list[str],
+        sys_observable: bool = False,
+    ) -> "StepResult | None":
+        return self.udf.inner.try_native_apply(
+            self,
+            result,
+            later_steps,
+            query=query,
+            temp_tables=temp_tables,
+            sys_observable=sys_observable,
+        )
+
     def create_output_table(self, name: str) -> "Table":
         columns: list[Column] = [
             Column(name, typ) for name, typ in self.udf.output.items()
@@ -3358,30 +3388,39 @@ class DatasetQuery:
             is_external_reader = step is external_reader
             step_checkpoints = self.checkpoints_enabled and not is_external_reader
             hash_input = _hash
-            step = narrow_step(step, query.steps[i + 1 :], table=self.table)
+            later_steps = query.steps[i + 1 :]
+            step = narrow_step(step, later_steps, table=self.table)
             if is_external_reader:
                 assert isinstance(step, RowGenerator)
                 scan_hash: str = cast("Any", step.udf.inner).external_scan_hash()
                 hasher.update(scan_hash.encode("utf-8"))
-                _hash = hasher.hexdigest()
             else:
                 hasher.update(step.hash().encode("utf-8"))
-                _hash = hasher.hexdigest()
+            _hash = hasher.hexdigest()
             hash_output = _hash
 
-            result = step.apply(
+            native_res = (
+                None
+                if is_external_reader
+                else step.try_native_apply(
+                    result,
+                    later_steps,
+                    query=self,
+                    temp_tables=temp_tables,
+                    sys_observable=uses_sys or resolved,
+                )
+            )
+
+            result = native_res or step.apply(
                 result.query_generator,
                 temp_tables,
                 state,
                 hash_input=hash_input,
                 hash_output=hash_output,
                 checkpoints_enabled=step_checkpoints,
-            )  # a chain of steps linked by results
+            )
             self.dependencies.update(result.dependencies)
-            # Most non-SQLClause steps materialize a fresh relation, so any
-            # prior query-state flags no longer apply. Steps that preserve the
-            # in-flight selectable, or manage flags themselves, opt out.
-            if step.resets_query_state_after_apply:
+            if native_res is not None or step.resets_query_state_after_apply:
                 state.reset()
 
         return result.query_generator
