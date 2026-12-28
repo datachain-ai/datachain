@@ -14,9 +14,9 @@ _LAZY = {
     "AbstractDBMetastore": "datachain.data_storage.metastore:AbstractDBMetastore",
     "AbstractMetastore": "datachain.data_storage.metastore:AbstractMetastore",
     "AbstractWarehouse": "datachain.data_storage.warehouse:AbstractWarehouse",
-    "DuckDBWarehouse": "datachain.data_storage.duckdb:DuckDBWarehouse",
-    "JobQueryType": "datachain.data_storage.job:JobQueryType",
-    "JobStatus": "datachain.data_storage.job:JobStatus",
+    "DuckDBWarehouse": "datachain.data_storage.warehouse.duckdb:DuckDBWarehouse",
+    "JobQueryType": "datachain.data_storage.metastore.job:JobQueryType",
+    "JobStatus": "datachain.data_storage.metastore.job:JobStatus",
 }
 
 __all__ = [

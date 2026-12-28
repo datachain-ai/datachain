@@ -116,7 +116,7 @@ def per_thread_im_mem_db(mocker, worker_id):
     if worker_id == "master":
         return
     mocker.patch(
-        "datachain.data_storage.sqlite._get_in_memory_uri",
+        "datachain.data_storage.metastore.sqlite._get_in_memory_uri",
         return_value=f"file:in-mem-db-{worker_id}?mode=memory&cache=shared",
     )
 
