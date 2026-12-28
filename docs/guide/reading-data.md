@@ -169,6 +169,9 @@ A file written by a newer DataChain, in a format this version doesn't read, rais
 
 With `output=`, one read can't mix these files with ordinary Parquet files. With `source=True`, the default, the reader adds its own `source`, which replaces a `source` stored by an earlier read (or is named `c0_source` if a non-`ArrowRow` signal named `source` already exists).
 
+!!! note "Internal warehouse Parquet files"
+    Only files exported via `to_parquet()` (or `save(..., to=...)`) carry this embedded DataChain schema metadata. Internal warehouse files under `.datachain/datasets/*.parquet` store flat DuckDB columns whose schema lives in `.datachain/db` — read them via `dc.read_dataset()`, or export with `to_parquet()` for portable Parquet files.
+
 #### Lance tables
 
 `dc.read_lance()` reads either versioned Lance tables (directories with `_versions/`) or standalone `.lance` v2 files. It requires `pip install 'datachain[lance]'`.

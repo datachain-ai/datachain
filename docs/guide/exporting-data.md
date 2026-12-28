@@ -79,6 +79,10 @@ parts = chain.to_parquet("s3://bucket/events", partition_cols=["year", "month"])
 - `to_lance()` stores `DataModel` signals as Arrow `struct` columns.
 - Both store `list[Model]` as `list<struct>` and `dict` as JSON text.
 
+!!! note "Portable Parquet exports vs. internal warehouse Parquet"
+    `to_parquet()` (and `save(..., to=...)`) writes **portable Parquet** with DataChain's schema embedded in the Parquet footer (`KV_METADATA` / `ARROW:schema`), so `dc.read_parquet()` restores exact signals and `DataModel` types without type-guessing.
+    Files in `.datachain/datasets/*.parquet` are **internal warehouse Parquet**: their schema lives in the `.datachain/db` SQLite metastore and they use internal warehouse column layout without DataChain footer metadata. Copying them into `dc.read_parquet()` will not restore DataChain models or schema — use `chain.to_parquet()` (or `save(..., to=...)`) for portable Parquet files.
+
 ### CSV formatting
 
 `to_csv()` flattens nested fields into dotted columns (such as `p.x` or `user.name`), encodes lists and dicts as JSON, and bytes as base64. It accepts a single-character ASCII delimiter. The default line ending is `\n`. Custom `lineterminator` values require a PyArrow version with the CSV `eol` option.
