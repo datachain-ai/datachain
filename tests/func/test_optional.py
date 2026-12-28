@@ -10,6 +10,7 @@ Extracted from ``test_udf.py`` to keep nullable-object coverage in one place.
 """
 
 import json
+import math
 from typing import Optional
 
 import pandas as pd
@@ -192,20 +193,22 @@ def test_optional_float_none_consistent_across_backends(test_session):
     assert agg == [{"g": 1, "s_sum": 1.52, "s_cnt": 2}]
 
 
-@skip_if_not_sqlite
-def test_optional_float_stored_nan_collapses_to_none_on_sqlite():
-    """SQLite stores NaN as NULL, so a stored NaN reads back as None and counts as
-    null. The other backends keep NaN distinct (IEEE) — an inherent SQLite limit,
-    not a DataChain bug."""
+def test_optional_float_preserves_nan_distinct_from_none(test_session):
+    """DuckDB and ClickHouse preserve IEEE NaN distinctly from SQL NULL in
+    Optional[float] columns."""
     from datachain import func
 
     chain = dc.read_values(
-        id=[1, 2],
-        score=[float("nan"), 0.5],
+        id=[1, 2, 3],
+        score=[float("nan"), 0.5, None],
         output={"id": int, "score": Optional[float]},
+        session=test_session,
     )
     assert chain.filter(func.isnone("score")).count() == 1
-    assert sorted(chain.to_values("score"), key=lambda v: (v is None, v)) == [0.5, None]
+    vals = dict(chain.to_list("id", "score"))
+    assert math.isnan(vals[1])
+    assert vals[2] == 0.5
+    assert vals[3] is None
 
 
 def test_optional_basic_scalar_roundtrips_none_through_save(test_session):

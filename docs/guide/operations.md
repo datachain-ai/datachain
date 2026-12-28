@@ -4,7 +4,7 @@ title: Data Engine Operations
 
 # Data Engine Operations
 
-Data operations execute directly in the Query Engine (SQLite locally, ClickHouse in Studio). They never spin up Python runtimes, never download files, and scale to millions or billions of records.
+Data operations execute directly in the Query Engine (in-memory DuckDB locally, ClickHouse in Studio). They never spin up Python runtimes, never download files, and scale to millions or billions of records.
 
 **The rule: if it can be expressed as a data operation, it should be.** Never materialize a chain with `to_pandas()` or `to_list()` just to run aggregation or grouping in Python; use native operations instead.
 

@@ -20,7 +20,7 @@ The data harness pairs with the code harness on every dimension. Its working uni
 | Raw inputs: source files, libraries | Raw inputs: files in object storage, tables in databases |
 | Persistent context: git history, `~/.claude/`, `CLAUDE.md` | Persistent context: Dataset DB + Studio Knowledge Base |
 | Tools: Read, Edit, Bash | Tools: DataChain operations (`read_storage`, `map`, `save`) |
-| Output: new commit on the same repo | Output: new dataset version in `.datachain/db` |
+| Output: new commit on the same repo | Output: new dataset version in `.datachain/` |
 
 A working data harness keeps recall economics populated: summaries first (~$0.01), datasets next (~$1), raw-data path only when nothing higher answers (~$100).
 

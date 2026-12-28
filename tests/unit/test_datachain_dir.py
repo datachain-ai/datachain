@@ -173,9 +173,15 @@ def test_session_cache_and_tmp_follow_state_directory(tmp_path, monkeypatch, env
     repo_db = str(cwd / ".datachain" / "db")
     (cwd / ".datachain").mkdir()
     from datachain.catalog import Catalog
-    from datachain.data_storage.sqlite import SQLiteMetastore, SQLiteWarehouse
+    from datachain.data_storage.duckdb import DuckDBWarehouse
+    from datachain.data_storage.sqlite import SQLiteMetastore
 
-    ms, wh = SQLiteMetastore(db_file=repo_db), SQLiteWarehouse(db_file=repo_db)
+    ms = SQLiteMetastore(db_file=repo_db)
+    wh = DuckDBWarehouse(
+        datasets_dir=str(cwd / ".datachain" / "datasets"),
+        checkpoints_dir=str(cwd / ".datachain" / "checkpoints"),
+        temp_dir=str(cwd / ".datachain" / "tmp"),
+    )
     with Catalog(ms, wh) as cat, Session("out", catalog=cat) as s_out:
         assert cat.project_root == str(cwd)
         monkeypatch.chdir(cwd)

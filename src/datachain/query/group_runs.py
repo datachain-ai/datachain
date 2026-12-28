@@ -38,12 +38,6 @@ class _datetime_diff_seconds(FunctionElement):  # noqa: N801
 compiler_not_implemented(_datetime_diff_seconds)
 
 
-@compiles(_datetime_diff_seconds, "sqlite")
-def _compile_datetime_diff_seconds_sqlite(element, compiler, **kwargs):
-    end, start = element.clauses.clauses
-    return compiler.process(f.dc_datetime_diff(end, start), **kwargs)
-
-
 @compiles(_datetime_diff_seconds, "clickhouse")
 def _compile_datetime_diff_seconds_clickhouse(element, compiler, **kwargs):
     end, start = element.clauses.clauses

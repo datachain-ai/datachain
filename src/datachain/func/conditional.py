@@ -863,8 +863,6 @@ class _NanToNull(FunctionElement):
 def _compile_nan_to_null(element, compiler, **kwargs):
     (col,) = element.clauses
     dialect_name = getattr(compiler.dialect, "name", "unknown")
-    if dialect_name == "sqlite":
-        return compiler.process(col, **kwargs)
     if dialect_name in ("clickhouse", "default"):
         return compiler.process(
             sql_case((col != col, sql_null()), else_=col),  # noqa: PLR0124

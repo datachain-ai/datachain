@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 T = TypeVar("T")
 _SYS = frozenset({"sys__id", "sys__rand"})
-_SYS_NAMES = _SYS | {"rowid", "_rowid_", "oid"}  # SQLite's names of sys__id
+_SYS_NAMES = _SYS | {"rowid"}
 _VALID_LEAVES = (sa_el.Grouping, sa_el.Null, sa_el.True_, sa_el.False_)
 
 

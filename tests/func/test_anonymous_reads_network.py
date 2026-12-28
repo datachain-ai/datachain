@@ -59,7 +59,7 @@ def test_smoke_environment_ignores_inherited_backends(tmp_path, monkeypatch):
     caller_db = tmp_path / "caller.db"
     inherited = {
         "DATACHAIN_METASTORE": "datachain.data_storage.sqlite.SQLiteMetastore",
-        "DATACHAIN_WAREHOUSE": "datachain.data_storage.sqlite.SQLiteWarehouse",
+        "DATACHAIN_WAREHOUSE": "datachain.data_storage.duckdb.DuckDBWarehouse",
         "DATACHAIN_METASTORE_ARG_DB_FILE": str(caller_db),
         "DATACHAIN_WAREHOUSE_ARG_DB_FILE": str(caller_db),
         "DATACHAIN__METASTORE": "invalid inherited metastore",
