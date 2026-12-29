@@ -1415,3 +1415,64 @@ def test_over_window_frames_and_untyped_float_order_by(dconn):
         sa.select(t.c.id, tr.c.tag).select_from(j).order_by(sa.desc(sa.column("f")))
     )
     assert [r[0] for r in _run(q_join)] == [1, 3, 2]
+
+    # GROUP BY aggregate aliased to the same name as a float or integer source
+    # column: ORDER BY by bare string, typed/untyped ColumnClause, or TypeCoerce
+    # must substitute the aggregate expression instead of referencing the raw
+    # ungrouped input column inside nullif(...).
+    dconn.execute("CREATE TABLE ord_gb (id BIGINT, score DOUBLE, n BIGINT)")
+    dconn.execute(
+        "INSERT INTO ord_gb VALUES "
+        "(1, 1.0, 1), (1, 3.0, 3), "
+        "(2, 'NaN'::DOUBLE, 10), (2, 'NaN'::DOUBLE, 20), "
+        "(3, 2.0, 4), (3, 'NaN'::DOUBLE, 6)"
+    )
+    tgb = sa.table(
+        "ord_gb",
+        sa.column("id", Int64()),
+        sa.column("score", Float64()),
+        sa.column("n", Int64()),
+    )
+    for order_col in (
+        "score",
+        sa.column("score"),
+        sa.column("score", Float64()),
+        sa.type_coerce(sa.column("score"), Float64()),
+    ):
+        q_gb_f_desc = (
+            sa.select(tgb.c.id, sa.func.max(tgb.c.score).label("score"))
+            .select_from(tgb)
+            .group_by(tgb.c.id)
+            .order_by(sa.desc(order_col))
+        )
+        assert [r[0] for r in _run(q_gb_f_desc)] == [1, 3, 2]
+
+        q_gb_f_asc = (
+            sa.select(tgb.c.id, sa.func.max(tgb.c.score).label("score"))
+            .select_from(tgb)
+            .group_by(tgb.c.id)
+            .order_by(order_col)
+        )
+        assert [r[0] for r in _run(q_gb_f_asc)] == [3, 1, 2]
+
+    for order_col in (
+        "n",
+        sa.column("n"),
+        sa.column("n", Int64()),
+        sa.type_coerce(sa.column("n"), Float64()),
+    ):
+        q_gb_i_desc = (
+            sa.select(tgb.c.id, sa.func.avg(tgb.c.n).label("n"))
+            .select_from(tgb)
+            .group_by(tgb.c.id)
+            .order_by(sa.desc(order_col))
+        )
+        assert [r[0] for r in _run(q_gb_i_desc)] == [2, 3, 1]
+
+        q_gb_i_asc = (
+            sa.select(tgb.c.id, sa.func.avg(tgb.c.n).label("n"))
+            .select_from(tgb)
+            .group_by(tgb.c.id)
+            .order_by(order_col)
+        )
+        assert [r[0] for r in _run(q_gb_i_asc)] == [1, 3, 2]

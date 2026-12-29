@@ -316,9 +316,6 @@ def _iter_from_columns(from_clause: Any):
         yield from cols
 
 
-_COMPILE_STATE_FROM_ATTR = "from" + "s"  # SQLAlchemy SelectState attr; avoid codespell
-
-
 def _select_float_context(
     select: Any, from_clauses: Any = None, *, from_only: bool = False
 ) -> tuple[frozenset[str], dict[str, Any]]:
@@ -352,7 +349,10 @@ def _select_float_context(
     for name, c in getattr(select, "selected_columns", {}).items():
         target = c.element if isinstance(c, sa.sql.elements.Label) else c
         if _is_float_expr(target, from_fset):
-            if name in from_non_floats:
+            if name in from_non_floats or (
+                name in from_floats
+                and not isinstance(target, sa.sql.elements.ColumnClause)
+            ):
                 float_names.discard(name)
                 alias_exprs[name] = target
             else:
@@ -415,11 +415,9 @@ def _is_float_expr(  # noqa: PLR0911
 
 
 def _bare_name(elem: Any) -> str | None:
-    if (
-        isinstance(elem, sa.sql.elements.ColumnClause)
-        and elem.table is None
-        and isinstance(getattr(elem, "type", None), sa_types.NullType)
-    ):
+    if isinstance(elem, sa.sql.elements.TypeCoerce):
+        return _bare_name(elem.typed_expression)
+    if isinstance(elem, sa.sql.elements.ColumnClause) and elem.table is None:
         return elem.name
     if isinstance(elem, sa.sql.elements._textual_label_reference) and isinstance(
         elem.element, str
@@ -512,7 +510,7 @@ class DuckDBSQLCompiler(PGCompiler):
             if isinstance(sel, sa.sql.selectable.Select):
                 cs = entry.get("compile_state")
                 names, _ = _select_float_context(
-                    sel, getattr(cs, _COMPILE_STATE_FROM_ATTR, None), from_only=True
+                    sel, getattr(cs, "froms", None), from_only=True
                 )
                 return names
         return frozenset()
@@ -533,7 +531,7 @@ class DuckDBSQLCompiler(PGCompiler):
             return ""
         cs = self.stack[-1].get("compile_state") if self.stack else None
         float_names, alias_exprs = _select_float_context(
-            select, getattr(cs, _COMPILE_STATE_FROM_ATTR, None)
+            select, getattr(cs, "froms", None)
         )
         return " ORDER BY " + ", ".join(
             self._wrap_order_by_elem(elem, kw, float_names, alias_exprs)
