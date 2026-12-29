@@ -191,8 +191,6 @@ class AbstractWarehouse(ABC, Serializable):
         self.db.drop_table(table, if_exists=if_exists)
         if (cached := self.db.metadata.tables.get(table.name)) is not None:
             self.db.metadata.remove(cached)
-        if (cached := self.db.metadata.tables.get(table.name)) is not None:
-            self.db.metadata.remove(cached)
 
     #
     # Query Tables
