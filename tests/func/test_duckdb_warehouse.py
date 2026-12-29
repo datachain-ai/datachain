@@ -1,11 +1,13 @@
 import concurrent.futures
 import contextlib
+import json
 import math
 import os
 import subprocess
 import sys
 import time
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 import pyarrow as pa
@@ -150,7 +152,7 @@ def test_parquet_column_pruning_through_4_level_nested_select_star(tmp_path):
         assert pq_path is not None
         plan_rows = list(
             w.db.execute_str(
-                "EXPLAIN ANALYZE SELECT c0 FROM ("  # noqa: S608
+                "EXPLAIN (FORMAT JSON) SELECT c0 FROM ("  # noqa: S608
                 "  SELECT * FROM ("
                 "    SELECT * FROM ("
                 "      SELECT * FROM read_parquet("
@@ -160,15 +162,21 @@ def test_parquet_column_pruning_through_4_level_nested_select_star(tmp_path):
                 ") l3 WHERE c0 < 10"
             )
         )
-        plan_text = (
-            "\n".join(str(r[1]) for r in plan_rows)
-            .replace(pq_path, "<parquet>")
-            .replace(os.path.basename(pq_path), "<parquet>")
+        nodes: list[dict] = []
+        for _, raw_json in plan_rows:
+            stack = list(json.loads(raw_json))
+            while stack:
+                node = stack.pop()
+                nodes.append(node)
+                stack.extend(node.get("children", ()))
+        scan_nodes = [n for n in nodes if "READ_PARQUET" in str(n.get("name", ""))]
+        assert scan_nodes
+        projections = " ".join(
+            str(n.get("extra_info", {}).get("Projections", "")) for n in scan_nodes
         )
-        assert "READ_PARQUET" in plan_text
-        assert "c0" in plan_text
-        assert "c3" not in plan_text
-        assert "c4" not in plan_text
+        assert "c0" in projections
+        assert "c3" not in projections
+        assert "c4" not in projections
     finally:
         s._close()
         c.close()
@@ -1644,3 +1652,113 @@ def test_subtract_preserves_large_int_against_float_key(tmp_path):
     finally:
         s._close()
         c.close()
+
+
+def test_order_by_string_float_nan_descending(tmp_path):
+    """order_by('f', descending=True) places NaN last even when projecting id."""
+    _, _w, c, s = _make_duckdb_session(tmp_path)
+    try:
+        chain = dc.read_values(id=[1, 2, 3], f=[1.0, float("nan"), 0.5], session=s)
+        assert chain.order_by("f", descending=True).to_values("id") == [1, 3, 2]
+        assert chain.order_by(dc.C("f").desc()).to_values("id") == [1, 3, 2]
+        assert chain.order_by("f", descending=True).limit(3).to_values("id") == [
+            1,
+            3,
+            2,
+        ]
+        assert chain.order_by("f").to_values("id") == [3, 1, 2]
+    finally:
+        s._close()
+        c.close()
+
+
+def test_orphan_cleanup_preserves_cross_container_locked_tmp_parquet_and_spill_dir(
+    tmp_path,
+):
+    """An active writer in another PID namespace (non-existent PID locally) that
+    holds its sidecar .lock file must NEVER have its .tmp.parquet or spill dir
+    deleted by orphan cleanup, and must be cleaned up once the lock is released."""
+    from uuid import uuid4
+
+    from filelock import FileLock
+
+    from datachain.data_storage.duckdb import (
+        _cleanup_orphan_tmp_parquets,
+        _cleanup_stale_spill_dirs,
+        parquet_publish_target,
+    )
+
+    foreign_pid = 999_999_999
+    ds_dir = tmp_path / "datasets"
+    tmp_dir = tmp_path / "duckdb_tmp"
+    ds_dir.mkdir()
+    tmp_dir.mkdir()
+
+    locked_pq = ds_dir / f".{foreign_pid}_{uuid4().hex}.tmp.parquet"
+    locked_pq_lock = ds_dir / f"{locked_pq.name}.lock"
+    locked_spill = tmp_dir / f"root_{foreign_pid}_deadbeef"
+    locked_spill_lock = tmp_dir / f"{locked_spill.name}.lock"
+
+    pq_fl = FileLock(str(locked_pq_lock))
+    spill_fl = FileLock(str(locked_spill_lock))
+    pq_fl.acquire(timeout=0)
+    spill_fl.acquire(timeout=0)
+    try:
+        locked_pq.write_bytes(b"active-writer-from-other-container")
+        locked_spill.mkdir()
+        (locked_spill / "spill.tmp").write_bytes(b"active-spill")
+
+        # While locks are held, cleanup MUST NOT delete either file or spill dir
+        # even though `foreign_pid` does not exist in our local PID namespace.
+        assert _cleanup_orphan_tmp_parquets(str(ds_dir)) == 0
+        assert _cleanup_stale_spill_dirs(str(tmp_dir)) == 0
+        assert locked_pq.exists()
+        assert locked_pq_lock.exists()
+        assert locked_spill.exists()
+        assert locked_spill_lock.exists()
+    finally:
+        pq_fl.release()
+        spill_fl.release()
+
+    # Once the foreign writer dies (OS releases flock), cleanup removes both
+    # data and .lock sidecars.
+    assert _cleanup_orphan_tmp_parquets(str(ds_dir)) == 1
+    assert _cleanup_stale_spill_dirs(str(tmp_dir)) == 1
+    assert not locked_pq.exists()
+    assert not locked_pq_lock.exists()
+    assert not locked_spill.exists()
+    assert not locked_spill_lock.exists()
+
+    # Normal publish via parquet_publish_target holds a lock during write and
+    # leaves zero .lock sidecars behind after publish.
+    dst_pq = ds_dir / "v_42.parquet"
+    with parquet_publish_target(str(dst_pq)) as tmp_pq:
+        Path(tmp_pq).write_bytes(b"parquet-bytes")
+        assert Path(f"{tmp_pq}.lock").exists()
+        assert _cleanup_orphan_tmp_parquets(str(ds_dir)) == 0
+        assert Path(tmp_pq).exists()
+    assert dst_pq.exists()
+    assert [p.name for p in ds_dir.iterdir()] == ["v_42.parquet"]
+
+    # Cross-thread release: acquiring on thread A and releasing on thread B
+    # must release the OS lock and unlink the sidecar cleanly.
+    import threading
+
+    from datachain.data_storage.duckdb import (
+        _acquire_nonblocking_file_lock,
+        _release_and_unlink_lock,
+    )
+
+    xt_lock_path = str(ds_dir / ".xt_test.tmp.parquet.lock")
+    holder: list[object] = []
+    t_acq = threading.Thread(
+        target=lambda: holder.append(_acquire_nonblocking_file_lock(xt_lock_path))
+    )
+    t_acq.start()
+    t_acq.join()
+    assert holder and holder[0] is not None
+    # Still locked from main thread while held.
+    assert _acquire_nonblocking_file_lock(xt_lock_path) is None
+    # Release from main thread (different thread than acquirer).
+    _release_and_unlink_lock(holder[0], xt_lock_path)
+    assert not Path(xt_lock_path).exists()

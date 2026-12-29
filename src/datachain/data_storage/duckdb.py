@@ -6,6 +6,7 @@ import re
 import shutil
 import tempfile
 import threading
+import time
 import warnings
 import weakref
 from collections.abc import Callable, Generator, Iterator, Sequence
@@ -54,7 +55,10 @@ quote = duckdb_dialect.identifier_preparer.quote
 _MANAGED_VERSION_TABLE_RE = re.compile(r"^ds_v_(\d+(?:_[0-9a-fA-F]+)?)$")
 _VERSION_PARQUET_RE = re.compile(r"^v_(\d+(?:_[0-9a-fA-F]+)?)\.parquet$")
 _ORPHAN_TMP_PARQUET_RE = re.compile(r"^\.(\d+)_[0-9a-f]{32}\.tmp\.parquet$")
+_ORPHAN_TMP_LOCK_RE = re.compile(r"^\.(\d+)_[0-9a-f]{32}\.tmp\.parquet\.lock$")
 _SPILL_DIR_RE = re.compile(r"^root_(\d+)_[0-9a-f]{8}$")
+_SPILL_LOCK_RE = re.compile(r"^root_(\d+)_[0-9a-f]{8}\.lock$")
+_ORPHAN_LOCK_MIN_AGE_SECONDS = 60.0
 _ARROW_INSERT_MIN_ROWS = 16
 _DUCKDB_MEMORY_LIMIT_ENV = "DATACHAIN_DUCKDB_MEMORY_LIMIT"
 _LOCK_MARKERS = (
@@ -113,15 +117,91 @@ def _is_pid_dead(pid: int) -> bool:  # noqa: PLR0911
     return False
 
 
+def _tmp_lock_path(path: str) -> str:
+    return f"{path}.lock"
+
+
+def _acquire_nonblocking_file_lock(lock_path: str) -> Any:
+    """Acquire an OS-level lock on ``lock_path`` without blocking.
+
+    Returns the acquired ``FileLock`` or ``None`` if held by another process
+    (including across containers sharing a filesystem) or if locking fails.
+    """
+    from filelock import FileLock, Timeout
+
+    lock = FileLock(lock_path, thread_local=False)
+    try:
+        lock.acquire(timeout=0)
+    except (Timeout, OSError):
+        return None
+    return lock
+
+
+def _release_and_unlink_lock(lock: Any, lock_path: str | None) -> None:
+    if lock is None:
+        return
+    if os.name != "nt":
+        # Unlink while still holding flock on POSIX so no concurrent cleaner can
+        # acquire the same inode before pathname removal.
+        if lock_path:
+            with suppress(OSError):
+                os.unlink(lock_path)
+        with suppress(Exception):
+            lock.release()
+    else:
+        with suppress(Exception):
+            lock.release()
+        if lock_path:
+            with suppress(OSError):
+                os.unlink(lock_path)
+
+
+def _cleanup_stale_lock_file(lock_path: str, target_path: str) -> None:
+    """Unlink an orphaned ``.lock`` file once its target is gone and age >= 60s."""
+    if os.path.exists(target_path):
+        return
+    try:
+        st = os.lstat(lock_path)
+    except OSError:
+        return
+    if (time.time() - st.st_mtime) < _ORPHAN_LOCK_MIN_AGE_SECONDS:
+        return
+    lock = _acquire_nonblocking_file_lock(lock_path)
+    if lock is None:
+        return
+    try:
+        if os.path.exists(target_path):
+            lock.release()
+            lock = None
+            return
+    finally:
+        _release_and_unlink_lock(lock, lock_path)
+
+
 def _cleanup_stale_spill_dirs(temp_dir: str | None) -> int:
     if not temp_dir or not os.path.isdir(temp_dir):
         return 0
     removed = 0
     with suppress(OSError):
         for name in os.listdir(temp_dir):
-            if (m := _SPILL_DIR_RE.match(name)) and _is_pid_dead(int(m.group(1))):
-                shutil.rmtree(os.path.join(temp_dir, name), ignore_errors=True)
-                removed += 1
+            path = os.path.join(temp_dir, name)
+            if m := _SPILL_DIR_RE.match(name):
+                lock_path = _tmp_lock_path(path)
+                if os.path.exists(lock_path):
+                    lock = _acquire_nonblocking_file_lock(lock_path)
+                    if lock is None:
+                        continue
+                    try:
+                        if os.path.exists(path):
+                            shutil.rmtree(path, ignore_errors=True)
+                            removed += 1
+                    finally:
+                        _release_and_unlink_lock(lock, lock_path)
+                elif _is_pid_dead(int(m.group(1))) and os.path.exists(path):
+                    shutil.rmtree(path, ignore_errors=True)
+                    removed += 1
+            elif _SPILL_LOCK_RE.match(name):
+                _cleanup_stale_lock_file(path, path[:-5])
     return removed
 
 
@@ -131,12 +211,25 @@ def _cleanup_orphan_tmp_parquets(datasets_dir: str | None) -> int:
     removed = 0
     with suppress(OSError):
         for fn in os.listdir(datasets_dir):
-            if (m := _ORPHAN_TMP_PARQUET_RE.match(fn)) and _is_pid_dead(
-                int(m.group(1))
-            ):
-                with suppress(OSError):
-                    os.unlink(os.path.join(datasets_dir, fn))
-                    removed += 1
+            path = os.path.join(datasets_dir, fn)
+            if m := _ORPHAN_TMP_PARQUET_RE.match(fn):
+                lock_path = _tmp_lock_path(path)
+                if os.path.exists(lock_path):
+                    lock = _acquire_nonblocking_file_lock(lock_path)
+                    if lock is None:
+                        continue
+                    try:
+                        with suppress(OSError):
+                            os.unlink(path)
+                            removed += 1
+                    finally:
+                        _release_and_unlink_lock(lock, lock_path)
+                elif _is_pid_dead(int(m.group(1))):
+                    with suppress(OSError):
+                        os.unlink(path)
+                        removed += 1
+            elif _ORPHAN_TMP_LOCK_RE.match(fn):
+                _cleanup_stale_lock_file(path, path[:-5])
     return removed
 
 
@@ -174,6 +267,8 @@ def parquet_publish_target(
     os.makedirs(ds_dir, exist_ok=True)
     tmp_pq: str | None = _tmp_parquet_path(ds_dir)
     assert tmp_pq is not None
+    lock_path = _tmp_lock_path(tmp_pq)
+    lock = _acquire_nonblocking_file_lock(lock_path)
     try:
         yield tmp_pq
         try:
@@ -186,6 +281,7 @@ def parquet_publish_target(
         if tmp_pq is not None:
             with suppress(OSError):
                 os.unlink(tmp_pq)
+        _release_and_unlink_lock(lock, lock_path)
 
 
 def _import_duckdb():
@@ -370,6 +466,8 @@ class _DuckDBRoot:
         self.cp_fallback_pins: set[tuple[str, str | None]] = set()
         self.search_path_gen, self.closed = 0, False
         self._root_temp_dir: str | None = None
+        self._root_temp_lock: Any = None
+        self._root_temp_lock_path: str | None = None
         self.conn: Any = None
 
     def _open_root(self):
@@ -383,9 +481,13 @@ class _DuckDBRoot:
                 if self.temp_dir:
                     if not self.read_only:
                         _cleanup_stale_spill_dirs(self.temp_dir)
+                    os.makedirs(self.temp_dir, exist_ok=True)
                     root_tmp = os.path.join(
                         self.temp_dir, f"root_{os.getpid()}_{uuid4().hex[:8]}"
                     )
+                    lock_path = _tmp_lock_path(root_tmp)
+                    self._root_temp_lock = _acquire_nonblocking_file_lock(lock_path)
+                    self._root_temp_lock_path = lock_path
                     os.makedirs(root_tmp, exist_ok=True)
                 else:
                     root_tmp = tempfile.mkdtemp(prefix="datachain_duckdb_")
@@ -407,6 +509,9 @@ class _DuckDBRoot:
             if self._root_temp_dir:
                 shutil.rmtree(self._root_temp_dir, ignore_errors=True)
                 self._root_temp_dir = None
+            _release_and_unlink_lock(self._root_temp_lock, self._root_temp_lock_path)
+            self._root_temp_lock = None
+            self._root_temp_lock_path = None
             raise
         return conn
 
@@ -434,6 +539,9 @@ class _DuckDBRoot:
             if self._root_temp_dir:
                 shutil.rmtree(self._root_temp_dir, ignore_errors=True)
                 self._root_temp_dir = None
+            _release_and_unlink_lock(self._root_temp_lock, self._root_temp_lock_path)
+            self._root_temp_lock = None
+            self._root_temp_lock_path = None
 
 
 _SHARED_LOCK = threading.RLock()

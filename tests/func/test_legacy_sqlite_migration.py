@@ -182,7 +182,7 @@ def test_one_time_migration_all_types_numeric_arrays_idempotent_and_move(tmp_pat
             json.dumps([]),
         ),
     ]
-    _, version_id = _create_legacy_dataset(
+    _create_legacy_dataset(
         db_file,
         "legacy_all_types",
         "1.0.0",
@@ -300,7 +300,7 @@ def test_separate_metastore_preserves_array_float_and_readonly_legacy_db(tmp_pat
     wh_db = tmp_path / "legacy_wh.db"
     datasets_dir = tmp_path / "datasets"
 
-    _, ver_id = _create_legacy_dataset(
+    _create_legacy_dataset(
         ms_db,
         "sep_floats",
         "1.0.0",
@@ -355,7 +355,7 @@ def test_one_time_migration_empty_source_skips_incomplete_external_orphans(tmp_p
         "sys__rand": Int64(),
         "x": Int64(),
     }
-    _, empty_vid = _create_legacy_dataset(
+    _create_legacy_dataset(
         db_file,
         "empty_legacy",
         "1.0.0",
@@ -364,7 +364,7 @@ def test_one_time_migration_empty_source_skips_incomplete_external_orphans(tmp_p
         schema_types,
         SignalSchema({"x": int}).serialize(),
     )
-    _, src_vid = _create_legacy_dataset(
+    _create_legacy_dataset(
         db_file,
         "file:///legacy_src",
         "1.0.0",
