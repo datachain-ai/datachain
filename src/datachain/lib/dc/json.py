@@ -44,30 +44,14 @@ class _ReadJson(Generator):
         self._jmespath = jmespath
         self._nrows = nrows
 
-    def try_native_apply(
-        self,
-        step,
-        result,
-        later_steps,
-        *,
-        query,
-        temp_tables,
-        sys_observable=False,
-    ):
+    def native_scan_spec(self):
         if (
             self._format != "jsonl"
             or self.output is None
             or len(self.output.values) != 1
         ):
             return None
-        from datachain.lib.arrow_native import plan_native_jsonl
-        from datachain.query.parquet import (
-            execute_native_file_scan,
-            resolve_native_scan_mode,
-        )
-
-        if resolve_native_scan_mode(query.ext_settings) == "off":
-            return None
+        from datachain.lib.arrow_native import NativeScanSpec, plan_native_jsonl
 
         [(col_name, model)] = self.output.values.items()
         plan, reasons = plan_native_jsonl(
@@ -76,15 +60,10 @@ class _ReadJson(Generator):
             jmespath=self._jmespath,
             nrows=self._nrows,
         )
-        return execute_native_file_scan(
-            plan,
-            reasons,
-            step,
-            result,
-            later_steps,
-            query=query,
-            temp_tables=temp_tables,
-            sys_observable=sys_observable,
+        return NativeScanSpec(
+            format="jsonl",
+            plan=plan,
+            decline_reasons=reasons,
             delta_key=self.delta_key,
             delta_key_presence=self.delta_key_presence,
         )

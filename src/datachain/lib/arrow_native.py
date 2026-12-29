@@ -72,6 +72,20 @@ class FileScanPlan:
     hive_enabled: bool = False
 
 
+@dataclass(frozen=True)
+class NativeScanSpec:
+    """Native file-scan descriptor exposed by ``Generator.native_scan_spec()``."""
+
+    format: str
+    plan: FileScanPlan | None
+    decline_reasons: Sequence[str] = ()
+    has_pushed_filter: bool = False
+    delta_key: Sequence[tuple[str, str]] = ()
+    delta_key_presence: Any = None
+    source_kwargs: Mapping[str, Any] | None = None
+    projectable: bool = True
+
+
 def has_case_collision(names: Sequence[str]) -> bool:
     return len({n.lower() for n in names}) != len(names)
 

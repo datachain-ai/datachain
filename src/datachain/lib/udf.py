@@ -1246,6 +1246,40 @@ class Generator(UDFBase):
     delta_key: "Sequence[tuple[str, str]]" = ()
     delta_key_presence: "Sequence[tuple[KeyPresence, KeyPresence]]" = ()
 
+    def native_scan_spec(self) -> Any:
+        return None
+
+    def try_native_apply(
+        self,
+        step: Any,
+        result: Any,
+        later_steps: Any,
+        *,
+        query: Any,
+        temp_tables: list[str],
+        sys_observable: bool = False,
+    ) -> Any:
+        if type(self).native_scan_spec is Generator.native_scan_spec:
+            return None
+        from datachain.query.parquet import (
+            execute_native_file_scan,
+            resolve_native_scan_mode,
+        )
+
+        if resolve_native_scan_mode(query.ext_settings) == "off":
+            return None
+        if (spec := self.native_scan_spec()) is None:
+            return None
+        return execute_native_file_scan(
+            spec,
+            step,
+            result,
+            later_steps,
+            query=query,
+            temp_tables=temp_tables,
+            sys_observable=sys_observable,
+        )
+
     def read_columns(self) -> list[str]:
         keys = [spec[0] for spec, _ in self.delta_key_presence if spec is not None]
         return [*super().read_columns(), *(c for c, _ in self.delta_key), *keys]

@@ -762,26 +762,25 @@ class ArrowGenerator(Generator):
         )
         return hashlib.sha256((super().hash(include_body) + read).encode()).hexdigest()
 
-    def try_native_apply(
-        self,
-        step: Any,
-        result: Any,
-        later_steps: Any,
-        *,
-        query: Any,
-        temp_tables: list[str],
-        sys_observable: bool = False,
-    ) -> Any:
-        from datachain.query.parquet import try_native_file_scan
+    def native_scan_spec(self) -> Any:
+        from datachain.lib.arrow_native import NativeScanSpec, _is_csv_format
 
-        return try_native_file_scan(
-            self,
-            step,
-            result,
-            later_steps,
-            query=query,
-            temp_tables=temp_tables,
-            sys_observable=sys_observable,
+        fmt = self.kwargs.get("format")
+        if fmt == "parquet":
+            fmt_name = "parquet"
+        elif _is_csv_format(fmt):
+            fmt_name = "csv"
+        else:
+            return None
+        return NativeScanSpec(
+            format=fmt_name,
+            plan=self.native_plan,
+            decline_reasons=self.native_decline_reasons,
+            has_pushed_filter=self.filter is not None,
+            delta_key=self.delta_key,
+            delta_key_presence=self.delta_key_presence,
+            source_kwargs=self._source_kwargs(),
+            projectable=self.projectable,
         )
 
     def narrow(self, request: ReadRequest) -> Narrowed["ArrowGenerator"] | None:
