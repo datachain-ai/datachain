@@ -1,6 +1,10 @@
+import asyncio
+import errno
 import os
 import posixpath
-from collections.abc import Iterator
+import stat
+import threading
+from collections.abc import AsyncGenerator, Generator, Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -9,9 +13,11 @@ from fsspec.implementations.local import LocalFileSystem
 
 from datachain.fs.utils import path_to_fsspec_uri
 from datachain.lib.external_storage import blob_sha1
-from datachain.lib.file import File
+from datachain.lib.file import File, FileRow
+from datachain.progress import tqdm
 
 from .fsspec import Client
+from .ranges import LIST_WORKERS
 
 if TYPE_CHECKING:
     from datachain.cache import Cache
@@ -45,6 +51,7 @@ class FileClient(Client):
     PREFIX = "file://"
     protocol = "file"
     NEEDS_PREFETCH = False
+    LIST_PAGE_SIZE = 10_000
 
     @staticmethod
     def format_etag(etag: str) -> str:
@@ -286,6 +293,187 @@ class FileClient(Client):
             callback=callback,
         )
 
+    @staticmethod
+    def _classify_scandir_entry(
+        entry: "os.DirEntry[str]", is_nt: bool
+    ) -> tuple[bool, os.stat_result | None]:
+        """Classify a local scandir entry as ``(is_real_dir, stat_or_none)``.
+
+        Returns ``(True, None)`` for non-symlink directories to descend into,
+        ``(False, stat_result)`` for files (following file symlinks so mtimes
+        match ``check_unchanged``), and ``(False, None)`` for entries to skip
+        (broken symlinks, directory symlinks, or entries vanished mid-scan).
+        """
+        try:
+            if not entry.is_symlink():
+                if is_nt and getattr(entry, "is_junction", lambda: False)():
+                    return False, None
+                if entry.is_dir(follow_symlinks=False):
+                    return True, None
+                return False, entry.stat(follow_symlinks=False)
+            st = entry.stat(follow_symlinks=True)
+            return False, None if stat.S_ISDIR(st.st_mode) else st
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ELOOP):
+                return False, None
+            if exc.errno in (errno.EACCES, errno.EPERM) and entry.is_symlink():
+                return False, entry.stat(follow_symlinks=False)
+            raise
+
+    @staticmethod
+    def _scandir_file_entry(
+        uri: str, rel_path: str, st: os.stat_result, *, as_rows: bool
+    ) -> Any:
+        mtime = st.st_mtime
+        cls = FileRow if as_rows else File
+        return cls(
+            source=uri,
+            path=rel_path,
+            size=st.st_size,
+            etag=mtime.hex(),
+            is_latest=True,
+            last_modified=datetime.fromtimestamp(mtime, UTC),
+        )
+
+    def _iter_scandir_entries(
+        self, start_prefix: str, *, as_rows: bool = False
+    ) -> Generator[list[Any], None, None]:
+        """Synchronously walk a local directory tree with ``os.scandir``.
+
+        Bypasses ``asyncio`` task-per-directory scheduling and
+        ``fsspec.LocalFileSystem.ls``, skips ``.datachain-staging-*`` entries
+        without descending, and resolves symlink targets via
+        ``stat(follow_symlinks=True)`` so symlink mtimes match
+        ``check_unchanged()``.
+        """
+        stripped = start_prefix.strip("/")
+        norm = posixpath.normpath(stripped) if stripped else ""
+        clean_prefix = "" if norm in ("", ".") else norm
+        if clean_prefix and any(
+            p.startswith(".datachain-staging-") for p in clean_prefix.split("/")
+        ):
+            return
+
+        os_prefix = clean_prefix.replace("/", os.sep) if os.sep != "/" else clean_prefix
+        root_dir = os.path.join(self.name, os_prefix) if os_prefix else self.name
+        is_nt = os.name == "nt"
+        uri = self.uri
+        page_size = self.LIST_PAGE_SIZE
+        classify = self._classify_scandir_entry
+        make_entry = self._scandir_file_entry
+
+        stack: list[tuple[str, str, bool]] = [(root_dir, clean_prefix, True)]
+        page: list[Any] = []
+        dir_count = 0
+
+        progress_bar = tqdm(desc=f"Listing {uri}", unit=" objects", leave=False)
+        try:
+            while stack:
+                dir_path, rel_prefix, is_root = stack.pop()
+                try:
+                    scanner = os.scandir(dir_path)
+                except NotADirectoryError:
+                    if not is_root:
+                        continue
+                    if (
+                        not stat.S_ISDIR((root_st := os.stat(dir_path)).st_mode)
+                        and not clean_prefix
+                    ):
+                        progress_bar.update(1)
+                        yield [make_entry(uri, ".", root_st, as_rows=as_rows)]
+                    return
+                except FileNotFoundError:
+                    if is_root:
+                        raise
+                    continue
+
+                with scanner as entries:
+                    for entry in entries:
+                        name = entry.name
+                        if name.startswith(".datachain-staging-"):
+                            continue
+                        rel_path = f"{rel_prefix}/{name}" if rel_prefix else name
+                        is_dir, st = classify(entry, is_nt)
+                        if is_dir:
+                            stack.append((entry.path, rel_path, False))
+                            dir_count += 1
+                            continue
+                        if st is None:
+                            continue
+
+                        page.append(make_entry(uri, rel_path, st, as_rows=as_rows))
+
+                        if len(page) >= page_size:
+                            progress_bar.update(len(page) + dir_count)
+                            dir_count = 0
+                            yield page
+                            page = []
+
+            if page:
+                progress_bar.update(len(page) + dir_count)
+                yield page
+            elif dir_count:
+                progress_bar.update(dir_count)
+        finally:
+            progress_bar.close()
+
+    def uses_sync_scandir(self) -> bool:
+        return (
+            type(self) is FileClient
+            and type(self.fs) is LocalFileSystem
+            and "scandir" not in self.__dict__
+            and "_fetch_default" not in self.__dict__
+            and "_fetch_nested" not in self.__dict__
+            and FileClient.scandir is _ORIGINAL_FILE_CLIENT_SCANDIR
+            and FileClient._fetch_default is Client._fetch_default
+            and FileClient._fetch_nested is Client._fetch_nested
+        )
+
+    async def scandir(
+        self,
+        start_prefix: str,
+        method: str = "default",
+        *,
+        queue_size: int = 2 * LIST_WORKERS,
+        **scan: Any,
+    ) -> AsyncGenerator[Sequence[Any], None]:
+        if method not in ("default", "nested") or not self.uses_sync_scandir():
+            async for page in super().scandir(
+                start_prefix, method, queue_size=queue_size, **scan
+            ):
+                yield page
+            return
+        as_rows = self.encode_page is not None
+        it = self._iter_scandir_entries(start_prefix, as_rows=as_rows)
+        state_lock = threading.Lock()
+        running = False
+        close_requested = threading.Event()
+
+        def _next_page() -> list[Any] | None:
+            nonlocal running
+            with state_lock:
+                if close_requested.is_set():
+                    return None
+                running = True
+            try:
+                return next(it, None)
+            finally:
+                with state_lock:
+                    running = False
+                    should_close = close_requested.is_set()
+                if should_close:
+                    it.close()
+
+        try:
+            while (next_page := await asyncio.to_thread(_next_page)) is not None:
+                yield next_page
+        finally:
+            with state_lock:
+                close_requested.set()
+                should_close = not running
+            if should_close:
+                it.close()
+
     async def ls_dir(self, path):
         return [
             i
@@ -329,3 +517,6 @@ class FileClient(Client):
             os.symlink(Path(self.name, file.path), dst)
         else:
             super().do_instantiate_object(file, dst)
+
+
+_ORIGINAL_FILE_CLIENT_SCANDIR = FileClient.scandir

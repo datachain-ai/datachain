@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 from urllib.parse import unquote
 
 import sqlalchemy as sa
@@ -902,7 +902,7 @@ def _run_verified_scan_batch(
     eager INSERT and single-pass COPY, and run post-scan TOCTOU verification."""
     try:
         out = fn()
-    except NativeScanDeclined:
+    except (NativeScanDeclined, StopIteration):
         raise
     except Exception as exc:
         msg = str(exc)
@@ -1139,7 +1139,7 @@ def try_native_file_scan_apply(
 
 
 def _single_pass_guarded_steps(ds: Any) -> tuple[type, ...]:
-    return (ds.SQLFilter, ds.SQLLimit, ds.SQLOffset)
+    return (ds.SQLFilter, ds.SQLLimit, ds.SQLOffset, ds.SQLGroupBy, ds.SQLDistinct)
 
 
 def _is_prefix_safe(steps: Sequence["Step"]) -> bool:
@@ -1160,7 +1160,7 @@ def _is_prefix_safe(steps: Sequence["Step"]) -> bool:
             if not s.from_storage or any(
                 (q.starting_step is not None and q.starting_step.is_external)
                 or not _is_prefix_safe(q.steps)
-                for q in (s.query1, s.query2)
+                for q in s.queries
             ):
                 return False
         elif not isinstance(s, allowed):
@@ -1194,6 +1194,8 @@ def _locate_single_pass_gen(steps: Sequence["Step"]) -> int | None:
     if spec is None or not _is_prefix_safe(steps[:idx]):
         return None
     suffix = steps[idx + 1 :]
+    if spec.plan is None and not (spec.format == "parquet" and spec.projectable):
+        return None
     if _format_rules(spec.format).single_pass_arbitrary_sql:
         allowed_steps = (
             ds.SQLSelect,
@@ -1202,7 +1204,12 @@ def _locate_single_pass_gen(steps: Sequence["Step"]) -> int | None:
             ds.SQLOrderBy,
             *_single_pass_guarded_steps(ds),
         )
-        ok = all(isinstance(s, allowed_steps) for s in suffix)
+        last_idx = len(suffix) - 1
+        ok = all(
+            isinstance(s, allowed_steps)
+            or (isinstance(s, ds.SQLCount) and i == last_idx)
+            for i, s in enumerate(suffix)
+        )
     else:
         ok = all(
             isinstance(s, ds.SQLSelectExcept)
@@ -1265,7 +1272,9 @@ def _apply_fused_suffix(
 
 
 def _referenced_scan_columns(
-    later_steps: Sequence["Step"], final_names: set[str]
+    later_steps: Sequence["Step"],
+    final_names: set[str],
+    initial_names: set[str] | None = None,
 ) -> set[str]:
     """Backward liveness over ``later_steps``: return scan column names actually
     referenced to produce ``final_names`` (not merely overwritten by name)."""
@@ -1273,7 +1282,17 @@ def _referenced_scan_columns(
 
     live = set(final_names)
     for step in reversed(later_steps):
-        if isinstance(step, (ds.SQLFilter, ds.SQLOrderBy)):
+        if isinstance(step, ds.SQLCount):
+            live = set()
+        elif isinstance(step, (ds.SQLGroupBy, ds.SQLDistinct)):
+            used = step.used_columns()
+            base = (
+                set(initial_names)
+                if used is None and initial_names is not None
+                else set(used or ())
+            )
+            live = base if isinstance(step, ds.SQLGroupBy) else live | base
+        elif isinstance(step, (ds.SQLFilter, ds.SQLOrderBy)):
             live |= step.used_columns() or set()
         elif isinstance(step, ds.SQLMutate):
             prev_live = live
@@ -1291,10 +1310,11 @@ def _referenced_scan_columns(
                     else getattr(sel_any, "name", None)
                 )
                 if out_name is None or out_name in prev_live:
-                    if isinstance(sel_any, str):
-                        live.add(sel_any)
-                    elif used := ds._expr_columns([sel_any]):
-                        live |= used
+                    live |= (
+                        {sel_any}
+                        if isinstance(sel_any, str)
+                        else (ds._expr_columns([sel_any]) or set())
+                    )
     return live
 
 
@@ -1313,6 +1333,12 @@ def _build_fused_query(
     must_validate_all = rules.validate_dropped_cols or (
         rules.validate_unprojected_cols and not projectable
     )
+    initial_names = {
+        "sys__id",
+        "sys__rand",
+        *(c.name for c in (*narrowed.columns, *narrowed.hive)),
+        *((narrowed.source_index_col,) if narrowed.source_index_col else ()),
+    }
     fused_res = _apply_fused_suffix(
         warehouse,
         narrowed,
@@ -1323,7 +1349,7 @@ def _build_fused_query(
         row_offsets=row_offsets,
     )
     final_names = {c.name for c in fused_res.query_generator.columns}
-    live_scan_cols = _referenced_scan_columns(later_steps, final_names)
+    live_scan_cols = _referenced_scan_columns(later_steps, final_names, initial_names)
     already_val = {c.name for c in narrowed.validate_only}
     dropped = tuple(
         c
@@ -1400,7 +1426,7 @@ def _try_single_pass_native_copy(
         assert isinstance(gen_step, ds.RowGenerator)
         spec_fn = getattr(gen_step.udf.inner, "native_scan_spec", None)
         spec = spec_fn() if spec_fn is not None else None
-        if spec is None:
+        if spec is None or (spec.plan is None and mode != "require"):
             return "fallback_native", None
 
         narrowed, file_stream = _prepare_native_scan(
@@ -1423,7 +1449,10 @@ def _try_single_pass_native_copy(
                 narrowed.stored_rand
                 or any(c.not_null for c in (*narrowed.columns, *narrowed.validate_only))
             )
-            and any(isinstance(s, _single_pass_guarded_steps(ds)) for s in later_steps)
+            and any(
+                isinstance(s, (*_single_pass_guarded_steps(ds), ds.SQLCount))
+                for s in later_steps
+            )
         )
         with (
             safe_closing(file_stream),
@@ -1517,8 +1546,7 @@ def run_with_single_pass(
             dq, execute_fn, uses_sys=uses_sys
         )
         if sp_status == "done":
-            assert value is not None
-            return value
+            return cast("_T", value)
     if sp_status == "fallback_python":
         fallback_dq = dq.clone(new_table=False)
         fallback_dq.ext_settings = {**dq.ext_settings, "native_scan": "off"}

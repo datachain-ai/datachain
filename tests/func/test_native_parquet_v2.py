@@ -752,6 +752,7 @@ def test_native_scan_warns_on_runtime_failure_not_upfront_decline(
                 "?X-Amz-Signature=SECRET_SIG_999"
             )
 
+        monkeypatch.setattr(wh, "supports_single_pass_native_copy", False)
         monkeypatch.setattr(wh, "insert_native_files", _boom)
         vals = (
             dc.read_parquet(str(f), session=test_session, source=False)
@@ -784,8 +785,6 @@ def test_native_parquet_multifile_row_offset_parity_and_no_sort(
 ):
     """Multi-file Parquet with source=True / Hive uses footer row_offsets (no
     WINDOW / ORDER_BY) and matches Python sys.id/sys.rand even with 0-row files."""
-    import sqlalchemy as sa
-
     from datachain.data_storage.warehouse import duckdb_parquet as dp
 
     root = tmp_path / "hive_zero"
@@ -860,22 +859,24 @@ def test_native_parquet_multifile_row_offset_parity_and_no_sort(
     assert fallback_src == native_src
     monkeypatch.undo()
 
-    # Verify EXPLAIN plan of the generated SELECT has no WINDOW / ORDER_BY
+    # Verify EXPLAIN plan of the generated scan SELECT has no WINDOW / ORDER_BY
     wh = test_session.catalog.warehouse
     captured_sql: list[tuple[str, list]] = []
-    orig_exec = wh.db.execute
+    orig_build = wh.build_native_scan_select
 
-    def _spy_exec(query, *args, **kwargs):
-        if isinstance(query, sa.sql.dml.Insert):
-            sql_text, params = wh.db.compile_to_args(query.select)
-            captured_sql.append((sql_text, list(params)))
-        return orig_exec(query, *args, **kwargs)
+    def _spy_build(*args, **kwargs):
+        sel = orig_build(*args, **kwargs)
+        args_compiled = wh.db.compile_to_args(sel)
+        sql_text = args_compiled[0]
+        params = list(args_compiled[1]) if len(args_compiled) > 1 else []
+        captured_sql.append((sql_text, params))
+        return sel
 
-    monkeypatch.setattr(wh.db, "execute", _spy_exec)
+    monkeypatch.setattr(wh, "build_native_scan_select", _spy_build)
     _run("require", source=True)
     monkeypatch.undo()
 
-    assert captured_sql, "Expected INSERT ... SELECT to be executed"
+    assert captured_sql, "Expected native scan SELECT to be built"
     sql_text, params = captured_sql[-1]
     plan_text = "\n".join(
         str(r[1])
