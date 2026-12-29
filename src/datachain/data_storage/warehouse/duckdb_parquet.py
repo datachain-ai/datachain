@@ -1,0 +1,459 @@
+"""DuckDB implementation of ``AbstractWarehouse.insert_native_files``."""
+
+import logging
+import os
+from collections.abc import Sequence
+from contextlib import contextmanager, suppress
+from typing import TYPE_CHECKING, Any
+
+import sqlalchemy as sa
+from sqlalchemy import Table, func
+
+from datachain.error import DataChainError
+from datachain.lib.parquet_urls import redact_url_secrets
+from datachain.lib.settings import SettingsError
+from datachain.sql import types as dc_types
+from datachain.sql.duckdb.base import DeriveSysRand, sql_str_literal
+
+if TYPE_CHECKING:
+    from datachain.data_storage.warehouse.duckdb import DuckDBWarehouse
+    from datachain.lib.arrow_native import FileScanPlan
+    from datachain.query.parquet import FileScanBatch
+
+logger = logging.getLogger("datachain")
+
+HTTPFS_ENV_VAR = "DATACHAIN_DUCKDB_HTTPFS"
+_HTTPFS_MODES = frozenset({"auto", "off", "install"})
+_HTTP_SECRET_NAME = "__dc_http_hdr"  # noqa: S105
+
+
+def ensure_httpfs(warehouse: "DuckDBWarehouse") -> bool:  # noqa: PLR0911
+    """Ensure DuckDB's ``httpfs`` extension is loaded without implicit downloads."""
+    raw = os.environ.get(HTTPFS_ENV_VAR)
+    mode = raw.strip().lower() if raw else "auto"
+    if mode not in _HTTPFS_MODES:
+        raise SettingsError(
+            f"{HTTPFS_ENV_VAR} must be one of {sorted(_HTTPFS_MODES)}, got {raw!r}"
+        )
+    if mode == "off":
+        return False
+    db = warehouse.db
+    with db._root.lock:
+        db._ensure_open()
+        conn = db._root.conn
+        try:
+            row = conn.execute(
+                "SELECT installed, loaded FROM duckdb_extensions() "
+                "WHERE extension_name = 'httpfs'"
+            ).fetchone()
+            if not row:
+                return False
+            installed, loaded = bool(row[0]), bool(row[1])
+            if loaded:
+                return True
+            if installed:
+                conn.execute("LOAD httpfs")
+                return True
+            if mode == "install":
+                conn.execute("INSTALL httpfs; LOAD httpfs")
+                return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to prepare DuckDB httpfs: %s", exc)
+            return False
+        return False
+
+
+@contextmanager
+def _http_headers(warehouse: "DuckDBWarehouse", batch: "FileScanBatch"):
+    if not batch.is_remote:
+        yield
+        return
+    with warehouse.db._root.lock:
+        if not (batch.headers and batch.origin):
+            yield
+            return
+        hdr_pairs = ", ".join(
+            f"{sql_str_literal(k)}: {sql_str_literal(v)}" for k, v in batch.headers
+        )
+        ddl = (
+            f"CREATE OR REPLACE TEMPORARY SECRET {_HTTP_SECRET_NAME} ("
+            f"TYPE HTTP, SCOPE {sql_str_literal(f'{batch.origin}/')}, "
+            f"EXTRA_HTTP_HEADERS MAP {{{hdr_pairs}}})"
+        )
+        warehouse.db.execute_str(ddl)
+        try:
+            yield
+        finally:
+            with suppress(Exception):
+                warehouse.db.execute_str(
+                    f"DROP TEMPORARY SECRET IF EXISTS {_HTTP_SECRET_NAME}"
+                )
+
+
+def _execute_with_http_headers(
+    warehouse: "DuckDBWarehouse",
+    ins: Any,
+    batch: "FileScanBatch",
+    *,
+    verify_args: tuple[Any, int, "FileScanPlan"] | None = None,
+) -> int:
+    try:
+        with _http_headers(warehouse, batch):
+            if verify_args is not None:
+                uri_array, expected_count, plan = verify_args
+                _verify_parquet_batch_schemas(
+                    warehouse, uri_array, expected_count, plan
+                )
+            row = next(warehouse.db.execute(ins), None)
+            return int(row[0]) if row and row[0] is not None else 0
+    except Exception as exc:
+        if exc.__class__.__name__ == "InterruptException" or (
+            isinstance(exc, RuntimeError) and "Query interrupted" in str(exc)
+        ):
+            raise KeyboardInterrupt from exc
+        if batch.is_remote:
+            redacted = redact_url_secrets(str(exc))
+            if redacted != str(exc):
+                raise DataChainError(
+                    f"Remote Parquet scan failed: {redacted}"
+                ) from None
+        raise
+
+
+def _sql_error_if_null(
+    expr: Any, sql_t: dc_types.SQLType, msg: str, *, else_expr: Any = None
+) -> Any:
+    err = sa.cast(sa.literal_column(f"error({sql_str_literal(msg)})"), sql_t)
+    return sa.case(
+        (expr.is_(None), err), else_=expr if else_expr is None else else_expr
+    )
+
+
+def _parquet_col_expr(src_col: Any, col: Any) -> Any:
+    sql_t = col.sql_type
+    if isinstance(sql_t, dc_types.DateTime):
+        expr: Any = sa.cast(src_col, sa.DateTime(timezone=True))
+    elif col.needs_cast:
+        expr = sa.cast(src_col, sql_t)
+    else:
+        expr = sa.type_coerce(src_col, sql_t)
+    if col.not_null:
+        return _sql_error_if_null(
+            expr, sql_t, f"NULL value in non-nullable column {col.name!r}"
+        )
+    return expr
+
+
+def _parquet_int_logical_sig(logical: str, *, max_bits: int) -> str | None:
+    """Parse DuckDB's ``IntType(bitWidth=..., isSigned=...)`` string."""
+    prefix, sep = "IntType(bitWidth=", ", isSigned="
+    if (
+        not logical.startswith(prefix)
+        or sep not in logical
+        or not logical.endswith(")")
+    ):
+        return None
+    bw_raw, signed_raw = logical[len(prefix) : -1].split(sep, 1)
+    if not bw_raw:
+        return None
+    bits = int(bw_raw) if bw_raw.isdigit() else (ord(bw_raw) if len(bw_raw) == 1 else 0)
+    if bits not in (8, 16, 32, 64) or bits > max_bits or signed_raw not in ("0", "1"):
+        return None
+    return f"{'int' if signed_raw == '1' else 'uint'}{bits}"
+
+
+def _parquet_int64_sig(converted: str | None, logical: str | None) -> str | None:  # noqa: PLR0911
+    if logical:
+        if logical.startswith("TimestampType("):
+            if "NANOS=NanoSeconds()" in logical:
+                return None
+            if "MILLIS=MilliSeconds()" in logical:
+                unit = "ms"
+            elif "MICROS=MicroSeconds()" in logical:
+                unit = "us"
+            else:
+                return None
+            tz = "tz" if "isAdjustedToUTC=1" in logical else "naive"
+            return f"timestamp[{unit},{tz}]"
+        if logical.startswith("IntType("):
+            return _parquet_int_logical_sig(logical, max_bits=64)
+        return None
+    if converted == "UINT_64":
+        return "uint64"
+    if converted == "TIMESTAMP_MILLIS":
+        return "timestamp[ms,tz]"
+    if converted == "TIMESTAMP_MICROS":
+        return "timestamp[us,tz]"
+    if converted in (None, "INT_64"):
+        return "int64"
+    return None
+
+
+def _parquet_leaf_sig(  # noqa: PLR0911
+    ptype: str | None,
+    type_len: str | None,
+    converted: str | None,
+    logical: str | None,
+) -> str | None:
+    """Map one Parquet schema leaf node to the canonical ``arrow_type_sig`` string."""
+    plain = not converted and not logical
+    if ptype == "BOOLEAN":
+        return "bool" if plain else None
+    if ptype == "INT32":
+        if logical:
+            return (
+                _parquet_int_logical_sig(logical, max_bits=32)
+                if logical.startswith("IntType(")
+                else None
+            )
+        if converted in ("INT_8", "INT_16", "UINT_8", "UINT_16", "UINT_32"):
+            return converted.lower().replace("_", "")
+        return "int32" if converted in (None, "INT_32") else None
+    if ptype == "INT64":
+        return _parquet_int64_sig(converted, logical)
+    if ptype == "FLOAT":
+        return "float32" if plain else None
+    if ptype == "DOUBLE":
+        return "float64" if plain else None
+    if ptype == "BYTE_ARRAY":
+        if converted == "UTF8" or logical == "StringType()":
+            return "string"
+        return "binary" if plain else None
+    if ptype == "FIXED_LEN_BYTE_ARRAY":
+        if logical == "Float16Type()":
+            return "float16"
+        return "binary" if (plain and type_len != "12") else None
+    return None
+
+
+def _parse_parquet_node(
+    rows: Sequence[tuple[Any, ...]], idx: int
+) -> tuple[str | None, int]:
+    """Parse one Parquet Dremel schema subtree starting at ``idx``."""
+    name, ptype, type_len, rep, num_children, converted, logical = rows[idx]
+    sig: str | None = None
+    if num_children is not None and num_children > 0:
+        is_list = converted == "LIST" or logical == "ListType()"
+        if is_list and num_children == 1 and idx + 1 < len(rows):
+            c_row = rows[idx + 1]
+            c_name, c_rep, c_children, c_conv, c_log = (
+                str(c_row[0]),
+                c_row[3],
+                c_row[4],
+                c_row[5],
+                c_row[6],
+            )
+            c_is_list = c_conv == "LIST" or c_log == "ListType()"
+            # Standard 3-level list: LIST -> REPEATED 1-child group -> element.
+            # Per Parquet spec backward-compat rules, a 1-field REPEATED group
+            # named 'array' or '<parent>_tuple' is a 2-level list of a struct.
+            if (
+                c_rep == "REPEATED"
+                and c_children == 1
+                and not c_is_list
+                and c_name not in ("array", f"{name}_tuple")
+            ):
+                if idx + 2 >= len(rows):
+                    return None, len(rows)
+                elem_sig, next_idx = _parse_parquet_node(rows, idx + 2)
+                sig = f"list<{elem_sig}>" if elem_sig else None
+            else:
+                # Legacy 2-level list requires a REPEATED child (leaf or LIST).
+                child_sig, next_idx = _parse_parquet_node(rows, idx + 1)
+                sig = child_sig if c_rep == "REPEATED" else None
+        else:
+            next_idx = idx + 1
+            for _ in range(num_children):
+                if next_idx >= len(rows):
+                    break
+                _, next_idx = _parse_parquet_node(rows, next_idx)
+    else:
+        sig = _parquet_leaf_sig(ptype, type_len, converted, logical)
+        next_idx = idx + 1
+
+    if rep == "REPEATED" and sig is not None:
+        sig = f"list<{sig}>"
+    return sig, next_idx
+
+
+def _parse_parquet_schema_rows(
+    rows: Sequence[tuple[Any, ...]],
+) -> dict[str, dict[str, str | None]]:
+    """Parse ``parquet_schema(...)`` rows into ``{file_name: {col: type_sig}}``."""
+    by_file: dict[str, list[tuple[Any, ...]]] = {}
+    for row in rows:
+        by_file.setdefault(str(row[0]), []).append(row[1:])
+
+    out: dict[str, dict[str, str | None]] = {}
+    for fname, frows in by_file.items():
+        cols: dict[str, str | None] = {}
+        if frows:
+            root_children = frows[0][4] or 0
+            cur = 1
+            for _ in range(root_children):
+                if cur >= len(frows):
+                    break
+                col_name = str(frows[cur][0])
+                sig, cur = _parse_parquet_node(frows, cur)
+                cols[col_name] = sig
+        out[fname] = cols
+    return out
+
+
+def _verify_parquet_batch_schemas(
+    warehouse: "DuckDBWarehouse",
+    uri_array: Any,
+    expected_file_count: int,
+    plan: "FileScanPlan",
+) -> None:
+    """Verify every file's Parquet footer column types match ``plan``."""
+    from datachain.query.parquet import NativeScanDeclined
+
+    expected: list[tuple[str, str]] = [
+        (c.physical_name, c.expected_type) for c in plan.columns
+    ]
+    if plan.stored_rand:
+        expected.append(("sys.rand", "int64"))
+    if not expected:
+        return
+
+    ps_cols = (
+        sa.column("file_name", dc_types.String()),
+        sa.column("name", dc_types.String()),
+        sa.column("type", dc_types.String()),
+        sa.column("type_length", dc_types.String()),
+        sa.column("repetition_type", dc_types.String()),
+        sa.column("num_children", dc_types.Int64()),
+        sa.column("converted_type", dc_types.String()),
+        sa.column("logical_type", dc_types.String()),
+    )
+    ps_src = func.parquet_schema(uri_array).table_valued(*ps_cols, name="__dc_pq_ps")
+    ps_q = sa.select(*(ps_src.c[c.name] for c in ps_cols)).select_from(ps_src)
+    rows = list(warehouse.db.execute(ps_q))
+    schemas_by_file = _parse_parquet_schema_rows(rows)
+    if len(schemas_by_file) != expected_file_count:
+        msg = (
+            f"Parquet footer schema count mismatch: expected "
+            f"{expected_file_count}, got {len(schemas_by_file)}"
+        )
+        raise NativeScanDeclined((msg,))
+
+    for col_sigs in schemas_by_file.values():
+        for phys_name, exp_sig in expected:
+            actual = col_sigs.get(phys_name)
+            if not exp_sig or actual != exp_sig:
+                msg = (
+                    f"Parquet file schema mismatch for column {phys_name!r}: "
+                    f"expected {exp_sig!r}, got {actual!r}"
+                )
+                raise NativeScanDeclined((msg,))
+
+
+def insert_native_files(
+    warehouse: "DuckDBWarehouse",
+    table: Table,
+    plan: "FileScanPlan",
+    batch: "FileScanBatch",
+    *,
+    first_id: int = 1,
+) -> int:
+    """Insert one bounded ``FileScanBatch`` into ``table`` via DuckDB
+    ``INSERT INTO ... SELECT ... FROM read_parquet(...)``."""
+    if not batch.files:
+        return 0
+    if plan.format != "parquet":
+        raise NotImplementedError(f"Unsupported native scan format: {plan.format!r}")
+
+    uris = [f.uri for f in batch.files]
+    uri_array = sa.cast(
+        sa.bindparam("dc_pq_uris", uris, type_=sa.types.NullType()),
+        dc_types.Array(dc_types.String()),
+    )
+
+    need_fn = len(batch.files) > 1 and bool(plan.hive)
+    fn_col = "__dc_fn"
+    if need_fn:
+        used_phys = {n.lower() for n in plan.physical_names}
+        while fn_col.lower() in used_phys:
+            fn_col += "_"
+
+    read_cols: list[sa.ColumnClause[Any]] = [
+        sa.column(c.physical_name, c.sql_type) for c in plan.columns
+    ]
+    if plan.stored_rand:
+        read_cols.append(sa.column("sys.rand", dc_types.Int64()))
+    if need_fn:
+        read_cols.append(sa.column(fn_col, dc_types.String()))
+
+    rp_args: list[Any] = [
+        uri_array,
+        sa.literal_column("hive_partitioning=false"),
+    ]
+    if need_fn:
+        rp_args.append(sa.literal_column(f"filename={sql_str_literal(fn_col)}"))
+    rp_call = func.read_parquet(*rp_args)
+    src_q = (
+        rp_call.table_valued(*read_cols, name="__dc_pq_src")
+        if read_cols
+        else rp_call.alias("__dc_pq_src")
+    )
+
+    hive_exprs: list[Any] = []
+    if need_fn:
+        uri_lookup = sa.bindparam("dc_pq_uris_h", uris, type_=sa.types.NullType())
+        pos_expr = func.list_position(
+            sa.cast(uri_lookup, dc_types.Array(dc_types.String())),
+            src_q.c[fn_col],
+        )
+        for idx, h in enumerate(plan.hive):
+            vals = [f.hive_values[h.name] for f in batch.files]
+            bp = sa.bindparam(f"dc_h_{idx}", vals, type_=sa.types.NullType())
+            hive_exprs.append(
+                _sql_error_if_null(
+                    pos_expr,
+                    h.sql_type,
+                    "Unmatched filename in native Parquet scan",
+                    else_expr=func.list_extract(
+                        sa.cast(bp, dc_types.Array(h.sql_type)), pos_expr
+                    ),
+                ).label(h.name)
+            )
+    elif plan.hive:
+        hvals = batch.files[0].hive_values
+        for h in plan.hive:
+            hive_exprs.append(
+                sa.cast(sa.literal(hvals[h.name]), h.sql_type).label(h.name)
+            )
+
+    sys_id_expr = (
+        sa.cast(func.row_number().over(), dc_types.Int64()) + (first_id - 1)
+    ).label("sys__id")
+    data_exprs = [
+        _parquet_col_expr(src_q.c[c.physical_name], c).label(c.name)
+        for c in plan.columns
+    ]
+    inner_cols: list[Any] = [sys_id_expr, *data_exprs, *hive_exprs]
+    if plan.stored_rand:
+        inner_cols.append(src_q.c["sys.rand"].label("__dc_stored_rand"))
+
+    inner = sa.select(*inner_cols).select_from(src_q).subquery("__dc_pq_id")
+    rand_expr: Any = (
+        _sql_error_if_null(
+            inner.c["__dc_stored_rand"],
+            dc_types.Int64(),
+            "NULL sys.rand in DataChain Parquet file",
+        )
+        if plan.stored_rand
+        else DeriveSysRand(inner.c["sys__id"])
+    )
+
+    out_names = [*(c.name for c in plan.columns), *(h.name for h in plan.hive)]
+    select_q = sa.select(
+        inner.c["sys__id"],
+        rand_expr.label("sys__rand"),
+        *(inner.c[n] for n in out_names),
+    ).select_from(inner)
+
+    ins = table.insert().from_select(["sys__id", "sys__rand", *out_names], select_q)
+    verify_args = None if plan.all_schemas_verified else (uri_array, len(uris), plan)
+    return _execute_with_http_headers(warehouse, ins, batch, verify_args=verify_args)

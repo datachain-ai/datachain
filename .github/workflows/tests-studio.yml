@@ -37,7 +37,7 @@ jobs:
         options: >-
           --add-host=host.docker.internal:host-gateway
       clickhouse:
-        image: clickhouse/clickhouse-server:25.8
+        image: clickhouse/clickhouse-server:26.10
         ports:
           - 8123:8123
           - 9010:9000

@@ -1409,6 +1409,26 @@ class AbstractWarehouse(ABC, Serializable):
 
         return list(checkpoints)
 
+    supports_native_scan: bool = False
+    supports_local_native_scan: bool = False
+    supports_generic_http_native_scan: bool = False
+    supported_native_formats: frozenset[str] = frozenset()
+
+    def supports_remote_native_scan(self) -> bool:
+        """Return True if this warehouse can read HTTPS scan URLs right now."""
+        return False
+
+    def insert_native_files(
+        self,
+        table: "sa.Table",
+        plan: Any,
+        batch: Any,
+        *,
+        first_id: int = 1,
+    ) -> int:
+        """Insert one bounded native file batch into ``table`` and return row count."""
+        raise NotImplementedError
+
 
 def _random_string(length: int) -> str:
     alphabet = string.ascii_letters + string.digits
