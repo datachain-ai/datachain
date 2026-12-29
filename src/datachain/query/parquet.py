@@ -1,22 +1,23 @@
-"""Dialect-neutral native Parquet batch ingestion orchestrator.
+"""Dialect-neutral native file-scan orchestrator (Parquet, CSV, JSONL).
 
 Shared by DuckDB (CLI) and ClickHouse (Studio). Materializes eligible
-``ArrowGenerator`` steps directly into a DataChain output table via bounded
-``warehouse.insert_native_files(...)`` batches.
+``Generator.native_scan_spec()`` steps directly via bounded
+``warehouse.insert_native_files(...)`` batches or single-pass native ``COPY``.
 """
 
 import contextvars
 import csv
+import errno
 import itertools
 import logging
 import os
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 from urllib.parse import unquote
 
 import sqlalchemy as sa
@@ -35,12 +36,26 @@ from datachain.lib.file import File, FileChangedError
 from datachain.lib.parquet_urls import redact_url_secrets, resolve_http_access
 from datachain.lib.settings import NATIVE_SCAN_MODES, NativeScanMode, SettingsError
 from datachain.lib.signal_schema_compat import resolve_file_origin
-from datachain.query.pushdown import _names_sys, build_request, kept_signals
+from datachain.query.pushdown import (
+    _names_sys,
+    build_request,
+    kept_signals,
+    narrow_step,
+)
 from datachain.sql import types as dc_types
 from datachain.utils import TIME_ZERO, safe_closing
 
 if TYPE_CHECKING:
-    from datachain.query.dataset import DatasetQuery, RowGenerator, Step, StepResult
+    from datachain.query.dataset import (
+        DatasetQuery,
+        QueryGenerator,
+        RowGenerator,
+        Step,
+        StepResult,
+    )
+
+_T = TypeVar("_T")
+_R = TypeVar("_R")
 
 logger = logging.getLogger("datachain")
 
@@ -54,7 +69,9 @@ class _FormatRules:
     validate_dropped_cols: bool = False
     validate_unprojected_cols: bool = False
     reraise_null_errors: bool = False
+    reraise_out_of_range: bool = False
     redact_scan_error: bool = False
+    single_pass_arbitrary_sql: bool = False
 
 
 _FORMAT_RULES: dict[str, _FormatRules] = {
@@ -62,6 +79,8 @@ _FORMAT_RULES: dict[str, _FormatRules] = {
         supports_file_row_number=True,
         file_row_number_conflict=True,
         reraise_null_errors=True,
+        reraise_out_of_range=True,
+        single_pass_arbitrary_sql=True,
     ),
     "csv": _FormatRules(
         detect_text_compression=True,
@@ -259,6 +278,15 @@ def _check_csv_bom_only(pf: "FileScanFile") -> None:
         raise NativeScanDeclined(("empty CSV file requires Python reader",))
 
 
+def _run_parallel(items: Sequence[Any], fn: Callable[[Any], Any]) -> None:
+    if len(items) > 1:
+        with ThreadPoolExecutor(max_workers=min(16, len(items))) as pool:
+            list(pool.map(fn, items))
+    else:
+        for item in items:
+            fn(item)
+
+
 def _check_csv_headers(files: Sequence["FileScanFile"], plan: FileScanPlan) -> None:
     csv_opts = dict(plan.format_options)
     has_header = bool(csv_opts.get("header", False))
@@ -267,14 +295,14 @@ def _check_csv_headers(files: Sequence["FileScanFile"], plan: FileScanPlan) -> N
     if any(pf.file is not None and pf.file.size == 0 for pf in files):
         raise NativeScanDeclined(("empty CSV file requires Python reader",))
     if has_header:
-        expected_header = (
+        expected = (
             tuple(csv_opts["csv_columns"])
             if not plan.all_schemas_verified and "csv_columns" in csv_opts
             else None
         )
         check: Any = partial(
             _check_csv_file_header,
-            expected_header=expected_header,
+            expected_header=expected,
             delim=str(csv_opts.get("delim", ",")),
             quote=str(csv_opts.get("quote", '"')),
         )
@@ -287,13 +315,7 @@ def _check_csv_headers(files: Sequence["FileScanFile"], plan: FileScanPlan) -> N
             if pf.compression != "uncompressed"
             or (pf.file is not None and pf.file.size == 3)
         ]
-    remote = [pf for pf in probe_files if pf.is_remote]
-    if len(remote) > 1:
-        with ThreadPoolExecutor(max_workers=min(16, len(remote))) as pool:
-            list(pool.map(check, remote))
-    else:
-        for pf in remote:
-            check(pf)
+    _run_parallel([pf for pf in probe_files if pf.is_remote], check)
     for pf in probe_files:
         if not pf.is_remote:
             check(pf)
@@ -341,6 +363,10 @@ def _log_native_scan_decline(
         )
     else:
         logger.info("%s: %s", info_prefix, reason)
+
+
+class _SinglePassFallbackError(Exception):
+    """Internal signal to fall back from single-pass COPY to native tmp_table."""
 
 
 def resolve_native_scan_mode(
@@ -549,6 +575,7 @@ def _iter_manifest_files(
     source_kwargs_json: str = "{}",
     read_md5: bool = True,
     read_is_deleted: bool = True,
+    single_batch_only: bool = False,
 ) -> Iterator[FileScanFile]:
     """Snapshot manifest into a temp table, run O(1)-RAM SQL pre-flight checks,
     and stream surviving ``FileScanFile``s in bounded pages."""
@@ -580,6 +607,18 @@ def _iter_manifest_files(
         create_fn=lambda n: wh.create_dataset_rows_table(n, columns=snap_sa_cols),
     )
     _preflight_manifest(wh, src, schemas_checked=plan.schemas_checked)
+    if single_batch_only and not (plan.hive and hive_terms):
+        sz = sa.case((src.c["file__size"] > 0, src.c["file__size"]), else_=0)
+        cnt, total_bytes = next(
+            wh.dataset_rows_select(
+                sa.select(sa.func.count(), sa.func.sum(sz)).select_from(src)
+            ),
+            (0, 0),
+        )
+        if cnt > max(1, DEFAULT_BATCH_MAX_FILES) or (
+            cnt > 1 and (total_bytes or 0) > DEFAULT_BATCH_MAX_DATA_BYTES
+        ):
+            raise _SinglePassFallbackError
 
     stream_cols = [
         *required,
@@ -662,9 +701,7 @@ def _iter_manifest_files(
                     )
                     and not ((lp := pf.file.get_local_path()) and os.path.exists(lp))
                 ]
-                if to_cache:
-                    with ThreadPoolExecutor(max_workers=min(16, len(to_cache))) as pool:
-                        list(pool.map(lambda f: f.ensure_cached(), to_cache))
+                _run_parallel(to_cache, lambda f: f.ensure_cached())
             if allow_local:
                 page_files = [
                     replace(pf, uri=lu, is_remote=False)
@@ -785,9 +822,7 @@ def _verify_unpinned_files(files: Sequence[FileScanFile]) -> None:
                 checks.append((client, pf.file))
         elif isinstance(client.fs, LocalFileSystem):
             checks.append((client, pf.file))
-    if checks:
-        with ThreadPoolExecutor(max_workers=min(16, len(checks))) as pool:
-            list(pool.map(lambda cf: cf[0].check_unchanged(cf[1]), checks))
+    _run_parallel(checks, lambda cf: cf[0].check_unchanged(cf[1]))
 
 
 def _iter_batches(
@@ -855,6 +890,71 @@ def _iter_batches(
         yield FileScanBatch(tuple(cur_files.values()), *cur_key)
 
 
+_TARGET_WRITE_ERRNOS = frozenset(
+    {errno.ENOSPC, errno.EROFS, errno.EACCES, errno.EDQUOT}
+)
+_TARGET_WRITE_MSGS = ("No space left on device", "Read-only file system")
+
+
+def _is_target_write_error(exc: Exception, msg: str, target_path: str | None) -> bool:
+    if target_path and (target_path in msg or os.path.realpath(target_path) in msg):
+        return True
+    if isinstance(exc, OSError) and exc.errno in _TARGET_WRITE_ERRNOS:
+        return True
+    return any(tok in msg for tok in _TARGET_WRITE_MSGS)
+
+
+def _run_verified_scan_batch(
+    plan: FileScanPlan,
+    batch: FileScanBatch,
+    fn: Callable[[], _R],
+    *,
+    target_path: str | None = None,
+) -> _R:
+    """Execute one native scan batch, classify scan errors identically for
+    eager INSERT and single-pass COPY, and run post-scan TOCTOU verification."""
+    try:
+        out = fn()
+    except NativeScanDeclined:
+        raise
+    except Exception as exc:
+        msg = str(exc)
+        rules = _format_rules(plan.format)
+        if _is_target_write_error(exc, msg, target_path):
+            raise
+        if rules.reraise_out_of_range and type(exc).__name__ == "OutOfRangeException":
+            raise
+        try:
+            _verify_unpinned_files(batch.files)
+        except FileChangedError:
+            raise
+        except Exception as v_exc:  # noqa: BLE001
+            logger.debug(
+                "Ignoring verification error after native scan failure: %s",
+                redact_url_secrets(str(v_exc)),
+            )
+        if not isinstance(exc, FileChangedError) and (
+            not rules.reraise_null_errors
+            or ("NULL value in non-nullable" not in msg and "NULL sys.rand" not in msg)
+        ):
+            kind = "remote" if batch.is_remote else "local"
+            reason = (
+                f"{kind} native {plan.format} scan failed: {type(exc).__name__}"
+                if rules.redact_scan_error
+                else f"{kind} native scan failed: {redact_url_secrets(msg)}"
+            )
+            raise NativeScanDeclined((reason,), runtime_failure=True) from None
+        raise
+    try:
+        _verify_unpinned_files(batch.files)
+    except FileChangedError:
+        raise
+    except (TimeoutError, OSError) as exc:
+        msg = f"post-insert verification failed: {redact_url_secrets(str(exc))}"
+        raise NativeScanDeclined((msg,), runtime_failure=True) from None
+    return out
+
+
 def _materialize_batches(
     warehouse: Any,
     plan: FileScanPlan,
@@ -877,57 +977,108 @@ def _materialize_batches(
     try:
         with safe_closing(files):
             for batch in _iter_batches(files, warehouse=warehouse):
-                try:
-                    next_id += warehouse.insert_native_files(
-                        table, plan, batch, first_id=next_id
-                    )
-                except NativeScanDeclined:
-                    raise
-                except Exception as exc:
-                    try:
-                        _verify_unpinned_files(batch.files)
-                    except FileChangedError:
-                        raise
-                    except Exception as v_exc:  # noqa: BLE001
-                        logger.debug(
-                            "Ignoring verification error after native scan failure: %s",
-                            redact_url_secrets(str(v_exc)),
-                        )
-                    msg = str(exc)
-                    rules = _format_rules(plan.format)
-                    if not isinstance(exc, FileChangedError) and (
-                        not rules.reraise_null_errors
-                        or (
-                            "NULL value in non-nullable" not in msg
-                            and "NULL sys.rand" not in msg
-                        )
-                    ):
-                        kind = "remote" if batch.is_remote else "local"
-                        reason = (
-                            f"{kind} native {plan.format} scan failed: "
-                            f"{type(exc).__name__}"
-                            if rules.redact_scan_error
-                            else f"{kind} native scan failed: {redact_url_secrets(msg)}"
-                        )
-                        raise NativeScanDeclined(
-                            (reason,), runtime_failure=True
-                        ) from None
-                    raise
-                else:
-                    try:
-                        _verify_unpinned_files(batch.files)
-                    except FileChangedError:
-                        raise
-                    except (TimeoutError, OSError) as exc:
-                        msg = (
-                            "post-insert verification failed: "
-                            f"{redact_url_secrets(str(exc))}"
-                        )
-                        raise NativeScanDeclined((msg,), runtime_failure=True) from None
+                next_id += _run_verified_scan_batch(
+                    plan,
+                    batch,
+                    partial(
+                        warehouse.insert_native_files,
+                        table,
+                        plan,
+                        batch,
+                        first_id=next_id,
+                    ),
+                )
     except BaseException:
         warehouse.drop_table(table)
         raise
     return table
+
+
+def _prepare_native_scan(
+    spec: NativeScanSpec,
+    step: "RowGenerator",
+    result: "StepResult",
+    later_steps: Sequence["Step"],
+    *,
+    query: "DatasetQuery",
+    temp_tables: list[str],
+    sys_observable: bool = False,
+    single_batch_only: bool = False,
+) -> tuple[FileScanPlan, Iterator[FileScanFile]]:
+    """Validate native scan eligibility, narrow plan, and open manifest stream."""
+    warehouse = query.catalog.warehouse
+    plan = spec.plan
+    if not warehouse.supports_native_scan:
+        wh_name = type(warehouse).__name__
+        raise NativeScanDeclined((f"warehouse {wh_name} does not support native",))
+    if plan is None:
+        raise NativeScanDeclined(spec.decline_reasons or ("not eligible",))
+    if plan.format not in warehouse.supported_native_formats:
+        wh_name = type(warehouse).__name__
+        raise NativeScanDeclined(
+            (f"warehouse {wh_name} does not support native {plan.format!r} scan",)
+        )
+    if spec.has_pushed_filter and (
+        sys_observable or any(_names_sys(s.used_columns()) for s in later_steps)
+    ):
+        raise NativeScanDeclined(
+            ("pushed filter with observable sys.id requires Python reader",)
+        )
+
+    rules = _format_rules(plan.format)
+    outputs = dict(step.udf.output)
+    req = build_request(
+        later_steps, outputs, table=query.table, uses_sys=sys_observable
+    )
+    requested = req.columns if req is not None else None
+    effective = set(kept_signals(outputs, requested))
+    if not spec.projectable and rules.validate_unprojected_cols:
+        effective |= {c.name for c in plan.columns}
+    narrowed, meta_cols = _narrow_plan(
+        plan,
+        effective,
+        requested,
+        supports_file_row_number=(
+            warehouse.supports_native_file_row_number and rules.supports_file_row_number
+        ),
+    )
+    if spec.delta_key_presence or any(
+        out_c != f"{plan.source_col_name}__{in_c}" for in_c, out_c in spec.delta_key
+    ):
+        raise NativeScanDeclined(
+            ("unverified delta_key mapping requires Python reader",)
+        )
+    source_kwargs_json = (
+        to_json_text(spec.source_kwargs or {})
+        if any(attr == "kwargs" for _, attr in meta_cols)
+        else "{}"
+    )
+    params = getattr(step.udf.inner, "params", None)
+    file_type = params.values.get("file") if params is not None else None
+    file_origin = resolve_file_origin(file_type)
+    read_md5 = file_origin is None or file_origin._inherits_added_field("md5")
+    read_is_deleted = file_origin is None or file_origin._inherits_added_field(
+        "is_deleted"
+    )
+    if not read_md5 and any(attr == "md5" for _, attr in meta_cols):
+        raise NativeScanDeclined(("custom File subclass overrides md5",))
+    if not read_is_deleted and any(attr == "is_deleted" for _, attr in meta_cols):
+        raise NativeScanDeclined(("custom File subclass overrides is_deleted",))
+    file_stream = _iter_manifest_files(
+        result.query_generator.select(),
+        plan,
+        query=query,
+        temp_tables=temp_tables,
+        allow_local=warehouse.supports_local_native_scan,
+        caching=step.cache,
+        hive_terms=req.terms if req is not None else (),
+        meta_cols=meta_cols,
+        source_kwargs_json=source_kwargs_json,
+        read_md5=read_md5,
+        read_is_deleted=read_is_deleted,
+        single_batch_only=single_batch_only,
+    )
+    return narrowed, file_stream
 
 
 def execute_native_file_scan(
@@ -948,77 +1099,15 @@ def execute_native_file_scan(
         return None
 
     warehouse = query.catalog.warehouse
-    plan = spec.plan
     try:
-        if not warehouse.supports_native_scan:
-            wh_name = type(warehouse).__name__
-            raise NativeScanDeclined((f"warehouse {wh_name} does not support native",))
-        if plan is None:
-            raise NativeScanDeclined(spec.decline_reasons or ("not eligible",))
-        if plan.format not in warehouse.supported_native_formats:
-            wh_name = type(warehouse).__name__
-            raise NativeScanDeclined(
-                (f"warehouse {wh_name} does not support native {plan.format!r} scan",)
-            )
-        if spec.has_pushed_filter and (
-            sys_observable or any(_names_sys(s.used_columns()) for s in later_steps)
-        ):
-            raise NativeScanDeclined(
-                ("pushed filter with observable sys.id requires Python reader",)
-            )
-
-        rules = _format_rules(plan.format)
-        outputs = dict(step.udf.output)
-        req = build_request(
-            later_steps, outputs, table=query.table, uses_sys=sys_observable
-        )
-        requested = req.columns if req is not None else None
-        effective = set(kept_signals(outputs, requested))
-        if not spec.projectable and rules.validate_unprojected_cols:
-            effective |= {c.name for c in plan.columns}
-        narrowed, meta_cols = _narrow_plan(
-            plan,
-            effective,
-            requested,
-            supports_file_row_number=(
-                warehouse.supports_native_file_row_number
-                and rules.supports_file_row_number
-            ),
-        )
-        if spec.delta_key_presence or any(
-            out_c != f"{plan.source_col_name}__{in_c}" for in_c, out_c in spec.delta_key
-        ):
-            raise NativeScanDeclined(
-                ("unverified delta_key mapping requires Python reader",)
-            )
-        source_kwargs_json = (
-            to_json_text(spec.source_kwargs or {})
-            if any(attr == "kwargs" for _, attr in meta_cols)
-            else "{}"
-        )
-        params = getattr(step.udf.inner, "params", None)
-        file_type = params.values.get("file") if params is not None else None
-        file_origin = resolve_file_origin(file_type)
-        read_md5 = file_origin is None or file_origin._inherits_added_field("md5")
-        read_is_deleted = file_origin is None or file_origin._inherits_added_field(
-            "is_deleted"
-        )
-        if not read_md5 and any(attr == "md5" for _, attr in meta_cols):
-            raise NativeScanDeclined(("custom File subclass overrides md5",))
-        if not read_is_deleted and any(attr == "is_deleted" for _, attr in meta_cols):
-            raise NativeScanDeclined(("custom File subclass overrides is_deleted",))
-        file_stream = _iter_manifest_files(
-            result.query_generator.select(),
-            plan,
+        narrowed, file_stream = _prepare_native_scan(
+            spec,
+            step,
+            result,
+            later_steps,
             query=query,
             temp_tables=temp_tables,
-            allow_local=warehouse.supports_local_native_scan,
-            caching=step.cache,
-            hive_terms=req.terms if req is not None else (),
-            meta_cols=meta_cols,
-            source_kwargs_json=source_kwargs_json,
-            read_md5=read_md5,
-            read_is_deleted=read_is_deleted,
+            sys_observable=sys_observable,
         )
         with _suppress_remote_scan_warning() if mode == "require" else nullcontext():
             table = _materialize_batches(
@@ -1027,7 +1116,7 @@ def execute_native_file_scan(
     except NativeScanDeclined as exc:
         if mode == "require":
             raise
-        _log_native_scan_decline(exc, fmt=plan.format if plan is not None else None)
+        _log_native_scan_decline(exc, fmt=spec.format)
         return None
 
     def q_scan(*columns: Any) -> Select:
@@ -1060,3 +1149,394 @@ def try_native_file_scan_apply(
         temp_tables=temp_tables,
         sys_observable=sys_observable,
     )
+
+
+def _single_pass_guarded_steps(ds: Any) -> tuple[type, ...]:
+    return (ds.SQLFilter, ds.SQLLimit, ds.SQLOffset)
+
+
+def _is_prefix_safe(steps: Sequence["Step"]) -> bool:
+    import datachain.query.dataset as ds
+
+    allowed = (
+        ds.SQLFilter,
+        ds.SQLSelect,
+        ds.SQLSelectExcept,
+        ds.SQLOrderBy,
+        ds.SQLLimit,
+        ds.SQLOffset,
+        ds.SQLMutate,
+        ds.RegenerateSystemColumns,
+    )
+    for s in steps:
+        if isinstance(s, ds.SQLUnion):
+            if not s.from_storage or any(
+                (q.starting_step is not None and q.starting_step.is_external)
+                or not _is_prefix_safe(q.steps)
+                for q in (s.query1, s.query2)
+            ):
+                return False
+        elif not isinstance(s, allowed):
+            return False
+    return True
+
+
+def _is_plain_col_expr(arg: Any, *, allow_order_mods: bool = False) -> bool:
+    if isinstance(arg, str) or (
+        isinstance(arg, sa.sql.elements.ColumnClause) and not arg.is_literal
+    ):
+        return True
+    return (
+        allow_order_mods
+        and isinstance(arg, sa.sql.elements.UnaryExpression)
+        and _is_plain_col_expr(arg.element, allow_order_mods=True)
+    )
+
+
+def _locate_single_pass_gen(steps: Sequence["Step"]) -> int | None:
+    import datachain.query.dataset as ds
+
+    gen_indices = [i for i, s in enumerate(steps) if isinstance(s, ds.RowGenerator)]
+    if len(gen_indices) != 1:
+        return None
+    idx = gen_indices[0]
+    gen_step = steps[idx]
+    assert isinstance(gen_step, ds.RowGenerator)
+    spec_fn = getattr(gen_step.udf.inner, "native_scan_spec", None)
+    spec = spec_fn() if gen_step.partition_by is None and spec_fn is not None else None
+    if spec is None or not _is_prefix_safe(steps[:idx]):
+        return None
+    suffix = steps[idx + 1 :]
+    if _format_rules(spec.format).single_pass_arbitrary_sql:
+        allowed_steps = (
+            ds.SQLSelect,
+            ds.SQLSelectExcept,
+            ds.SQLMutate,
+            ds.SQLOrderBy,
+            *_single_pass_guarded_steps(ds),
+        )
+        ok = all(isinstance(s, allowed_steps) for s in suffix)
+    else:
+        ok = all(
+            isinstance(s, ds.SQLSelectExcept)
+            or (
+                isinstance(s, ds.SQLSelect)
+                and all(_is_plain_col_expr(a) for a in s.args)
+            )
+            or (
+                isinstance(s, ds.SQLOrderBy)
+                and all(_is_plain_col_expr(a, allow_order_mods=True) for a in s.args)
+            )
+            for s in suffix
+        )
+    return idx if ok else None
+
+
+def _apply_step_chain(
+    warehouse: Any,
+    res: "StepResult",
+    steps: Sequence["Step"],
+    temp_tables: list[str],
+) -> tuple["StepResult", set[Any]]:
+    from datachain.query.dataset import QueryState
+
+    deps = set(res.dependencies)
+    state = QueryState(warehouse)
+    for step in steps:
+        res = step.apply(res.query_generator, temp_tables, state)
+        deps.update(res.dependencies)
+        if step.resets_query_state_after_apply:
+            state.reset()
+    return res, deps
+
+
+def _apply_fused_suffix(
+    warehouse: Any,
+    narrowed: FileScanPlan,
+    batch: FileScanBatch | None,
+    later_steps: Sequence["Step"],
+    temp_tables: list[str],
+    *,
+    validate_stored_rand: bool = False,
+    skip_null_guards: bool = False,
+    row_offsets: Sequence[int] | None = None,
+) -> "StepResult":
+    from datachain.query.dataset import step_result
+
+    scan_sub = warehouse.build_native_scan_select(
+        narrowed,
+        batch,
+        validate_stored_rand=validate_stored_rand,
+        skip_null_guards=skip_null_guards,
+        row_offsets=row_offsets,
+    ).subquery("__dc_pq_scan")
+    init = step_result(
+        lambda *cols: sa.select(*(cols or scan_sub.c)).select_from(scan_sub),
+        scan_sub.c,
+    )
+    return _apply_step_chain(warehouse, init, later_steps, temp_tables)[0]
+
+
+def _referenced_scan_columns(
+    later_steps: Sequence["Step"], final_names: set[str]
+) -> set[str]:
+    """Backward liveness over ``later_steps``: return scan column names actually
+    referenced to produce ``final_names`` (not merely overwritten by name)."""
+    import datachain.query.dataset as ds
+
+    live = set(final_names)
+    for step in reversed(later_steps):
+        if isinstance(step, (ds.SQLFilter, ds.SQLOrderBy)):
+            live |= step.used_columns() or set()
+        elif isinstance(step, ds.SQLMutate):
+            prev_live = live
+            live = prev_live - {c.name for c in step.args}
+            for arg in step.args:
+                if arg.name in prev_live and (used := ds._expr_columns([arg])):
+                    live |= used
+        elif isinstance(step, ds.SQLSelect) and step.args:
+            prev_live, live = live, set()
+            for sel_arg in step.parse_cols(step.args):
+                sel_any: Any = sel_arg
+                out_name = (
+                    sel_any
+                    if isinstance(sel_any, str)
+                    else getattr(sel_any, "name", None)
+                )
+                if out_name is None or out_name in prev_live:
+                    if isinstance(sel_any, str):
+                        live.add(sel_any)
+                    elif used := ds._expr_columns([sel_any]):
+                        live |= used
+    return live
+
+
+def _build_fused_query(
+    warehouse: Any,
+    narrowed: FileScanPlan,
+    batch: FileScanBatch | None,
+    later_steps: Sequence["Step"],
+    temp_tables: list[str],
+    *,
+    projectable: bool,
+    skip_null_guards: bool = False,
+    row_offsets: Sequence[int] | None = None,
+) -> tuple["StepResult", FileScanPlan]:
+    rules = _format_rules(narrowed.format)
+    must_validate_all = rules.validate_dropped_cols or (
+        rules.validate_unprojected_cols and not projectable
+    )
+    fused_res = _apply_fused_suffix(
+        warehouse,
+        narrowed,
+        batch,
+        later_steps,
+        temp_tables,
+        skip_null_guards=skip_null_guards,
+        row_offsets=row_offsets,
+    )
+    final_names = {c.name for c in fused_res.query_generator.columns}
+    live_scan_cols = _referenced_scan_columns(later_steps, final_names)
+    already_val = {c.name for c in narrowed.validate_only}
+    dropped = tuple(
+        c
+        for c in narrowed.columns
+        if c.name not in live_scan_cols
+        and c.name not in already_val
+        and (must_validate_all or (c.not_null and not skip_null_guards))
+    )
+    validate_sr = (
+        narrowed.stored_rand
+        and not skip_null_guards
+        and "sys__rand" not in live_scan_cols
+    )
+    if dropped:
+        narrowed = replace(narrowed, validate_only=(*narrowed.validate_only, *dropped))
+    if dropped or validate_sr:
+        fused_res = _apply_fused_suffix(
+            warehouse,
+            narrowed,
+            batch,
+            later_steps,
+            temp_tables,
+            validate_stored_rand=validate_sr,
+            skip_null_guards=skip_null_guards,
+            row_offsets=row_offsets,
+        )
+    return fused_res, narrowed
+
+
+def _try_single_pass_native_copy(
+    dq: "DatasetQuery",
+    execute_fn: Callable[
+        ["QueryGenerator", Callable[[Callable[[], _R], str | None], _R]],
+        _T,
+    ],
+    *,
+    uses_sys: bool = False,
+) -> tuple[Literal["done", "fallback_native", "fallback_python"], _T | None]:
+    """Attempt single-pass native ``COPY`` fusion without an intermediate temp
+    table for eligible DuckDB ``save()`` and ``to_parquet``/``to_csv``/``to_jsonl``
+    chains."""
+    import datachain.query.dataset as ds
+
+    mode = resolve_native_scan_mode(dq.ext_settings)
+    warehouse = dq.catalog.warehouse
+    gen_idx = (
+        _locate_single_pass_gen(dq.steps)
+        if mode != "off"
+        and warehouse.can_single_pass_copy()
+        and not dq._is_chunked()
+        and (dq.starting_step is None or not dq.starting_step.is_external)
+        else None
+    )
+    if gen_idx is None:
+        return "fallback_native", None
+
+    dq.resolve_all_listings(narrow=not uses_sys)
+    if dq.starting_step is not None and dq.starting_step.is_external:
+        return "fallback_native", None
+
+    local_temp_tables: list[str] = []
+    spec: NativeScanSpec | None = None
+    try:
+        init = (
+            dq.starting_step.apply()
+            if dq.starting_step is not None
+            else ds.step_result(sa.select, ())
+        )
+        prefix_res, deps = _apply_step_chain(
+            warehouse, init, dq.steps[:gen_idx], local_temp_tables
+        )
+        later_steps = dq.steps[gen_idx + 1 :]
+        gen_step = narrow_step(dq.steps[gen_idx], later_steps, table=dq.table)
+        assert isinstance(gen_step, ds.RowGenerator)
+        spec_fn = getattr(gen_step.udf.inner, "native_scan_spec", None)
+        spec = spec_fn() if spec_fn is not None else None
+        if spec is None:
+            return "fallback_native", None
+
+        narrowed, file_stream = _prepare_native_scan(
+            spec,
+            gen_step,
+            prefix_res,
+            later_steps,
+            query=dq,
+            temp_tables=local_temp_tables,
+            sys_observable=uses_sys,
+            single_batch_only=True,
+        )
+
+        # Parquet plans with runtime error() guards (stored_rand or not_null)
+        # must not fuse SQLFilter/SQLLimit/SQLOffset unless footer stats prove
+        # every guarded column is null-free across all row groups.
+        has_guarded_parquet_filter = (
+            _format_rules(narrowed.format).single_pass_arbitrary_sql
+            and (
+                narrowed.stored_rand
+                or any(c.not_null for c in (*narrowed.columns, *narrowed.validate_only))
+            )
+            and any(isinstance(s, _single_pass_guarded_steps(ds)) for s in later_steps)
+        )
+        with (
+            safe_closing(file_stream),
+            _suppress_remote_scan_warning() if mode == "require" else nullcontext(),
+        ):
+            batches = _iter_batches(file_stream, warehouse=warehouse)
+            b1 = next(batches, None)
+            b2 = next(batches, None) if b1 is not None else None
+        if b2 is not None:
+            raise _SinglePassFallbackError
+
+        need_row_offsets = (
+            b1 is not None
+            and narrowed.format == "parquet"
+            and len(b1.files) > 1
+            and (bool(narrowed.hive) or bool(narrowed.source_index_col))
+        )
+        row_offsets: list[int] | None = None
+        if b1 is not None and (has_guarded_parquet_filter or need_row_offsets):
+            null_free, row_offsets = warehouse.inspect_parquet_batch_footers(
+                b1,
+                narrowed,
+                check_null_free=has_guarded_parquet_filter,
+                compute_row_offsets=need_row_offsets,
+            )
+            if has_guarded_parquet_filter and not null_free:
+                raise _SinglePassFallbackError
+        fused_res, narrowed = _build_fused_query(
+            warehouse,
+            narrowed,
+            b1,
+            later_steps,
+            local_temp_tables,
+            projectable=spec.projectable,
+            skip_null_guards=has_guarded_parquet_filter,
+            row_offsets=row_offsets,
+        )
+
+        def _run_copy(fn: Callable[[], _R], target_path: str | None = None) -> _R:
+            if b1 is None:
+                return fn()
+
+            def _exec() -> _R:
+                with warehouse.native_scan_context(b1, plan=narrowed):
+                    return fn()
+
+            return _run_verified_scan_batch(
+                narrowed, b1, _exec, target_path=target_path
+            )
+
+        prev_deps = dq.dependencies
+        dq.dependencies = deps
+        try:
+            return "done", execute_fn(fused_res.query_generator, _run_copy)
+        except BaseException:
+            dq.dependencies = prev_deps
+            raise
+    except _SinglePassFallbackError:
+        return "fallback_native", None
+    except NativeScanDeclined as exc:
+        if mode == "require":
+            raise
+        _log_native_scan_decline(
+            exc,
+            fmt=spec.format if spec is not None else None,
+            info_prefix="Single-pass native copy declined",
+        )
+        return "fallback_python", None
+    finally:
+        for tbl_name in reversed(local_temp_tables):
+            with suppress(Exception):
+                warehouse.drop_table(tbl_name, if_exists=True)
+
+
+def run_with_single_pass(
+    dq: "DatasetQuery",
+    execute_fn: Callable[
+        ["QueryGenerator", Callable[[Callable[[], _R], str | None], _R] | None],
+        _T,
+    ],
+    *,
+    enabled: bool = True,
+    save: bool = False,
+    uses_sys: bool = False,
+) -> _T:
+    """Run ``execute_fn`` via single-pass native COPY when eligible, falling
+    back cleanly to standard native materialization or Python scan."""
+    sp_status: str = "fallback_native"
+    if enabled and dq.catalog.warehouse.can_single_pass_copy(save=save):
+        sp_status, value = _try_single_pass_native_copy(
+            dq, execute_fn, uses_sys=uses_sys
+        )
+        if sp_status == "done":
+            assert value is not None
+            return value
+    if sp_status == "fallback_python":
+        fallback_dq = dq.clone(new_table=False)
+        fallback_dq.ext_settings = {**dq.ext_settings, "native_scan": "off"}
+        qg = fallback_dq.apply_steps(uses_sys=uses_sys, temp_tables=dq.temp_table_names)
+        dq.dependencies = fallback_dq.dependencies
+    else:
+        qg = dq.apply_steps(uses_sys=uses_sys)
+    return execute_fn(qg, None)
