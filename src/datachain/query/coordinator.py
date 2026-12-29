@@ -106,6 +106,8 @@ _WAREHOUSE_WRITE_PREFIXES = (
     "update_",
 )
 
+_WAREHOUSE_READ_ONLY_METHODS = frozenset({"add_node_type_where"})
+
 
 class _PipeClosedError(OSError):
     pass
@@ -297,7 +299,9 @@ class _ReadOnlyWorkerWarehouse:
     def __getattr__(self, name: str) -> Any:
         if name.startswith("__") and name.endswith("__"):
             raise AttributeError(name)
-        if name.startswith(_WAREHOUSE_WRITE_PREFIXES):
+        if name not in _WAREHOUSE_READ_ONLY_METHODS and name.startswith(
+            _WAREHOUSE_WRITE_PREFIXES
+        ):
             raise DataChainError(
                 "Write warehouse operations are not available inside "
                 "parallel UDF workers"

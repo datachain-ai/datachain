@@ -685,6 +685,29 @@ def test_worker_metastore_raises_clear_datachain_error():
         _ = ms.get_dataset
 
 
+def test_read_only_worker_warehouse_allows_add_node_type_where_blocks_writes():
+    from datachain.error import DataChainError
+    from datachain.query.coordinator import _ReadOnlyWorkerWarehouse
+
+    class _FakeROWarehouse:
+        def add_node_type_where(self, query, _dr, _type):
+            return ("filtered", query)
+
+        def create_table(self):
+            raise AssertionError("should be blocked")
+
+    ro_wh = _ReadOnlyWorkerWarehouse()
+    ro_wh._real = _FakeROWarehouse()
+
+    assert ro_wh.add_node_type_where("q", None, None) == ("filtered", "q")
+    for write_attr in ("add_column", "create_table", "drop_table", "insert_into"):
+        with pytest.raises(
+            DataChainError,
+            match="Write warehouse operations are not available inside parallel UDF",
+        ):
+            getattr(ro_wh, write_attr)
+
+
 def test_coordinator_worker_acks_after_yield_and_rejects_early_stop(warehouse):
     from datachain.query import coordinator
     from datachain.query.session import Session
