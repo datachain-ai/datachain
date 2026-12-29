@@ -1817,3 +1817,289 @@ def test_save_streams_directly_via_copy_without_staging_table(tmp_path, monkeypa
     finally:
         s._close()
         c.close()
+
+
+def test_checkpoint_lock_fallback_warns_once(tmp_path, caplog):
+    """Lock contention falling back to :memory: emits one clear warning per fallback,
+    while read-only cleanup probes (create=False, no active job) stay quiet."""
+    import logging
+    from types import SimpleNamespace
+
+    from datachain.query.session import Session
+
+    w_a = DuckDBWarehouse(
+        datasets_dir=str(tmp_path / "d_lock"),
+        checkpoints_dir=str(tmp_path / "cp_lock"),
+        temp_dir=str(tmp_path / "t_lock"),
+    )
+    w_b = DuckDBWarehouse(
+        datasets_dir=str(tmp_path / "d_lock"),
+        checkpoints_dir=str(tmp_path / "cp_lock"),
+        temp_dir=str(tmp_path / "t_lock"),
+    )
+    prev_job = Session._CURRENT_JOB
+    try:
+        assert w_a.db.ensure_checkpoint_db("rg-warn") is not None
+
+        # Cleanup probe without active job should NOT warn
+        with caplog.at_level(logging.WARNING, logger="datachain"):
+            assert not w_b.db.is_checkpoint_group_ready("rg-warn")
+        assert not [r for r in caplog.records if "rg-warn" in r.message]
+
+        # Active job falling back to volatile :memory: warns exactly once
+        Session._CURRENT_JOB = SimpleNamespace(id="job-1", run_group_id="rg-warn")  # type: ignore[assignment]
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="datachain"):
+            assert w_b.db.ensure_checkpoint_db() is None
+            assert ("rg-warn", "job-1") in w_b.db._root.cp_fallback_pins
+            # Second call hits cp_fallback_pins and does not emit a duplicate warning
+            assert w_b.db.ensure_checkpoint_db() is None
+
+        warnings_logged = [
+            r.message
+            for r in caplog.records
+            if r.levelno == logging.WARNING and "rg-warn" in r.message
+        ]
+        assert len(warnings_logged) == 1
+        assert "in-memory" in warnings_logged[0].lower()
+        assert "durability" in warnings_logged[0].lower()
+
+        # Without active job, create=True warns once, stays quiet on repeat,
+        # and warns again after a successful attach + detach cycle
+        Session._CURRENT_JOB = None
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="datachain"):
+            assert w_b.db.ensure_checkpoint_db("rg-warn", create=True) is None
+            assert w_b.db.ensure_checkpoint_db("rg-warn", create=True) is None
+        assert (
+            len(
+                [
+                    r
+                    for r in caplog.records
+                    if r.levelno == logging.WARNING and "rg-warn" in r.message
+                ]
+            )
+            == 1
+        )
+        w_a.close_on_exit()
+        assert w_b.db.ensure_checkpoint_db("rg-warn", create=True) is not None
+        assert w_b.db.detach_checkpoint_db("rg-warn")
+    finally:
+        Session._CURRENT_JOB = prev_job
+        w_a.close_on_exit()
+        w_b.close_on_exit()
+
+
+def test_gc_reaps_orphan_dataset_parquets(tmp_path, capsys):
+    """datachain gc reaps old unreferenced v_*.parquet files while preserving
+    referenced versions (any status), fresh unreferenced files, and fail-closed mode."""
+    import time
+    from pathlib import Path
+    from uuid import uuid4
+
+    from datachain.cli.commands.misc import garbage_collect
+
+    ds_dir, cp_dir, duckdb_tmp = (
+        tmp_path / "datasets",
+        tmp_path / "checkpoints",
+        tmp_path / "duckdb_tmp",
+    )
+    for d in (ds_dir, cp_dir, duckdb_tmp):
+        d.mkdir()
+
+    ms = SQLiteMetastore(db_file=str(tmp_path / "db"))
+    wh = DuckDBWarehouse(
+        datasets_dir=str(ds_dir),
+        checkpoints_dir=str(cp_dir),
+        temp_dir=str(duckdb_tmp),
+    )
+    cat = Catalog(
+        ms, wh, cache_dir=str(tmp_path / "cache"), tmp_dir=str(tmp_path / "t")
+    )
+    sess = Session("gcOrphanPqTest", catalog=cat)
+    try:
+        dc.read_values(x=[1, 2, 3], session=sess).save("kept_ds")
+        kept_ds = ms.get_dataset("kept_ds", versions=None, include_incomplete=True)
+        kept_pq_str = wh.db.parquet_path_for_table(
+            wh.dataset_table_name(kept_ds, kept_ds.latest_version)
+        )
+        assert kept_pq_str is not None
+        kept_pq = Path(kept_pq_str)
+
+        # In-progress (CREATED) version belonging to a running job
+        running_job_id = ms.create_job("active-writer", "")
+        inprog_ds = ms.create_dataset("inprog_ds", project_id=ms.default_project.id)
+        inprog_ds, _ = ms.create_dataset_version(
+            inprog_ds, "1.0.0", status=1, job_id=running_job_id
+        )
+        inprog_pq_str = wh.db.parquet_path_for_table(
+            wh.dataset_table_name(inprog_ds, "1.0.0")
+        )
+        assert inprog_pq_str is not None
+        inprog_pq = Path(inprog_pq_str)
+        inprog_pq.write_bytes(b"in-progress")
+
+        old_ts = time.time() - 7200.0
+        os.utime(kept_pq, (old_ts, old_ts))
+        os.utime(inprog_pq, (old_ts, old_ts))
+
+        old_orphan = ds_dir / f"v_999999_{uuid4().hex}.parquet"
+        fresh_orphan = ds_dir / f"v_888888_{uuid4().hex}.parquet"
+        old_orphan.write_bytes(b"orphan-old")
+        fresh_orphan.write_bytes(b"orphan-fresh")
+        os.utime(old_orphan, (old_ts, old_ts))
+
+        garbage_collect(cat)
+        assert "Removed 1 orphaned files/directories." in capsys.readouterr().out
+        assert not old_orphan.exists()
+        assert fresh_orphan.exists()
+        assert kept_pq.exists()
+        assert inprog_pq.exists()
+
+        # Second run finds nothing and emits no extra orphan line
+        garbage_collect(cat)
+        assert "orphaned files/directories" not in capsys.readouterr().out
+
+        # Deterministic min_age_seconds=0 reaps the fresh orphan but keeps referenced
+        assert wh.cleanup_orphan_files(min_age_seconds=0.0) == 1
+        assert not fresh_orphan.exists()
+        assert kept_pq.exists()
+        assert inprog_pq.exists()
+    finally:
+        sess._close()
+        cat.close()
+
+
+def test_gc_orphan_cleanup_fail_closed_and_validation(tmp_path):
+    """Unbound, read-only, or failing-metastore warehouses fail closed on v_*.parquet,
+    and non-finite/negative min_age_seconds raise ValueError."""
+    import time
+    from uuid import uuid4
+
+    ds_dir, cp_dir, duckdb_tmp = (
+        tmp_path / "datasets",
+        tmp_path / "checkpoints",
+        tmp_path / "duckdb_tmp",
+    )
+    for d in (ds_dir, cp_dir, duckdb_tmp):
+        d.mkdir()
+    old_ts = time.time() - 7200.0
+    keep_pq = ds_dir / f"v_777777_{uuid4().hex}.parquet"
+    keep_pq.write_bytes(b"unbound")
+    os.utime(keep_pq, (old_ts, old_ts))
+
+    unbound = DuckDBWarehouse(
+        datasets_dir=str(ds_dir),
+        checkpoints_dir=str(cp_dir),
+        temp_dir=str(duckdb_tmp),
+    )
+    try:
+        assert unbound.cleanup_orphan_files(min_age_seconds=0.0) == 0
+        assert keep_pq.exists()
+        for bad_age in (-1.0, float("nan"), float("inf")):
+            with pytest.raises(ValueError, match="finite non-negative"):
+                unbound.cleanup_orphan_files(min_age_seconds=bad_age)
+        assert (
+            unbound.cleanup_orphan_files(
+                known_version_ids=lambda: (_ for _ in ()).throw(
+                    RuntimeError("db busy")
+                ),
+                min_age_seconds=0.0,
+            )
+            == 0
+        )
+        assert keep_pq.exists()
+    finally:
+        unbound.close_on_exit()
+
+    ro_wh = DuckDBWarehouse(
+        datasets_dir=str(ds_dir),
+        checkpoints_dir=str(cp_dir),
+        temp_dir=str(duckdb_tmp),
+        read_only=True,
+    )
+    try:
+        assert (
+            ro_wh.cleanup_orphan_files(known_version_ids=set, min_age_seconds=0.0) == 0
+        )
+        assert keep_pq.exists()
+    finally:
+        ro_wh.close_on_exit()
+
+
+def test_gc_reaps_stale_staging_dirs(tmp_path, capsys):
+    """datachain gc removes old .datachain-staging-* dirs while preserving fresh
+    staging dirs, dirs with freshly modified files, and unrelated dirs."""
+    import time
+
+    from datachain.cli.commands.misc import garbage_collect
+
+    cache_tmp = tmp_path / "cache_tmp"
+    cache_tmp.mkdir()
+    ms = SQLiteMetastore(db_file=str(tmp_path / "db"))
+    wh = DuckDBWarehouse(
+        datasets_dir=str(tmp_path / "datasets"),
+        checkpoints_dir=str(tmp_path / "checkpoints"),
+        temp_dir=str(tmp_path / "duckdb_tmp"),
+    )
+    cat = Catalog(ms, wh, cache_dir=str(tmp_path / "cache"), tmp_dir=str(cache_tmp))
+    try:
+        old_ts = time.time() - 7200.0
+
+        old_staging = cache_tmp / ".datachain-staging-old"
+        old_staging.mkdir()
+        old_file = old_staging / "data"
+        old_file.write_bytes(b"stale")
+        os.utime(old_file, (old_ts, old_ts))
+        os.utime(old_staging, (old_ts, old_ts))
+
+        fresh_staging = cache_tmp / ".datachain-staging-fresh"
+        fresh_staging.mkdir()
+        (fresh_staging / "data").write_bytes(b"active")
+
+        active_staging = cache_tmp / ".datachain-staging-active"
+        nested = active_staging / "sub"
+        nested.mkdir(parents=True)
+        (nested / "data").write_bytes(b"still-writing")
+        os.utime(nested, (old_ts, old_ts))
+        os.utime(active_staging, (old_ts, old_ts))
+
+        # Symlink named .datachain-staging-* must never be deleted or followed
+        symlink_target = tmp_path / "external_dir"
+        symlink_target.mkdir()
+        os.utime(symlink_target, (old_ts, old_ts))
+        staging_link = cache_tmp / ".datachain-staging-symlink"
+        staging_link.symlink_to(symlink_target, target_is_directory=True)
+
+        unrelated = cache_tmp / "keep-me"
+        unrelated.mkdir()
+        os.utime(unrelated, (old_ts, old_ts))
+
+        # NaN min_age_seconds must raise and NOT delete any staging directory
+        with pytest.raises(ValueError, match="finite non-negative"):
+            wh.cleanup_orphan_files(
+                staging_dirs=[str(cache_tmp)], min_age_seconds=float("nan")
+            )
+        assert old_staging.exists()
+        assert fresh_staging.exists()
+
+        garbage_collect(cat)
+        assert "Removed 1 orphaned files/directories." in capsys.readouterr().out
+        assert not old_staging.exists()
+        assert fresh_staging.exists()
+        assert active_staging.exists()
+        assert staging_link.is_symlink()
+        assert symlink_target.exists()
+        assert unrelated.exists()
+
+        removed = wh.cleanup_orphan_files(
+            staging_dirs=[str(cache_tmp)], min_age_seconds=0.0
+        )
+        assert removed == 2
+        assert not fresh_staging.exists()
+        assert not active_staging.exists()
+        assert staging_link.is_symlink()
+        assert symlink_target.exists()
+        assert unrelated.exists()
+    finally:
+        cat.close()

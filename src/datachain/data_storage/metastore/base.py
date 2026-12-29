@@ -356,6 +356,11 @@ class AbstractMetastore(ABC, Serializable):
         If it was last version, it removes dataset completely.
         """
 
+    def get_all_dataset_version_ids(self) -> set[int] | None:
+        """Return all dataset version IDs present in the metastore regardless of status,
+        or ``None`` if the metastore cannot enumerate them."""
+        return None
+
     @abstractmethod
     def get_dataset_versions_to_clean(
         self, job_id: str | None = None
@@ -2348,6 +2353,12 @@ class AbstractDBMetastore(AbstractMetastore):
             if dataset.all_versions:
                 results.append((dataset, dataset.all_versions[0].version))
         return results
+
+    def get_all_dataset_version_ids(self) -> set[int] | None:
+        if not self.db.has_table(self._datasets_versions.name):
+            return None
+        query = self._datasets_versions_select(self._datasets_versions.c.id)
+        return {int(row[0]) for row in self.db.execute(query)}
 
     def get_dataset_versions_to_clean(
         self, job_id: str | None = None

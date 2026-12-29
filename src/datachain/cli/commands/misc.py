@@ -10,7 +10,12 @@ def clear_cache(catalog: "Catalog"):
     catalog.cache.clear()
 
 
-def garbage_collect(catalog: "Catalog", checkpoint_ttl: int | None = None):
+def garbage_collect(
+    catalog: "Catalog",
+    checkpoint_ttl: int | None = None,
+    *,
+    orphan_min_age: float = 3600.0,
+):
     print("Collecting temporary tables...")
     temp_tables = catalog.get_temp_table_names()
     if temp_tables:
@@ -33,7 +38,14 @@ def garbage_collect(catalog: "Catalog", checkpoint_ttl: int | None = None):
     else:
         print("  No outdated checkpoints to clean up.")
 
-    catalog.warehouse.cleanup_orphan_files()
+    staging_dirs = [tmp] if (tmp := getattr(catalog.cache, "tmp_dir", None)) else None
+    num_orphans = catalog.warehouse.cleanup_orphan_files(
+        known_version_ids=catalog.metastore.get_all_dataset_version_ids,
+        staging_dirs=staging_dirs,
+        min_age_seconds=orphan_min_age,
+    )
+    if num_orphans:
+        print(f"Removed {num_orphans} orphaned files/directories.")
 
 
 def completion(shell: str) -> str:
