@@ -1,5 +1,6 @@
 """Tests for E3v2-PR 1: uniform Parquet planner, batch orchestrator, local DuckDB."""
 
+import sys
 from datetime import UTC, datetime
 
 import pyarrow as pa
@@ -377,17 +378,42 @@ def test_resolve_local_path_rejects_glob_metacharacters(tmp_path, test_session):
     ).to_values("x") == [42]
 
     # Also verify `*` and `?` metacharacters are rejected by _resolve_local_path.
-    for bad_dir in ("star*dir", "quest?dir"):
-        d = tmp_path / bad_dir
-        d.mkdir()
-        pq.write_table(pa.table({"x": [7]}), d / "a.parquet")
-        sub = dc.read_storage(str(tmp_path), session=test_session).filter(
-            dc.C("file.path").like(f"%{bad_dir}%")
+    # Windows forbids `*` and `?` in filesystem names, so test via real dirs on POSIX
+    # and always exercise _resolve_local_path directly with mocked paths everywhere.
+    if sys.platform != "win32":
+        for bad_dir in ("star*dir", "quest?dir"):
+            d = tmp_path / bad_dir
+            d.mkdir()
+            pq.write_table(pa.table({"x": [7]}), d / "a.parquet")
+            sub = dc.read_storage(str(tmp_path), session=test_session).filter(
+                dc.C("file.path").like(f"%{bad_dir}%")
+            )
+            with pytest.raises(NativeScanDeclined, match="glob metacharacters"):
+                sub.settings(native_scan="require").parse_tabular(
+                    format="parquet", source=False
+                ).to_values("x")
+
+    from types import SimpleNamespace
+
+    from fsspec.implementations.local import LocalFileSystem
+
+    from datachain.query.parquet import _resolve_local_path
+
+    fake_client = SimpleNamespace(fs=LocalFileSystem(), check_unchanged=lambda _f: None)
+    fake_catalog = SimpleNamespace(get_client=lambda _s: fake_client)
+    for bad_path in (
+        "C:/tmp/star*dir/a.parquet",
+        r"C:\tmp\star*dir\a.parquet",
+        "C:/tmp/quest?dir/a.parquet",
+    ):
+        fake_file = SimpleNamespace(
+            source="file:///",
+            _catalog=fake_catalog,
+            get_fs_path=lambda p=bad_path: p,
         )
-        with pytest.raises(NativeScanDeclined, match="glob metacharacters"):
-            sub.settings(native_scan="require").parse_tabular(
-                format="parquet", source=False
-            ).to_values("x")
+        resolved, reason = _resolve_local_path(fake_file)  # type: ignore[arg-type]
+        assert resolved is None
+        assert reason is not None and "glob metacharacters" in reason
 
 
 def test_verify_parquet_batch_schemas_catches_type_mismatch(tmp_path, test_session):
