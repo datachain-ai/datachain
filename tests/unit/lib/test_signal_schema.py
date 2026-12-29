@@ -1740,9 +1740,21 @@ def test_row_to_objs_parent_and_child_overlap(spec, row, expected):
     assert _read(schema, row) == expected
 
 
-def test_setup_not_callable():
-    with pytest.raises(SetupError):
-        SignalSchema({"name": str}, {"init_val": "asdfd"})
+def test_setup_reuses_direct_values_and_factory_results():
+    client = object()
+    schema = SignalSchema(
+        {"client": str, "limit": int, "cache": dict},
+        {"client": client, "limit": None, "cache": dict},
+    )
+
+    assert schema.setup_values is None
+    first = _read(schema, ())
+    second = _read(schema, ())
+
+    assert first[0] is second[0] is client
+    assert first[1] is second[1] is None
+    assert first[2] is second[2]
+    assert first[2] == {}
 
 
 def test_setup_error():

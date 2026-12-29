@@ -391,31 +391,28 @@ def _model_reader(build_model: Callable[[type[BaseModel], dict], Any]) -> ModelR
 class SignalSchema:
     values: dict[str, DataType]
     tree: dict[str, Any]
-    setup_func: dict[str, Callable]
+    setup_func: dict[str, Any]
     setup_values: dict[str, Any] | None
 
     def __init__(
         self,
         values: dict[str, DataType],
-        setup: dict[str, Callable] | None = None,
+        setup: dict[str, Any] | None = None,
     ):
         self.values = values
         self.tree = self._build_tree(values)
 
         self.setup_func = setup or {}
         self.setup_values = None
-        for key, func in self.setup_func.items():
-            if not callable(func):
-                raise SetupError(key, "value must be function or callable class")
 
     def _init_setup_values(self) -> None:
         if self.setup_values is not None:
             return
 
         res = {}
-        for key, func in self.setup_func.items():
+        for key, value in self.setup_func.items():
             try:
-                res[key] = func()
+                res[key] = value() if callable(value) else value
             except Exception as ex:
                 raise SetupError(key, f"error when call function: '{ex}'") from ex
         self.setup_values = res
@@ -1218,7 +1215,7 @@ class SignalSchema:
     def slice(
         self,
         params: dict[str, DataType | Any],
-        setup: dict[str, Callable] | None = None,
+        setup: dict[str, Any] | None = None,
         is_batch: bool = False,
     ) -> "SignalSchema":
         """

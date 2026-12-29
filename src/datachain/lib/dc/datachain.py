@@ -3644,10 +3644,13 @@ class DataChain:
         Use before running map/batch_map/gen/agg to save an object and pass it as an
         argument to the UDF.
 
-        The value must be a callable (a `lambda: <value>` syntax can be used to quickly
-        create one) that returns the object to be passed to the UDF. It is evaluated
-        lazily when UDF is running, in case of multiple machines the callable is run on
-        a worker machine.
+        Pass an existing value directly, e.g. `.setup(client=client)`. DataChain
+        calls a callable with no arguments on first use and reuses its result.
+        To pass a callable itself, wrap it in a factory such as `lambda: model`.
+
+        Parallel execution serializes direct values for each worker. For large
+        models or clients that cannot be serialized, pass a factory that creates
+        the resource on the worker.
 
         Example:
             ```py
@@ -3659,8 +3662,7 @@ class DataChain:
                 dc.read_storage(DATA, type="text")
                 .settings(parallel=4, cache=True)
 
-                # Setup Anthropic client and pass it to the UDF below automatically
-                # The value is callable (see the note above)
+                # Create the client on each worker.
                 .setup(client=lambda: anthropic.Anthropic(api_key=API_KEY))
 
                 .map(

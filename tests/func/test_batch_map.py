@@ -369,7 +369,8 @@ def test_batch_map_and_map_reject_each_others_mapper_class(test_session):
 
 @pytest.mark.parametrize("parallel", [False, 2])
 @pytest.mark.parametrize("multi", [False, True])
-def test_batch_map_setup_resources(test_session_tmpfile, parallel, multi):
+@pytest.mark.parametrize("offsets", [[10], lambda: [10]], ids=["value", "factory"])
+def test_batch_map_setup_resources(test_session_tmpfile, parallel, multi, offsets):
     class Model:
         def encode(self, values):
             return [v * 2 for v in values]
@@ -383,7 +384,7 @@ def test_batch_map_setup_resources(test_session_tmpfile, parallel, multi):
     source = (
         dc.read_values(value=list(range(7)), session=test_session_tmpfile)
         .settings(parallel=parallel)
-        .setup(model=Model, offsets=lambda: [10])
+        .setup(model=Model, offsets=offsets)
     )
     functions = {"embedding": encode}
     if multi:
