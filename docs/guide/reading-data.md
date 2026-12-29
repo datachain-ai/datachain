@@ -571,6 +571,8 @@ records = [{"name": "Alice", "age": 30}, {"name": "Bob", "age": 25}]
 chain = dc.read_records(records, schema={"name": str, "age": int})
 ```
 
+On DuckDB, `read_pandas()` and `read_values()` ingest eligible columns directly through Apache Arrow without launching a UDF worker: `read_pandas()` converts scalar columns (`int`, `float`, `bool`, `str`, `datetime`, and string/empty categoricals), while `read_values()` handles those scalars plus `bytes` and single-level `list[scalar]` columns (automatically for 1,000+ rows or whenever `pyarrow` is already imported). Unsupported shapes (such as `DataModel` objects, nested lists, or mixed object columns) fall back transparently to the Python path (with `read_pandas()` routing through `read_values()` first).
+
 ## Merging External Metadata
 
 The most common real-world pattern: files live in storage, metadata lives in a sidecar format. Read both sources as chains and merge on a shared key.
