@@ -115,8 +115,8 @@ jobs:
           - {scope: fast, os: ubuntu-latest, pyv: '3.13'}
           - {scope: fast, os: windows-latest, pyv: '3.14'}
     env:
-      # No durations file: least_duration then deals tests round-robin
-      SPLIT_ARGS: --splits=${{ matrix.os == 'windows-latest' && 4 || (matrix.os == 'ubuntu-latest' && 3 || 2) }} --group=${{ matrix.shard }} --splitting-algorithm=least_duration
+      # Generate `.test_durations` with `pytest --store-durations --durations-path=.github/.test_durations -m "not e2e and not examples"`
+      SPLIT_ARGS: --splits=${{ matrix.os == 'windows-latest' && 4 || (matrix.os == 'ubuntu-latest' && 3 || 2) }} --group=${{ matrix.shard }} --durations-path=.github/.test_durations --splitting-algorithm=least_duration
 
     steps:
       - name: Check out the repository

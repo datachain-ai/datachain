@@ -7,7 +7,7 @@ repos:
     rev: v6.0.0
     hooks:
       - id: check-added-large-files
-        exclude: '^tests/examples/data/'
+        exclude: '^(tests/examples/data/|\.github/\.test_durations$)'
       - id: check-case-conflict
       - id: check-docstring-first
         exclude: '^examples/'
@@ -33,6 +33,7 @@ repos:
     rev: v2.4.3
     hooks:
       - id: codespell
+        exclude: '^\.github/\.test_durations$'
         additional_dependencies: ["tomli"]
   - repo: https://github.com/macisamuele/language-formatters-pre-commit-hooks
     rev: v2.16.0
