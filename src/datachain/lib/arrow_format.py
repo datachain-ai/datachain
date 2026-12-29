@@ -297,6 +297,16 @@ def parquet_schema(
     return pa.schema(fields)
 
 
+def file_size_columns(signal_schema: SignalSchema, pa_schema: pa.Schema) -> list[str]:
+    """Return dotted ``<file_signal>.size`` column names present as integer columns."""
+    return [
+        col
+        for signal in signal_schema.get_signals(File)
+        if (col := f"{signal}.size") in pa_schema.names
+        and pa.types.is_integer(pa_schema.field(col).type)
+    ]
+
+
 def has_struct(arrow_type: pa.DataType) -> bool:
     if pa.types.is_struct(arrow_type):
         return True

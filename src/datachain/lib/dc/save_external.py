@@ -42,10 +42,8 @@ class _SaveRows:
     def chunks(
         self, rows: "ResultIter", schema: SignalSchema, chunk_size: int
     ) -> Iterator[list[list[Any]]]:
-        import pyarrow as pa
-
         from datachain.lib.arrow import derive_sys_rand
-        from datachain.lib.arrow_format import parquet_schema
+        from datachain.lib.arrow_format import file_size_columns, parquet_schema
 
         names: list[Any] = schema.db_signals()
         pos = {col: i for i, col in enumerate(rows.columns)}
@@ -54,9 +52,7 @@ class _SaveRows:
         arrow_schema = parquet_schema(schema)
         size_cols = [
             pos[schema.to_db_col(col)]
-            for signal in schema.get_signals(File)
-            if (col := f"{signal}.size") in arrow_schema.names
-            and pa.types.is_integer(arrow_schema.field(col).type)
+            for col in file_size_columns(schema, arrow_schema)
         ]
         for batch in _column_chunks(iter(rows), chunk_size):
             ids = list(range(self.count + 1, self.count + len(batch[0]) + 1))

@@ -43,7 +43,13 @@ from datachain.error import (
 from datachain.progress import tqdm
 from datachain.sql import types as dc_types
 from datachain.sql.duckdb import duckdb_dialect
-from datachain.sql.duckdb.base import RAND_INT_SQL, DeriveSysRand, sql_str_literal
+from datachain.sql.duckdb.base import (
+    RAND_INT_SQL,
+    DeriveSysRand,
+    escape_glob_sql,
+    quote_ident,
+    sql_str_literal,
+)
 from datachain.utils import DataChainDir, interprocess_file_lock
 
 if TYPE_CHECKING:
@@ -1717,6 +1723,48 @@ class DuckDBWarehouse(AbstractWarehouse):
         options_sql: str = "",
     ) -> None:
         self.db.copy_query_to_file(query, projections_sql, path, fmt, options_sql)
+
+    def rewrite_parquet_kv_metadata(
+        self, path: str, columns: Sequence[str], options_sql: str
+    ) -> None:
+        rewritten = path + ".rewrite.parquet"
+        cols = ", ".join(quote_ident(c) for c in columns)
+        opts = f"FORMAT PARQUET, {options_sql}" if options_sql else "FORMAT PARQUET"
+        src = f"read_parquet({escape_glob_sql(path)}, hive_partitioning=false)"
+        sql = (
+            f"COPY (SELECT {cols} FROM {src}) TO {sql_str_literal(rewritten)} ({opts})"  # noqa: S608
+        )
+        try:
+            with self.db._root.lock:
+                self.db._execute_raw(sql)
+            os.replace(rewritten, path)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(rewritten)
+            raise
+
+    def read_parquet_stats_and_preview(
+        self,
+        path: str,
+        columns: Sequence[str],
+        size_columns: Sequence[str],
+        preview_limit: int,
+    ) -> tuple[int, list[tuple[Any, ...]]]:
+        src = f"read_parquet({escape_glob_sql(path)}, hive_partitioning=false)"
+        total_size = 0
+        cols = ", ".join(quote_ident(c) for c in columns)
+        with self.db._root.lock:
+            if size_columns:
+                sum_expr = " + ".join(
+                    f"COALESCE(SUM(CAST({quote_ident(c)} AS HUGEINT)), 0)"
+                    for c in size_columns
+                )
+                row = next(self.db.execute_str(f"SELECT {sum_expr} FROM {src}"), (0,))  # noqa: S608
+                total_size = int(row[0] or 0)
+            preview = list(
+                self.db.execute_str(f"SELECT {cols} FROM {src} LIMIT {preview_limit}")  # noqa: S608
+            )
+        return total_size, preview
 
     def supports_remote_native_scan(self) -> bool:
         from datachain.data_storage.warehouse.duckdb_parquet import ensure_httpfs
