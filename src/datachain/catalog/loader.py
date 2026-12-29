@@ -21,8 +21,23 @@ DISTRIBUTED_IMPORT_PYTHONPATH = "DATACHAIN_DISTRIBUTED_PYTHONPATH"
 DISTRIBUTED_IMPORT_PATH = "DATACHAIN_DISTRIBUTED"
 DISTRIBUTED_DISABLED = "DATACHAIN_DISTRIBUTED_DISABLED"
 
+_IN_UDF_WORKER = False
+
+
+def set_in_udf_worker(active: bool = True) -> None:
+    global _IN_UDF_WORKER  # noqa: PLW0603
+    _IN_UDF_WORKER = active
+
+
+def _check_not_udf_worker(component: str) -> None:
+    if _IN_UDF_WORKER:
+        raise RuntimeError(
+            f"Cannot open {component} database connection inside a UDF worker process"
+        )
+
 
 def get_metastore() -> "AbstractMetastore":
+    _check_not_udf_worker("metastore")
     ensure_plugins_loaded()
 
     from datachain.data_storage import AbstractMetastore
@@ -62,6 +77,7 @@ def get_metastore() -> "AbstractMetastore":
 
 
 def get_warehouse() -> "AbstractWarehouse":
+    _check_not_udf_worker("warehouse")
     ensure_plugins_loaded()
 
     from datachain.data_storage import AbstractWarehouse
@@ -138,6 +154,7 @@ def get_catalog(
     and name of variable after, e.g. if it accepts team_id as kwargs
     we can provide DATACHAIN_METASTORE_ARG_TEAM_ID=12345 env variable.
     """
+    _check_not_udf_worker("catalog")
     from datachain.catalog import Catalog
 
     if in_memory:

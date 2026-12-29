@@ -249,3 +249,70 @@ def test_arrow_failure_rolls_back_rows_and_leaves_part_uncommitted(warehouse_tmp
     finally:
         wh.db.drop_table(table)
         wh.db.drop_table(parts)
+
+
+def test_writer_flushes_on_max_bytes_budget(warehouse, tables, monkeypatch):
+    table, parts = tables
+    calls = []
+    orig = warehouse.insert_block
+
+    def record(t, cols, block, p=None, lg=()):
+        calls.append(len(block))
+        orig(t, cols, block, p, lg)
+
+    monkeypatch.setattr(warehouse, "insert_block", record)
+    monkeypatch.setattr(warehouse, "INSERT_MAX_BYTES", 200)
+    with warehouse.writer(table, ["x"], parts=parts, batch_size=10_000) as w:
+        w.extend([(i,) for i in range(10)])
+        w.commit(1)
+    assert len(calls) >= 3
+    assert rows(warehouse, table) == [(i + 1, i) for i in range(10)]
+
+
+def test_estimate_value_bytes_heterogeneous_lists_and_arrays():
+    import numpy as np
+
+    from datachain.data_storage.writer import estimate_value_bytes
+
+    big = "a" * 1_000_000
+    assert estimate_value_bytes([0, big]) > 1_000_000
+    assert estimate_value_bytes((1.5, [2, big])) > 1_000_000
+    assert estimate_value_bytes(np.zeros(1000, dtype=np.float64)) >= 8000
+    assert estimate_value_bytes(np.array([0, big], dtype=object)) > 1_000_000
+
+
+def test_writer_append_arrow_single_call_on_default_mode(warehouse, monkeypatch):
+    from datachain.sql.types import String
+
+    table = warehouse.create_dataset_rows_table(
+        "arrow_single_call", columns=[sa.Column("s", String)], if_not_exists=False
+    )
+    parts = warehouse.create_parts_table("arrow_single_call_parts")
+    chunk_lengths: list[int] = []
+    orig = warehouse.insert_arrow
+
+    def record(t, batch):
+        chunk_lengths.append(batch.num_rows)
+        orig(t, batch)
+
+    monkeypatch.setattr(warehouse, "insert_arrow", record)
+    try:
+        vals = ["a", "b", "c", "d", "e"]
+        with warehouse.writer(
+            table, ["s"], writer_no=1, parts=parts, batch_size=1
+        ) as w:
+            w.append_arrow(pa.record_batch([vals], names=["s"]))
+            w.commit(42)
+
+        assert chunk_lengths == [len(vals)]
+        base = 1 << ID_BITS
+        stored = list(
+            warehouse.db.execute(
+                sa.select(table.c.sys__id, table.c.s).order_by(table.c.sys__id)
+            )
+        )
+        assert stored == [(base + i, v) for i, v in enumerate(vals, 1)]
+        assert ledger(warehouse, parts) == [(42, 1, base + 1, base + len(vals))]
+    finally:
+        warehouse.db.drop_table(table, if_exists=True)
+        warehouse.db.drop_table(parts, if_exists=True)

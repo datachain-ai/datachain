@@ -570,12 +570,27 @@ class _PatternMatch(FunctionElement):
     """Whether a path matches a regex, given in RE2's form and in the one that
     Python's ``re`` matches in linear time: SQLite's REGEXP is Python's."""
 
+    name = "pattern_match"
     type = Boolean()
     inherit_cache = True
 
 
 @compiles(_PatternMatch)
-def _compile_pattern_match(element, compiler, **kwargs):
+def _compile_pattern_match_default(element, compiler, **kwargs):
+    dialect_name = getattr(compiler.dialect, "name", "unknown")
+    if dialect_name == "default":
+        path, regex, _ = element.clauses.clauses
+        return (
+            f"pattern_match({compiler.process(path, **kwargs)}, "
+            f"{compiler.process(regex, **kwargs)})"
+        )
+    raise NotImplementedError(
+        f"Compiler not implemented for {element.name} with dialect {dialect_name!r}"
+    )
+
+
+@compiles(_PatternMatch, "clickhouse")
+def _compile_pattern_match_clickhouse(element, compiler, **kwargs):
     path, regex, _ = element.clauses.clauses
     return compiler.process(path.op("REGEXP", is_comparison=True)(regex), **kwargs)
 
@@ -1233,7 +1248,7 @@ def _listing_writer(
             with _listing_batches(warehouse, table, columns, writers) as insert:
                 yield encode, lambda pages: insert(rows(pages)), lambda: result
         except Exception as e:
-            if not warehouse.db.has_table(table.name):
+            if not warehouse.has_table(table.name):
                 raise ConcurrentDatasetModificationError(
                     f"Listing {dataset.name}@{version} was removed while running"
                 ) from e
@@ -1308,7 +1323,7 @@ def _listing_writer(
         raise
     finally:
         if table is not None:
-            warehouse.db.drop_table(table, if_exists=True)
+            warehouse.drop_table(table, if_exists=True)
 
 
 def _listing_content_hash(count: int, total: int, versions_complete: bool) -> str:

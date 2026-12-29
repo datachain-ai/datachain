@@ -35,10 +35,11 @@ from datachain.data_storage import AbstractDBMetastore, AbstractWarehouse
 from datachain.data_storage.codec import (
     TypeCodec,
     base_decode,
-    cast_arrow_column,
     compose,
     decode_datetime,
     decode_float,
+    encode_scalar_column,
+    encode_utc_datetime_column,
     value_codec,
 )
 from datachain.data_storage.db_engine import DatabaseEngine
@@ -182,6 +183,8 @@ class SQLiteDatabaseEngine(DatabaseEngine):
         db: sqlite3.Connection,
         db_file: str | None = None,
         max_variable_number: int | None = 999,
+        *,
+        read_only: bool = False,
     ):
         self.engine = engine
         self.metadata = metadata
@@ -189,14 +192,21 @@ class SQLiteDatabaseEngine(DatabaseEngine):
         self.db_file = db_file
         self.is_closed = False
         self.max_variable_number = max_variable_number
+        self._read_only = read_only
 
     @classmethod
-    def from_db_file(cls, db_file: str | None = None) -> "SQLiteDatabaseEngine":
-        return cls(*cls._connect(db_file=db_file))
+    def from_db_file(
+        cls, db_file: str | None = None, *, read_only: bool = False
+    ) -> "SQLiteDatabaseEngine":
+        return cls(
+            *cls._connect(db_file=db_file, read_only=read_only), read_only=read_only
+        )
 
     @staticmethod
     def _connect(
         db_file: str | None = None,
+        *,
+        read_only: bool = False,
     ) -> tuple["Engine", "MetaData", sqlite3.Connection, str, int]:
         try:
             if db_file == ":memory:":
@@ -219,24 +229,27 @@ class SQLiteDatabaseEngine(DatabaseEngine):
 
             db.isolation_level = None  # Use autocommit mode
             db.execute("PRAGMA foreign_keys = ON")
-            db.execute("PRAGMA page_size = 16384")  # takes effect on a new database
-            db.execute("PRAGMA cache_size = -102400")  # 100 MiB
-            # Switching to WAL requires an exclusive lock, so retry briefly
-            # in case another process is initializing the same DB file.
-            for attempt in range(6):
-                try:
-                    if (
-                        db_file != ":memory:"
-                        and db.execute("PRAGMA page_count").fetchone()[0] == 0
-                    ):
-                        db.execute("PRAGMA auto_vacuum = INCREMENTAL")
-                    db.execute("PRAGMA journal_mode = WAL")
-                    break
-                except sqlite3.OperationalError as e:
-                    if attempt == 5 or not _is_sqlite_lock_error(e):
-                        raise
-                    sleep(1)
-            db.execute("PRAGMA synchronous = NORMAL")
+            if read_only:
+                db.execute("PRAGMA query_only = ON")
+            else:
+                db.execute("PRAGMA page_size = 16384")  # takes effect on a new database
+                db.execute("PRAGMA cache_size = -102400")  # 100 MiB
+                # Switching to WAL requires an exclusive lock, so retry briefly
+                # in case another process is initializing the same DB file.
+                for attempt in range(6):
+                    try:
+                        if (
+                            db_file != ":memory:"
+                            and db.execute("PRAGMA page_count").fetchone()[0] == 0
+                        ):
+                            db.execute("PRAGMA auto_vacuum = INCREMENTAL")
+                        db.execute("PRAGMA journal_mode = WAL")
+                        break
+                    except sqlite3.OperationalError as e:
+                        if attempt == 5 or not _is_sqlite_lock_error(e):
+                            raise
+                        sleep(1)
+                db.execute("PRAGMA synchronous = NORMAL")
             db.execute("PRAGMA case_sensitive_like = ON")
 
             max_variable_number = 999  # minimum in old SQLite versions
@@ -258,7 +271,9 @@ class SQLiteDatabaseEngine(DatabaseEngine):
 
     def clone(self) -> "SQLiteDatabaseEngine":
         """Clones DatabaseEngine implementation."""
-        return SQLiteDatabaseEngine.from_db_file(self.db_file)
+        return SQLiteDatabaseEngine.from_db_file(
+            self.db_file, read_only=self._read_only
+        )
 
     def clone_params(self) -> tuple[Callable[..., Any], list[Any], dict[str, Any]]:
         """
@@ -269,7 +284,7 @@ class SQLiteDatabaseEngine(DatabaseEngine):
         return (
             SQLiteDatabaseEngine.from_db_file,
             [str(self.db_file)],
-            {},
+            {"read_only": True} if self._read_only else {},
         )
 
     @classmethod
@@ -280,7 +295,7 @@ class SQLiteDatabaseEngine(DatabaseEngine):
         if not self.is_closed:
             raise RuntimeError("Cannot reconnect on still-open DB!")
         engine, metadata, db, db_file, max_variable_number = self._connect(
-            db_file=self.db_file
+            db_file=self.db_file, read_only=self._read_only
         )
         self.engine = engine
         self.metadata = metadata
@@ -862,50 +877,6 @@ def decode_sqlite(sql_type: Any) -> Callable[[Any], Any] | None:
     return decode
 
 
-_MIN_DATETIME_US = -62_135_596_800_000_000  # 0001-01-01 00:00:00
-_MAX_DATETIME_US = 253_402_300_799_999_999  # 9999-12-31 23:59:59.999999
-
-
-def _encode_datetime_column(column: Any) -> Any:
-    """An Arrow timestamp column as the text `adapt_datetime` stores; None for
-    any other column."""
-    import pyarrow as pa
-    import pyarrow.compute as pc
-
-    if pa.types.is_null(column.type):
-        return column.cast(pa.string())
-    if not pa.types.is_timestamp(column.type):
-        return None
-    # Arrow holds aware timestamps as UTC instants: without the timezone they give
-    # the naive UTC text adapt_datetime stores.
-    usts = column.cast(pa.timestamp("us"))
-    i64 = usts.view("int64")
-    bounds = pc.min_max(i64).as_py()
-    if (bounds["min"] is not None and bounds["min"] < _MIN_DATETIME_US) or (
-        bounds["max"] is not None and bounds["max"] > _MAX_DATETIME_US
-    ):
-        if not column.type.tz:
-            return None
-        i64 = pc.max_element_wise(
-            pc.min_element_wise(i64, _MAX_DATETIME_US, skip_nulls=False),
-            _MIN_DATETIME_US,
-            skip_nulls=False,
-        )
-        usts = i64.view(pa.timestamp("us"))
-    text = usts.cast(pa.string())
-    return pc.replace_substring_regex(text, pattern=r"\.000000$", replacement="")
-
-
-def _encode_scalar_column(python_type: type, column: Any) -> Any:
-    """Only accept Arrow types whose Python values this scalar codec accepts."""
-    import pyarrow as pa
-
-    target = {str: pa.string(), bytes: pa.binary(), float: pa.float64()}.get(
-        python_type, pa.int64()
-    )
-    return cast_arrow_column(python_type, target, column)
-
-
 class SQLiteWarehouse(AbstractWarehouse):
     """
     SQLite Warehouse uses SQLite3 for storing indexed data locally.
@@ -1030,7 +1001,7 @@ class SQLiteWarehouse(AbstractWarehouse):
             return codec._replace(
                 kept=frozenset(),
                 encode=partial(compose, adapt_datetime, codec.encode),
-                encode_column=_encode_datetime_column,
+                encode_column=encode_utc_datetime_column,
             )
         if isinstance(sql_type, Array):
             return codec._replace(encode=partial(compose, adapt_array, codec.encode))
@@ -1042,7 +1013,7 @@ class SQLiteWarehouse(AbstractWarehouse):
             float,
         ):
             return codec._replace(
-                encode_column=partial(_encode_scalar_column, kept),
+                encode_column=partial(encode_scalar_column, kept),
                 decode=_decode_nullable_float
                 if kept is float and sql_type.dc_nullable
                 else codec.decode,
