@@ -75,8 +75,6 @@ def main(argv: list[str] | None = None) -> int:
     parser = get_parser()
     args = parser.parse_args(argv)
 
-    if args.command == "internal-run-udf":
-        return handle_udf()
     if args.command == "internal-run-udf-worker":
         return handle_udf_runner()
 
@@ -380,12 +378,6 @@ def handle_general_exception(exc, args, logging_level):
 
         pdb.post_mortem()
     return error, 1
-
-
-def handle_udf() -> int:
-    from datachain.query.dispatch import udf_entrypoint
-
-    return udf_entrypoint()
 
 
 def handle_udf_runner() -> int:

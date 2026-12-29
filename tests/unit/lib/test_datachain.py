@@ -453,15 +453,13 @@ def test_map_in_memory_with_explicit_workers_raises():
         chain.to_values("y")
 
 
-def test_map_in_memory_with_explicit_parallel_raises():
+def test_map_in_memory_with_explicit_parallel_runs_in_coordinator_mode():
     chain = (
         dc.read_values(x=[1, 2, 3], in_memory=True)
         .settings(parallel=2)
         .map(y=lambda x: x + 1, output=int)
     )
-
-    with pytest.raises(RuntimeError, match="In-memory databases cannot be used"):
-        chain.to_values("y")
+    assert sorted(chain.to_values("y")) == [2, 3, 4]
 
 
 def test_union_in_memory_with_persistent_chain_raises(test_session):
@@ -4425,12 +4423,12 @@ def test_parallel_in_memory():
     prefix = "t & "
     vals = ["a", "b", "c", "d", "e", "f", "g", "h", "i"]
 
-    with pytest.raises(RuntimeError):
-        (
-            dc.read_values(key=vals, in_memory=True)
-            .settings(parallel=True)
-            .map(res=lambda key: prefix + key)
-        ).to_values("res")
+    res = (
+        dc.read_values(key=vals, in_memory=True)
+        .settings(parallel=True)
+        .map(res=lambda key: prefix + key)
+    ).to_values("res")
+    assert sorted(res) == [prefix + v for v in vals]
 
 
 def test_exec(test_session, monkeypatch):
