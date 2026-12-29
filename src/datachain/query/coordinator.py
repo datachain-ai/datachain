@@ -61,6 +61,7 @@ _FRAME_HEADER = struct.Struct("<Q")
 _EOF = object()
 _STOP_SENTINEL = object()
 _TASK_MSG, _ACK_MSG, _BLOCK_MSG, _ARROW_MSG = "TASK", "ACK", "BLOCK", "ARROW"
+_MIGRATE_LEGACY_MSG, _MIGRATE_RES_MSG = "MIGRATE_LEGACY", "MIGRATE_RES"
 _EXIT_DRAIN_GRACE_SEC = 1.0
 _GRACEFUL_SHUTDOWN_SEC = 10.0
 
@@ -126,7 +127,9 @@ def _describe_ro_metastore(metastore: Any) -> tuple[str, Any] | None:
     return None
 
 
-def _describe_ro_warehouse(warehouse: Any) -> tuple[str, Any] | None:
+def _describe_ro_warehouse(
+    warehouse: Any, metastore: Any = None
+) -> tuple[str, Any] | None:
     """Return a descriptor for lazy read-only worker access."""
     db = getattr(warehouse, "db", None)
     if (
@@ -138,12 +141,18 @@ def _describe_ro_warehouse(warehouse: Any) -> tuple[str, Any] | None:
         return None
     if (ds_dir := getattr(db, "datasets_dir", None)) is not None:
         root = getattr(db, "_root", None)
+        resolve_legacy = getattr(warehouse, "_resolve_legacy_sqlite_db", None)
+        legacy_db = (
+            resolve_legacy(metastore)
+            if callable(resolve_legacy)
+            else getattr(db, "legacy_sqlite_db", None)
+        )
         return (
             "duckdb",
             {
                 "datasets_dir": ds_dir,
                 "temp_dir": getattr(root, "temp_dir", None),
-                "legacy_sqlite_db": getattr(db, "legacy_sqlite_db", None),
+                "legacy_sqlite_db": legacy_db,
             },
         )
     if hasattr(warehouse, "clone_params"):
@@ -241,9 +250,11 @@ class _ReadOnlyWorkerWarehouse:
         self,
         ro_spec: tuple[str, Any] | None = None,
         row_codecs: "dict[tuple[Any, ...], RowCodec] | None" = None,
+        migrate_legacy: Callable[[Any, str], None] | None = None,
     ) -> None:
         self._ro_spec = ro_spec
         self._row_codecs = row_codecs or {}
+        self._migrate_legacy = migrate_legacy
         self._real: Any = None
         self._open_lock = threading.Lock()
 
@@ -280,13 +291,15 @@ class _ReadOnlyWorkerWarehouse:
                         DuckDBWarehouse,
                     )
 
-                self._real = DuckDBWarehouse(
+                wh = DuckDBWarehouse(
                     datasets_dir=payload["datasets_dir"],
                     checkpoints_dir=None,
                     temp_dir=payload["temp_dir"],
                     legacy_sqlite_db=payload["legacy_sqlite_db"],
                     read_only=True,
                 )
+                wh._migrate_legacy_hook = self._migrate_legacy
+                self._real = wh
             elif kind == "clone_params":
                 wh_cls, wh_args, wh_kwargs = payload
                 self._real = wh_cls(*wh_args, **wh_kwargs)
@@ -565,6 +578,8 @@ def _start_stdin_reader(
     ack_cond: threading.Condition,
     ack_count: list[int],
     done: threading.Event,
+    migrate_cond: threading.Condition | None = None,
+    migrate_res: list[str | None] | None = None,
 ) -> None:
     from datachain.query.dispatch import STOP_SIGNAL
 
@@ -581,6 +596,14 @@ def _start_stdin_reader(
                     with ack_cond:
                         ack_count[0] += 1
                         ack_cond.notify_all()
+                elif (
+                    kind == _MIGRATE_RES_MSG
+                    and migrate_cond is not None
+                    and migrate_res is not None
+                ):
+                    with migrate_cond:
+                        migrate_res.append(msg[1])
+                        migrate_cond.notify_all()
                 else:
                     raise ValueError(f"Unknown coordinator message type: {kind!r}")
             if not done.is_set():
@@ -633,6 +656,7 @@ def _run_coordinator_worker_body(
     task_queue: "queue.Queue[Any]",
     stats: Any,
     send_and_ack: Callable[[Any], None],
+    request_migrate_legacy: Callable[[Any, str], None] | None = None,
 ) -> None:
     from datachain.query.dispatch import (
         OK_STATUS,
@@ -653,7 +677,9 @@ def _run_coordinator_worker_body(
     )
     metastore = _WorkerMetastore(spec["allows_local_storage"], spec.get("ro_metastore"))
     ro_warehouse = _ReadOnlyWorkerWarehouse(
-        spec.get("ro_warehouse"), spec["row_codecs"]
+        spec.get("ro_warehouse"),
+        spec["row_codecs"],
+        migrate_legacy=request_migrate_legacy,
     )
     catalog = Catalog(metastore, ro_warehouse, **spec["catalog_init"])  # type: ignore[arg-type]
 
@@ -734,7 +760,12 @@ def _coordinator_worker_main(in_ref: int, out_ref: int) -> None:
         task_queue: queue.Queue[Any] = queue.Queue()
         ack_cond = threading.Condition()
         ack_count = [0]
-        _start_stdin_reader(inp, task_queue, ack_cond, ack_count, done)
+        migrate_cond = threading.Condition()
+        migrate_res: list[str | None] = []
+        migrate_lock = threading.Lock()
+        _start_stdin_reader(
+            inp, task_queue, ack_cond, ack_count, done, migrate_cond, migrate_res
+        )
 
         stats = WorkerStats(send_fn=lambda status, counts: send_msg((status, counts)))
 
@@ -746,7 +777,23 @@ def _coordinator_worker_main(in_ref: int, out_ref: int) -> None:
                 while ack_count[0] < target:
                     ack_cond.wait()
 
-        _run_coordinator_worker_body(spec, writer_no, task_queue, stats, send_and_ack)
+        def request_migrate_legacy(dataset: Any, version: str) -> None:
+            ns = dataset.project.namespace.name
+            proj = dataset.project.name
+            with migrate_lock:
+                with migrate_cond:
+                    migrate_res.clear()
+                send_msg((_MIGRATE_LEGACY_MSG, ns, proj, dataset.name, version))
+                with migrate_cond:
+                    while not migrate_res:
+                        migrate_cond.wait()
+                    err_msg = migrate_res.pop(0)
+            if err_msg is not None:
+                raise DataChainError(err_msg)
+
+        _run_coordinator_worker_body(
+            spec, writer_no, task_queue, stats, send_and_ack, request_migrate_legacy
+        )
         done.set()
         stats.send(FINISHED_STATUS)
     except _PipeClosedError:
@@ -897,7 +944,7 @@ def run_coordinator_udf(  # noqa: C901, PLR0912, PLR0915
         "catalog_init": catalog.get_init_params(),
         "allows_local_storage": catalog._allows_local_storage(),
         "ro_metastore": _describe_ro_metastore(catalog.metastore),
-        "ro_warehouse": _describe_ro_warehouse(warehouse),
+        "ro_warehouse": _describe_ro_warehouse(warehouse, catalog.metastore),
         "row_codecs": _build_worker_row_codecs(warehouse, udf),
         "udf_fields": list(udf_fields),
         "cache": cache,
@@ -1045,6 +1092,27 @@ def run_coordinator_udf(  # noqa: C901, PLR0912, PLR0915
                 elif kind == _ARROW_MSG:
                     warehouse.insert_arrow(table, _ipc_to_arrow_batch(msg[1]))
                     send_to(idx, (_ACK_MSG,))
+                elif kind == _MIGRATE_LEGACY_MSG:
+                    _, ns_name, proj_name, ds_name, version = msg
+                    try:
+                        ensure_migrated = getattr(
+                            warehouse, "_ensure_legacy_migrated", None
+                        )
+                        if callable(ensure_migrated):
+                            from datachain.error import DatasetNotFoundError
+
+                            with contextlib.suppress(DatasetNotFoundError):
+                                ds = catalog.metastore.get_dataset(
+                                    ds_name,
+                                    namespace_name=ns_name,
+                                    project_name=proj_name,
+                                    versions=[version],
+                                    include_incomplete=False,
+                                )
+                                ensure_migrated(ds, version)
+                        send_to(idx, (_MIGRATE_RES_MSG, None))
+                    except Exception as err:  # noqa: BLE001
+                        send_to(idx, (_MIGRATE_RES_MSG, _format_exc_msg(err)))
                 elif kind == OK_STATUS:
                     _apply_stats(msg[1], download_cb, processed_cb, generated_cb)
                     if idx in stopped:
