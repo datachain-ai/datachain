@@ -643,6 +643,7 @@ def _build_reader_call(
     *,
     need_fn: bool,
     need_rn: bool,
+    compression: str = "uncompressed",
 ) -> Any:
     args: list[Any] = [uri_array, sa.literal_column("hive_partitioning=false")]
     if need_fn:
@@ -670,7 +671,7 @@ def _build_reader_call(
                     "allow_quoted_nulls="
                     f"{'true' if opts['allow_quoted_nulls'] else 'false'}"
                 ),
-                sa.literal_column("compression='uncompressed'"),
+                sa.literal_column(f"compression={sql_str_literal(compression)}"),
                 sa.literal_column("auto_detect=false"),
                 sa.literal_column("strict_mode=true"),
                 sa.literal_column("ignore_errors=false"),
@@ -723,7 +724,12 @@ def insert_native_files(
         dc_types.Array(dc_types.String()),
     )
     rp_call = _build_reader_call(
-        plan, uri_array, fn_col, need_fn=need_fn, need_rn=need_rn
+        plan,
+        uri_array,
+        fn_col,
+        need_fn=need_fn,
+        need_rn=need_rn,
+        compression=batch.compression,
     )
     raw_src: Any = (
         rp_call.table_valued(*read_cols, name="__dc_pq_src")
@@ -835,6 +841,7 @@ def insert_native_files(
         return table.insert().from_select(
             ["sys__id", "sys__rand", *out_names], select_q
         )
+
     verify_args = (
         (uri_array, len(uris), plan)
         if plan.format == "parquet" and not plan.all_schemas_verified

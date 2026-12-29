@@ -211,19 +211,21 @@ def test_native_csv_p0_p1_regressions(tmp_path, test_session):
         settings={"native_scan": "auto"},
     ).to_values("x") == [1, 2]
 
-    # 2. Compressed .csv.gz declines cleanly to Python (no silent 0-row cache bug)
-    gz_path = tmp_path / "comp.csv.gz"
-    gz_path.write_bytes(gzip.compress(b"id,v\n1,a\n2,b\n"))
+    # 2. Unsupported compressed .csv.bz2 declines cleanly to Python
+    import bz2
+
+    bz2_path = tmp_path / "comp.csv.bz2"
+    bz2_path.write_bytes(bz2.compress(b"id,v\n1,a\n2,b\n"))
     with pytest.raises(NativeScanDeclined, match="compressed CSV"):
         dc.read_csv(
-            gz_path.as_uri(),
+            bz2_path.as_uri(),
             source=False,
             session=test_session,
             settings={"native_scan": "require"},
         ).to_list("id", "v")
     assert sorted(
         dc.read_csv(
-            gz_path.as_uri(),
+            bz2_path.as_uri(),
             source=False,
             session=test_session,
             settings={"native_scan": "auto"},
@@ -312,7 +314,7 @@ def test_native_csv_p0_p1_regressions(tmp_path, test_session):
             settings={"native_scan": "require"},
         ).to_list("id", "b")
 
-    # 6. Strict float rejects '1_0' past 1 MB, .csv.gzip declines, float32 declines
+    # 6. Strict float rejects '1_0' past 1 MB, .csv.gzip runs natively, float32 declines
     bad_flt = tmp_path / "bad_flt.csv"
     bad_flt.write_text(
         "id,f,pad\n" + f"1,1.5,{pad}\n" * 11_000 + f"2,1_0,{pad}\n",
@@ -328,13 +330,14 @@ def test_native_csv_p0_p1_regressions(tmp_path, test_session):
 
     gzip_path = tmp_path / "comp.csv.gzip"
     gzip_path.write_bytes(gzip.compress(b"id,v\n1,a\n2,b\n"))
-    with pytest.raises(NativeScanDeclined, match="compressed CSV"):
+    assert sorted(
         dc.read_csv(
             gzip_path.as_uri(),
             source=False,
             session=test_session,
             settings={"native_scan": "require"},
         ).to_list("id", "v")
+    ) == [(1, "a"), (2, "b")]
 
     f32_path = tmp_path / "f32.csv"
     f32_path.write_text("id,x\n1,0.1\n", encoding="utf-8")
@@ -1031,3 +1034,159 @@ def test_read_csv_uniform_schema_no_header_and_custom_options(tmp_path, test_ses
     )
     assert nat_first5 == py_first5
     assert [(r[0], r[1]) for r in nat_first5] == [(i + 1, i) for i in range(5)]
+
+
+def test_native_csv_compressed_gzip_zstd_mixed_and_fallback(
+    tmp_path, test_session, monkeypatch
+):
+    import bz2
+    import gzip
+
+    import pyarrow as pa
+
+    def _write_zst(path: Path, data: bytes) -> None:
+        with pa.CompressedOutputStream(str(path), "zstd") as out:
+            out.write(data)
+
+    # 1. Single .csv.gz and .csv.zst native parity
+    gz = tmp_path / "single.csv.gz"
+    gz.write_bytes(gzip.compress(b"id,name\n1,alice\n2,bob\n"))
+    zst = tmp_path / "single.csv.zst"
+    _write_zst(zst, b"id,name\n3,carol\n4,dave\n")
+
+    for p, expected in (
+        (gz, [(1, "alice"), (2, "bob")]),
+        (zst, [(3, "carol"), (4, "dave")]),
+    ):
+        assert (
+            _run_both(
+                lambda s, m, fp=p: (
+                    dc.read_csv(
+                        fp.as_uri(),
+                        source=False,
+                        session=s,
+                        settings={"native_scan": m},
+                    )
+                    .order_by("id")
+                    .to_list("id", "name")
+                ),
+                test_session,
+            )
+            == expected
+        )
+
+    # 2. Mixed uncompressed + .csv.gz + .csv.zst directory splits cleanly by codec
+    mixed = tmp_path / "mixed"
+    mixed.mkdir()
+    (mixed / "01_plain.csv").write_text("id,name\n1,a\n2,b\n", encoding="utf-8")
+    (mixed / "02_gzip.csv.gz").write_bytes(gzip.compress(b"id,name\n3,c\n4,d\n"))
+    _write_zst(mixed / "03_zstd.csv.zst", b"id,name\n5,e\n6,f\n")
+
+    wh = test_session.catalog.warehouse
+    seen_codecs: list[str] = []
+    orig_insert = wh.insert_native_files
+
+    def _spy(table, plan, batch, *, first_id=1):
+        seen_codecs.append(batch.compression)
+        return orig_insert(table, plan, batch, first_id=first_id)
+
+    monkeypatch.setattr(wh, "insert_native_files", _spy)
+    rows = (
+        dc.read_csv(
+            mixed.as_uri(),
+            source=True,
+            session=test_session,
+            settings={"native_scan": "require"},
+        )
+        .order_by("id")
+        .to_list("id", "name", "source.index")
+    )
+    monkeypatch.undo()
+    assert rows == [
+        (1, "a", 0),
+        (2, "b", 1),
+        (3, "c", 0),
+        (4, "d", 1),
+        (5, "e", 0),
+        (6, "f", 1),
+    ]
+    assert set(seen_codecs) == {"uncompressed", "gzip", "zstd"}
+
+    # 3. uniform_schema=True on .csv.gz (O(1) discovery + compressed header check)
+    u_dir = tmp_path / "uniform_gz"
+    u_dir.mkdir()
+    (u_dir / "a.csv.gz").write_bytes(gzip.compress(b"id,name\n10,x\n"))
+    (u_dir / "b.csv.gz").write_bytes(gzip.compress(b"id,name\n20,y\n"))
+    assert _run_both(
+        lambda s, m: (
+            dc.read_csv(
+                u_dir.as_uri(),
+                source=False,
+                uniform_schema=True,
+                session=s,
+                settings={"native_scan": m},
+            )
+            .order_by("id")
+            .to_list("id", "name")
+        ),
+        test_session,
+    ) == [(10, "x"), (20, "y")]
+
+    # Header mismatch in second .csv.gz under uniform_schema=True declines cleanly
+    (u_dir / "c.csv.gz").write_bytes(gzip.compress(b"id,other\n30,z\n"))
+    with pytest.raises(NativeScanDeclined, match="header mismatch"):
+        dc.read_csv(
+            u_dir.as_uri(),
+            source=False,
+            uniform_schema=True,
+            update=True,
+            session=test_session,
+            settings={"native_scan": "require"},
+        ).to_list("id", "name")
+
+    # 4. Bad-row fallback on .csv.gz (strict int rejects '1.5' past inference block)
+    pad = "x" * 100
+    bad_gz = tmp_path / "bad.csv.gz"
+    bad_gz.write_bytes(
+        gzip.compress(
+            ("id,n,pad\n" + f"1,10,{pad}\n" * 11_000 + f"2,1.5,{pad}\n").encode()
+        )
+    )
+    with pytest.raises(NativeScanDeclined):
+        dc.read_csv(
+            bad_gz.as_uri(),
+            source=False,
+            session=test_session,
+            settings={"native_scan": "require"},
+        ).to_list("id", "n")
+    with pytest.raises(pa.ArrowInvalid):
+        dc.read_csv(
+            bad_gz.as_uri(),
+            source=False,
+            session=test_session,
+            settings={"native_scan": "auto"},
+        ).to_list("id", "n")
+
+    # 5. Warehouse without gzip in supported_native_compressions declines cleanly
+    monkeypatch.setattr(
+        wh, "supported_native_compressions", frozenset({"uncompressed"})
+    )
+    with pytest.raises(NativeScanDeclined, match="compressed CSV"):
+        dc.read_csv(
+            gz.as_uri(),
+            source=False,
+            session=test_session,
+            settings={"native_scan": "require"},
+        ).to_list("id", "name")
+    monkeypatch.undo()
+
+    # 6. Unsupported .csv.bz2 still declines cleanly
+    bz2_p = tmp_path / "unsupported.csv.bz2"
+    bz2_p.write_bytes(bz2.compress(b"id,name\n1,a\n"))
+    with pytest.raises(NativeScanDeclined, match="compressed CSV"):
+        dc.read_csv(
+            bz2_p.as_uri(),
+            source=False,
+            session=test_session,
+            settings={"native_scan": "require"},
+        ).to_list("id", "name")

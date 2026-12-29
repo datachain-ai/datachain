@@ -69,12 +69,14 @@ _NATIVE_SOURCE_META: dict[str, dc_types.SQLType] = {
 }
 
 
-_CSV_COMPRESSED_SUFFIXES = (
-    ".gz",
-    ".gzip",
+_TEXT_COMPRESSION_EXTS: dict[str, str] = {
+    ".gz": "gzip",
+    ".gzip": "gzip",
+    ".zst": "zstd",
+    ".zstd": "zstd",
+}
+_UNSUPPORTED_TEXT_COMPRESSION_SUFFIXES = (
     ".bz2",
-    ".zst",
-    ".zstd",
     ".lz4",
     ".xz",
     ".br",
@@ -82,6 +84,17 @@ _CSV_COMPRESSED_SUFFIXES = (
     ".snappy",
     ".zip",
 )
+
+
+def _detect_text_compression(path: str) -> str | None:
+    """Return DuckDB compression codec for ``path``, or ``None`` if unsupported."""
+    low = path.lower()
+    for ext, codec in _TEXT_COMPRESSION_EXTS.items():
+        if low.endswith(ext):
+            return codec
+    if low.endswith(_UNSUPPORTED_TEXT_COMPRESSION_SUFFIXES):
+        return None
+    return "uncompressed"
 
 
 _CSV_HEADER_MAX_BYTES = 65536
@@ -134,18 +147,39 @@ def _parse_csv_header_line(
 
 def _read_csv_prefix(pf: "FileScanFile", read_len: int) -> bytes:
     try:
+        if pf.compression == "uncompressed":
+            if not pf.is_remote:
+                with open(pf.uri, "rb") as f:
+                    return f.read(read_len)
+            assert pf.file is not None and pf.file._catalog is not None
+            client = pf.file._catalog.get_client(pf.file.source)
+            end = min(pf.file.size, read_len) if pf.file.size > 0 else read_len
+            return client.fs.cat_file(
+                client._path_with_version(pf.file.get_fs_path(), pf.file.version),
+                start=0,
+                end=end,
+                **client._version_kwargs(pf.file.version),
+            )
+        import pyarrow as pa
+
         if not pf.is_remote:
-            with open(pf.uri, "rb") as f:
-                return f.read(read_len)
+            with (
+                pa.OSFile(pf.uri, "rb") as raw,
+                pa.CompressedInputStream(raw, pf.compression) as cis,
+            ):
+                return cis.read(read_len)
         assert pf.file is not None and pf.file._catalog is not None
         client = pf.file._catalog.get_client(pf.file.source)
-        end = min(pf.file.size, read_len) if pf.file.size > 0 else read_len
-        return client.fs.cat_file(
-            client._path_with_version(pf.file.get_fs_path(), pf.file.version),
-            start=0,
-            end=end,
-            **client._version_kwargs(pf.file.version),
-        )
+        with (
+            client.open_object(
+                pf.file, use_cache=False, block_size=max(65536, read_len)
+            ) as raw,
+            pa.PythonFile(raw, mode="r") as pyf,
+            pa.CompressedInputStream(pyf, pf.compression) as cis,
+        ):
+            return cis.read(read_len)
+    except FileChangedError:
+        raise
     except Exception:  # noqa: BLE001
         kind = "remote" if pf.is_remote else "local"
         raise NativeScanDeclined((f"unable to inspect {kind} CSV header",)) from None
@@ -158,11 +192,13 @@ def _check_csv_file_header(
     delim: str = ",",
     quote: str = '"',
 ) -> None:
-    """Decline native CSV on leading blank lines or (when unverified) mismatched
-    header columns."""
+    """Decline native CSV on empty files, leading blank lines, or (when
+    unverified) mismatched header columns."""
     read_len = _CSV_HEADER_MAX_BYTES if expected_header is not None else 4
     head = _read_csv_prefix(pf, read_len)
     body = head.removeprefix(b"\xef\xbb\xbf")
+    if not body:
+        raise NativeScanDeclined(("empty CSV file requires Python reader",))
     if body[:1] in (b"\r", b"\n"):
         raise NativeScanDeclined(
             ("leading blank line before CSV header requires Python",)
@@ -176,7 +212,7 @@ def _check_csv_file_header(
 
 
 def _check_csv_bom_only(pf: "FileScanFile") -> None:
-    if _read_csv_prefix(pf, 3) == b"\xef\xbb\xbf":
+    if _read_csv_prefix(pf, 4) in (b"", b"\xef\xbb\xbf"):
         raise NativeScanDeclined(("empty CSV file requires Python reader",))
 
 
@@ -202,7 +238,12 @@ def _check_csv_headers(files: Sequence["FileScanFile"], plan: FileScanPlan) -> N
         probe_files: Sequence[FileScanFile] = files
     else:
         check = _check_csv_bom_only
-        probe_files = [pf for pf in files if pf.file is not None and pf.file.size == 3]
+        probe_files = [
+            pf
+            for pf in files
+            if pf.compression != "uncompressed"
+            or (pf.file is not None and pf.file.size == 3)
+        ]
     remote = [pf for pf in probe_files if pf.is_remote]
     if len(remote) > 1:
         with ThreadPoolExecutor(max_workers=min(16, len(remote))) as pool:
@@ -277,22 +318,24 @@ def resolve_native_scan_mode(
 
 @dataclass(frozen=True)
 class FileScanFile:
-    """One resolved Parquet file ready for warehouse ingestion."""
+    """One resolved file ready for warehouse ingestion."""
 
     uri: str = field(repr=False)
     hive_values: Mapping[str, Any] = field(default_factory=dict)
     file: File | None = field(default=None, repr=False)
     is_remote: bool = False
+    compression: str = "uncompressed"
 
 
 @dataclass(frozen=True)
 class FileScanBatch:
-    """One bounded batch of Parquet files sharing identical HTTP headers."""
+    """One bounded batch of files sharing identical HTTP headers and codec."""
 
     files: tuple[FileScanFile, ...]
     headers: tuple[tuple[str, str], ...] = field(default=(), repr=False)
     origin: str = ""
     is_remote: bool = False
+    compression: str = "uncompressed"
 
 
 def parse_hive_value(raw: str, sql_t: dc_types.SQLType) -> tuple[bool, Any]:  # noqa: PLR0911
@@ -514,13 +557,18 @@ def _iter_manifest_files(
                 if has_md5:
                     idx += 1
                 last_modified = raw_row[idx] if has_lm else TIME_ZERO
-                if plan.format == "csv" and path.lower().endswith(
-                    _CSV_COMPRESSED_SUFFIXES
-                ):
-                    safe_p = redact_url_secrets(path)
-                    raise NativeScanDeclined(
-                        (f"compressed CSV {safe_p!r} requires Python",)
-                    )
+                compression = "uncompressed"
+                if plan.format == "csv":
+                    detected = _detect_text_compression(path)
+                    if (
+                        detected is None
+                        or detected not in wh.supported_native_compressions
+                    ):
+                        safe_p = redact_url_secrets(path)
+                        raise NativeScanDeclined(
+                            (f"compressed CSV {safe_p!r} requires Python",)
+                        )
+                    compression = detected
                 uri = f"{source}/{path}"
                 f = File(
                     source=source,
@@ -549,6 +597,7 @@ def _iter_manifest_files(
                         hive_values=hive_vals,
                         file=f,
                         is_remote=True,
+                        compression=compression,
                     )
                 )
 
@@ -694,9 +743,13 @@ def _iter_batches(
     URLs per batch and enforcing count, byte, origin, and header boundaries."""
     max_files = max(1, DEFAULT_BATCH_MAX_FILES)
     max_bytes = DEFAULT_BATCH_MAX_DATA_BYTES
-    local_key: tuple[tuple[tuple[str, str], ...], str, bool] = ((), "", False)
     cur_files: dict[str, FileScanFile] = {}
-    cur_key = local_key
+    cur_key: tuple[tuple[tuple[str, str], ...], str, bool, str] = (
+        (),
+        "",
+        False,
+        "uncompressed",
+    )
     cur_bytes = 0
     remote_ok: bool | None = None
     url_cache: dict[str, Any] = {}
@@ -725,14 +778,15 @@ def _iter_batches(
             )
             if err is not None or access is None:
                 raise NativeScanDeclined((err or "failed to resolve HTTPS access",))
-            key: tuple[tuple[tuple[str, str], ...], str, bool] = (
+            key: tuple[tuple[tuple[str, str], ...], str, bool, str] = (
                 access.headers,
                 access.origin,
                 True,
+                pf.compression,
             )
             resolved = replace(pf, uri=access.url)
         else:
-            key = local_key
+            key = ((), "", False, pf.compression)
             resolved = pf
 
         if cur_files and (key != cur_key or resolved.uri in cur_files):
