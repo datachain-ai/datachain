@@ -279,6 +279,46 @@ class _PartialReadHandler(FSSpecHandler):
             raise
 
 
+class _ZstAliasHandler(FSSpecHandler):
+    """Alias ``.zst`` to ``.zstd`` so PyArrow's CsvFileFormat detects zstd."""
+
+    def __init__(self, fs: Any, real_path: str, alias_path: str):
+        super().__init__(fs)
+        self._real, self._alias = real_path, alias_path
+
+    def _map(self, path: str) -> str:
+        return self._real if path == self._alias else path
+
+    def get_file_info(self, paths):
+        return [
+            FileInfo(p, FileType.File)
+            if p == self._alias
+            else super().get_file_info([p])[0]
+            for p in paths
+        ]
+
+    def open_input_stream(self, path):
+        return super().open_input_stream(self._map(path))
+
+    def open_input_file(self, path):
+        return super().open_input_file(self._map(path))
+
+
+def _resolve_csv_zst(fs_path: str, fs: Any, fmt: Any) -> tuple[str, Any]:
+    if (isinstance(fmt, CsvFileFormat) or fmt == "csv") and fs_path.lower().endswith(
+        ".zst"
+    ):
+        alias = f"{fs_path[:-4]}.zstd"
+        # pyarrow_fs() only wraps remote/versioned files in _PartialReadHandler,
+        # which ignores the path argument and always reads its bound File.
+        return alias, (
+            fs
+            if isinstance(fs, PyFileSystem)
+            else PyFileSystem(_ZstAliasHandler(fs, fs_path, alias))
+        )
+    return fs_path, fs
+
+
 def pyarrow_fs(
     file: File,
     format,
@@ -1873,7 +1913,8 @@ def file_dataset(
                     list(ds.get_fragments()), schema, ds.format, ds.filesystem
                 )
             return ds
-        ds = dataset(fs_path, schema=schema, filesystem=fs, **kw)
+        ds_path, fs = _resolve_csv_zst(fs_path, fs, kw.get("format"))
+        ds = dataset(ds_path, schema=schema, filesystem=fs, **kw)
         check_format_version(file.path, format_version(ds.schema))
         return ds
     except BaseException:
@@ -1962,7 +2003,7 @@ def tabular_generator(
         file_schema=file_schema,
         **kwargs,
     )
-    from datachain.lib.arrow_native import plan_native_parquet
+    from datachain.lib.arrow_native import plan_native_files
 
     full_schema = schema or file_schema or (ordered[0] if ordered else None)
     schemas_checked = ordered is not None or uniform_schema
@@ -1975,7 +2016,7 @@ def tabular_generator(
             ("delta with explicit output requires uniform_schema=True",),
         )
     else:
-        gen.native_plan, gen.native_decline_reasons = plan_native_parquet(
+        gen.native_plan, gen.native_decline_reasons = plan_native_files(
             gen,
             out,
             full_schema,
