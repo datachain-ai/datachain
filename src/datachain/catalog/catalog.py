@@ -22,6 +22,7 @@ from sqlalchemy import Column
 from datachain.cache import Cache
 from datachain.checkpoint import Checkpoint, CheckpointStatus
 from datachain.client import Client
+from datachain.client.fsspec import is_cloud_uri
 from datachain.data_storage.schema import parts_table_name
 from datachain.dataset import (
     DATASET_PREFIX,
@@ -2374,6 +2375,11 @@ class Catalog:
         This function copies files from cloud sources to local destination directory
         If cloud source is not indexed, or has expired index, it runs indexing
         """
+        if is_cloud_uri(output):
+            raise ValueError(
+                f"Cannot copy to '{output}': the destination must be a local path. "
+                "Use DataChain.to_storage() to write files to cloud storage."
+            )
         node_groups = self.enlist_sources_grouped(
             sources,
             update,
