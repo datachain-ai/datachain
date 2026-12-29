@@ -60,6 +60,7 @@ class FileScanPlan:
 
     columns: tuple[FileScanColumn, ...]
     hive: tuple[FileScanColumn, ...]
+    validate_only: tuple[FileScanColumn, ...] = ()
     format: str = "parquet"
     format_options: tuple[tuple[str, Any], ...] = ()
     stored_rand: bool = False
