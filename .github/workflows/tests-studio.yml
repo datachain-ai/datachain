@@ -25,7 +25,7 @@ jobs:
     strategy:
       matrix:
         pyv: ['3.13']
-        group: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        group: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     services:
       postgres:
         image: postgres:16.3
@@ -172,7 +172,7 @@ jobs:
           PYTHONPATH="$(pwd)/..:${PYTHONPATH}"
           pytest
           --config-file=pyproject.toml -rs
-          --splits=12 --group=${{ matrix.group }} --durations-path=../.github/.test_durations
+          --splits=16 --group=${{ matrix.group }} --durations-path=../.github/.test_durations
           --splitting-algorithm=least_duration
           --benchmark-skip
           tests ../datachain/tests
