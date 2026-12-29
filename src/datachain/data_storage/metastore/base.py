@@ -872,6 +872,14 @@ class AbstractMetastore(ABC, Serializable):
     def list_jobs_by_ids(self, ids: list[str]) -> Iterator[Job]:
         """Lists jobs by ids."""
 
+    def has_active_jobs_in_run_group(self, run_group_id: str) -> bool:
+        """Return True if any non-finished job exists in ``run_group_id``."""
+        return True
+
+    def list_job_ids_by_run_group(self, run_group_id: str) -> list[str]:
+        """Return all job IDs belonging to ``run_group_id``."""
+        return []
+
     @abstractmethod
     def create_job(
         self,
@@ -2952,6 +2960,23 @@ class AbstractDBMetastore(AbstractMetastore):
         query = self._jobs_query().where(self._jobs.c.id.in_(ids))
         yield from self._parse_jobs(self.db.execute(query))
 
+    def has_active_jobs_in_run_group(self, run_group_id: str) -> bool:
+        """Return True if any non-finished job exists in ``run_group_id``."""
+        query = (
+            self._jobs_select(f.count(self._jobs.c.id))
+            .where(self._jobs.c.run_group_id == run_group_id)
+            .where(~self._jobs.c.status.in_(JobStatus.finished()))
+        )
+        rows = list(self.db.execute(query))
+        return bool(rows and rows[0][0] > 0)
+
+    def list_job_ids_by_run_group(self, run_group_id: str) -> list[str]:
+        """Return all job IDs belonging to ``run_group_id``."""
+        query = self._jobs_select(self._jobs.c.id).where(
+            self._jobs.c.run_group_id == run_group_id
+        )
+        return [str(r[0]) for r in self.db.execute(query)]
+
     def get_last_job_by_name(
         self, name: str, is_remote_execution: bool = False
     ) -> "Job | None":
@@ -3044,7 +3069,7 @@ class AbstractDBMetastore(AbstractMetastore):
             .where(
                 and_(
                     self._jobs.c.run_group_id == run_group_id,
-                    self._checkpoints.c.status != CheckpointStatus.DELETED,
+                    self._checkpoints.c.status == CheckpointStatus.ACTIVE,
                     self._checkpoints.c.created_at >= ttl_threshold,
                 )
             )
@@ -3631,7 +3656,8 @@ class AbstractDBMetastore(AbstractMetastore):
         inactive_group_ids = [
             gid
             for gid in run_group_ids
-            if not self._has_active_checkpoints_in_run_group(gid, ttl_threshold)
+            if not self.has_active_jobs_in_run_group(gid)
+            and not self._has_active_checkpoints_in_run_group(gid, ttl_threshold)
         ]
 
         return checkpoints, inactive_group_ids

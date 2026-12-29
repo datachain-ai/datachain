@@ -4209,7 +4209,44 @@ class DatasetQuery:
             query.cleanup()
         return query
 
+    def _try_stage_unmodified_parquet(self) -> tuple[Any, list[Column]] | None:
+        """Fast-path `.save()` on an unmodified managed Parquet dataset via hardlink."""
+        warehouse = self.catalog.warehouse
+        if (
+            self.steps
+            or self.starting_step is None
+            or self.starting_step.is_external
+            or self.delta_spec is not None
+            or self._is_chunked()
+        ):
+            return None
+        ds = self.starting_step.dataset
+        ver = self.starting_step.dataset_version
+        dv = ds.get_version(ver)
+        if dv.is_external or dv.status != DatasetStatus.COMPLETE:
+            return None
+        tbl_name = warehouse.dataset_table_name(ds, ver)
+        src_pq = warehouse.dataset_parquet_path(tbl_name)
+        if not src_pq or not os.path.isfile(src_pq):
+            return None
+        dr = warehouse.dataset_rows(ds, ver)
+        cols = [
+            c if isinstance(c, Column) else Column(c.name, c.type)
+            for c in dr.table.columns
+        ]
+        if (
+            self.starting_step._added_file_columns(dr.table)
+            or all(c.name == "sys__id" for c in cols)
+            or (staged := warehouse.stage_dataset_from_parquet(src_pq)) is None
+        ):
+            return None
+        self.starting_step._record_access()
+        self.dependencies = {(ds, ver)}
+        return staged, cols
+
     def _stage_for_save(self) -> tuple[Any, list[Column]]:
+        if (staged := self._try_stage_unmodified_parquet()) is not None:
+            return staged
         warehouse = self.catalog.warehouse
 
         def _stage_query(

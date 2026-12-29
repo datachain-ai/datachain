@@ -701,6 +701,14 @@ class AbstractWarehouse(ABC, Serializable):
             *[sa.Column(c.name, c.type) for c in old_table.columns],
         )
 
+    def dataset_parquet_path(self, table_name: str) -> str | None:
+        """Return the managed Parquet file path for ``table_name``, or ``None``."""
+        return None
+
+    def stage_dataset_from_parquet(self, src_pq: str) -> Any | None:
+        """Stage an immutable managed Parquet file directly, or return ``None``."""
+        return None
+
     def stage_dataset_from_query(
         self,
         query: sa.Select,
@@ -1408,6 +1416,21 @@ class AbstractWarehouse(ABC, Serializable):
         Returns the number of removed files/directories.
         """
         return 0
+
+    def has_checkpoint_storage(self, run_group_id: str) -> bool:
+        """Return whether warehouse checkpoint storage exists for ``run_group_id``."""
+        return False
+
+    def cleanup_run_group_checkpoints(
+        self,
+        run_group_id: str,
+        checkpoints: Sequence["Checkpoint"],
+        *,
+        check_active: Callable[[], bool],
+        before_drop: Callable[[list["Checkpoint"]], None] | None = None,
+    ) -> list["Checkpoint"]:
+        """Clean up UDF checkpoint tables for a finished run group under locking."""
+        return []
 
     def cleanup_checkpoint_tables(
         self,

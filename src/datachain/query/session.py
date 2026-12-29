@@ -308,6 +308,14 @@ class Session:
             connections.callback(catalog.warehouse.close_on_exit)
             yield catalog
 
+    def _metastore_db_missing(self) -> bool:
+        db_file = getattr(getattr(self.catalog.metastore, "db", None), "db_file", None)
+        return (
+            isinstance(db_file, str)
+            and db_file != ":memory:"
+            and not os.path.exists(db_file)
+        )
+
     @classmethod
     def _finalize_job_at_exit(cls) -> None:
         if cls._JOB_SESSION is not None:
@@ -320,10 +328,20 @@ class Session:
             and Session._OWNS_JOB
             and Session._JOB_STATUS == JobStatus.RUNNING
         ):
+            if self._metastore_db_missing():
+                Session._JOB_STATUS = JobStatus.COMPLETE
+                return
             with self._job_catalog() as catalog:
                 catalog.metastore.set_job_status(
                     Session._CURRENT_JOB.id, JobStatus.COMPLETE
                 )
+                try:
+                    catalog.cleanup_completed_job_checkpoints(Session._CURRENT_JOB)
+                except Exception:
+                    logger.debug(
+                        "Failed to clean up completed job checkpoints",
+                        exc_info=True,
+                    )
             Session._JOB_STATUS = JobStatus.COMPLETE
 
     def _finalize_job_as_canceled(self):
@@ -333,6 +351,9 @@ class Session:
             and Session._OWNS_JOB
             and Session._JOB_STATUS == JobStatus.RUNNING
         ):
+            if self._metastore_db_missing():
+                Session._JOB_STATUS = JobStatus.CANCELED
+                return
             with self._job_catalog() as catalog:
                 catalog.metastore.set_job_status(
                     Session._CURRENT_JOB.id, JobStatus.CANCELED
@@ -346,6 +367,9 @@ class Session:
             and Session._OWNS_JOB
             and Session._JOB_STATUS == JobStatus.RUNNING
         ):
+            if self._metastore_db_missing():
+                Session._JOB_STATUS = JobStatus.FAILED
+                return
             error_stack = "".join(traceback.format_exception(exc_type, exc_value, tb))
             with self._job_catalog() as catalog:
                 catalog.metastore.set_job_status(

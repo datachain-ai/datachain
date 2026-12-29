@@ -105,9 +105,12 @@ class RowCodec:
             value = row[i]
             if type(value) in kept:
                 continue
+            encoded = self._encode_one(i, codec, value)
+            if encoded is value:
+                continue
             if values is None:
                 values = list(row)
-            values[i] = self._encode_one(i, codec, value)
+            values[i] = encoded
         if values is not None:
             return tuple(values)
         return row if type(row) is tuple else tuple(row)
@@ -250,6 +253,12 @@ def normalize_utc_datetime(value: datetime) -> datetime:
     if type(normalized) is not datetime:
         return datetime.combine(normalized.date(), normalized.time(), tzinfo=UTC)
     return normalized
+
+
+def encode_utc_datetime(value: Any) -> datetime:
+    if type(value) is datetime and value.tzinfo is UTC:
+        return value
+    return normalize_utc_datetime(check_scalar(datetime, "DateTime", value))
 
 
 _MIN_DATETIME_US = -62_135_596_800_000_000  # 0001-01-01 00:00:00
