@@ -1,16 +1,24 @@
 import random
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from typing import TYPE_CHECKING
+from datetime import datetime
+from typing import TYPE_CHECKING, Any, get_args, get_origin
 from uuid import uuid4
 
 import sqlalchemy as sa
 from attrs import evolve, field, frozen
 
+from datachain.data_storage.codec import (
+    encode_scalar_arrow_column,
+    encode_utc_timestamp_column,
+)
 from datachain.error import RowEncodeError
 from datachain.lib.convert.flatten import classify_field, flatten_value, union_layout
-from datachain.lib.convert.values_to_tuples import values_to_tuples
-from datachain.lib.data_model import dict_to_data_model
-from datachain.lib.dc.records import _validate_schema
+from datachain.lib.convert.values_to_tuples import (
+    infer_and_validate_values,
+    values_to_tuples,
+)
+from datachain.lib.data_model import dict_to_data_model, unwrap_optional
+from datachain.lib.dc.records import _validate_schema, maybe_create_arrow_dataset
 from datachain.lib.dc.utils import OutputType, Sys
 from datachain.lib.settings import Settings
 from datachain.lib.signal_schema import SignalSchema, _resolve_compat_annotation
@@ -22,6 +30,8 @@ from datachain.query.schema import DEFAULT_DELIMITER
 from datachain.telemetry import telemetry
 
 if TYPE_CHECKING:
+    import pyarrow as pa
+
     from datachain.catalog import Catalog
     from datachain.lib.data_model import DataType
     from datachain.query.dataset import QueryGenerator, QueryState, StepResult
@@ -81,6 +91,118 @@ class _ValuesStep(Step):
 
     def hash_inputs(self) -> str:
         return f"{self._id}:{self.chunk}" if self.chunk is not None else self._id
+
+
+_ARROW_SCALARS = frozenset({str, int, float, bool, bytes, datetime})
+_ARROW_VALUES_MIN_ROWS = 1000
+
+
+def _unwrap_supported_type(anno: Any) -> tuple[type, bool, bool] | None:
+    """Return ``(scalar_type, is_list, is_optional)`` if supported by Arrow
+    ingestion, else ``None``.
+    """
+    inner, is_opt = unwrap_optional(anno)
+    if inner in _ARROW_SCALARS:
+        return inner, False, is_opt
+    if get_origin(inner) is list:
+        args = get_args(inner)
+        if len(args) == 1 and args[0] in _ARROW_SCALARS:
+            return args[0], True, is_opt
+    return None
+
+
+def _py_types_ok(kinds: set[type], scalar_type: type) -> bool:
+    if scalar_type is datetime:
+        return all(t is type(None) or issubclass(t, datetime) for t in kinds)
+    allowed = (
+        {float, int, type(None)} if scalar_type is float else {scalar_type, type(None)}
+    )
+    return kinds <= allowed
+
+
+def _encode_scalar_values(
+    arr: "pa.Array", scalar_type: type, *, fill_float_nan: bool
+) -> "pa.Array | None":
+    from datachain.lib.arrow_io import fill_non_nullable_float
+
+    encoded = (
+        encode_utc_timestamp_column(arr, floor_ns=True)
+        if scalar_type is datetime
+        else encode_scalar_arrow_column(scalar_type, arr)
+    )
+    if encoded is None:
+        return None
+    if fill_float_nan:
+        encoded = fill_non_nullable_float(encoded)
+    return encoded
+
+
+def _list_values_to_arrow(vals: Sequence, scalar_type: type) -> "pa.Array | None":
+    import pyarrow as pa
+
+    from datachain.lib.arrow_io import map_list_values
+
+    if not all(el is None or isinstance(el, list) for el in vals):
+        return None
+    inner_kinds = {type(x) for el in vals if el is not None for x in el}
+    if not _py_types_ok(inner_kinds, scalar_type):
+        return None
+    arr = pa.array(vals, from_pandas=False)
+    if pa.types.is_null(arr.type):
+        elem = _encode_scalar_values(pa.nulls(0), scalar_type, fill_float_nan=False)
+        return None if elem is None else arr.cast(pa.list_(elem.type))
+    if not (pa.types.is_list(arr.type) or pa.types.is_large_list(arr.type)):
+        return None
+    return map_list_values(
+        arr,
+        lambda v: _encode_scalar_values(v, scalar_type, fill_float_nan=False),
+        recursive=False,
+    )
+
+
+def _values_to_arrow(
+    fr_map: dict[str, Sequence],
+    output: dict[str, "DataType"],
+    *,
+    allow_float_null: bool = False,
+) -> "pa.Table | None":
+    import pyarrow as pa
+
+    arrays: list[Any] = []
+    names = list(output)
+    for name in names:
+        if (spec := _unwrap_supported_type(output[name])) is None:
+            return None
+        scalar_type, is_list, is_opt = spec
+        vals = fr_map[name]
+        try:
+            if is_list:
+                arr = _list_values_to_arrow(vals, scalar_type)
+            else:
+                if not (
+                    isinstance(vals, range) and scalar_type in (int, float)
+                ) and not _py_types_ok(set(map(type, vals)), scalar_type):
+                    return None
+                arr = _encode_scalar_values(
+                    pa.array(vals, from_pandas=False),
+                    scalar_type,
+                    fill_float_nan=scalar_type is float
+                    and not is_opt
+                    and not allow_float_null,
+                )
+        except (pa.ArrowException, TypeError, ValueError, OverflowError):
+            return None
+        if arr is None:
+            return None
+        if (
+            not is_opt
+            and not allow_float_null
+            and (is_list or scalar_type is not float)
+            and arr.null_count > 0
+        ):
+            return None
+        arrays.append(arr)
+    return pa.Table.from_arrays(arrays, names=names)
 
 
 def read_values(
@@ -157,7 +279,35 @@ def read_values(
     """
     from .datachain import DataChain
 
-    _, flat_schema, tuples = values_to_tuples(output, **fr_map)
+    resolved_output, length = infer_and_validate_values(output, **fr_map)
+    fr_map = {
+        k: v if isinstance(v, (tuple, range)) else list(v) for k, v in fr_map.items()
+    }
+    if (
+        length >= _ARROW_VALUES_MIN_ROWS
+        and (
+            chain := maybe_create_arrow_dataset(
+                lambda: (
+                    (tbl, resolved_output)
+                    if (
+                        tbl := _values_to_arrow(
+                            fr_map, resolved_output, allow_float_null=bool(column)
+                        )
+                    )
+                    is not None
+                    else None
+                ),
+                column=column,
+                session=session,
+                settings=settings,
+                in_memory=in_memory,
+            )
+        )
+        is not None
+    ):
+        return chain
+
+    _, flat_schema, tuples = values_to_tuples(resolved_output, **fr_map)
     flat_schema = {k: _resolve_compat_annotation(v) for k, v in flat_schema.items()}
     needs_flatten = bool(column) or any(
         union_layout(t) is not None or classify_field(t).is_model
