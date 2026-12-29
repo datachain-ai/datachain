@@ -13,7 +13,9 @@ import datachain as dc
 
 chain = dc.read_storage("s3://bucket/data/").filter(dc.C("file.size") > 0)
 
-# To pandas DataFrame
+# To PyArrow Table or pandas DataFrame
+table = chain.to_arrow()
+table = chain.to_arrow("file.path", "file.size")
 df = chain.to_pandas()
 
 # To Parquet or Lance -- columnar formats, efficient for large datasets
@@ -85,7 +87,11 @@ parts = chain.to_parquet("s3://bucket/events", partition_cols=["year", "month"])
 
 ### Native exports
 
-Locally on DuckDB, single-file `to_parquet()`, `to_csv()`, `to_jsonl()`, and single-file Parquet `save(..., to=...)` stream directly through DuckDB `COPY TO` (staging locally before atomic local move or cloud upload) with byte/schema parity to the Python writers. Unsupported options or shapes — such as directory/sharded/partitioned Parquet, non-ZSTD Parquet `compression=`, custom CSV `quoting=`/`lineterminator=`, union or optional `DataModel` columns, or binary buffer targets — fall back transparently to Python. Control with `.settings(native_scan="auto" | "off" | "require")` or `DATACHAIN_NATIVE_SCAN`.
+Locally on DuckDB, single-file `to_parquet()`, `to_csv()`, `to_jsonl()`, and single-file Parquet `save(..., to=...)` stream directly through DuckDB `COPY TO` (staging locally before atomic local move or cloud upload) with byte/schema parity to the Python writers. Unsupported options or shapes — such as directory/sharded/partitioned Parquet, non-ZSTD Parquet `compression=`, custom CSV `quoting=`/`lineterminator=`, union or optional `DataModel` columns, or binary buffer targets — fall back transparently to Python. Control with `.settings(native_scan="auto" | "off" | "require")` or `DATACHAIN_NATIVE_SCAN` (when `"require"` is declined, `dc.NativeScanDeclined` is raised).
+
+### Arrow and pandas exports
+
+`to_arrow(*cols, include_hidden=True)` returns a `pyarrow.Table` with dotted leaf column names (e.g., `file.path`, `file.size`). On DuckDB, `to_arrow()` and `to_pandas()` (with default `as_object=False`) fetch columns directly through Apache Arrow without row-by-row Python materialization (complex `JSON`/`Array` columns still convert to Python objects in `to_pandas()`). Other warehouses fall back to the Python row iterator transparently.
 
 ### CSV formatting
 
@@ -211,6 +217,8 @@ scores = chain.to_values("score")  # -> [0.9, 0.7, 0.3]
 # Multiple columns as tuples
 rows = chain.to_list("file", "label")  # -> [(File, "cat"), (File, "dog")]
 ```
+
+On DuckDB, `to_values()` and `to_list()` automatically use the Arrow-backed extraction path for plain non-model columns (scalars, lists, and dicts) when `pyarrow` is already imported (while keeping `pyarrow` lazily imported otherwise).
 
 For processing chain results, prefer `map()`/`flat_map()` over extracting and looping; they preserve parallelism and lineage.
 
