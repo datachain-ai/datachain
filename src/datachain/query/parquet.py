@@ -263,12 +263,11 @@ def _narrow_plan(plan: FileScanPlan, effective: set[str]) -> FileScanPlan:
         if any(
             k == plan.source_col_name or k.startswith(src_prefix) for k in effective
         ):
-            raise NativeScanDeclined(
-                (
-                    "source=True requires Python reader; pass source=False or "
-                    ".select(...) for native file scan",
-                )
+            msg = (
+                "source=True requires Python reader; pass source=False or "
+                ".select(...) for native file scan"
             )
+            raise NativeScanDeclined((msg,))
     return replace(
         plan,
         columns=tuple(c for c in plan.columns if c.name in effective),
