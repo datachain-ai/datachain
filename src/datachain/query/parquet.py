@@ -25,7 +25,12 @@ from fsspec.implementations.local import LocalFileSystem
 from sqlalchemy.sql.selectable import Select
 
 from datachain.error import DataChainError
-from datachain.lib.arrow_native import FileScanColumn, FileScanPlan, hive_type_spec
+from datachain.lib.arrow_native import (
+    FileScanColumn,
+    FileScanPlan,
+    NativeScanSpec,
+    hive_type_spec,
+)
 from datachain.lib.file import File, FileChangedError
 from datachain.lib.parquet_urls import redact_url_secrets, resolve_http_access
 from datachain.lib.settings import NATIVE_SCAN_MODES, NativeScanMode, SettingsError
@@ -35,10 +40,48 @@ from datachain.sql import types as dc_types
 from datachain.utils import TIME_ZERO, safe_closing
 
 if TYPE_CHECKING:
-    from datachain.lib.arrow import ArrowGenerator
     from datachain.query.dataset import DatasetQuery, RowGenerator, Step, StepResult
 
 logger = logging.getLogger("datachain")
+
+
+@dataclass(frozen=True)
+class _FormatRules:
+    detect_text_compression: bool = False
+    check_csv_headers: bool = False
+    supports_file_row_number: bool = False
+    file_row_number_conflict: bool = False
+    validate_dropped_cols: bool = False
+    validate_unprojected_cols: bool = False
+    reraise_null_errors: bool = False
+    redact_scan_error: bool = False
+
+
+_FORMAT_RULES: dict[str, _FormatRules] = {
+    "parquet": _FormatRules(
+        supports_file_row_number=True,
+        file_row_number_conflict=True,
+        reraise_null_errors=True,
+    ),
+    "csv": _FormatRules(
+        detect_text_compression=True,
+        check_csv_headers=True,
+        supports_file_row_number=True,
+        validate_unprojected_cols=True,
+        redact_scan_error=True,
+    ),
+    "jsonl": _FormatRules(
+        detect_text_compression=True,
+        validate_dropped_cols=True,
+        redact_scan_error=True,
+    ),
+}
+_DEFAULT_FORMAT_RULES = _FormatRules()
+
+
+def _format_rules(fmt: str) -> _FormatRules:
+    return _FORMAT_RULES.get(fmt, _DEFAULT_FORMAT_RULES)
+
 
 NATIVE_SCAN_ENV_VAR = "DATACHAIN_NATIVE_SCAN"
 DEFAULT_BATCH_MAX_FILES = 1000
@@ -558,16 +601,19 @@ def _iter_manifest_files(
                     idx += 1
                 last_modified = raw_row[idx] if has_lm else TIME_ZERO
                 compression = "uncompressed"
-                if plan.format == "csv":
+                rules = _format_rules(plan.format)
+                if rules.detect_text_compression:
                     detected = _detect_text_compression(path)
                     if (
                         detected is None
                         or detected not in wh.supported_native_compressions
                     ):
                         safe_p = redact_url_secrets(path)
-                        raise NativeScanDeclined(
-                            (f"compressed CSV {safe_p!r} requires Python",)
+                        msg = (
+                            f"compressed {plan.format.upper()} {safe_p!r} "
+                            "requires Python"
                         )
+                        raise NativeScanDeclined((msg,))
                     compression = detected
                 uri = f"{source}/{path}"
                 f = File(
@@ -626,7 +672,7 @@ def _iter_manifest_files(
                     else pf
                     for pf in page_files
                 ]
-            if plan.format == "csv":
+            if _format_rules(plan.format).check_csv_headers:
                 _check_csv_headers(page_files, plan)
             for pf in page_files:
                 assert pf.file is not None
@@ -653,6 +699,7 @@ def _narrow_plan(
     """Narrow ``plan`` to ``effective`` columns; append projected
     ``source.file.*`` / ``source.kwargs`` into ``plan.hive`` and map
     ``source.index`` to ``plan.source_index_col`` when supported."""
+    rules = _format_rules(plan.format)
     meta_cols: list[FileScanColumn] = []
     meta_attrs: list[tuple[str, str]] = []
     source_index_col: str | None = None
@@ -679,7 +726,7 @@ def _narrow_plan(
                             f"for native {plan.format} scan"
                         )
                         raise NativeScanDeclined((msg,))
-                    if plan.format == "parquet" and "file_row_number" in {
+                    if rules.file_row_number_conflict and "file_row_number" in {
                         n.lower() for n in plan.physical_names
                     }:
                         msg = (
@@ -695,16 +742,23 @@ def _narrow_plan(
                     f".select(...) for native {plan.format} scan"
                 )
                 raise NativeScanDeclined((msg,))
+    kept_cols = tuple(c for c in plan.columns if c.name in effective)
+    validate_only = (
+        (*plan.validate_only, *(c for c in plan.columns if c.name not in effective))
+        if rules.validate_dropped_cols
+        else plan.validate_only
+    )
     narrowed = replace(
         plan,
-        columns=tuple(c for c in plan.columns if c.name in effective),
+        columns=kept_cols,
+        validate_only=validate_only,
         hive=(*(h for h in plan.hive if h.name in effective), *meta_cols),
         source_col_name=None,
         source_index_col=source_index_col,
     )
     if (
         supports_file_row_number
-        and narrowed.format == "parquet"
+        and rules.file_row_number_conflict
         and narrowed.hive
         and "file_row_number" in {n.lower() for n in narrowed.physical_names}
     ):
@@ -840,8 +894,9 @@ def _materialize_batches(
                             redact_url_secrets(str(v_exc)),
                         )
                     msg = str(exc)
+                    rules = _format_rules(plan.format)
                     if not isinstance(exc, FileChangedError) and (
-                        plan.format != "parquet"
+                        not rules.reraise_null_errors
                         or (
                             "NULL value in non-nullable" not in msg
                             and "NULL sys.rand" not in msg
@@ -851,7 +906,7 @@ def _materialize_batches(
                         reason = (
                             f"{kind} native {plan.format} scan failed: "
                             f"{type(exc).__name__}"
-                            if plan.format in ("csv", "jsonl")
+                            if rules.redact_scan_error
                             else f"{kind} native scan failed: {redact_url_secrets(msg)}"
                         )
                         raise NativeScanDeclined(
@@ -876,8 +931,7 @@ def _materialize_batches(
 
 
 def execute_native_file_scan(
-    plan: FileScanPlan | None,
-    decline_reasons: Sequence[str],
+    spec: NativeScanSpec,
     step: "RowGenerator",
     result: "StepResult",
     later_steps: Sequence["Step"],
@@ -885,11 +939,6 @@ def execute_native_file_scan(
     query: "DatasetQuery",
     temp_tables: list[str],
     sys_observable: bool = False,
-    has_pushed_filter: bool = False,
-    delta_key: Sequence[tuple[str, str]] | None = None,
-    delta_key_presence: Any = None,
-    source_kwargs: Mapping[str, Any] | None = None,
-    projectable: bool = True,
 ) -> "StepResult | None":
     """Shared orchestrator for warehouse-native file scans (Parquet, CSV, JSONL)."""
     from datachain.query.dataset import step_result
@@ -899,31 +948,33 @@ def execute_native_file_scan(
         return None
 
     warehouse = query.catalog.warehouse
+    plan = spec.plan
     try:
         if not warehouse.supports_native_scan:
             wh_name = type(warehouse).__name__
             raise NativeScanDeclined((f"warehouse {wh_name} does not support native",))
         if plan is None:
-            raise NativeScanDeclined(decline_reasons or ("not eligible",))
+            raise NativeScanDeclined(spec.decline_reasons or ("not eligible",))
         if plan.format not in warehouse.supported_native_formats:
             wh_name = type(warehouse).__name__
             raise NativeScanDeclined(
                 (f"warehouse {wh_name} does not support native {plan.format!r} scan",)
             )
-        if has_pushed_filter and (
+        if spec.has_pushed_filter and (
             sys_observable or any(_names_sys(s.used_columns()) for s in later_steps)
         ):
             raise NativeScanDeclined(
                 ("pushed filter with observable sys.id requires Python reader",)
             )
 
+        rules = _format_rules(plan.format)
         outputs = dict(step.udf.output)
         req = build_request(
             later_steps, outputs, table=query.table, uses_sys=sys_observable
         )
         requested = req.columns if req is not None else None
         effective = set(kept_signals(outputs, requested))
-        if not projectable and plan.format == "csv":
+        if not spec.projectable and rules.validate_unprojected_cols:
             effective |= {c.name for c in plan.columns}
         narrowed, meta_cols = _narrow_plan(
             plan,
@@ -931,18 +982,17 @@ def execute_native_file_scan(
             requested,
             supports_file_row_number=(
                 warehouse.supports_native_file_row_number
-                and plan.format in ("parquet", "csv")
+                and rules.supports_file_row_number
             ),
         )
-        if delta_key_presence or any(
-            out_c != f"{plan.source_col_name}__{in_c}"
-            for in_c, out_c in (delta_key or ())
+        if spec.delta_key_presence or any(
+            out_c != f"{plan.source_col_name}__{in_c}" for in_c, out_c in spec.delta_key
         ):
             raise NativeScanDeclined(
                 ("unverified delta_key mapping requires Python reader",)
             )
         source_kwargs_json = (
-            json.dumps(source_kwargs or {}, separators=(",", ":"))
+            json.dumps(spec.source_kwargs or {}, separators=(",", ":"))
             if any(attr == "kwargs" for _, attr in meta_cols)
             else "{}"
         )
@@ -986,35 +1036,27 @@ def execute_native_file_scan(
     return step_result(q_scan, table.c, dependencies=result.dependencies)
 
 
-def try_native_file_scan(
-    gen: "ArrowGenerator",
-    step: "RowGenerator",
-    result: "StepResult",
-    later_steps: Sequence["Step"],
+def try_native_file_scan_apply(
+    udf: Any,
+    step: Any,
+    result: Any,
+    later_steps: Any,
     *,
-    query: "DatasetQuery",
+    query: Any,
     temp_tables: list[str],
     sys_observable: bool = False,
-) -> "StepResult | None":
-    """Attempt to materialize an ``ArrowGenerator`` step via warehouse-native
-    ``insert_native_files`` batches into a DataChain output table."""
-    from datachain.lib.arrow_native import _is_csv_format
-
-    fmt = gen.kwargs.get("format")
-    if fmt != "parquet" and not _is_csv_format(fmt):
+) -> Any:
+    if resolve_native_scan_mode(query.ext_settings) == "off":
+        return None
+    spec_fn = getattr(udf, "native_scan_spec", None)
+    if spec_fn is None or (spec := spec_fn()) is None:
         return None
     return execute_native_file_scan(
-        gen.native_plan,
-        gen.native_decline_reasons,
+        spec,
         step,
         result,
         later_steps,
         query=query,
         temp_tables=temp_tables,
         sys_observable=sys_observable,
-        has_pushed_filter=gen.filter is not None,
-        delta_key=gen.delta_key,
-        delta_key_presence=gen.delta_key_presence,
-        source_kwargs=gen._source_kwargs(),
-        projectable=gen.projectable,
     )
