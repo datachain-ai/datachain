@@ -56,7 +56,8 @@ dependencies = [
   "dvc-studio-client>=0.24.0,<1",
   "tabulate",
   "websockets",
-  "litellm>=1.103.1,<2"
+  "litellm>=1.103.1,<2",
+  "duckdb>=1.5.0"
 ]
 
 [project.optional-dependencies]
@@ -217,7 +218,6 @@ exclude_lines = [
   "if TYPE_CHECKING:",
   "raise NotImplementedError",
   "raise AssertionError",
-  "if self.dialect == .sqlite.",
   "@overload"
 ]
 
@@ -239,7 +239,7 @@ disable_error_code = "annotation-unchecked"
 files = ["src", "tests"]
 
 [tool.codespell]
-ignore-words-list = "cachable"
+ignore-words-list = "cachable,froms"
 skip = ["CODE_OF_CONDUCT.rst", "examples/**/*.ipynb", "tests/examples/wds_data.py"]
 
 [tool.ruff]

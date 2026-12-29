@@ -657,6 +657,11 @@ def _compile_binary_literal_clickhouse(element, compiler, **kwargs):
     return f"unhex('{element.hex_value}')"
 
 
+@compiles(_BinaryLiteral, "duckdb")
+def _compile_binary_literal_duckdb(element, compiler, **kwargs):
+    return f"from_hex('{element.hex_value}')"
+
+
 class _CoalesceFunc(Func):
     """Portable SQL ``COALESCE(a, b, ...)`` with type and nullability inference."""
 
@@ -868,6 +873,13 @@ def _compile_nan_to_null(element, compiler, **kwargs):
     raise NotImplementedError(
         f"Compiler not implemented for {element.name} with dialect {dialect_name!r}"
     )
+
+
+@compiles(_NanToNull, "duckdb")
+def _compile_nan_to_null_duckdb(element, compiler, **kwargs):
+    (col,) = element.clauses
+    col_sql = compiler.process(col, **{**kwargs, "within_columns_clause": False})
+    return f"CASE WHEN isnan({col_sql}) THEN NULL ELSE {col_sql} END"
 
 
 def _coalesce_literal(
