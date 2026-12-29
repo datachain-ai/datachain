@@ -64,13 +64,17 @@ data = dc.read_lance("s3://bucket/table.lance")
 data = dc.read_lance("s3://bucket/shards/*.lance")
 ```
 
-### Direct Parquet ingestion
+### Direct native ingestion (Parquet, CSV, JSONL)
 
-When eligible, `dc.read_parquet()` ingests Parquet files directly into the SQL warehouse (in-memory DuckDB locally, ClickHouse in Studio) without streaming rows through Python. Projection, Hive partition pruning, `source=True`, and `delta=True` work on this path; unsupported shapes (such as heterogeneous schemas or HuggingFace metadata) fall back transparently to the Python reader.
+When eligible, `dc.read_parquet()`, `dc.read_csv()`, and `dc.read_json(..., format="jsonl")` ingest files directly into the SQL warehouse (in-memory DuckDB locally; Parquet also on ClickHouse in Studio) without streaming rows through Python. Unsupported shapes fall back transparently to the Python reader.
 
-- **Many files (`100k+`):** Pass `uniform_schema=True` to inspect only the first file's footer (O(1) discovery instead of opening every file):
+- **Parquet:** Supports column projection, Hive partition pruning, `source=True`, and `delta=True`. Heterogeneous schemas or HuggingFace metadata fall back to Python.
+- **CSV:** Supports `source=True`, typed parsing, and projection; compressed files, custom encodings/escape characters, or mismatched headers fall back to Python.
+- **JSONL (`format="jsonl"`):** Supports flat Pydantic models with scalar or `list[scalar]` fields directly in DuckDB; nested models, `dict` fields, `jmespath`, `nrows`, custom validators/serializers, or compressed files fall back to Python.
+- **Many files (`100k+`):** Pass `uniform_schema=True` to `read_parquet()` or `read_csv()` to inspect only the first file for schema discovery (avoiding multi-file schema sampling; CSV ingestion still validates file headers):
   ```python
   data = dc.read_parquet("s3://bucket/logs/*.parquet", uniform_schema=True)
+  labels = dc.read_csv("s3://bucket/labels/*.csv", uniform_schema=True)
   ```
 - **Control & remote DuckDB reads:** Override per chain with `.settings(native_scan="auto" | "off" | "require")` or via `DATACHAIN_NATIVE_SCAN`. Remote S3/GCS/HTTPS direct reads in DuckDB use `httpfs` (`DATACHAIN_DUCKDB_HTTPFS=auto|install|off`; see [Environment Variables](env.md#duckdb-and-parquet)).
 

@@ -2,11 +2,12 @@
 
 import base64
 import csv
+import logging
 import math
 import os
 import shutil
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -47,6 +48,8 @@ if TYPE_CHECKING:
     from datachain.lib.dc.datachain import DataChain
     from datachain.lib.external import ExternalDatasetWrite
 
+logger = logging.getLogger("datachain")
+
 _PARQUET_SCALAR_SQL: dict[pa.DataType, str] = {
     pa.int64(): "BIGINT",
     pa.float64(): "DOUBLE",
@@ -61,6 +64,7 @@ _CSV_SCALAR_SQL: dict[pa.DataType, str] = {
     pa.float64(): "DOUBLE",
     pa.string(): "VARCHAR",
     pa.bool_(): "BOOLEAN",
+    pa.timestamp("us", tz="UTC"): "TIMESTAMPTZ",
 }
 
 _JSONL_SCALAR_SQL: dict[type, str | None] = {
@@ -70,8 +74,10 @@ _JSONL_SCALAR_SQL: dict[type, str | None] = {
     bool: "BOOLEAN",
 }
 
-# Delimiters that can appear inside numbers/booleans or conflict with CSV quoting.
-_CSV_UNSAFE_DELIMITERS = frozenset({'"', "\\", "-", "+", ".", "e", "E", "t", "f"})
+# Delimiters that appear inside numbers/booleans/timestamps or conflict with quoting.
+_CSV_UNSAFE_DELIMITERS = frozenset(
+    {'"', "\\", "-", "+", ".", "e", "E", "t", "f", " ", ":", "Z"}
+)
 
 
 class _DeclineError(Exception):
@@ -103,14 +109,29 @@ def _escape_glob_sql(path: str) -> str:
     )
 
 
-def _col_expr(warehouse: Any, col: Any, duck_type: str | None) -> str:
+def _col_expr(
+    warehouse: Any, col: Any, duck_type: str | None, *, for_csv: bool = False
+) -> str:
     ident = f"__dc_src.{_quote_ident(col.name)}"
     if duck_type == "JSON":
+        s = f"CAST({ident} AS VARCHAR)"
+        empty = "'{}'" if for_csv else "CAST('{}' AS JSON)"
+        is_null = (
+            f"trim({s}) = 'null'"
+            if for_csv
+            else f"json_type(CAST({ident} AS JSON)) = 'NULL'"
+        )
+        val = s if for_csv else f"CAST({ident} AS JSON)"
         return (
             f"CASE WHEN {ident} IS NULL THEN NULL "
-            f"WHEN CAST({ident} AS VARCHAR) = '' THEN CAST('{{}}' AS JSON) "
-            f"WHEN json_type(CAST({ident} AS JSON)) = 'NULL' THEN NULL "
-            f"ELSE CAST({ident} AS JSON) END"
+            f"WHEN {s} = '' THEN {empty} "
+            f"WHEN {is_null} THEN NULL "
+            f"ELSE {val} END"
+        )
+    if for_csv and duck_type == "TIMESTAMPTZ":
+        return (
+            f"strftime(CAST({ident} AS TIMESTAMPTZ) AT TIME ZONE 'UTC', "
+            f"'%Y-%m-%d %H:%M:%S.%fZ')"
         )
     expr = f"CAST({ident} AS {duck_type})" if duck_type else ident
     default = warehouse.column_default(col.type)
@@ -212,9 +233,12 @@ def _flat_plan(
     return _FlatPlan(signal_schema, pa_schema, db_signals, duck_types)
 
 
-def _flat_projections(warehouse: Any, query: "Select", plan: _FlatPlan) -> str:
+def _flat_projections(
+    warehouse: Any, query: "Select", plan: _FlatPlan, *, for_csv: bool = False
+) -> str:
     return ", ".join(
-        f"{_col_expr(warehouse, col, dt_sql)} AS {_quote_ident(f.name)}"
+        f"{_col_expr(warehouse, col, dt_sql, for_csv=for_csv)} "
+        f"AS {_quote_ident(f.name)}"
         for col, f, dt_sql in zip(
             query.selected_columns, plan.pa_schema, plan.duck_types, strict=True
         )
@@ -226,6 +250,8 @@ def _resolve_native_plan(
     target: File | BinaryIO,
     fs_kwargs: dict[str, Any] | None,
     plan_fn: Callable[[], Any],
+    *,
+    fmt: str,
 ) -> Any:
     native_mode = resolve_native_scan_mode(chain._query.ext_settings)
     if native_mode == "off":
@@ -240,6 +266,7 @@ def _resolve_native_plan(
     except _DeclineError as exc:
         if native_mode == "require":
             raise NativeScanDeclined([str(exc)]) from None
+        logger.debug("Native %s export declined: %s", fmt, exc)
         return None
     return result
 
@@ -248,12 +275,13 @@ def _run_native(
     chain: "DataChain",
     target: File | BinaryIO,
     *,
+    fmt: str,
     fs_kwargs: dict[str, Any] | None,
     mode: str,
     plan_fn: Callable[[], tuple[Sequence[Any], Any]],
     write_fn: Callable[[Any, "Select", str], None],
 ) -> File | None:
-    resolved = _resolve_native_plan(chain, target, fs_kwargs, plan_fn)
+    resolved = _resolve_native_plan(chain, target, fs_kwargs, plan_fn, fmt=fmt)
     if resolved is None:
         return None
     assert isinstance(target, File)
@@ -406,7 +434,7 @@ def plan_native_save_parquet(
             export_schema, _PARQUET_SCALAR_SQL, allow_lists=True, allow_json=True
         )
 
-    return _resolve_native_plan(chain, check_target, None, _plan)
+    return _resolve_native_plan(chain, check_target, None, _plan, fmt="save")
 
 
 def _save_projections(warehouse: Any, query: "Select", plan: _FlatPlan) -> str:
@@ -548,9 +576,13 @@ def try_native_export_parquet(
             or max_shard_bytes is not None
         ):
             raise _DeclineError("sharding/row-group byte limits require Python writer")
-        if extra_kwargs:
+        kw = dict(extra_kwargs or {})
+        comp = kw.get("compression")
+        if isinstance(comp, str) and comp.lower() == "zstd":
+            kw.pop("compression")
+        if kw:
             raise _DeclineError(
-                f"extra Parquet options {sorted(extra_kwargs)!r} require Python writer"
+                f"extra Parquet options {sorted(kw)!r} require Python writer"
             )
         p = _flat_plan(
             chain._effective_signals_schema,
@@ -571,7 +603,13 @@ def try_native_export_parquet(
         )
 
     return _run_native(
-        chain, target, fs_kwargs=fs_kwargs, mode=mode, plan_fn=_plan, write_fn=_write
+        chain,
+        target,
+        fmt="parquet",
+        fs_kwargs=fs_kwargs,
+        mode=mode,
+        plan_fn=_plan,
+        write_fn=_write,
     )
 
 
@@ -586,7 +624,7 @@ def try_native_export_csv(
     extra_kwargs: dict[str, Any] | None = None,
 ) -> File | None:
     """Try to export ``chain`` directly to a local CSV file via warehouse COPY."""
-    from datachain.lib.csv_io import csv_write_options
+    from datachain.lib.csv_io import csv_write_options, leaf_annos
 
     kw = dict(extra_kwargs or {})
     # Validate options first so invalid kwargs raise identical ValueError.
@@ -604,15 +642,22 @@ def try_native_export_csv(
         if delim in _CSV_UNSAFE_DELIMITERS or delim.isdigit():
             raise _DeclineError(f"delimiter={delim!r} requires Python CSV writer")
         p = _flat_plan(
-            chain._effective_signals_schema, _CSV_SCALAR_SQL, allow_lists=False
+            chain._effective_signals_schema,
+            _CSV_SCALAR_SQL,
+            allow_lists=False,
+            allow_json=True,
         )
+        if any(isinstance(f.type, pa.JsonType) for f in p.pa_schema):
+            leaf_annos(p.signal_schema, _DeclineError)
         return p.db_signals, p
 
     def _write(plan: _FlatPlan, query: "Select", staged: str) -> None:
         warehouse = chain.session.catalog.warehouse
-        projections = _flat_projections(warehouse, query, plan)
+        projections = _flat_projections(warehouse, query, plan, for_csv=True)
         quoted_cols = [
-            f.name for f in plan.pa_schema if f.type in (pa.string(), pa.float64())
+            f.name
+            for f in plan.pa_schema
+            if f.type in (pa.string(), pa.float64()) or isinstance(f.type, pa.JsonType)
         ]
         delim_sql = sql_str_literal(delim)
         if len(quoted_cols) == len(plan.pa_schema):
@@ -627,16 +672,26 @@ def try_native_export_csv(
         )
         opts = f"HEADER false, DELIMITER {delim_sql}{fq}"
         body_path = staged + ".body"
-        warehouse.copy_query_to_file(query, projections, body_path, "CSV", opts)
-        header_line = (
-            delim.join(_quote_ident(f.name) for f in plan.pa_schema) + "\n"
-        ).encode("utf-8")
-        with open(staged, "wb") as dst, open(body_path, "rb") as src:
-            dst.write(header_line)
-            shutil.copyfileobj(src, dst, 4 << 20)
+        try:
+            warehouse.copy_query_to_file(query, projections, body_path, "CSV", opts)
+            header_line = (
+                delim.join(_quote_ident(f.name) for f in plan.pa_schema) + "\n"
+            ).encode("utf-8")
+            with open(staged, "wb") as dst, open(body_path, "rb") as src:
+                dst.write(header_line)
+                shutil.copyfileobj(src, dst, 4 << 20)
+        finally:
+            with suppress(OSError):
+                os.unlink(body_path)
 
     return _run_native(
-        chain, target, fs_kwargs=fs_kwargs, mode=mode, plan_fn=_plan, write_fn=_write
+        chain,
+        target,
+        fmt="csv",
+        fs_kwargs=fs_kwargs,
+        mode=mode,
+        plan_fn=_plan,
+        write_fn=_write,
     )
 
 
@@ -804,6 +859,7 @@ def try_native_export_jsonl(
     return _run_native(
         chain,
         target,
+        fmt="jsonl",
         fs_kwargs=fs_kwargs,
         mode="overwrite",
         plan_fn=_plan,

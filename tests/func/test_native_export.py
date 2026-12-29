@@ -1271,3 +1271,183 @@ def test_native_save_to_s3_emulator_parity(cloud_test_catalog_upload, version_aw
         dc.read_dataset("s3_sv_n", session=session).order_by("id").to_list(),
         dc.read_dataset("s3_sv_p", session=session).order_by("id").to_list(),
     )
+
+
+def test_native_export_parquet_zstd_compression_allowed(tmp_path, test_session):
+    """Explicit compression='zstd'/'ZSTD' stays native; other codecs/None decline."""
+    chain = dc.read_values(id=[1, 2], s=["a", "b"], session=test_session).order_by("id")
+    for codec in ("zstd", "ZSTD", "Zstd"):
+        p_n = tmp_path / f"native_{codec}.parquet"
+        p_p = tmp_path / f"py_{codec}.parquet"
+        chain.settings(native_scan="require").to_parquet(p_n, compression=codec)
+        chain.settings(native_scan="off").to_parquet(p_p, compression="zstd")
+        _assert_parquet_parity(p_n, p_p, test_session)
+
+    for bad_codec in ("snappy", "gzip", "none", None):
+        with pytest.raises(NativeScanDeclined, match="extra Parquet options"):
+            chain.settings(native_scan="require").to_parquet(
+                tmp_path / f"decl_{bad_codec}.parquet", compression=bad_codec
+            )
+
+
+def test_native_export_csv_timestamp_json_file_and_source_parity(
+    tmp_path, test_session
+):
+    """Native to_csv matches Python byte-for-byte on UTC timestamps, JSON/dict,
+    File (read_storage), and source=True (read_parquet / read_csv)."""
+    csv_dir = tmp_path / "src_dir"
+    csv_dir.mkdir()
+    (csv_dir / "a.csv").write_text("id,name\n1,alice\n2,bob\n", encoding="utf-8")
+    pq_in = tmp_path / "in.parquet"
+    dc.read_values(id=[1, 2], tag=["x", "y"], session=test_session).order_by(
+        "id"
+    ).to_parquet(pq_in)
+
+    # 1. Timestamps + JSON/dict + File with location
+    rich = dc.read_values(
+        id=[1, 2, 3, 4],
+        ts=[
+            dt.datetime(1970, 1, 1, tzinfo=dt.UTC),
+            dt.datetime(2024, 6, 15, 8, 9, 10, 123456, tzinfo=dt.UTC),
+            dt.datetime(1, 1, 1, tzinfo=dt.UTC),
+            None,
+        ],
+        meta=[
+            {"a": 1, "b": "hi,there", "uri": "s3://b/a.tar", "eps": 1e-5, "big": 1e20},
+            {},
+            None,
+            {"nested": [1, True, 'x"y'], "u": "café"},
+        ],
+        f=[
+            File(
+                source="s3://b",
+                path="a.txt",
+                size=10,
+                location=[{"uri": "s3://b/a.tar", "o": 0}],
+            ),
+            File(source="s3://b", path="b.txt", size=20),
+            File(
+                source="s3://b",
+                path="c.txt",
+                size=30,
+                last_modified=dt.datetime(2025, 1, 2, 3, 4, 5, tzinfo=dt.UTC),
+            ),
+            File(source="s3://b", path="d.txt", size=40),
+        ],
+        output={
+            "id": int,
+            "ts": dt.datetime | None,
+            "meta": dict | None,
+            "f": File,
+        },
+        session=test_session,
+    ).order_by("id")
+    p_rn, p_rp = tmp_path / "rich_n.csv", tmp_path / "rich_p.csv"
+    rich.settings(native_scan="require").to_csv(p_rn)
+    rich.settings(native_scan="off").to_csv(p_rp)
+    assert p_rn.read_bytes() == p_rp.read_bytes()
+
+    # 2. read_storage, read_csv(source=True), read_csv(delimiter="/"), read_parquet
+    slash_csv = tmp_path / "slash.csv"
+    slash_csv.write_text("id/name\n1/alice\n2/bob\n", encoding="utf-8")
+    for label, ch in [
+        (
+            "storage",
+            dc.read_storage(csv_dir.as_uri(), session=test_session).order_by(
+                "file.path"
+            ),
+        ),
+        (
+            "csv_src",
+            dc.read_csv(csv_dir.as_uri(), source=True, session=test_session).order_by(
+                "id"
+            ),
+        ),
+        (
+            "csv_slash",
+            dc.read_csv(
+                slash_csv.as_uri(), delimiter="/", source=True, session=test_session
+            )
+            .persist()
+            .order_by("id"),
+        ),
+        (
+            "pq_src",
+            dc.read_parquet(pq_in.as_uri(), source=True, session=test_session).order_by(
+                "id"
+            ),
+        ),
+    ]:
+        p_n = tmp_path / f"{label}_n.csv"
+        p_p = tmp_path / f"{label}_p.csv"
+        ch.settings(native_scan="require").to_csv(p_n)
+        ch.settings(native_scan="off").to_csv(p_p)
+        assert p_n.read_bytes() == p_p.read_bytes(), label
+
+    # 3. Timestamp-colliding delimiters decline cleanly
+    for sep in (" ", ":", "Z"):
+        with pytest.raises(NativeScanDeclined, match="delimiter="):
+            rich.settings(native_scan="require").to_csv(
+                tmp_path / f"sep_{ord(sep)}.csv", delimiter=sep
+            )
+
+    # 4. list[bytes] and dict[str, bytes] decline natively and succeed via Python
+    lb_chain = dc.read_values(
+        id=[1],
+        lb=[[b"raw"]],
+        output={"id": int, "lb": list[bytes]},
+        session=test_session,
+    )
+    with pytest.raises(NativeScanDeclined):
+        lb_chain.settings(native_scan="require").to_csv(tmp_path / "lb_req.csv")
+    lb_auto = tmp_path / "lb_auto.csv"
+    lb_off = tmp_path / "lb_off.csv"
+    lb_chain.settings(native_scan="auto").to_csv(lb_auto)
+    lb_chain.settings(native_scan="off").to_csv(lb_off)
+    assert lb_auto.read_bytes() == lb_off.read_bytes()
+
+    db_chain = dc.read_values(
+        d=[None], output={"d": dict[str, bytes] | None}, session=test_session
+    )
+    with pytest.raises(NativeScanDeclined, match="bytes nested inside JSON"):
+        db_chain.settings(native_scan="require").to_csv(tmp_path / "db_req.csv")
+    db_auto = tmp_path / "db_auto.csv"
+    db_off = tmp_path / "db_off.csv"
+    db_chain.settings(native_scan="auto").to_csv(db_auto)
+    db_chain.settings(native_scan="off").to_csv(db_off)
+    assert db_auto.read_bytes() == db_off.read_bytes()
+
+
+def test_native_export_csv_unlinks_body_before_publish_and_logs_debug_on_decline(
+    tmp_path, test_session, mocker, caplog
+):
+    """staged.body is removed before publish runs, and decline emits a debug log."""
+    import logging
+    import os
+
+    from datachain.client import publish as publish_mod
+
+    chain = dc.read_values(id=[1, 2], s=["a", "b"], session=test_session).order_by("id")
+
+    # Verify .body is already gone when staged_file exits (before publish/move)
+    seen_body_exists: list[bool] = []
+    orig_replace = os.replace
+
+    def _spy_replace(src, dst):
+        seen_body_exists.append(os.path.exists(str(src) + ".body"))
+        return orig_replace(src, dst)
+
+    mocker.patch.object(publish_mod.os, "replace", side_effect=_spy_replace)
+    out = tmp_path / "out.csv"
+    chain.settings(native_scan="require").to_csv(out)
+    assert seen_body_exists == [False]
+    assert not any(p.name.endswith(".body") for p in tmp_path.iterdir())
+
+    # Verify logger.debug on decline in auto mode
+    with caplog.at_level(logging.DEBUG, logger="datachain"):
+        chain.settings(native_scan="auto").to_parquet(
+            tmp_path / "snappy_dbg.parquet", compression="snappy"
+        )
+    assert any(
+        "Native parquet export declined:" in rec.message for rec in caplog.records
+    )
