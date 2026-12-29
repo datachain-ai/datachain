@@ -1434,9 +1434,19 @@ class AbstractWarehouse(ABC, Serializable):
     supports_local_native_export: bool = False
     supports_single_pass_native_copy: bool = False
     supports_arrow_export: bool = False
+    supports_arrow_ingestion: bool = False
 
     def dataset_rows_arrow(self, query: "sa.Select") -> "pa.Table":
         """Fetch dataset rows from database as a PyArrow Table."""
+        raise NotImplementedError
+
+    def create_dataset_from_arrow(
+        self,
+        table_name: str,
+        columns: Sequence["sa.Column"],
+        arrow_table: "pa.Table",
+    ) -> None:
+        """Create and populate a dataset table directly from a PyArrow Table."""
         raise NotImplementedError
 
     def can_single_pass_copy(self, *, save: bool = False) -> bool:

@@ -10,6 +10,7 @@ import pytest
 
 import datachain as dc
 from datachain import DataModel, func
+from datachain.error import DataChainError
 
 
 class Inner(DataModel):
@@ -372,3 +373,319 @@ def test_as_arrow_table_cleans_up_temp_tables_on_error(test_session, monkeypatch
     with pytest.raises(RuntimeError, match="arrow boom"):
         chain.to_values("y")
     assert chain._query.temp_table_names == []
+
+
+def test_read_pandas_arrow_fast_path_all_dtypes_and_parity(test_session, monkeypatch):
+    df = pd.DataFrame(
+        {
+            "ID": [1, 2, 3],
+            "f_np": np.array([1.5, float("nan"), float("inf")], dtype=np.float64),
+            "f32": np.array([0.5, float("-inf"), 2.5], dtype=np.float32),
+            "f_na": pd.Series([1.25, pd.NA, 3.75], dtype="Float64"),
+            "f_allna": pd.Series([pd.NA, pd.NA, pd.NA], dtype="Float64"),
+            "i_na": pd.Series([10, pd.NA, 30], dtype="Int64"),
+            "i_allna": pd.Series([pd.NA, pd.NA, pd.NA], dtype="Int64"),
+            "b_np": [True, False, True],
+            "b_na": pd.Series([True, pd.NA, False], dtype="boolean"),
+            "b_allna": pd.Series([pd.NA, pd.NA, pd.NA], dtype="boolean"),
+            "s": pd.Series(["a", None, "c"], dtype="str"),
+            "s_pa": pd.Series(["x", pd.NA, "z"], dtype="string[pyarrow]"),
+            "cat": pd.Series(["c1", np.nan, "c2"], dtype="category"),
+            "cat_na": pd.Series([np.nan, np.nan, np.nan], dtype="category"),
+            "ts_ns": pd.Series(
+                [
+                    pd.Timestamp("2024-01-01 00:00:00.123456789"),
+                    pd.NaT,
+                    pd.Timestamp("1969-12-31 23:59:59.999999999"),
+                ],
+                dtype="datetime64[ns]",
+            ),
+            "ts_tz": pd.Series(
+                [
+                    pd.Timestamp("2024-01-01 00:00:00.123456789", tz="Europe/Berlin"),
+                    pd.NaT,
+                    pd.Timestamp("2024-06-01 12:00:00", tz="UTC"),
+                ]
+            ),
+            "ts_pa": pd.Series(
+                [pd.NaT, pd.Timestamp("2024-01-01 00:00:00.123456789"), pd.NaT],
+                dtype="timestamp[ns][pyarrow]",
+            ),
+            "ds_name": [100, 200, 300],
+        }
+    )
+
+    wh = test_session.catalog.warehouse
+    with (
+        patch.object(
+            dc.DataChain, "gen", side_effect=AssertionError("UDF gen must not run")
+        ),
+        patch.object(
+            type(wh),
+            "create_dataset_from_arrow",
+            wraps=wh.create_dataset_from_arrow,
+        ) as arrow_spy,
+    ):
+        chain_fast = dc.read_pandas(df, session=test_session).order_by("id")
+        assert arrow_spy.call_count == 1
+
+    assert chain_fast.schema["f_np"] is float
+    assert chain_fast.schema["f_na"] == float | None
+    assert chain_fast.schema["f_allna"] == float | None
+    assert chain_fast.schema["i_na"] == int | None
+    assert chain_fast.schema["i_allna"] == int | None
+    assert chain_fast.schema["b_na"] == bool | None
+    assert chain_fast.schema["b_allna"] == bool | None
+    assert chain_fast.schema["cat"] == str | None
+    assert chain_fast.schema["cat_na"] == str | None
+    assert chain_fast.schema["ts_ns"] == datetime | None
+
+    f_np = chain_fast.to_values("f_np")
+    assert f_np[0] == 1.5 and _is_nan(f_np[1]) and math.isinf(f_np[2])
+    assert chain_fast.to_values("f_na") == [1.25, None, 3.75]
+    assert chain_fast.to_values("f_allna") == [None, None, None]
+    assert chain_fast.to_values("i_na") == [10, None, 30]
+    assert chain_fast.to_values("i_allna") == [None, None, None]
+    assert chain_fast.to_values("b_na") == [True, None, False]
+    assert chain_fast.to_values("cat") == ["c1", None, "c2"]
+    assert chain_fast.to_values("cat_na") == [None, None, None]
+    assert chain_fast.to_values("ts_ns") == [
+        datetime(2024, 1, 1, 0, 0, 0, 123456, tzinfo=UTC),
+        None,
+        datetime(1969, 12, 31, 23, 59, 59, 999999, tzinfo=UTC),
+    ]
+    assert chain_fast.to_values("ts_tz") == [
+        datetime(2023, 12, 31, 23, 0, 0, 123456, tzinfo=UTC),
+        None,
+        datetime(2024, 6, 1, 12, 0, 0, tzinfo=UTC),
+    ]
+    assert chain_fast.to_values("ts_pa") == [
+        None,
+        datetime(2024, 1, 1, 0, 0, 0, 123456, tzinfo=UTC),
+        None,
+    ]
+    assert chain_fast.to_values("ds_name") == [100, 200, 300]
+
+    # Compare against supports_arrow_ingestion=False fallback
+    monkeypatch.setattr(wh, "supports_arrow_ingestion", False)
+    chain_slow = dc.read_pandas(df, session=test_session).order_by("id")
+    assert chain_fast.to_pandas().equals(chain_slow.to_pandas())
+
+
+def test_read_pandas_arrow_multiindex_column_in_memory_settings_and_fallbacks(
+    test_session,
+):
+    # MultiIndex + column= + settings
+    mi = pd.MultiIndex.from_tuples([("A", "x"), ("B", "y")])
+    df_mi = pd.DataFrame([[1, "u"], [2, "v"]], columns=mi)
+    with patch.object(
+        dc.DataChain, "gen", side_effect=AssertionError("UDF gen must not run")
+    ):
+        chain_mi = dc.read_pandas(
+            df_mi,
+            session=test_session,
+            column="row",
+            settings={"cache": True, "prefetch": 4},
+        ).order_by("row.a_x")
+    assert chain_mi._settings.cache is True
+    assert chain_mi._settings.prefetch == 4
+    assert chain_mi.to_list("row.a_x", "row.b_y") == [(1, "u"), (2, "v")]
+
+    # in_memory=True
+    with patch.object(
+        dc.DataChain, "gen", side_effect=AssertionError("UDF gen must not run")
+    ):
+        mem = dc.read_pandas(
+            pd.DataFrame({"k": [1, 2], "v": ["a", "b"]}), in_memory=True
+        )
+    assert mem.session.catalog.in_memory is True
+    assert mem.order_by("k").to_list("k", "v") == [(1, "a"), (2, "b")]
+
+    # Fallbacks: empty df, dict object column, DataModel object column
+    empty_chain = dc.read_pandas(
+        pd.DataFrame({"a": pd.Series([], dtype="int64")}), session=test_session
+    )
+    assert empty_chain.to_values("a") == []
+
+    dict_chain = dc.read_pandas(
+        pd.DataFrame({"id": [1, 2], "m": [{"k": 1}, {"k": 2}]}), session=test_session
+    ).order_by("id")
+    assert dict_chain.to_values("m") == [{"k": 1}, {"k": 2}]
+
+    model_chain = dc.read_pandas(
+        pd.DataFrame({"id": [1], "item": [Inner(label="ok", score=1.0)]}),
+        session=test_session,
+    )
+    assert model_chain.to_values("item") == [Inner(label="ok", score=1.0)]
+
+
+def test_read_values_arrow_fast_path_and_fallbacks(test_session, monkeypatch):
+    ts_naive = datetime(2024, 4, 1, 10, 0, 0)
+    ts_aware = datetime(2024, 4, 1, 12, 0, 0, tzinfo=timezone(timedelta(hours=2)))
+    wh = test_session.catalog.warehouse
+
+    with (
+        patch.object(
+            dc.DataChain, "gen", side_effect=AssertionError("UDF gen must not run")
+        ),
+        patch.object(
+            type(wh),
+            "create_dataset_from_arrow",
+            wraps=wh.create_dataset_from_arrow,
+        ) as arrow_spy,
+    ):
+        chain = dc.read_values(
+            id=range(1, 4),
+            opt_i=[10, None, 30],
+            flt=[1.5, float("nan"), 2.5],
+            opt_f=[0.5, None, float("nan")],
+            s=["a", None, "c"],
+            b=[True, None, False],
+            blob=[b"x", None, b"z"],
+            ts=[ts_naive, None, ts_aware],
+            arr=[[1, 2], None, [3]],
+            arr_ts=[[ts_naive], None, [ts_aware]],
+            ds_name=[7, 8, 9],
+            session=test_session,
+            settings={"cache": True, "prefetch": 3},
+        ).order_by("id")
+        assert arrow_spy.call_count == 1
+
+    assert chain._settings.cache is True
+    assert chain._settings.prefetch == 3
+    assert chain.to_values("id") == [1, 2, 3]
+    assert chain.to_values("opt_i") == [10, None, 30]
+    assert _is_nan(chain.to_values("flt")[1])
+    opt_f = chain.to_values("opt_f")
+    assert opt_f[0] == 0.5 and opt_f[1] is None and _is_nan(opt_f[2])
+    assert chain.to_values("s") == ["a", None, "c"]
+    assert chain.to_values("b") == [True, None, False]
+    assert chain.to_values("blob") == [b"x", None, b"z"]
+    assert chain.to_values("ts") == [
+        datetime(2024, 4, 1, 10, 0, 0, tzinfo=UTC),
+        None,
+        datetime(2024, 4, 1, 10, 0, 0, tzinfo=UTC),
+    ]
+    assert chain.to_values("arr") == [[1, 2], None, [3]]
+    assert chain.to_values("arr_ts") == [
+        [datetime(2024, 4, 1, 10, 0, 0, tzinfo=UTC)],
+        None,
+        [datetime(2024, 4, 1, 10, 0, 0, tzinfo=UTC)],
+    ]
+    assert chain.to_values("ds_name") == [7, 8, 9]
+
+    # Non-optional float with None fills NaN (matching codec default)
+    with patch.object(
+        dc.DataChain, "gen", side_effect=AssertionError("UDF gen must not run")
+    ):
+        nan_chain = dc.read_values(
+            v=[1.0, None], output={"v": float}, session=test_session
+        )
+    nan_vals = nan_chain.to_values("v")
+    assert any(_is_nan(v) for v in nan_vals)
+
+    # column= and in_memory=True bypass gen
+    with patch.object(
+        dc.DataChain, "gen", side_effect=AssertionError("UDF gen must not run")
+    ):
+        nested = dc.read_values(
+            x=[1, 2], y=["a", "b"], column="row", in_memory=True
+        ).order_by("row.x")
+    assert nested.to_list("row.x", "row.y") == [(1, "a"), (2, "b")]
+
+    # Fallbacks: DataModel, dict, Union, empty, supports_arrow_ingestion=False
+    dm_chain = dc.read_values(item=[Inner(label="a", score=1.0)], session=test_session)
+    assert dm_chain.to_values("item") == [Inner(label="a", score=1.0)]
+
+    dict_chain = dc.read_values(m=[{"a": 1}], session=test_session)
+    assert dict_chain.to_values("m") == [{"a": 1}]
+
+    union_chain = dc.read_values(
+        u=[1, "two"], output={"u": int | str}, session=test_session
+    )
+    assert set(union_chain.to_values("u")) == {1, "two"}
+
+    empty_chain = dc.read_values(x=[], output={"x": int}, session=test_session)
+    assert empty_chain.to_values("x") == []
+
+    # Type mismatch falls back cleanly and still raises error (no silent coercion)
+    with pytest.raises(DataChainError):
+        dc.read_values(x=[1.5], output={"x": int}, session=test_session).to_values("x")
+    with pytest.raises(DataChainError):
+        dc.read_values(x=[b"abc"], output={"x": str}, session=test_session).to_values(
+            "x"
+        )
+
+    # Fallback when supports_arrow_ingestion=False
+    monkeypatch.setattr(wh, "supports_arrow_ingestion", False)
+    slow_chain = dc.read_values(x=[1, 2, 3], session=test_session).order_by("x")
+    assert slow_chain.to_values("x") == [1, 2, 3]
+
+
+def test_create_arrow_dataset_releases_reservation_on_error(test_session, monkeypatch):
+    wh = test_session.catalog.warehouse
+
+    def _fail(*_args, **_kwargs):
+        raise RuntimeError("ingest boom")
+
+    monkeypatch.setattr(wh, "create_dataset_from_arrow", _fail)
+    with pytest.raises(RuntimeError, match="ingest boom"):
+        dc.read_values(x=[1, 2, 3], session=test_session)
+
+
+def test_arrow_ingest_audit_regressions(test_session):
+    # 1. ArrowDtype float preserves NaN as value (NOT None) and pd.NA as None
+    df_pa = pd.DataFrame(
+        {
+            "id": [1, 2],
+            "f_nan": pd.Series(
+                pd.arrays.ArrowExtensionArray(
+                    pa.array([1.5, float("nan")], from_pandas=False)
+                )
+            ),
+            "f_mix": pd.Series([1.5, pd.NA], dtype="float64[pyarrow]"),
+        }
+    )
+    c_pa = dc.read_pandas(df_pa, session=test_session).order_by("id")
+    assert c_pa.schema["f_nan"] is float
+    assert c_pa.schema["f_mix"] == float | None
+    assert _is_nan(c_pa.to_values("f_nan")[1])
+    assert c_pa.to_values("f_mix") == [1.5, None]
+
+    # 2. read_values(v=[1.0, None], output={"v": float}, column="row") preserves None
+    c_col = dc.read_values(
+        id=[1, 2],
+        v=[1.0, None],
+        output={"id": int, "v": float},
+        column="row",
+        session=test_session,
+    ).order_by("row.id")
+    assert c_col.to_values("row.v") == [1.0, None]
+
+    # 3. Out-of-range tz-aware timestamps are clamped to Python datetime bounds
+    ts_hi = datetime(9999, 12, 31, 23, 0, 0, tzinfo=timezone(timedelta(hours=-5)))
+    c_hi = dc.read_values(ts=[ts_hi], session=test_session)
+    assert c_hi.to_values("ts") == [
+        datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=UTC)
+    ]
+
+    # 4. Mixed bytes/str never silently coerce in read_values
+    for bad_kwargs in (
+        {"x": [b"a", "b"], "output": {"x": bytes}},
+        {"x": [[b"a", "b"]], "output": {"x": list[bytes]}},
+        {"x": [["a", b"b"]], "output": {"x": list[str]}},
+    ):
+        with pytest.raises(DataChainError):
+            dc.read_values(session=test_session, **bad_kwargs).to_values("x")
+
+    # 5. list[datetime] negative ns timestamps floor accurately
+    c_neg = dc.read_values(
+        ts=[[pd.Timestamp("1969-12-31 23:59:59.999999999")]], session=test_session
+    )
+    assert c_neg.to_values("ts") == [
+        [datetime(1969, 12, 31, 23, 59, 59, 999999, tzinfo=UTC)]
+    ]
+
+    # 6. User column named sys__id falls back cleanly without crashing
+    c_sys = dc.read_values(sys__id=[1, 2], session=test_session).order_by("sys__id")
+    assert c_sys.to_values("sys__id") == [1, 2]
