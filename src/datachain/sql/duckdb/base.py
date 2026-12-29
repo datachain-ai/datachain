@@ -426,6 +426,34 @@ def _bare_name(elem: Any) -> str | None:
     return None
 
 
+def _inline_aggregates(select: Any, clauses: Any) -> list[Any]:
+    """Return ``clauses`` with aggregate aliases inside expressions replaced by
+    the aggregates themselves."""
+    if not select._group_by_clauses:
+        return list(clauses)
+    aliases = {
+        name: c.element
+        for name, c in select.selected_columns.items()
+        if isinstance(c, sa.sql.elements.Label)
+        and not isinstance(c.element, sa.sql.elements.ColumnClause)
+    }
+
+    def inline(elem: Any) -> Any:
+        if isinstance(elem, UnaryExpression) and elem.modifier in _ORDER_BY_MODIFIERS:
+            return UnaryExpression(
+                inline(elem.element), operator=elem.operator, modifier=elem.modifier
+            )
+        if _bare_name(elem) is not None or isinstance(
+            elem, (sa.sql.elements.Label, sa.sql.elements._label_reference)
+        ):
+            return elem
+        return sa.sql.visitors.replacement_traverse(
+            elem, {}, lambda element, **_: aliases.get(_bare_name(element) or "")
+        )
+
+    return [inline(elem) for elem in clauses]
+
+
 def _wrap_order_by_ast(  # noqa: PLR0911
     elem: Any,
     float_names: frozenset[str] = frozenset(),
@@ -535,7 +563,7 @@ class DuckDBSQLCompiler(PGCompiler):
         )
         return " ORDER BY " + ", ".join(
             self._wrap_order_by_elem(elem, kw, float_names, alias_exprs)
-            for elem in clauses
+            for elem in _inline_aggregates(select, clauses)
         )
 
     def visit_over(self, over: Any, **kwargs: Any) -> str:

@@ -1476,3 +1476,34 @@ def test_over_window_frames_and_untyped_float_order_by(dconn):
             .order_by(order_col)
         )
         assert [r[0] for r in _run(q_gb_i_asc)] == [1, 3, 2]
+
+    # Expressions referencing an aggregate alias (e.g. `ORDER BY -n` or
+    # `(-C("n")).desc()`) must inline the aggregate so DuckDB does not bind
+    # `n` to the ungrouped input column.
+    q_gb_neg_n = (
+        sa.select(tgb.c.id, sa.func.sum(tgb.c.n).label("n"))
+        .select_from(tgb)
+        .group_by(tgb.c.id)
+        .order_by(-sa.column("n"))
+    )
+    sql_neg_n = str(q_gb_neg_n.compile(dialect=duckdb_dialect))
+    assert "ORDER BY -sum(ord_gb.n)" in sql_neg_n
+    assert [r[0] for r in _run(q_gb_neg_n)] == [2, 3, 1]
+
+    q_gb_neg_n_desc = (
+        sa.select(tgb.c.id, sa.func.sum(tgb.c.n).label("n"))
+        .select_from(tgb)
+        .group_by(tgb.c.id)
+        .order_by((-sa.column("n")).desc())
+    )
+    sql_neg_n_desc = str(q_gb_neg_n_desc.compile(dialect=duckdb_dialect))
+    assert "ORDER BY -sum(ord_gb.n) DESC" in sql_neg_n_desc
+    assert [r[0] for r in _run(q_gb_neg_n_desc)] == [1, 3, 2]
+
+    q_gb_neg_score = (
+        sa.select(tgb.c.id, sa.func.max(tgb.c.score).label("score"))
+        .select_from(tgb)
+        .group_by(tgb.c.id)
+        .order_by(-sa.column("score"))
+    )
+    assert [r[0] for r in _run(q_gb_neg_score)] == [1, 3, 2]
