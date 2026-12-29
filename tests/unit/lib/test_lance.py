@@ -400,7 +400,7 @@ def test_read_lance_remote_metadata_and_cache(
     assert src.read() == exp_row and (downloads, cache.get_total_size()) == (2, 0)
 
     with monkeypatch.context() as mp:
-        mp.setattr(os, "name", "nt")
+        mp.setattr(lance_io, "_SUPPORTS_SPARSE_METADATA_COPY", False)
         c_nt = rv(file=[file], settings={"prefetch": 0}).parse_tabular(format="lance")
         assert c_nt.to_values("id") == [1, 2] and downloads == 4
 

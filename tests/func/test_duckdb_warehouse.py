@@ -1762,3 +1762,31 @@ def test_orphan_cleanup_preserves_cross_container_locked_tmp_parquet_and_spill_d
     # Release from main thread (different thread than acquirer).
     _release_and_unlink_lock(holder[0], xt_lock_path)
     assert not Path(xt_lock_path).exists()
+
+
+def test_group_by_same_name_as_source_column_order_by(tmp_path):
+    """group_by() aliasing an aggregate to the same name as its float or integer
+    source column must ORDER BY the aggregate expression (including NaN handling)."""
+    _, _, c, s = _make_duckdb_session(tmp_path)
+    try:
+        chain = dc.read_values(
+            id=[1, 1, 2, 2, 3, 3],
+            score=[1.0, 3.0, float("nan"), float("nan"), 2.0, float("nan")],
+            n=[1, 3, 10, 20, 4, 6],
+            session=s,
+        )
+
+        gb_f = chain.group_by(score=func.max("score"), partition_by="id")
+        assert gb_f.order_by("score", descending=True).to_values("id") == [1, 3, 2]
+        assert gb_f.order_by("score").to_values("id") == [3, 1, 2]
+        assert gb_f.order_by(-C("score")).to_values("id") == [1, 3, 2]
+
+        gb_i = chain.group_by(n=func.avg("n"), partition_by="id")
+        assert gb_i.order_by("n", descending=True).to_values("id") == [2, 3, 1]
+        assert gb_i.order_by("n").to_values("id") == [1, 3, 2]
+
+        gb_sum = chain.group_by(n=func.sum("n"), partition_by="id")
+        assert gb_sum.order_by(-C("n")).to_values("id") == [2, 3, 1]
+    finally:
+        s._close()
+        c.close()
