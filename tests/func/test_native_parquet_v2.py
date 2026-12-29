@@ -751,3 +751,107 @@ def test_native_scan_warns_on_runtime_failure_not_upfront_decline(
                 .to_values("id")
             )
         assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_native_parquet_multifile_row_offset_parity_and_no_sort(
+    tmp_path, test_session, monkeypatch
+):
+    """Multi-file Parquet with source=True / Hive uses footer row_offsets (no
+    WINDOW / ORDER_BY) and matches Python sys.id/sys.rand even with 0-row files."""
+    import sqlalchemy as sa
+
+    from datachain.data_storage.warehouse import duckdb_parquet as dp
+
+    root = tmp_path / "hive_zero"
+    specs = [
+        ("part=a", "f0.parquet", [10, 20, 30]),
+        ("part=b", "f1.parquet", []),  # 0-row Parquet in the middle
+        ("part=c", "f2.parquet", [40, 50]),
+        ("part=d", "f3.parquet", []),  # second 0-row Parquet
+        ("part=e", "f4.parquet", [60, 70, 80, 90]),
+    ]
+    for sub, fname, vals in specs:
+        d = root / sub
+        d.mkdir(parents=True)
+        pq.write_table(
+            pa.table({"val": pa.array(vals, type=pa.int64())}),
+            d / fname,
+        )
+
+    def _run(mode: str, *, source: bool):
+        cols = (
+            ("sys.id", "sys.rand", "val", "part", "source.index", "source.file.path")
+            if source
+            else ("sys.id", "sys.rand", "val", "part")
+        )
+        rows = (
+            dc.read_storage(
+                root.as_uri(),
+                session=test_session,
+                settings={"native_scan": mode},
+            )
+            .order_by("file.path")
+            .parse_tabular(
+                format="parquet",
+                partitioning="hive",
+                source=source,
+            )
+            .settings(sys=True)
+            .order_by("sys.id")
+            .to_list(*cols)
+        )
+        if source:
+            return [(*r[:-1], str(r[-1]).rsplit("/", 1)[-1]) for r in rows]
+        return rows
+
+    native_src = _run("require", source=True)
+    py_src = _run("off", source=True)
+    native_nosrc = _run("require", source=False)
+
+    assert [r[0] for r in native_src] == list(range(1, 10))
+    assert [(r[0], r[2], r[3], r[4], r[5]) for r in native_src] == [
+        (r[0], r[2], r[3], r[4], r[5]) for r in py_src
+    ]
+    assert [(r[0], r[1], r[2], r[3]) for r in native_src] == native_nosrc
+    # Exact file-relative source.index across non-empty files skipping 0-row files
+    assert [(r[2], r[4], r[5]) for r in native_src] == [
+        (10, 0, "f0.parquet"),
+        (20, 1, "f0.parquet"),
+        (30, 2, "f0.parquet"),
+        (40, 0, "f2.parquet"),
+        (50, 1, "f2.parquet"),
+        (60, 0, "f4.parquet"),
+        (70, 1, "f4.parquet"),
+        (80, 2, "f4.parquet"),
+        (90, 3, "f4.parquet"),
+    ]
+
+    # Verify fallback to row_number() OVER (ORDER BY ...) gives identical output
+    monkeypatch.setattr(dp, "_parquet_file_row_offsets", lambda _wh, _uris: None)
+    fallback_src = _run("require", source=True)
+    assert fallback_src == native_src
+    monkeypatch.undo()
+
+    # Verify EXPLAIN plan of the generated SELECT has no WINDOW / ORDER_BY
+    wh = test_session.catalog.warehouse
+    captured_sql: list[tuple[str, list]] = []
+    orig_exec = wh.db.execute
+
+    def _spy_exec(query, *args, **kwargs):
+        if isinstance(query, sa.sql.dml.Insert):
+            sql_text, params = wh.db.compile_to_args(query.select)
+            captured_sql.append((sql_text, list(params)))
+        return orig_exec(query, *args, **kwargs)
+
+    monkeypatch.setattr(wh.db, "execute", _spy_exec)
+    _run("require", source=True)
+    monkeypatch.undo()
+
+    assert captured_sql, "Expected INSERT ... SELECT to be executed"
+    sql_text, params = captured_sql[-1]
+    plan_text = "\n".join(
+        str(r[1])
+        for r in wh.db.execute_str(f"EXPLAIN (FORMAT JSON) {sql_text}", params)
+    )
+    assert '"WINDOW"' not in plan_text
+    assert '"ORDER_BY"' not in plan_text
