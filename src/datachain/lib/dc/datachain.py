@@ -4,6 +4,7 @@ import inspect
 import io
 import logging
 import os
+import sys
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from collections.abc import Generator as IteratorGenerator
@@ -135,6 +136,7 @@ if TYPE_CHECKING:
     from typing import Self
 
     import pandas as pd
+    import pyarrow as pa
     from sqlalchemy.orm import Session as OrmSession
     from typing_extensions import ParamSpec
 
@@ -3122,6 +3124,86 @@ class DataChain:
             md5=(f"{on}.md5", f"{right_on}.md5"),
         )
 
+    def _fetch_arrow(
+        self,
+        signals_schema: "SignalSchema",
+        *,
+        include_hidden: bool = True,
+        include_sentinels: bool = False,
+    ) -> tuple["pa.Table | None", list[tuple[str, Any]]]:
+        db_cols = signals_schema.db_signal_types(
+            parent_schema=self.signals_schema,
+            include_hidden=include_hidden,
+            include_sentinels=include_sentinels,
+        )
+        if not db_cols:
+            return None, []
+        db_names = [name for name, _ in db_cols]
+        uses_sys = any(name.startswith("sys__") for name in db_names)
+        tbl = self._query.ordered_select(*db_names).as_arrow_table(uses_sys=uses_sys)
+        return tbl, db_cols
+
+    def to_arrow(
+        self,
+        *cols: str | Column,
+        include_hidden: bool = True,
+    ) -> "pa.Table":
+        """Return a PyArrow Table from the chain.
+
+        Parameters:
+            *cols: Limit to the specified columns. String names and plain
+                ``C("...")`` column references are supported. By default, all
+                columns are selected.
+            include_hidden: Whether to include hidden columns when selecting all
+                columns.
+
+        Returns:
+            pa.Table: A PyArrow Table representation of the chain with dotted
+                leaf column names.
+        """
+        import pyarrow as pa
+
+        col_names_arg = self._signal_names(cols, "to_arrow()")
+        signals_schema = (
+            self.signals_schema.resolve(*col_names_arg)
+            if col_names_arg
+            else self._effective_signals_schema
+        )
+        headers, _ = signals_schema.get_headers_with_length(
+            include_hidden=include_hidden, include_sentinels=False
+        )
+        col_names = [".".join(filter(None, header)) for header in headers]
+        tbl, db_cols = self._fetch_arrow(
+            signals_schema, include_hidden=include_hidden, include_sentinels=False
+        )
+        if not db_cols:
+            return pa.table({})
+
+        sql_types = [sql_t for _, sql_t in db_cols]
+        from datachain.lib.arrow_io import normalize_export_col, py_col_to_arrow
+
+        if tbl is not None:
+            arrays = [
+                normalize_export_col(col, sql_t)
+                for col, sql_t in zip(tbl.columns, sql_types, strict=True)
+            ]
+            return pa.Table.from_arrays(arrays, names=col_names)
+
+        db_names = [name for name, _ in db_cols]
+        uses_sys = any(name.startswith("sys__") for name in db_names)
+        with self._query.ordered_select(*db_names).as_iterable(
+            uses_sys=uses_sys
+        ) as rows:
+            row_list = list(rows)
+        py_cols: Sequence[Sequence[Any]] = (
+            list(zip(*row_list, strict=True)) if row_list else [() for _ in sql_types]
+        )
+        arrays = [
+            py_col_to_arrow(py_col, sql_t)
+            for py_col, sql_t in zip(py_cols, sql_types, strict=True)
+        ]
+        return pa.Table.from_arrays(arrays, names=col_names)
+
     def to_pandas(
         self,
         flatten: bool = False,
@@ -3141,7 +3223,8 @@ class DataChain:
         """
         import pandas as pd
 
-        headers, max_length = self._effective_signals_schema.get_headers_with_length(
+        effective_schema = self._effective_signals_schema
+        headers, max_length = effective_schema.get_headers_with_length(
             include_hidden=include_hidden
         )
 
@@ -3150,6 +3233,19 @@ class DataChain:
             columns = [".".join(filter(None, header)) for header in headers]
         else:
             columns = pd.MultiIndex.from_tuples(map(tuple, headers))
+
+        if not as_object:
+            tbl, db_cols = self._fetch_arrow(
+                effective_schema,
+                include_hidden=include_hidden,
+                include_sentinels=False,
+            )
+            if tbl is not None:
+                from datachain.lib.arrow_io import arrow_table_to_pandas
+
+                return arrow_table_to_pandas(
+                    tbl, [sql_t for _, sql_t in db_cols], columns
+                )
 
         results = self.results(include_hidden=include_hidden)
         if as_object:
@@ -4091,7 +4187,23 @@ class DataChain:
             print(files)  # Returns list of 1-tuples
             ```
         """
-        return list(self.to_iter(*self._signal_names(cols, "to_list()")))
+        col_names = self._signal_names(cols, "to_list()")
+        signals_schema = (
+            self.signals_schema.resolve(*col_names)
+            if col_names
+            else self._effective_signals_schema
+        )
+        if "pyarrow" in sys.modules and signals_schema.plain_columns() is not None:
+            tbl, db_cols = self._fetch_arrow(signals_schema, include_sentinels=True)
+            if tbl is not None:
+                from datachain.lib.arrow_io import arrow_col_to_pylist
+
+                py_cols = [
+                    arrow_col_to_pylist(col, sql_t)
+                    for col, (_, sql_t) in zip(tbl.columns, db_cols, strict=True)
+                ]
+                return list(zip(*py_cols, strict=True))
+        return list(self.to_iter(*col_names))
 
     def to_values(self, col: str | Column) -> list[DataValue]:
         """Returns a flat list of values from a single column.
@@ -4116,9 +4228,15 @@ class DataChain:
             print(sizes)  # Returns list of integers
             ```
         """
-        return [
-            row[0] for row in self.to_list(*self._signal_names((col,), "to_values()"))
-        ]
+        (col_name,) = self._signal_names((col,), "to_values()")
+        signals_schema = self.signals_schema.resolve(col_name)
+        if "pyarrow" in sys.modules and signals_schema.plain_columns() is not None:
+            tbl, db_cols = self._fetch_arrow(signals_schema, include_sentinels=True)
+            if tbl is not None and len(db_cols) == 1:
+                from datachain.lib.arrow_io import arrow_col_to_pylist
+
+                return arrow_col_to_pylist(tbl.column(0), db_cols[0][1])
+        return [row[0] for row in self.to_list(col_name)]
 
     def __iter__(self) -> Iterator[tuple[DataValue, ...]]:
         """Make DataChain objects iterable.

@@ -1241,6 +1241,31 @@ class DuckDBDatabaseEngine(DatabaseEngine):
     def execute_cursor(self, query: Any) -> Any:
         return self._execute_raw(*self.compile_to_args(query))
 
+    def execute_arrow(self, query: Any) -> "pa.Table":
+        import pyarrow as pa
+
+        args = self.compile_to_args(query)
+        sql, params = args[0], args[1] if len(args) == 2 else None
+        for attempt in range(2):
+            self._ensure_open()
+            try:
+                rel = self.conn.sql(sql, params=params)
+                if rel is None:
+                    return pa.table({})
+                to_arrow = getattr(rel, "to_arrow_table", None) or rel.fetch_arrow_table
+                return to_arrow()
+            except _import_duckdb().CatalogException:
+                if attempt > 0:
+                    raise
+                rg = self._current_job_and_run_group()[1]
+                if not (
+                    rg
+                    and rg not in self._root.attached_cps
+                    and self.ensure_checkpoint_db(rg) is not None
+                ):
+                    raise
+        raise AssertionError("unreachable")  # pragma: no cover
+
     def execute(self, query: Any) -> Iterator[tuple[Any, ...]]:
         cur = self.execute_cursor(query)
         return iter(()) if cur.description is None else iter(cur.fetchall())
@@ -1714,6 +1739,7 @@ class DuckDBWarehouse(AbstractWarehouse):
     )
     supports_local_native_export: bool = True
     supports_single_pass_native_copy: bool = True
+    supports_arrow_export: bool = True
 
     def can_single_pass_copy(self, *, save: bool = False) -> bool:
         return bool(self.supports_single_pass_native_copy) and (
@@ -2182,6 +2208,10 @@ class DuckDBWarehouse(AbstractWarehouse):
 
     def claim_writer_no(self, parts: Table) -> int:
         return self.db.claim_writer_no(parts.name)
+
+    def dataset_rows_arrow(self, query: "Select") -> "pa.Table":
+        with self.clone(use_new_connection=True) as wh:
+            return wh.db.execute_arrow(query)
 
     def dataset_rows_select(
         self, query: "Select", **kwargs

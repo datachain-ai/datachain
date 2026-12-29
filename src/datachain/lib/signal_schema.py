@@ -1500,6 +1500,41 @@ class SignalSchema:
 
         return signals  # type: ignore[return-value]
 
+    def db_signal_types(
+        self,
+        *,
+        parent_schema: "SignalSchema | None" = None,
+        include_hidden: bool = True,
+        include_sentinels: bool = False,
+    ) -> list[tuple[str, Any]]:
+        """Return ``(db_col_name, sql_type_instance_or_None)`` for every leaf."""
+        from datachain.sql import types as dc_types
+
+        null_schema = parent_schema or self
+        result: list[tuple[str, Any]] = []
+        for path, typ, has_subtree, _ in self.get_flat_tree(
+            include_hidden=include_hidden, include_sentinels=include_sentinels
+        ):
+            if has_subtree:
+                continue
+            name = DEFAULT_DELIMITER.join(path)
+            try:
+                sql_t = self._db_leaf_sql_type(path, typ)
+            except TypeError:
+                sql_t = None
+            if sql_t is str:
+                sql_t = dc_types.String()
+            elif isinstance(sql_t, type):
+                sql_t = sql_t()
+            if (
+                isinstance(sql_t, dc_types.SQLType)
+                and not sql_t.dc_nullable
+                and null_schema.is_nullable_column(name, typ)
+            ):
+                sql_t = dc_types.SQLType.as_nullable(sql_t)
+            result.append((name, sql_t))
+        return result
+
     def user_signals(
         self,
         *,
