@@ -813,11 +813,15 @@ def _verify_unpinned_files(files: Sequence[FileScanFile]) -> None:
 
 
 def _iter_batches(
-    files: Iterator[FileScanFile], *, warehouse: Any
+    files: Iterator[FileScanFile],
+    *,
+    warehouse: Any,
+    ramp_batch_size: bool = False,
 ) -> Iterator[FileScanBatch]:
     """Yield ``FileScanBatch`` lazily from a streaming manifest, signing remote
     URLs per batch and enforcing count, byte, origin, and header boundaries."""
     max_files = max(1, DEFAULT_BATCH_MAX_FILES)
+    batch_limit = 1 if ramp_batch_size else max_files
     max_bytes = DEFAULT_BATCH_MAX_DATA_BYTES
     cur_files: dict[str, FileScanFile] = {}
     cur_key: tuple[tuple[tuple[str, str], ...], str, bool, str] = (
@@ -834,10 +838,12 @@ def _iter_batches(
     for pf in files:
         fsize = max(0, pf.file.size) if pf.file is not None else 0
         if cur_files and (
-            len(cur_files) >= max_files
+            len(cur_files) >= batch_limit
             or (cur_bytes > 0 and cur_bytes + fsize > max_bytes)
         ):
             yield FileScanBatch(tuple(cur_files.values()), *cur_key)
+            if ramp_batch_size:
+                batch_limit = min(max_files, batch_limit * 4)
             cur_files, cur_bytes = {}, 0
 
         if pf.is_remote:
@@ -867,6 +873,8 @@ def _iter_batches(
 
         if cur_files and (key != cur_key or resolved.uri in cur_files):
             yield FileScanBatch(tuple(cur_files.values()), *cur_key)
+            if ramp_batch_size:
+                batch_limit = min(max_files, batch_limit * 4)
             cur_files, cur_bytes = {}, 0
 
         cur_key = key
@@ -942,12 +950,48 @@ def _run_verified_scan_batch(
     return out
 
 
+def _row_limit_for_batches(later_steps: Sequence["Step"]) -> int | None:
+    """Return the maximum number of scan rows needed by ``later_steps`` when a
+    leading row-preserving prefix ends in ``LIMIT`` (with optional ``OFFSET``),
+    or ``None`` when all batches must be materialized."""
+    import datachain.query.dataset as ds
+
+    offset = 0
+    limit: int | None = None
+    for step in later_steps:
+        if isinstance(step, ds.RegenerateSystemColumns):
+            continue
+        if isinstance(step, ds.SQLOffset):
+            if step.offset < 0 or limit is not None:
+                return None
+            offset += step.offset
+        elif isinstance(step, ds.SQLLimit):
+            if step.n < 0:
+                return None
+            if limit is not None:
+                break
+            if step.n == 0:
+                return 0
+            limit = step.n
+        elif limit is not None:
+            break
+        elif isinstance(step, ds.SQLSelectExcept) or (
+            isinstance(step, ds.SQLSelect)
+            and all(_is_plain_col_expr(a) for a in step.args)
+        ):
+            continue
+        else:
+            return None
+    return (offset + limit) if limit is not None else None
+
+
 def _materialize_batches(
     warehouse: Any,
     plan: FileScanPlan,
     files: Iterator[FileScanFile],
     *,
     temp_tables: list[str],
+    max_rows: int | None = None,
 ) -> sa.Table:
     """Stream manifest pages and sign remote URLs lazily right before each
     ``insert_native_files`` batch."""
@@ -963,18 +1007,25 @@ def _materialize_batches(
     next_id = 1
     try:
         with safe_closing(files):
-            for batch in _iter_batches(files, warehouse=warehouse):
-                next_id += _run_verified_scan_batch(
-                    plan,
-                    batch,
-                    partial(
-                        warehouse.insert_native_files,
-                        table,
+            if max_rows is None or max_rows > 0:
+                for batch in _iter_batches(
+                    files,
+                    warehouse=warehouse,
+                    ramp_batch_size=max_rows is not None,
+                ):
+                    next_id += _run_verified_scan_batch(
                         plan,
                         batch,
-                        first_id=next_id,
-                    ),
-                )
+                        partial(
+                            warehouse.insert_native_files,
+                            table,
+                            plan,
+                            batch,
+                            first_id=next_id,
+                        ),
+                    )
+                    if max_rows is not None and next_id - 1 >= max_rows:
+                        break
     except BaseException:
         warehouse.drop_table(table)
         raise
@@ -1098,7 +1149,11 @@ def execute_native_file_scan(
         )
         with _suppress_remote_scan_warning() if mode == "require" else nullcontext():
             table = _materialize_batches(
-                warehouse, narrowed, file_stream, temp_tables=temp_tables
+                warehouse,
+                narrowed,
+                file_stream,
+                temp_tables=temp_tables,
+                max_rows=_row_limit_for_batches(later_steps),
             )
     except NativeScanDeclined as exc:
         if mode == "require":
@@ -1379,6 +1434,29 @@ def _build_fused_query(
     return fused_res, narrowed
 
 
+def _take_single_pass_batch(
+    file_stream: Iterator[FileScanFile],
+    *,
+    warehouse: Any,
+    has_row_limit: bool,
+) -> FileScanBatch | None:
+    """Return the sole batch for single-pass COPY, or raise
+    ``_SinglePassFallbackError`` if the manifest requires multiple batches or
+    is a multi-file leading ``LIMIT``/``OFFSET`` query."""
+    if has_row_limit:
+        first = next(file_stream, None)
+        if first is None:
+            return None
+        if next(file_stream, None) is not None:
+            raise _SinglePassFallbackError
+        file_stream = iter((first,))
+    batches = _iter_batches(file_stream, warehouse=warehouse)
+    b1 = next(batches, None)
+    if b1 is not None and next(batches, None) is not None:
+        raise _SinglePassFallbackError
+    return b1
+
+
 def _try_single_pass_native_copy(
     dq: "DatasetQuery",
     execute_fn: Callable[
@@ -1458,11 +1536,11 @@ def _try_single_pass_native_copy(
             safe_closing(file_stream),
             _suppress_remote_scan_warning() if mode == "require" else nullcontext(),
         ):
-            batches = _iter_batches(file_stream, warehouse=warehouse)
-            b1 = next(batches, None)
-            b2 = next(batches, None) if b1 is not None else None
-        if b2 is not None:
-            raise _SinglePassFallbackError
+            b1 = _take_single_pass_batch(
+                file_stream,
+                warehouse=warehouse,
+                has_row_limit=_row_limit_for_batches(later_steps) is not None,
+            )
 
         need_row_offsets = (
             b1 is not None
