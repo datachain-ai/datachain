@@ -1269,3 +1269,149 @@ def test_duckdb_int_float_exact_comparisons_and_bool_arith_and_nan(dconn):
     assert _exec_expr(
         dconn, array.contains(sa.literal([], type_=Array(Int64())), None)
     ) == [(False,)]
+
+
+def test_over_window_frames_and_untyped_float_order_by(dconn):
+    """Window frames (rows/range_) compile across SQLAlchemy 2.0 and 2.1, and
+    untyped string/Column ORDER BY resolves float types for NaN ordering."""
+    dconn.execute("CREATE TABLE ord_nan (id BIGINT, f DOUBLE)")
+    dconn.execute("INSERT INTO ord_nan VALUES (1, 1.0), (2, 'NaN'::DOUBLE), (3, 0.5)")
+    t = sa.table("ord_nan", sa.column("id", Int64()), sa.column("f", Float64()))
+
+    def _run(stmt):
+        compiled = stmt.compile(dialect=duckdb_dialect)
+        params = [compiled.params[k] for k in (compiled.positiontup or ())]
+        return dconn.execute(str(compiled), params).fetchall()
+
+    # Window frames with rows= and range_= (crashed on SQLAlchemy 2.0 before fix).
+    q_rows = (
+        sa.select(
+            t.c.id,
+            sa.func.sum(t.c.id).over(order_by=t.c.f.desc(), rows=(None, 0)),
+        )
+        .select_from(t)
+        .order_by(t.c.f.desc())
+    )
+    assert _run(q_rows) == [(1, 1), (3, 4), (2, 6)]
+
+    q_range = (
+        sa.select(
+            t.c.id,
+            sa.func.count(t.c.id).over(order_by=t.c.id, range_=(None, 0)),
+        )
+        .select_from(t)
+        .order_by(t.c.id)
+    )
+    assert _run(q_range) == [(1, 1), (2, 2), (3, 3)]
+
+    # Untyped string and untyped Column("f") ORDER BY (direct and via subquery
+    # projecting only `id`, as in `.order_by("f", descending=True).to_values("id")`).
+    sub = sa.select(t.c.id, t.c.f).select_from(t).subquery("s")
+    for stmt in (
+        sa.select(t.c.id).select_from(t).order_by(sa.desc("f")),
+        sa.select(t.c.id).select_from(t).order_by(sa.desc(sa.column("f"))),
+        sa.select(t.c.id)
+        .select_from(t)
+        .order_by(sa.nulls_last(sa.desc(sa.column("f")))),
+        sa.select(sub.c.id).select_from(sub).order_by(sa.desc(sa.column("f"))),
+        sa.select(sub.c.id).select_from(sub).order_by(sa.desc("f")),
+    ):
+        assert [r[0] for r in _run(stmt)] == [1, 3, 2]
+
+    # Ascending string order_by also normalizes NaN to NULL (last in DuckDB).
+    assert [r[0] for r in _run(sa.select(t.c.id).select_from(t).order_by("f"))] == [
+        3,
+        1,
+        2,
+    ]
+
+    # Window function referencing ascending float, negated float, string, and
+    # bind parameter (all must satisfy SQLAlchemy ClauseList ColumnElement role).
+    for q_win, expected in (
+        (
+            sa.select(
+                t.c.id,
+                sa.func.row_number().over(order_by=t.c.f),
+            )
+            .select_from(t)
+            .order_by(t.c.id),
+            [(1, 2), (2, 3), (3, 1)],
+        ),
+        (
+            sa.select(
+                t.c.id,
+                sa.func.row_number().over(order_by="f"),
+            )
+            .select_from(t)
+            .order_by(t.c.id),
+            [(1, 2), (2, 3), (3, 1)],
+        ),
+        (
+            sa.select(
+                t.c.id,
+                sa.func.row_number().over(order_by=-t.c.f),
+            )
+            .select_from(t)
+            .order_by(t.c.id),
+            [(1, 1), (2, 3), (3, 2)],
+        ),
+        (
+            sa.select(
+                t.c.id,
+                sa.func.row_number().over(order_by=sa.desc(sa.column("f"))),
+            )
+            .select_from(t)
+            .order_by(t.c.id),
+            [(1, 1), (2, 3), (3, 2)],
+        ),
+        (
+            sa.select(
+                t.c.id,
+                sa.func.count(t.c.id).over(order_by=sa.literal(1)),
+            )
+            .select_from(t)
+            .order_by(t.c.id),
+            [(1, 3), (2, 3), (3, 3)],
+        ),
+    ):
+        assert _run(q_win) == expected
+
+    # _label_reference ORDER BY (e.g. ordering by a labeled float column)
+    lbl_f = t.c.f.label("my_f")
+    q_lbl = sa.select(t.c.id, lbl_f).select_from(t).order_by(sa.desc(lbl_f))
+    assert [r[0] for r in _run(q_lbl)] == [1, 3, 2]
+
+    # Shadowed SELECT alias: non-float SELECT alias `1 AS f` must NOT suppress
+    # NaN handling for FROM column `f` in OVER (ORDER BY f DESC).
+    q_shadow_over = (
+        sa.select(
+            t.c.id,
+            sa.literal(1).label("f"),
+            sa.func.row_number().over(order_by=sa.desc("f")),
+        )
+        .select_from(t)
+        .order_by(t.c.id)
+    )
+    assert _run(q_shadow_over) == [(1, 1, 1), (2, 1, 3), (3, 1, 2)]
+
+    # Shadowed SELECT alias: float SELECT alias `(id / 2) AS val` shadowing a
+    # VARCHAR FROM column `val` must NOT crash with ConversionException.
+    dconn.execute("CREATE TABLE ord_shadow (id BIGINT, val VARCHAR)")
+    dconn.execute("INSERT INTO ord_shadow VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+    ts = sa.table("ord_shadow", sa.column("id", Int64()), sa.column("val", String()))
+    q_shadow_str = (
+        sa.select(ts.c.id, (ts.c.id / 2).label("val"))
+        .select_from(ts)
+        .order_by(sa.desc("val"))
+    )
+    assert [r[0] for r in _run(q_shadow_str)] == [3, 2, 1]
+
+    # JOIN in FROM must not crash _select_float_context (Join has no `.c`).
+    dconn.execute("CREATE TABLE ord_nan_r (rid BIGINT, tag VARCHAR)")
+    dconn.execute("INSERT INTO ord_nan_r VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+    tr = sa.table("ord_nan_r", sa.column("rid", Int64()), sa.column("tag", String()))
+    j = sa.join(t, tr, t.c.id == tr.c.rid)
+    q_join = (
+        sa.select(t.c.id, tr.c.tag).select_from(j).order_by(sa.desc(sa.column("f")))
+    )
+    assert [r[0] for r in _run(q_join)] == [1, 3, 2]

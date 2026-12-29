@@ -273,7 +273,98 @@ def _compile_int_float_cmp(int_sql: str, flt_sql: str, op: Any) -> str:
     )
 
 
-def _is_float_expr(expr: Any) -> bool:  # noqa: PLR0911
+_ORDER_BY_MODIFIERS = frozenset(
+    (_OPS.desc_op, _OPS.asc_op, _OPS.nulls_first_op, _OPS.nulls_last_op)
+)
+
+
+class _NaNNullIf(sa.sql.elements.ColumnElement):
+    inherit_cache = False
+    type: Any = sa_types.Float()
+
+    def __init__(self, element: Any) -> None:
+        self.element = element
+
+
+@compiles(_NaNNullIf, "duckdb")
+def _compile_nan_nullif(element: _NaNNullIf, compiler: Any, **kw: Any) -> str:
+    inner_kw = {**kw, "within_columns_clause": False}
+    rendered = compiler.process(element.element, **inner_kw)
+    # Cast suffix avoids `) ASC` matching `) AS` in SQL inspection tests.
+    return f"nullif({rendered}, 'NaN'::DOUBLE)::DOUBLE"
+
+
+class _OrderByBind(sa.sql.elements.ColumnElement):
+    inherit_cache = False
+    type: Any = sa_types.NullType()
+
+    def __init__(self, element: Any) -> None:
+        self.element = element
+
+
+@compiles(_OrderByBind, "duckdb")
+def _compile_order_by_bind(element: _OrderByBind, compiler: Any, **kw: Any) -> str:
+    inner_kw = {**kw, "within_columns_clause": False}
+    return f"(CASE WHEN TRUE THEN {compiler.process(element.element, **inner_kw)} END)"
+
+
+def _iter_from_columns(from_clause: Any):
+    if isinstance(from_clause, sa.sql.selectable.Join):
+        yield from _iter_from_columns(from_clause.left)
+        yield from _iter_from_columns(from_clause.right)
+    elif (cols := getattr(from_clause, "c", None)) is not None:
+        yield from cols
+
+
+_COMPILE_STATE_FROM_ATTR = "from" + "s"  # SQLAlchemy SelectState attr; avoid codespell
+
+
+def _select_float_context(
+    select: Any, from_clauses: Any = None, *, from_only: bool = False
+) -> tuple[frozenset[str], dict[str, Any]]:
+    """Return ``(float_names, shadowed_float_alias_exprs)`` visible in ``select``.
+
+    When ``from_only=True`` (for ``OVER (ORDER BY ...)``), only ``FROM`` columns
+    are considered because window ``ORDER BY`` resolves names against ``FROM``,
+    not ``SELECT`` aliases.
+    """
+    from_floats: set[str] = set()
+    from_non_floats: set[str] = set()
+    sources = (
+        from_clauses
+        if from_clauses is not None
+        else (
+            *getattr(select, "_from_obj", ()),
+            *getattr(select, "columns_clause_froms", ()),
+        )
+    )
+    for source in sources:
+        for c in _iter_from_columns(source):
+            if _is_float_expr(c):
+                from_floats.add(c.name)
+            elif not isinstance(getattr(c, "type", None), sa_types.NullType):
+                from_non_floats.add(c.name)
+    from_fset = frozenset(from_floats)
+    if from_only:
+        return from_fset, {}
+    float_names = set(from_floats)
+    alias_exprs: dict[str, Any] = {}
+    for name, c in getattr(select, "selected_columns", {}).items():
+        target = c.element if isinstance(c, sa.sql.elements.Label) else c
+        if _is_float_expr(target, from_fset):
+            if name in from_non_floats:
+                float_names.discard(name)
+                alias_exprs[name] = target
+            else:
+                float_names.add(name)
+        elif not isinstance(getattr(target, "type", None), sa_types.NullType):
+            float_names.discard(name)
+    return frozenset(float_names), alias_exprs
+
+
+def _is_float_expr(  # noqa: PLR0911
+    expr: Any, float_names: frozenset[str] = frozenset()
+) -> bool:
     if (
         _is_type(getattr(expr, "type", None), Float, sa_types.Float)
         or (isinstance(expr, BindParameter) and isinstance(expr.value, float))
@@ -283,27 +374,84 @@ def _is_float_expr(expr: Any) -> bool:  # noqa: PLR0911
         )
     ):
         return True
+    if float_names:
+        if (
+            isinstance(expr, sa.sql.elements.ColumnClause)
+            and expr.table is None
+            and isinstance(getattr(expr, "type", None), sa_types.NullType)
+            and expr.name in float_names
+        ):
+            return True
+        if (
+            isinstance(expr, sa.sql.elements._textual_label_reference)
+            and isinstance(expr.element, str)
+            and expr.element in float_names
+        ):
+            return True
     if isinstance(expr, sa.sql.elements.TypeCoerce):
-        return _is_float_expr(expr.typed_expression)
+        return _is_float_expr(expr.typed_expression, float_names)
     if isinstance(
         expr, (sa.sql.elements.Grouping, sa.sql.elements.Label, UnaryExpression)
     ):
-        return _is_float_expr(expr.element)
+        return _is_float_expr(expr.element, float_names)
     if isinstance(expr, sa.sql.elements.Case):
-        return any(_is_float_expr(r) for _, r in expr.whens) or (
-            expr.else_ is not None and _is_float_expr(expr.else_)
+        return any(_is_float_expr(r, float_names) for _, r in expr.whens) or (
+            expr.else_ is not None and _is_float_expr(expr.else_, float_names)
         )
     if isinstance(expr, sa.sql.elements.BinaryExpression):
         return expr.operator is _OPS.truediv or (
             expr.operator in _FLOAT_ARITH_OPS
-            and (_is_float_expr(expr.left) or _is_float_expr(expr.right))
+            and (
+                _is_float_expr(expr.left, float_names)
+                or _is_float_expr(expr.right, float_names)
+            )
         )
     if isinstance(expr, sa.sql.elements.ExpressionClauseList):
         return expr.operator is _OPS.truediv or (
             expr.operator in _FLOAT_ARITH_OPS
-            and any(_is_float_expr(c) for c in expr.clauses)
+            and any(_is_float_expr(c, float_names) for c in expr.clauses)
         )
     return False
+
+
+def _bare_name(elem: Any) -> str | None:
+    if (
+        isinstance(elem, sa.sql.elements.ColumnClause)
+        and elem.table is None
+        and isinstance(getattr(elem, "type", None), sa_types.NullType)
+    ):
+        return elem.name
+    if isinstance(elem, sa.sql.elements._textual_label_reference) and isinstance(
+        elem.element, str
+    ):
+        return elem.element
+    return None
+
+
+def _wrap_order_by_ast(  # noqa: PLR0911
+    elem: Any,
+    float_names: frozenset[str] = frozenset(),
+    alias_exprs: dict[str, Any] | None = None,
+) -> Any:
+    if isinstance(elem, sa.sql.elements._label_reference):
+        inner = _wrap_order_by_ast(elem.element, float_names, alias_exprs)
+        return elem if inner is elem.element else inner
+    if isinstance(elem, BindParameter):
+        return _OrderByBind(elem)
+    if isinstance(elem, UnaryExpression) and elem.modifier in _ORDER_BY_MODIFIERS:
+        inner = _wrap_order_by_ast(elem.element, float_names, alias_exprs)
+        if inner is elem.element:
+            return elem
+        return UnaryExpression(inner, operator=elem.operator, modifier=elem.modifier)
+    if alias_exprs:
+        if (name := _bare_name(elem)) is not None and name in alias_exprs:
+            return _NaNNullIf(alias_exprs[name])
+        if isinstance(elem, sa.sql.elements.Label) and elem.name in alias_exprs:
+            return _NaNNullIf(elem.element)
+    if _is_float_expr(elem, float_names):
+        target = elem.element if isinstance(elem, sa.sql.elements.Label) else elem
+        return _NaNNullIf(target)
+    return elem
 
 
 def sql_str_literal(value: str) -> str:
@@ -358,64 +506,52 @@ class DuckDBSQLCompiler(PGCompiler):
             rendered.append(str(pos) if pos is not None else self.process(elem, **kw))
         return " GROUP BY " + ", ".join(rendered)
 
-    def _wrap_order_by_elem(self, elem: Any, kw: dict[str, Any]) -> str:
-        if isinstance(elem, BindParameter):
-            return f"(CASE WHEN TRUE THEN {self.process(elem, **kw)} END)"
-        if isinstance(elem, UnaryExpression):
-            suffix_map = {
-                _OPS.desc_op: " DESC",
-                _OPS.asc_op: " ASC",
-                _OPS.nulls_first_op: " NULLS FIRST",
-                _OPS.nulls_last_op: " NULLS LAST",
-            }
-            if (
-                elem.modifier is not None
-                and (suffix := suffix_map.get(elem.modifier)) is not None
-            ):
-                return f"{self._wrap_order_by_elem(elem.element, kw)}{suffix}"
-        rendered = self.process(elem, **kw)
-        if _is_float_expr(elem):
-            # Cast suffix avoids `) ASC` matching `) AS` in SQL inspection tests.
-            return f"nullif({rendered}, 'NaN'::DOUBLE)::DOUBLE"
-        return rendered
+    def _current_from_float_names(self) -> frozenset[str]:
+        for entry in reversed(self.stack):
+            sel = entry.get("selectable")
+            if isinstance(sel, sa.sql.selectable.Select):
+                cs = entry.get("compile_state")
+                names, _ = _select_float_context(
+                    sel, getattr(cs, _COMPILE_STATE_FROM_ATTR, None), from_only=True
+                )
+                return names
+        return frozenset()
+
+    def _wrap_order_by_elem(
+        self,
+        elem: Any,
+        kw: dict[str, Any],
+        float_names: frozenset[str] = frozenset(),
+        alias_exprs: dict[str, Any] | None = None,
+    ) -> str:
+        return self.process(_wrap_order_by_ast(elem, float_names, alias_exprs), **kw)
 
     def order_by_clause(self, select: Any, **kw: Any) -> str:
         # DuckDB rejects bare positional `?` bind parameters in ORDER BY and
         # sorts NaN above +Inf; normalize NaN to NULL for cross-dialect parity.
         if not (clauses := select._order_by_clauses):
             return ""
+        cs = self.stack[-1].get("compile_state") if self.stack else None
+        float_names, alias_exprs = _select_float_context(
+            select, getattr(cs, _COMPILE_STATE_FROM_ATTR, None)
+        )
         return " ORDER BY " + ", ".join(
-            self._wrap_order_by_elem(elem, kw) for elem in clauses
+            self._wrap_order_by_elem(elem, kw, float_names, alias_exprs)
+            for elem in clauses
         )
 
     def visit_over(self, over: Any, **kwargs: Any) -> str:
-        text = over.element._compiler_dispatch(self, **kwargs)
-        if over.range_ is not None:
-            range_ = f"RANGE BETWEEN {self.process(over.range_, **kwargs)}"
-        elif over.rows is not None:
-            range_ = f"ROWS BETWEEN {self.process(over.rows, **kwargs)}"
-        elif over.groups is not None:
-            range_ = f"GROUPS BETWEEN {self.process(over.groups, **kwargs)}"
-        else:
-            range_ = None
-        if range_ is not None and over.exclude is not None:
-            range_ += " EXCLUDE " + self.preparer.validate_sql_phrase(
-                over.exclude, sa.sql.compiler._WINDOW_EXCLUDE_RE
-            )
-        parts: list[str] = []
-        if over.partition_by is not None and len(over.partition_by):
-            parts.append(
-                f"PARTITION BY {over.partition_by._compiler_dispatch(self, **kwargs)}"
-            )
         if over.order_by is not None and len(over.order_by):
-            inner_kw = {**kwargs, "within_columns_clause": False}
-            ob_sql = ", ".join(
-                self._wrap_order_by_elem(c, inner_kw) for c in over.order_by.clauses
+            float_names = self._current_from_float_names()
+            wrapped = tuple(
+                _wrap_order_by_ast(c, float_names) for c in over.order_by.clauses
             )
-            parts.append(f"ORDER BY {ob_sql}")
-        if range_:
-            parts.append(range_)
-        return f"{text} OVER ({' '.join(parts)})"
+            if any(
+                w is not c for w, c in zip(wrapped, over.order_by.clauses, strict=True)
+            ):
+                over = over._clone()
+                over.order_by = sa.sql.elements.ClauseList(*wrapped)
+        return super().visit_over(over, **kwargs)
 
     def visit_unary(
         self,
