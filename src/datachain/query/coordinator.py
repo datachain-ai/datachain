@@ -146,9 +146,6 @@ def _describe_ro_warehouse(warehouse: Any) -> tuple[str, Any] | None:
                 "legacy_sqlite_db": getattr(db, "legacy_sqlite_db", None),
             },
         )
-    db_file = getattr(db, "db_file", None)
-    if isinstance(db_file, str) and db_file:
-        return ("sqlite", db_file)
     if hasattr(warehouse, "clone_params"):
         with contextlib.suppress(Exception):
             params = warehouse.clone_params()
@@ -290,14 +287,6 @@ class _ReadOnlyWorkerWarehouse:
                     legacy_sqlite_db=payload["legacy_sqlite_db"],
                     read_only=True,
                 )
-            elif kind == "sqlite":
-                from datachain.data_storage.sqlite import (
-                    SQLiteDatabaseEngine,
-                    SQLiteWarehouse,
-                )
-
-                db = SQLiteDatabaseEngine.from_db_file(payload, read_only=True)
-                self._real = SQLiteWarehouse(db=db)
             elif kind == "clone_params":
                 wh_cls, wh_args, wh_kwargs = payload
                 self._real = wh_cls(*wh_args, **wh_kwargs)

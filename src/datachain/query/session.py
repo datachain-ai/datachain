@@ -398,8 +398,6 @@ class Session:
                             force=True,
                             keep_metadata=False,
                         )
-                    if datasets:
-                        catalog.warehouse.reclaim_space()
             # suppress error when metastore has been reset during testing
             except TableMissingError:
                 pass

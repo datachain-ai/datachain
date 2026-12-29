@@ -327,7 +327,9 @@ def test_group_runs_datetime_and_max_gap(test_session):
 
 
 def test_group_runs_datetime_diff_portable_sql(test_session):
-    from sqlalchemy.dialects import postgresql, sqlite
+    from sqlalchemy.dialects import postgresql
+
+    from datachain.sql.duckdb import duckdb_dialect
 
     t0 = datetime(2025, 1, 1, 0, 0, 0, tzinfo=UTC)
     chain = dc.read_values(
@@ -337,14 +339,14 @@ def test_group_runs_datetime_diff_portable_sql(test_session):
         session=test_session,
     ).save("sql_dt_runs_src")
     runs = chain.group_runs("ok", time="ts", partition_by="e", max_gap=5.0)
-    compiled_sqlite = str(
-        runs._query.apply_steps().select().compile(dialect=sqlite.dialect())
+    compiled_duckdb = str(
+        runs._query.apply_steps().select().compile(dialect=duckdb_dialect)
     ).lower()
-    assert "unixepoch" not in compiled_sqlite
-    assert "dc_datetime_diff(" in compiled_sqlite
+    assert "unixepoch" not in compiled_duckdb
+    assert "epoch_us(" in compiled_duckdb
 
     expr = _datetime_diff_seconds(sa.column("end_ts"), sa.column("start_ts"))
-    assert "dc_datetime_diff(" in str(expr.compile(dialect=sqlite.dialect()))
+    assert "epoch_us(" in str(expr.compile(dialect=duckdb_dialect))
     assert "dateDiff('microsecond'," in str(expr.compile(dialect=clickhouse_dialect()))
 
     with pytest.raises(NotImplementedError):

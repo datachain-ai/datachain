@@ -23,11 +23,6 @@ from datachain.func.random import rand
 from datachain.func.string import length as strlen
 from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
 from datachain.lib.utils import DataChainColumnError, DataChainParamsError
-from datachain.sql.sqlite.base import (
-    sqlite_bit_hamming_distance,
-    sqlite_byte_hamming_distance,
-    sqlite_int_hash_64,
-)
 from datachain.sql.types import Float, SQLType
 from tests.utils import skip_if_not_sqlite
 
@@ -853,19 +848,6 @@ def test_compare_with_str_literal_mutate(chain):
     assert res == [0, 0, 1, 0, 0]
 
 
-@pytest.mark.parametrize(
-    "value,inthash",
-    [
-        [0, 4761183170873013810],
-        [1, 10577349846663553072 - (1 << 64)],
-        [5, 15228578409069794350 - (1 << 64)],
-        [123456, 13379111408315310133 - (1 << 64)],
-    ],
-)
-def test_sqlite_int_hash_64(value, inthash):
-    assert sqlite_int_hash_64(value) == inthash
-
-
 def test_int_hash_64_mutate(chain):
     res = (
         chain.mutate(test=int_hash_64(strlen("val"))).order_by("num").to_values("test")
@@ -879,22 +861,6 @@ def test_int_hash_64_mutate(chain):
     ]
 
 
-@pytest.mark.parametrize(
-    "value1,value2,distance",
-    [
-        [0, 0, 0],
-        [0, 1, 1],
-        [2, 3, 1],
-        [2, 4, 2],
-        [0, 2**64 - 1, 64],
-        [-(2**63), 2**63 - 1, 64],
-        [-(2**63), 2**63, 0],
-    ],
-)
-def test_sqlite_bit_hamming_distance(value1, value2, distance):
-    assert sqlite_bit_hamming_distance(value1, value2) == distance
-
-
 def test_bit_hamming_distance_mutate(chain):
     res = (
         chain.mutate(test=bit_hamming_distance(strlen("val"), 5))
@@ -902,21 +868,6 @@ def test_bit_hamming_distance_mutate(chain):
         .to_values("test")
     )
     assert res == [1, 3, 2, 1, 0]
-
-
-@pytest.mark.parametrize(
-    "value1,value2,distance",
-    [
-        ["", "", 0],
-        ["", "a", 1],
-        ["foo", "foo", 0],
-        ["foo", "bar", 3],
-        ["foo", "foobar", 3],
-        ["karolin", "kathrin", 3],
-    ],
-)
-def test_sqlite_byte_hamming_distance(value1, value2, distance):
-    assert sqlite_byte_hamming_distance(value1, value2) == distance
 
 
 def test_byte_hamming_distance_mutate(chain):
@@ -1479,15 +1430,15 @@ def _where_test_schema():
 
 def test_aggregate_where_nullability_and_table_binding():
     import sqlalchemy as sa
-    from sqlalchemy.dialects import sqlite
 
+    from datachain.sql.duckdb import duckdb_dialect
     from tests.utils import clickhouse_dialect
 
     c, f = dc.C, func
     schema = _where_test_schema()
     flag = c("flag")
     tbl, other = sa.table("my_tbl"), sa.table("other_tbl")
-    sq, ch = sqlite.dialect(), clickhouse_dialect()
+    ddb, ch = duckdb_dialect, clickhouse_dialect()
 
     def _sql(fn, d, t=None):
         return _compile_sql(fn.get_column(schema, label="x", table=t), d)
@@ -1520,7 +1471,7 @@ def test_aggregate_where_nullability_and_table_binding():
     assert all(fn.is_nullable_result(schema) for fn in nullable)
 
     for col in ("arr", "d"):
-        for d in (sq, ch):
+        for d in (ddb, ch):
             out = _sql(f.count(col, where=flag), d)
             assert f"{col} IS NOT NULL" in out and "THEN 1 ELSE NULL END" in out
             assert f"THEN {col}" not in out
@@ -1530,36 +1481,37 @@ def test_aggregate_where_nullability_and_table_binding():
 
     c_other = c("a")
     c_other.table = other
-    assert "my_tbl.a > 0" in _sql(f.count(where=(c("a") > 0) & flag), sq, tbl)
-    assert "my_tbl.a = 1" in _sql(f.count(where=sa.column("a") == 1), sq, tbl)
+    assert "my_tbl.a > 0" in _sql(f.count(where=(c("a") > 0) & flag), ddb, tbl)
+    assert "my_tbl.a = 1" in _sql(f.count(where=sa.column("a") == 1), ddb, tbl)
     for fn in (f.count(where=(c_other > 0) & flag), f.sum(c_other + 1, where=flag)):
-        out = _sql(fn, sq, tbl)
+        out = _sql(fn, ddb, tbl)
         assert "other_tbl.a" in out and "my_tbl.flag" in out and "my_tbl.a" not in out
-    assert "my_tbl.flag" in _sql(f.sum(c("a") + 1, where=f.not_(flag)), sq, tbl)
+    assert "my_tbl.flag" in _sql(f.sum(c("a") + 1, where=f.not_(flag)), ddb, tbl)
     and_pred = f.and_(flag, c("a") == f.string.length("s"))
-    assert "my_tbl.a = length(my_tbl.s)" in _sql(f.count(where=and_pred), sq, tbl)
+    assert "my_tbl.a = length(my_tbl.s)" in _sql(f.count(where=and_pred), ddb, tbl)
     lvl2 = c("a") == f.ifelse(c("b") == f.string.length("s"), 1, 2)
-    assert "my_tbl.b = length(my_tbl.s)" in _sql(f.count(where=lvl2), sq, tbl)
-    ex_out = _sql(f.count(where=sa.exists(sa.select(c("a"))) & flag), sq, tbl)
+    assert "my_tbl.b = length(my_tbl.s)" in _sql(f.count(where=lvl2), ddb, tbl)
+    ex_out = _sql(f.count(where=sa.exists(sa.select(c("a"))) & flag), ddb, tbl)
     assert "EXISTS (SELECT a)" in ex_out and "my_tbl.flag" in ex_out
     assert "my_tbl.a" not in ex_out
 
 
 def test_aggregate_where_compilation_and_hashing():
     import sqlalchemy as sa
-    from sqlalchemy.dialects import postgresql, sqlite
+    from sqlalchemy.dialects import postgresql
 
     from datachain.func.base import Function
     from datachain.func.func import expand_func_binds
     from datachain.lib.dc.group_runs import _validate_aggregate_node
     from datachain.query.dataset import SQLGroupBy
+    from datachain.sql.duckdb import duckdb_dialect
     from tests.utils import clickhouse_dialect
 
     c, f = dc.C, func
     schema = _where_test_schema()
     flag, opt, eq1 = c("flag"), c("opt_flag"), c("a") == 1
     tbl = sa.table("my_tbl")
-    sq, ch, pg = sqlite.dialect(), clickhouse_dialect(), postgresql.dialect()
+    ddb, ch, pg = duckdb_dialect, clickhouse_dialect(), postgresql.dialect()
 
     def _sql(fn, d, t=None):
         return _compile_sql(fn.get_column(schema, label="x", table=t), d)
@@ -1572,45 +1524,47 @@ def test_aggregate_where_compilation_and_hashing():
         (f.min("s", where=eq1), "min"),
         (f.max("s", where=eq1), "max"),
     ):
-        for d in (sq, ch):
+        for d in (ddb, ch):
             out = _sql(expr, d)
             assert out.lower().startswith(f"{name}(case when ")
             assert "ELSE NULL END)" in out
 
     avg_c = f.avg("a", where=eq1).get_column(schema, label="x")
-    assert _compile_sql(avg_c, sq).lower().startswith("avg(case when ")
+    assert _compile_sql(avg_c, ddb).lower().startswith("avg(case when ")
     avg_ch = str(avg_c.element.clauses.clauses[0].compile(dialect=ch))
     assert avg_ch.startswith("CASE WHEN ") and avg_ch.endswith("ELSE NULL END")
 
     c_opt = "CASE WHEN my_tbl.opt_flag THEN my_tbl.s ELSE NULL END"
-    assert _sql(f.any_value("s", where=opt), sq, tbl) == f"max({c_opt})"
+    assert _sql(f.any_value("s", where=opt), ddb, tbl) == f"any_value({c_opt})"
     assert _sql(f.any_value("s", where=opt), ch, tbl) == f"any({c_opt})"
     assert _sql(f.any_value("s", where=opt), pg, tbl) == f"any_value({c_opt})"
     assert _sql(f.any_value("arr", where=opt), ch) == "anyIf(arr, ifNull(opt_flag, 0))"
-    assert "coalesce(max(CASE WHEN opt_flag THEN arr" in _sql(
-        f.any_value("arr", where=opt), sq
+    assert "coalesce(any_value(CASE WHEN opt_flag THEN arr" in _sql(
+        f.any_value("arr", where=opt), ddb
     )
-    assert "coalesce(max(CASE WHEN opt_flag THEN d" in _sql(
-        f.any_value("d", where=opt), sq
+    assert "coalesce(any_value(CASE WHEN opt_flag THEN d" in _sql(
+        f.any_value("d", where=opt), ddb
     )
     assert _sql(f.any_value("d", where=opt), ch) == (
         "if(countIf(ifNull(opt_flag, 0)) = 0, '{}', anyIf(d, ifNull(opt_flag, 0)))"
     )
     cd_sql = "count(DISTINCT CASE WHEN (my_tbl.a > 0) THEN my_tbl.s ELSE NULL END)"
-    for d in (sq, ch):
+    for d in (ddb, ch):
         assert _sql(f.count_distinct("s", where=c("a") > 0), d, tbl) == cd_sql
 
     c_f = "CASE WHEN my_tbl.flag THEN my_tbl.f ELSE NULL END"
-    for pop, sq_fn, ch_fn in (
-        (False, "dc_stddev_samp", "stddevSampStable"),
-        (True, "dc_stddev_pop", "stddevPopStable"),
+    for pop, ddb_fn, ch_fn in (
+        (False, "stddev_samp", "stddevSampStable"),
+        (True, "stddev_pop", "stddevPopStable"),
     ):
         sd = f.stddev("f", pop=pop, where=flag)
-        assert _sql(sd, sq, tbl) == f"{sq_fn}({c_f})"
+        ddb_sql = _sql(sd, ddb, tbl)
+        assert f"{ddb_fn}(" in ddb_sql and "list(" not in ddb_sql and c_f in ddb_sql
         assert f"{ch_fn}({c_f})" in _sql(sd, ch, tbl)
 
     am = f.arg_max("arr", "f", tie_break="a", where=flag)
-    assert f"dc_arg_max(my_tbl.arr, {c_f}, my_tbl.a)" in _sql(am, sq, tbl)
+    am_ddb = _sql(am, ddb, tbl)
+    assert "arg_max({'v': my_tbl.arr}," in am_ddb and c_f in am_ddb
     am_ch = _sql(am, ch, tbl)
     assert "argMaxIf(tuple(my_tbl.arr)," in am_ch and f"isNaN({c_f})" in am_ch
 
@@ -1662,8 +1616,8 @@ def test_coalesce_unit_types_nullability_and_compilation():
     from datetime import UTC, datetime
 
     import sqlalchemy as sa
-    from sqlalchemy.dialects import sqlite
 
+    from datachain.sql.duckdb import duckdb_dialect
     from tests.utils import clickhouse_dialect
 
     schema = SignalSchema(
@@ -1682,7 +1636,7 @@ def test_coalesce_unit_types_nullability_and_compilation():
             "d": dict,
         }
     )
-    sq = sqlite.dialect()
+    ddb = duckdb_dialect
     ch = clickhouse_dialect()
     tbl = sa.table("t")
 
@@ -1730,7 +1684,7 @@ def test_coalesce_unit_types_nullability_and_compilation():
     ordered = func.coalesce("opt_i", 0, "opt_i2").get_column(
         schema, label="out", table=tbl
     )
-    for dialect in (sq, ch):
+    for dialect in (ddb, ch):
         assert _compile_sql(ordered, dialect) == "coalesce(t.opt_i, 0, t.opt_i2)"
 
     for expr, expected_sql in (
@@ -1740,13 +1694,15 @@ def test_coalesce_unit_types_nullability_and_compilation():
     ):
         col = expr.get_column(schema, label="out")
         assert _compile_sql(col, ch) == expected_sql
-        assert _compile_sql(col, sq) == expected_sql
+        assert _compile_sql(col, ddb) == expected_sql
 
-    # datetime (raw + func.literal) and bytes (raw + func.literal) ClickHouse safety
+    # datetime (raw + func.literal) and bytes (raw + func.literal) dialect safety
     dt = datetime(2025, 1, 1, 0, 0, 0, tzinfo=UTC)
     for dt_arg in (dt, func.literal(dt)):
         dt_col = func.coalesce("opt_dt", dt_arg).get_column(schema, label="out")
-        assert "dt_cast('2025-01-01 00:00:00.000000')" in _compile_sql(dt_col, sq)
+        assert "CAST('2025-01-01 00:00:00.000000' AS TIMESTAMPTZ)" in _compile_sql(
+            dt_col, ddb
+        )
         ch_dt_sql = _compile_sql(dt_col, ch).lower()
         assert any(
             pat in ch_dt_sql
@@ -1758,8 +1714,8 @@ def test_coalesce_unit_types_nullability_and_compilation():
 
     b1 = func.coalesce("opt_raw", b"ab").get_column(schema, label="out")
     b2 = func.coalesce("opt_raw", func.literal(b"cd")).get_column(schema, label="out")
-    assert _compile_sql(b1, sq) == "coalesce(opt_raw, X'6162')"
-    assert _compile_sql(b2, sq) == "coalesce(opt_raw, X'6364')"
+    assert _compile_sql(b1, ddb) == "coalesce(opt_raw, from_hex('6162'))"
+    assert _compile_sql(b2, ddb) == "coalesce(opt_raw, from_hex('6364'))"
     assert _compile_sql(b1, ch) == "coalesce(opt_raw, unhex('6162'))"
     assert _compile_sql(b2, ch) == "coalesce(opt_raw, unhex('6364'))"
 
@@ -1783,7 +1739,7 @@ def test_coalesce_unit_types_nullability_and_compilation():
     s_col = func.ifnone("opt_s", dc.C("s"))
     assert s_col.get_result_type(schema) is str
     assert s_col.is_nullable_result(schema) is False
-    for dialect in (sq, ch):
+    for dialect in (ddb, ch):
         assert (
             _compile_sql(s_lit.get_column(schema, label="out", table=tbl), dialect)
             == "coalesce(t.opt_s, 'unknown')"
@@ -1865,9 +1821,9 @@ def test_safe_divide_unit_validation_nullability_and_compilation():
 
 def test_case_unit_column_expr_and_func_branches():
     import sqlalchemy as sa
-    from sqlalchemy.dialects import sqlite
 
     from datachain.func.func import Func
+    from datachain.sql.duckdb import duckdb_dialect
     from tests.utils import clickhouse_dialect
 
     schema = SignalSchema(
@@ -1882,7 +1838,7 @@ def test_case_unit_column_expr_and_func_branches():
             "d": dict,
         }
     )
-    sq = sqlite.dialect()
+    ddb = duckdb_dialect
     ch = clickhouse_dialect()
     tbl = sa.table("t")
 
@@ -1921,7 +1877,7 @@ def test_case_unit_column_expr_and_func_branches():
     ).get_column(schema, label="out", table=tbl)
     from datachain.sql.types import Int64, SQLType
 
-    for dialect in (sq, ch):
+    for dialect in (ddb, ch):
         int_t = SQLType.as_nullable(Int64()).compile(dialect=dialect)
         assert _compile_sql(c3, dialect) == (
             f"CASE WHEN t.flag THEN CAST(t.b - t.a AS {int_t}) "
@@ -1940,15 +1896,15 @@ def test_case_unit_column_expr_and_func_branches():
     ):
         col = expr.get_column(schema, label="out")
         assert _compile_sql(col, ch) == expected_sql
-        assert _compile_sql(col, sq) == expected_sql
+        assert _compile_sql(col, ddb) == expected_sql
 
     c3_len = func.case(
         (dc.C("flag"), dc.C("b") - dc.C("a")),
         else_=func.string.length("s") + 1,
     ).get_column(schema, label="out", table=tbl)
-    assert _compile_sql(c3_len, sq) == (
-        "CASE WHEN t.flag THEN CAST(t.b - t.a AS INTEGER) "
-        "ELSE CAST(length(t.s) + 1 AS INTEGER) END"
+    assert _compile_sql(c3_len, ddb) == (
+        "CASE WHEN t.flag THEN CAST(t.b - t.a AS BIGINT) "
+        "ELSE CAST(length(t.s) + 1 AS BIGINT) END"
     )
 
     # Deferred incompatible else_ and non-scalar Array/JSON with None rejected

@@ -74,6 +74,21 @@ def tests(session: nox.Session) -> None:
 
 
 @nox.session(python=python_versions)
+def duckdb_min(session: nox.Session) -> None:
+    """Verify core DuckDB warehouse and dialect tests on minimum duckdb version."""
+    session.install(".[tests]")
+    session.install("duckdb==1.5.0")
+    log_installed_packages(session)
+    session.run(
+        "pytest",
+        "-q",
+        "tests/unit/sql/test_duckdb.py",
+        "tests/func/test_duckdb_warehouse.py",
+        *session.posargs,
+    )
+
+
+@nox.session(python=python_versions)
 def e2e(session: nox.Session) -> None:
     session.install(".[tests]")
     log_installed_packages(session)

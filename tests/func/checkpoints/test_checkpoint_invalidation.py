@@ -310,13 +310,13 @@ def test_lambda_change_no_partial_continuation(test_session):
     assert len(processed) == 6
 
 
-def test_sqlite_full_merge_ignores_checkpoint_of_deduplicating_join(
+def test_duckdb_full_merge_ignores_checkpoint_of_deduplicating_join(
     test_session, monkeypatch
 ):
-    from datachain.data_storage.sqlite import SQLiteWarehouse
+    from datachain.data_storage.duckdb import DuckDBWarehouse
 
-    if not isinstance(test_session.catalog.warehouse, SQLiteWarehouse):
-        pytest.skip("SQLite full join semantics")
+    if not isinstance(test_session.catalog.warehouse, DuckDBWarehouse):
+        pytest.skip("DuckDB full join semantics")
 
     dc.read_values(key=[1, 1], session=test_session).save("left")
     dc.read_values(key=[1], session=test_session).save("right")
@@ -326,10 +326,10 @@ def test_sqlite_full_merge_ignores_checkpoint_of_deduplicating_join(
         left = dc.read_dataset("left", session=test_session)
         return left.merge(right, "key", full=True).save("merged")
 
-    join = SQLiteWarehouse.join
+    join = DuckDBWarehouse.join
     with monkeypatch.context() as m:
-        m.setattr(SQLiteWarehouse, "join", lambda *a, **kw: join(*a, **kw).distinct())
-        m.setattr(SQLiteWarehouse, "FULL_JOIN_VERSION", 0, raising=False)
+        m.setattr(DuckDBWarehouse, "join", lambda *a, **kw: join(*a, **kw).distinct())
+        m.setattr(DuckDBWarehouse, "FULL_JOIN_VERSION", 0, raising=False)
         reset_session_job_state()
         assert run().count() == 1
 
