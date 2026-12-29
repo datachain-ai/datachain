@@ -1713,6 +1713,12 @@ class DuckDBWarehouse(AbstractWarehouse):
         " (DuckDB httpfs extension could not be loaded or DATACHAIN_DUCKDB_HTTPFS=off)"
     )
     supports_local_native_export: bool = True
+    supports_single_pass_native_copy: bool = True
+
+    def can_single_pass_copy(self, *, save: bool = False) -> bool:
+        return bool(self.supports_single_pass_native_copy) and (
+            not save or self.db.datasets_dir is not None
+        )
 
     def copy_query_to_file(
         self,
@@ -1766,24 +1772,47 @@ class DuckDBWarehouse(AbstractWarehouse):
             )
         return total_size, preview
 
-    def supports_remote_native_scan(self) -> bool:
-        from datachain.data_storage.warehouse.duckdb_parquet import ensure_httpfs
+    def build_native_scan_select(
+        self, plan: Any, batch: Any, **kwargs: Any
+    ) -> "Select":
+        from datachain.data_storage.warehouse import duckdb_parquet as _dp
 
-        return ensure_httpfs(self)
+        return _dp.build_native_scan_select(plan, batch, **kwargs)
 
-    def insert_native_files(
+    def inspect_parquet_batch_footers(
         self,
-        table: Table,
-        plan: Any,
         batch: Any,
+        plan: Any,
         *,
-        first_id: int = 1,
-    ) -> int:
-        from datachain.data_storage.warehouse.duckdb_parquet import (
-            insert_native_files as _duckdb_insert_native_files,
+        check_null_free: bool = False,
+        compute_row_offsets: bool = False,
+    ) -> tuple[bool, list[int] | None]:
+        from datachain.data_storage.warehouse import duckdb_parquet as _dp
+
+        return _dp.inspect_parquet_batch_footers(
+            self,
+            batch,
+            plan,
+            check_null_free=check_null_free,
+            compute_row_offsets=compute_row_offsets,
         )
 
-        return _duckdb_insert_native_files(self, table, plan, batch, first_id=first_id)
+    def native_scan_context(self, batch: Any, *, plan: Any = None) -> Any:
+        from datachain.data_storage.warehouse import duckdb_parquet as _dp
+
+        return _dp.native_scan_context(self, batch, plan=plan)
+
+    def supports_remote_native_scan(self) -> bool:
+        from datachain.data_storage.warehouse import duckdb_parquet as _dp
+
+        return _dp.ensure_httpfs(self)
+
+    def insert_native_files(
+        self, table: Table, plan: Any, batch: Any, *, first_id: int = 1
+    ) -> int:
+        from datachain.data_storage.warehouse import duckdb_parquet as _dp
+
+        return _dp.insert_native_files(self, table, plan, batch, first_id=first_id)
 
     @classmethod
     def normalize_init_args(cls, args: dict[str, Any]) -> dict[str, Any]:
@@ -2237,6 +2266,7 @@ class DuckDBWarehouse(AbstractWarehouse):
         columns: Sequence[sa.Column],
         *,
         preserve_sys_ids: bool = False,
+        _copy_runner: Callable[[Callable[[], Any], str], Any] | None = None,
     ) -> Any:
         datasets_dir = self.db.datasets_dir
         if datasets_dir is None:
@@ -2266,10 +2296,17 @@ class DuckDBWarehouse(AbstractWarehouse):
             projections.append(f"{expr} AS {q_col}")
         os.makedirs(datasets_dir, exist_ok=True)
         tmp_pq = _tmp_parquet_path(datasets_dir)
-        try:
+
+        def _do_copy() -> None:
             self.db.copy_query_to_file(
                 query, ", ".join(projections), tmp_pq, "PARQUET", "COMPRESSION ZSTD"
             )
+
+        try:
+            if _copy_runner is not None:
+                _copy_runner(_do_copy, tmp_pq)
+            else:
+                _do_copy()
         except BaseException:
             with suppress(OSError):
                 os.unlink(tmp_pq)

@@ -1432,6 +1432,10 @@ class AbstractWarehouse(ABC, Serializable):
     supported_native_compressions: frozenset[str] = frozenset({"uncompressed"})
     remote_native_scan_hint: str = ""
     supports_local_native_export: bool = False
+    supports_single_pass_native_copy: bool = False
+
+    def can_single_pass_copy(self, *, save: bool = False) -> bool:
+        return bool(self.supports_single_pass_native_copy)
 
     def copy_query_to_file(
         self,
@@ -1461,6 +1465,34 @@ class AbstractWarehouse(ABC, Serializable):
         preview_limit: int,
     ) -> tuple[int, list[tuple[Any, ...]]]:
         """Return ``(total_size, raw_preview_rows)`` from a local Parquet file."""
+        raise NotImplementedError
+
+    def build_native_scan_select(
+        self,
+        plan: Any,
+        batch: Any,
+        *,
+        first_id: int = 1,
+        validate_stored_rand: bool = False,
+        skip_null_guards: bool = False,
+        row_offsets: Sequence[int] | None = None,
+    ) -> "sa.Select":
+        """Build a SELECT reading one native file batch without materializing."""
+        raise NotImplementedError
+
+    def inspect_parquet_batch_footers(
+        self,
+        batch: Any,
+        plan: Any,
+        *,
+        check_null_free: bool = False,
+        compute_row_offsets: bool = False,
+    ) -> tuple[bool, list[int] | None]:
+        """Inspect Parquet footers for null-free stats and/or row offsets."""
+        return (not check_null_free), None
+
+    def native_scan_context(self, batch: Any, *, plan: Any = None) -> Any:
+        """Context manager wrapping native scan execution (HTTP headers, errors)."""
         raise NotImplementedError
 
     def supports_remote_native_scan(self) -> bool:

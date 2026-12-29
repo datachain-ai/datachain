@@ -139,7 +139,7 @@ def _strict_expr(col: Any, ok: Any, value: Any, col_spec: Any, err_msg: str) -> 
     return _enforce_not_null(parsed, col_spec)
 
 
-def _parquet_col_expr(src_col: Any, col: Any) -> Any:
+def _parquet_col_expr(src_col: Any, col: Any, *, check_not_null: bool = True) -> Any:
     sql_t = col.sql_type
     if isinstance(sql_t, dc_types.DateTime):
         expr: Any = sa.cast(src_col, sa.DateTime(timezone=True))
@@ -147,7 +147,7 @@ def _parquet_col_expr(src_col: Any, col: Any) -> Any:
         expr = sa.cast(src_col, sql_t)
     else:
         expr = sa.type_coerce(src_col, sql_t)
-    return _enforce_not_null(expr, col)
+    return _enforce_not_null(expr, col) if check_not_null else expr
 
 
 @contextmanager
@@ -177,32 +177,51 @@ def _http_headers(warehouse: "DuckDBWarehouse", batch: "FileScanBatch"):
                 )
 
 
-def _execute_with_http_headers(
+def _parquet_tvf_rows(
     warehouse: "DuckDBWarehouse",
-    build_ins: Any,
-    batch: "FileScanBatch",
+    fn_name: str,
+    uris: Sequence[str],
+    col_specs: Sequence[tuple[str, dc_types.SQLType]],
+) -> list[Any]:
+    uri_array = sa.cast(
+        sa.bindparam(f"dc_pq_{fn_name}", list(uris), type_=sa.types.NullType()),
+        dc_types.Array(dc_types.String()),
+    )
+    cols = [sa.column(name, tp) for name, tp in col_specs]
+    src = getattr(func, fn_name)(uri_array).table_valued(*cols, name=f"__dc_{fn_name}")
+    return list(
+        warehouse.db.execute(sa.select(*(src.c[c.name] for c in cols)).select_from(src))
+    )
+
+
+@contextmanager
+def native_scan_context(
+    warehouse: "DuckDBWarehouse",
+    batch: "FileScanBatch | None",
     *,
-    verify_args: tuple[Any, int, "FileScanPlan"] | None = None,
-    compute_row_offsets: bool = False,
-) -> int:
+    plan: "FileScanPlan | None" = None,
+):
+    """Run a native scan statement with HTTP headers, optional Parquet footer
+    verification, interrupt mapping, and remote-URL secret redaction."""
     try:
-        with _http_headers(warehouse, batch):
-            if verify_args is not None:
-                uri_array, expected_count, plan = verify_args
-                _verify_parquet_batch_schemas(
-                    warehouse, uri_array, expected_count, plan
-                )
-            row_offsets = (
-                _parquet_file_row_offsets(warehouse, [f.uri for f in batch.files])
-                if compute_row_offsets
-                else None
-            )
-            row = next(warehouse.db.execute(build_ins(row_offsets)), None)
-            return int(row[0]) if row and row[0] is not None else 0
+        if batch is not None:
+            with _http_headers(warehouse, batch):
+                if (
+                    plan is not None
+                    and batch.files
+                    and plan.format == "parquet"
+                    and not plan.all_schemas_verified
+                ):
+                    _verify_parquet_batch_schemas(
+                        warehouse, [f.uri for f in batch.files], plan
+                    )
+                yield
+        else:
+            yield
     except Exception as exc:
         if _is_interrupt(exc):
             raise KeyboardInterrupt from exc
-        if batch.is_remote:
+        if batch is not None and batch.is_remote:
             redacted = redact_url_secrets(str(exc))
             if redacted != str(exc):
                 raise DataChainError(f"Remote native scan failed: {redacted}") from None
@@ -367,8 +386,7 @@ def _parse_parquet_schema_rows(
 
 def _verify_parquet_batch_schemas(
     warehouse: "DuckDBWarehouse",
-    uri_array: Any,
-    expected_file_count: int,
+    uris: Sequence[str],
     plan: "FileScanPlan",
 ) -> None:
     """Verify every file's Parquet footer column types match ``plan``."""
@@ -382,24 +400,26 @@ def _verify_parquet_batch_schemas(
     if not expected:
         return
 
-    ps_cols = (
-        sa.column("file_name", dc_types.String()),
-        sa.column("name", dc_types.String()),
-        sa.column("type", dc_types.String()),
-        sa.column("type_length", dc_types.String()),
-        sa.column("repetition_type", dc_types.String()),
-        sa.column("num_children", dc_types.Int64()),
-        sa.column("converted_type", dc_types.String()),
-        sa.column("logical_type", dc_types.String()),
+    rows = _parquet_tvf_rows(
+        warehouse,
+        "parquet_schema",
+        uris,
+        (
+            ("file_name", dc_types.String()),
+            ("name", dc_types.String()),
+            ("type", dc_types.String()),
+            ("type_length", dc_types.String()),
+            ("repetition_type", dc_types.String()),
+            ("num_children", dc_types.Int64()),
+            ("converted_type", dc_types.String()),
+            ("logical_type", dc_types.String()),
+        ),
     )
-    ps_src = func.parquet_schema(uri_array).table_valued(*ps_cols, name="__dc_pq_ps")
-    ps_q = sa.select(*(ps_src.c[c.name] for c in ps_cols)).select_from(ps_src)
-    rows = list(warehouse.db.execute(ps_q))
     schemas_by_file = _parse_parquet_schema_rows(rows)
-    if len(schemas_by_file) != expected_file_count:
+    if len(schemas_by_file) != len(uris):
         msg = (
             f"Parquet footer schema count mismatch: expected "
-            f"{expected_file_count}, got {len(schemas_by_file)}"
+            f"{len(uris)}, got {len(schemas_by_file)}"
         )
         raise NativeScanDeclined((msg,))
 
@@ -414,34 +434,14 @@ def _verify_parquet_batch_schemas(
                 raise NativeScanDeclined((msg,))
 
 
-def _parquet_file_row_offsets(
-    warehouse: "DuckDBWarehouse",
-    uris: Sequence[str],
+def _row_offsets_from_fm_rows(
+    rows: Sequence[Any], uris: Sequence[str]
 ) -> list[int] | None:
-    """Read per-file row counts from Parquet footers and return cumulative
-    0-based offsets matching ``uris`` order, or ``None`` to fall back."""
-    uri_array = sa.cast(
-        sa.bindparam("dc_pq_fm_uris", list(uris), type_=sa.types.NullType()),
-        dc_types.Array(dc_types.String()),
-    )
-    fm_cols = (
-        sa.column("file_name", dc_types.String()),
-        sa.column("num_rows", dc_types.Int64()),
-    )
-    fm_src = func.parquet_file_metadata(uri_array).table_valued(
-        *fm_cols, name="__dc_pq_fm"
-    )
-    fm_q = sa.select(*(fm_src.c[c.name] for c in fm_cols)).select_from(fm_src)
-    try:
-        rows = list(warehouse.db.execute(fm_q))
-    except Exception as exc:
-        if _is_interrupt(exc):
-            raise KeyboardInterrupt from exc
-        return None
     if len(rows) != len(uris):
         return None
     counts: dict[str, int] = {}
-    for fn, n_rows in rows:
+    for row in rows:
+        fn, n_rows = row[0], row[1]
         if fn is None or n_rows is None or int(n_rows) < 0:
             return None
         fn_s = str(fn)
@@ -457,6 +457,165 @@ def _parquet_file_row_offsets(
         offsets.append(total)
         total += n
     return offsets
+
+
+def _parquet_file_row_offsets(
+    warehouse: "DuckDBWarehouse",
+    uris: Sequence[str],
+) -> list[int] | None:
+    """Read per-file row counts from Parquet footers and return cumulative
+    0-based offsets matching ``uris`` order, or ``None`` to fall back."""
+    try:
+        rows = _parquet_tvf_rows(
+            warehouse,
+            "parquet_file_metadata",
+            uris,
+            (
+                ("file_name", dc_types.String()),
+                ("num_rows", dc_types.Int64()),
+            ),
+        )
+    except Exception as exc:
+        if _is_interrupt(exc):
+            raise KeyboardInterrupt from exc
+        return None
+    return _row_offsets_from_fm_rows(rows, uris)
+
+
+def _expected_row_groups(
+    fm_rows: Sequence[Any], expected_files: int
+) -> dict[str, int] | None:
+    if len(fm_rows) != expected_files:
+        return None
+    seen: set[str] = set()
+    rgs: dict[str, int] = {}
+    for fn, n_rows, n_rg in fm_rows:
+        if fn is None or n_rows is None or int(n_rows) < 0:
+            return None
+        fn_s = str(fn)
+        if fn_s in seen:
+            return None
+        seen.add(fn_s)
+        if int(n_rows) > 0:
+            if n_rg is None or int(n_rg) <= 0:
+                return None
+            rgs[fn_s] = int(n_rg)
+    return rgs
+
+
+def _all_row_groups_null_free(
+    pm_rows: Sequence[Any],
+    expected_rgs: dict[str, int],
+    req_scalars: set[str],
+    req_arrays: set[str],
+) -> bool:
+    rg_rows: dict[tuple[str, int], int] = {}
+    ok_counts: dict[tuple[tuple[str, int], str], int] = {}
+    for fn, rg_id, rg_n, path, null_cnt in pm_rows:
+        fname = str(fn)
+        if fname not in expected_rgs:
+            continue
+        if rg_id is None or rg_n is None or int(rg_n) < 0:
+            return False
+        rg_key, n_rows = (fname, int(rg_id)), int(rg_n)
+        if rg_rows.setdefault(rg_key, n_rows) != n_rows:
+            return False
+        path_s = str(path)
+        matched = (
+            path_s
+            if path_s in req_scalars
+            else next((a for a in req_arrays if path_s.startswith(f"{a}, ")), None)
+        )
+        if matched is None:
+            continue
+        if n_rows > 0 and (null_cnt is None or int(null_cnt) != 0):
+            return False
+        ok_counts[(rg_key, matched)] = ok_counts.get((rg_key, matched), 0) + 1
+    req_all = req_scalars | req_arrays
+    return all(
+        (rg_key := (fname, rg_id)) in rg_rows
+        and (
+            rg_rows[rg_key] == 0
+            or all(ok_counts.get((rg_key, col), 0) == 1 for col in req_all)
+        )
+        for fname, n_rg in expected_rgs.items()
+        for rg_id in range(n_rg)
+    )
+
+
+def inspect_parquet_batch_footers(
+    warehouse: "DuckDBWarehouse",
+    batch: "FileScanBatch",
+    plan: "FileScanPlan",
+    *,
+    check_null_free: bool = False,
+    compute_row_offsets: bool = False,
+) -> tuple[bool, list[int] | None]:
+    """Inspect Parquet footers once under a single HTTP-header scope to check
+    null-free stats and/or compute cumulative 0-based per-file row offsets."""
+    req_scalars: set[str] = set()
+    req_arrays: set[str] = set()
+    if check_null_free:
+        req_cols = [c for c in (*plan.columns, *plan.validate_only) if c.not_null]
+        req_arrays = {
+            c.physical_name for c in req_cols if isinstance(c.sql_type, dc_types.Array)
+        }
+        req_scalars = {
+            c.physical_name
+            for c in req_cols
+            if not isinstance(c.sql_type, dc_types.Array)
+        }
+        if plan.stored_rand:
+            req_scalars.add("sys.rand")
+        if any(", " in n for n in req_arrays):
+            return False, None
+    need_null_query = bool(req_scalars or req_arrays)
+    if not batch.files or not (need_null_query or compute_row_offsets):
+        return True, None
+
+    uris = [f.uri for f in batch.files]
+    try:
+        with _http_headers(warehouse, batch):
+            fm_rows = _parquet_tvf_rows(
+                warehouse,
+                "parquet_file_metadata",
+                uris,
+                (
+                    ("file_name", dc_types.String()),
+                    ("num_rows", dc_types.Int64()),
+                    ("num_row_groups", dc_types.Int64()),
+                ),
+            )
+            offsets = (
+                _row_offsets_from_fm_rows(fm_rows, uris)
+                if compute_row_offsets
+                else None
+            )
+            if not need_null_query:
+                null_free = True
+            elif not (expected_rgs := _expected_row_groups(fm_rows, len(uris))):
+                null_free = expected_rgs is not None
+            else:
+                pm_rows = _parquet_tvf_rows(
+                    warehouse,
+                    "parquet_metadata",
+                    uris,
+                    (
+                        ("file_name", dc_types.String()),
+                        ("row_group_id", dc_types.Int64()),
+                        ("row_group_num_rows", dc_types.Int64()),
+                        ("path_in_schema", dc_types.String()),
+                        ("stats_null_count", dc_types.Int64()),
+                    ),
+                )
+                null_free = _all_row_groups_null_free(
+                    pm_rows, expected_rgs, req_scalars, req_arrays
+                )
+        return null_free, offsets
+    except Exception as exc:
+        if _is_interrupt(exc):
+            raise KeyboardInterrupt from exc
+        return (not check_null_free), None
 
 
 def _unique_name(base: str, used_lower: set[str]) -> str:
@@ -773,18 +932,61 @@ def _build_reader_call(
     raise NotImplementedError(f"Unsupported native scan format: {plan.format!r}")
 
 
-def insert_native_files(
-    warehouse: "DuckDBWarehouse",
-    table: Table,
+def _typed_null(sql_t: dc_types.SQLType) -> Any:
+    cast_t: Any = (
+        sa.DateTime(timezone=True) if isinstance(sql_t, dc_types.DateTime) else sql_t
+    )
+    return sa.type_coerce(sa.cast(sa.null(), cast_t), sql_t)
+
+
+def _source_index_expr(
+    src_q: Any, ord_expr: Any, tie_name: str, *, supports_rn: bool
+) -> Any:
+    if supports_rn:
+        return sa.cast(src_q.c["file_row_number"], dc_types.Int64())
+    if ord_expr is not None:
+        return _sql_error_if_null(
+            ord_expr,
+            dc_types.Int64(),
+            "Unmatched filename in native scan",
+            else_expr=sa.cast(
+                func.row_number().over(
+                    partition_by=[ord_expr], order_by=[src_q.c[tie_name]]
+                ),
+                dc_types.Int64(),
+            )
+            - 1,
+        )
+    return sa.cast(func.row_number().over(), dc_types.Int64()) - 1
+
+
+def build_native_scan_select(
     plan: "FileScanPlan",
-    batch: "FileScanBatch",
+    batch: "FileScanBatch | None",
     *,
     first_id: int = 1,
-) -> int:
-    """Insert one bounded ``FileScanBatch`` into ``table`` via DuckDB
-    ``INSERT INTO ... SELECT ... FROM read_<format>(...)``."""
-    if not batch.files:
-        return 0
+    validate_stored_rand: bool = False,
+    skip_null_guards: bool = False,
+    row_offsets: Sequence[int] | None = None,
+) -> sa.Select:
+    """Build a DuckDB ``SELECT ... FROM read_<format>(...)`` for one bounded
+    ``FileScanBatch`` (or a typed 0-row ``SELECT`` when ``batch`` is empty),
+    preserving exact DataChain ``SQLType``s on every projected column."""
+    out_specs: list[tuple[str, dc_types.SQLType]] = [
+        *((c.name, c.sql_type) for c in plan.columns),
+        *((h.name, h.sql_type) for h in plan.hive),
+        *(
+            ((plan.source_index_col, dc_types.Int64()),)
+            if plan.source_index_col
+            else ()
+        ),
+    ]
+    if batch is None or not batch.files:
+        return sa.select(
+            _typed_null(dc_types.Int64()).label("sys__id"),
+            _typed_null(dc_types.Int64()).label("sys__rand"),
+            *(_typed_null(t).label(n) for n, t in out_specs),
+        ).where(sa.false())
 
     uris = [f.uri for f in batch.files]
     need_fn = len(batch.files) > 1 and (bool(plan.hive) or bool(plan.source_index_col))
@@ -792,13 +994,19 @@ def insert_native_files(
     need_rn = supports_rn and (need_fn or bool(plan.source_index_col))
     fn_col = _unique_name("__dc_fn", {n.lower() for n in plan.physical_names})
 
-    read_cols: list[sa.ColumnClause[Any]] = [
-        sa.column(
-            c.physical_name,
-            dc_types.String() if plan.format in ("csv", "jsonl") else c.sql_type,
-        )
-        for c in (*plan.columns, *plan.validate_only)
-    ]
+    seen_phys: set[str] = set()
+    read_cols: list[sa.ColumnClause[Any]] = []
+    for c in (*plan.columns, *plan.validate_only):
+        if c.physical_name not in seen_phys:
+            seen_phys.add(c.physical_name)
+            read_cols.append(
+                sa.column(
+                    c.physical_name,
+                    dc_types.String()
+                    if plan.format in ("csv", "jsonl")
+                    else c.sql_type,
+                )
+            )
     if plan.stored_rand:
         read_cols.append(sa.column("sys.rand", dc_types.Int64()))
     if need_fn:
@@ -807,7 +1015,7 @@ def insert_native_files(
         read_cols.append(sa.column("file_row_number", dc_types.Int64()))
 
     uri_array = sa.cast(
-        sa.bindparam("dc_pq_uris", uris, type_=sa.types.NullType()),
+        sa.bindparam("dc_pq_uris", uris, type_=sa.types.NullType(), unique=True),
         dc_types.Array(dc_types.String()),
     )
     rp_call = _build_reader_call(
@@ -840,117 +1048,129 @@ def insert_native_files(
     else:
         src_q = raw_src
 
-    def _build_ins(row_offsets: Sequence[int] | None) -> Any:
-        from_clause, scan_src, hive_exprs, ord_expr, row_offset_expr = _build_hive_join(
-            src_q,
-            uri_array,
-            fn_col,
-            plan,
-            batch,
-            need_fn=need_fn,
-            row_offsets=row_offsets,
-        )
+    from_clause, scan_src, hive_exprs, ord_expr, row_offset_expr = _build_hive_join(
+        src_q,
+        uri_array,
+        fn_col,
+        plan,
+        batch,
+        need_fn=need_fn,
+        row_offsets=row_offsets if (need_rn and need_fn) else None,
+    )
 
-        # Preserve manifest file order + intra-file row order when joining
-        # metadata so sys__id / sys__rand stay identical with and without source=True.
-        # Use footer row offsets + file_row_number when available (O(1) RAM, no sort).
-        if row_offset_expr is not None:
-            checked_offset = _sql_error_if_null(
-                row_offset_expr,
-                dc_types.Int64(),
-                "Unmatched filename in native scan",
-            )
-            sys_id_expr = (
-                sa.cast(sa.literal(first_id), dc_types.Int64())
-                + checked_offset
-                + sa.cast(scan_src.c["file_row_number"], dc_types.Int64())
-            ).label("sys__id")
-        else:
-            rn_over = (
-                func.row_number().over(order_by=[ord_expr, scan_src.c[tie_name]])
-                if ord_expr is not None
-                else func.row_number().over()
-            )
-            sys_id_expr = (sa.cast(rn_over, dc_types.Int64()) + (first_id - 1)).label(
-                "sys__id"
-            )
-        col_fn = (
-            _csv_col_expr
-            if plan.format == "csv"
-            else _jsonl_col_expr
-            if plan.format == "jsonl"
+    # Preserve manifest file order + intra-file row order when joining
+    # metadata so sys__id / sys__rand stay identical with and without source=True.
+    # Use footer row offsets + file_row_number when available (O(1) RAM, no sort).
+    if row_offset_expr is not None:
+        checked_offset = _sql_error_if_null(
+            row_offset_expr,
+            dc_types.Int64(),
+            "Unmatched filename in native scan",
+        )
+        sys_id_expr = (
+            sa.cast(sa.literal(first_id), dc_types.Int64())
+            + checked_offset
+            + sa.cast(scan_src.c["file_row_number"], dc_types.Int64())
+        ).label("sys__id")
+    else:
+        rn_over = (
+            func.row_number().over(order_by=[ord_expr, scan_src.c[tie_name]])
+            if ord_expr is not None
+            else func.row_number().over()
+        )
+        sys_id_expr = (sa.cast(rn_over, dc_types.Int64()) + (first_id - 1)).label(
+            "sys__id"
+        )
+    no_null_guards = plan.format == "parquet" and skip_null_guards
+    col_fn: Any = (
+        _csv_col_expr
+        if plan.format == "csv"
+        else _jsonl_col_expr
+        if plan.format == "jsonl"
+        else (
+            (lambda sc, c: _parquet_col_expr(sc, c, check_not_null=False))
+            if no_null_guards
             else _parquet_col_expr
         )
-        data_exprs = [
-            col_fn(scan_src.c[c.physical_name], c).label(c.name) for c in plan.columns
-        ]
-        inner_cols: list[Any] = [sys_id_expr, *data_exprs, *hive_exprs]
-        if plan.source_index_col:
-            if supports_rn:
-                idx_expr: Any = sa.cast(scan_src.c["file_row_number"], dc_types.Int64())
-            elif ord_expr is not None:
-                idx_expr = _sql_error_if_null(
-                    ord_expr,
-                    dc_types.Int64(),
-                    "Unmatched filename in native scan",
-                    else_expr=sa.cast(
-                        func.row_number().over(
-                            partition_by=[ord_expr], order_by=[scan_src.c[tie_name]]
-                        ),
-                        dc_types.Int64(),
-                    )
-                    - 1,
-                )
-            else:
-                idx_expr = sa.cast(func.row_number().over(), dc_types.Int64()) - 1
-            inner_cols.append(idx_expr.label(plan.source_index_col))
-        if plan.stored_rand:
-            inner_cols.append(scan_src.c["sys.rand"].label("__dc_stored_rand"))
-
-        inner_stmt = sa.select(*inner_cols).select_from(from_clause)
-        if plan.validate_only:
-            val_preds: list[Any] = []
-            for c in plan.validate_only:
-                v_expr = col_fn(src_q.c[c.physical_name], c)
-                val_preds.append(sa.or_(v_expr.is_(None), v_expr.is_not(None)))
-            inner_stmt = inner_stmt.where(sa.and_(*val_preds))
-        inner = inner_stmt.subquery("__dc_pq_id")
-        rand_expr: Any = (
-            _sql_error_if_null(
-                inner.c["__dc_stored_rand"],
-                dc_types.Int64(),
-                "NULL sys.rand in DataChain Parquet file",
-            )
-            if plan.stored_rand
-            else DeriveSysRand(inner.c["sys__id"])
-        )
-
-        out_names = [
-            *(c.name for c in plan.columns),
-            *(h.name for h in plan.hive),
-            *((plan.source_index_col,) if plan.source_index_col else ()),
-        ]
-        select_q = sa.select(
-            inner.c["sys__id"],
-            rand_expr.label("sys__rand"),
-            *(inner.c[n] for n in out_names),
-        ).select_from(inner)
-        if not supports_rn and plan.source_index_col and ord_expr is not None:
-            select_q = select_q.order_by(inner.c["sys__id"])
-
-        return table.insert().from_select(
-            ["sys__id", "sys__rand", *out_names], select_q
-        )
-
-    verify_args = (
-        (uri_array, len(uris), plan)
-        if plan.format == "parquet" and not plan.all_schemas_verified
-        else None
     )
-    return _execute_with_http_headers(
-        warehouse,
-        _build_ins,
-        batch,
-        verify_args=verify_args,
-        compute_row_offsets=need_rn and need_fn,
+    data_exprs = [
+        col_fn(scan_src.c[c.physical_name], c).label(c.name) for c in plan.columns
+    ]
+    inner_cols: list[Any] = [sys_id_expr, *data_exprs, *hive_exprs]
+    if plan.source_index_col:
+        inner_cols.append(
+            _source_index_expr(
+                scan_src, ord_expr, tie_name, supports_rn=supports_rn
+            ).label(plan.source_index_col)
+        )
+    if plan.stored_rand:
+        inner_cols.append(scan_src.c["sys.rand"].label("__dc_stored_rand"))
+
+    inner_stmt = sa.select(*inner_cols).select_from(from_clause)
+    val_preds: list[Any] = []
+    for c in plan.validate_only:
+        v_expr = col_fn(scan_src.c[c.physical_name], c)
+        val_preds.append(sa.or_(v_expr.is_(None), v_expr.is_not(None)))
+    if validate_stored_rand and plan.stored_rand and not no_null_guards:
+        sr_check = _sql_error_if_null(
+            scan_src.c["sys.rand"],
+            dc_types.Int64(),
+            "NULL sys.rand in DataChain Parquet file",
+        )
+        val_preds.append(sr_check.is_not(None))
+    if val_preds:
+        inner_stmt = inner_stmt.where(sa.and_(*val_preds))
+    inner = inner_stmt.subquery("__dc_pq_id")
+    rand_expr: Any = (
+        inner.c["__dc_stored_rand"]
+        if plan.stored_rand and no_null_guards
+        else _sql_error_if_null(
+            inner.c["__dc_stored_rand"],
+            dc_types.Int64(),
+            "NULL sys.rand in DataChain Parquet file",
+        )
+        if plan.stored_rand
+        else DeriveSysRand(inner.c["sys__id"])
     )
+
+    select_q = sa.select(
+        sa.type_coerce(inner.c["sys__id"], dc_types.Int64()).label("sys__id"),
+        sa.type_coerce(rand_expr, dc_types.Int64()).label("sys__rand"),
+        *(sa.type_coerce(inner.c[n], t).label(n) for n, t in out_specs),
+    ).select_from(inner)
+    if not supports_rn and ord_expr is not None:
+        select_q = select_q.order_by(inner.c["sys__id"])
+    return select_q
+
+
+def insert_native_files(
+    warehouse: "DuckDBWarehouse",
+    table: Table,
+    plan: "FileScanPlan",
+    batch: "FileScanBatch",
+    *,
+    first_id: int = 1,
+) -> int:
+    """Insert one bounded ``FileScanBatch`` into ``table`` via DuckDB
+    ``INSERT INTO ... SELECT ... FROM read_<format>(...)``."""
+    if not batch.files:
+        return 0
+    need_row_offsets = (
+        plan.format == "parquet"
+        and len(batch.files) > 1
+        and (bool(plan.hive) or bool(plan.source_index_col))
+    )
+    with native_scan_context(warehouse, batch, plan=plan):
+        row_offsets = (
+            _parquet_file_row_offsets(warehouse, [f.uri for f in batch.files])
+            if need_row_offsets
+            else None
+        )
+        select_q = build_native_scan_select(
+            plan, batch, first_id=first_id, row_offsets=row_offsets
+        )
+        ins = table.insert().from_select(
+            [c.name for c in select_q.selected_columns], select_q
+        )
+        row = next(warehouse.db.execute(ins), None)
+        return int(row[0]) if row and row[0] is not None else 0

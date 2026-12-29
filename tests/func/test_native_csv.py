@@ -113,6 +113,7 @@ def test_native_csv_delta_incremental(tmp_path, test_session, monkeypatch):
         inserted.append([f.uri for f in batch.files])
         return orig_insert(table, plan, batch, first_id=first_id)
 
+    monkeypatch.setattr(wh, "supports_single_pass_native_copy", False)
     monkeypatch.setattr(wh, "insert_native_files", spy)
 
     def _run():

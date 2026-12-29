@@ -4112,6 +4112,33 @@ class DatasetQuery:
             query.cleanup()
         return query
 
+    def _stage_for_save(self) -> tuple[Any, list[Column]]:
+        warehouse = self.catalog.warehouse
+
+        def _stage_query(
+            query_gen: QueryGenerator,
+            run_copy: Callable[[Callable[[], Any], str | None], Any] | None = None,
+        ) -> tuple[Any, list[Column]]:
+            cols = [
+                c if isinstance(c, Column) else Column(c.name, c.type)
+                for c in query_gen.columns
+            ]
+            if all(c.name == "sys__id" for c in cols):
+                raise RuntimeError(
+                    "No columns to save in the query. "
+                    "Ensure at least one column (other than 'id') is selected."
+                )
+            kw: dict[str, Any] = {"_copy_runner": run_copy} if run_copy else {}
+            return warehouse.stage_dataset_from_query(
+                query_gen.select(), cols, **kw
+            ), cols
+
+        if warehouse.can_single_pass_copy(save=True):
+            from datachain.query.parquet import run_with_single_pass
+
+            return run_with_single_pass(self, _stage_query, save=True)
+        return _stage_query(self.apply_steps())
+
     def save(
         self,
         name: str | None = None,
@@ -4148,19 +4175,8 @@ class DatasetQuery:
             name = self.session.generate_temp_dataset_name()
 
         try:
-            query = self.apply_steps()
-            columns = [
-                c if isinstance(c, Column) else Column(c.name, c.type)
-                for c in query.columns
-            ]
-            if not [c for c in columns if c.name != "sys__id"]:
-                raise RuntimeError(
-                    "No columns to save in the query. "
-                    "Ensure at least one column (other than 'id') is selected."
-                )
-
             warehouse = self.catalog.warehouse
-            staged = warehouse.stage_dataset_from_query(query.select(), columns)
+            staged, columns = self._stage_for_save()
             published = False
             try:
                 dataset = self.catalog.create_dataset(
