@@ -813,6 +813,17 @@ def test_glob_fast_path_compilation_and_equivalence(dconn):
     )
     assert " GLOB " in td_sql and "contains(" not in td_sql
 
+    # literal_execute=True bindparam (used by listing glob filters) must also
+    # compile `[^...]` character classes via regexp_full_match, not DuckDB GLOB.
+    lit_exec_bp = sa.bindparam(None, "[^d]*/x*", literal_execute=True)
+    lit_exec_sql = str(
+        sa.select(t.c.s.op("GLOB", is_comparison=True)(lit_exec_bp)).compile(
+            dialect=duckdb_dialect
+        )
+    )
+    assert "regexp_full_match(" in lit_exec_sql
+    assert " GLOB " not in lit_exec_sql
+
     # Bound NULL on left and NULL pattern on right
     assert _exec_expr(dconn, sa.literal(None).op("GLOB")("*foo*")) == [(None,)]
     assert _exec_expr(dconn, sa.literal(None).op("GLOB")("pre*")) == [(None,)]

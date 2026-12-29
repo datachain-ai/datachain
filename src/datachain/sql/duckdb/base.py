@@ -830,7 +830,7 @@ class DuckDBSQLCompiler(PGCompiler):
         right_type = getattr(element.right, "type", None)
         if (
             isinstance(element.right, BindParameter)
-            and element.right.unique
+            and (element.right.unique or element.right.literal_execute)
             and (right_type is None or right_type.bind_processor(self.dialect) is None)
         ):
             pattern = element.right.value

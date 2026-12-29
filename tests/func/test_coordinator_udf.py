@@ -850,19 +850,41 @@ print(f"RESULT={vals}", flush=True)
 
 
 def test_coordinator_udf_stdin_returns_eof_without_hanging(
-    test_session_tmpfile, coordinator_mode
+    tmp_path, test_session_tmpfile
 ):
-    """Mutation test #10: UDF reading stdin in parallel worker gets EOF."""
+    """Mutation test #10: UDF reading stdin in parallel worker gets DEVNULL EOF
+    and does NOT inherit or consume the parent process's stdin."""
+    import subprocess
 
-    def read_stdin(x: int) -> str:
-        return sys.stdin.read()
+    script = tmp_path / "stdin_udf.py"
+    script.write_text(
+        """
+import sys
+import datachain as dc
 
-    start = time.monotonic()
-    result = (
-        dc.read_values(x=[1, 2, 3, 4], session=test_session_tmpfile)
-        .settings(parallel=2)
-        .map(s=read_stdin, output=str)
-        .to_values("s")
+def read_stdin(x: int) -> str:
+    return sys.stdin.read()
+
+vals = (
+    dc.read_values(x=[1, 2, 3, 4])
+    .settings(parallel=2)
+    .map(s=read_stdin, output=str)
+    .to_values("s")
+)
+parent_stdin = sys.stdin.read()
+assert vals == ["", "", "", ""], f"worker read parent stdin: {vals!r}"
+assert parent_stdin == "PARENT_STDIN_PAYLOAD\\n", f"parent stdin lost: {parent_stdin!r}"
+print("STDIN_ISOLATED_OK", flush=True)
+"""
     )
-    assert result == ["", "", "", ""]
-    assert time.monotonic() - start < 15.0
+    env = e2e_subprocess_env(test_session_tmpfile.catalog)
+    res = subprocess.run(  # noqa: S603
+        [sys.executable, str(script)],
+        input="PARENT_STDIN_PAYLOAD\n",
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    assert "STDIN_ISOLATED_OK" in res.stdout

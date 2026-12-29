@@ -123,3 +123,17 @@ for name, version, filepath in datasets:
 ---
 
 This export/import workflow is the recommended way to preserve your datasets during local CLI upgrades that involve database schema changes.
+
+### `NaN` handling in `sum`, `avg`, and `count`
+
+DuckDB preserves IEEE 754 `NaN` values in float columns (matching Studio/ClickHouse),
+whereas legacy SQLite stored `NaN` as `NULL`:
+
+| Input `[1.0, nan]` | `sum` | `avg` | `count` |
+| --- | --- | --- | --- |
+| Legacy SQLite | `1.0` | `1.0` | `1` |
+| DuckDB / ClickHouse | `nan` | `nan` | `2` |
+
+Datasets migrated from legacy SQLite keep their previously stored `NULL` values (so
+`avg([1.0, nan, 3.0])` remains `2.0` on a migrated dataset), while newly saved datasets
+preserve `NaN` (giving `nan`).

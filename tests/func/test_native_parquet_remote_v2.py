@@ -424,7 +424,7 @@ def test_remote_unavailable_includes_duckdb_httpfs_hint_and_format_message(monke
     try:
         monkeypatch.setenv("DATACHAIN_DUCKDB_HTTPFS", "off")
         pf = FileScanFile(uri="https://example.com/a.parquet", is_remote=True)
-        with pytest.raises(NativeScanDeclined, match="DATACHAIN_DUCKDB_HTTPFS=off"):
+        with pytest.raises(NativeScanDeclined, match="DATACHAIN_DUCKDB_HTTPFS=install"):
             list(_iter_batches(iter([pf]), warehouse=wh))
     finally:
         wh.close()
@@ -451,9 +451,10 @@ def test_remote_unavailable_includes_duckdb_httpfs_hint_and_format_message(monke
         )
 
 
-def test_ensure_httpfs_auto_installs_and_warns_once_on_failure(monkeypatch, caplog):
-    """``auto`` installs httpfs when missing, warns once on failure, handles
-    interrupts/require mode cleanly, and ``off`` is silent."""
+def test_ensure_httpfs_auto_no_download_and_warns_once(monkeypatch, caplog):
+    """``auto`` loads httpfs only if already installed (no silent download) and
+    warns once when unavailable; ``install`` explicitly downloads and caches
+    failure; ``require`` and ``off`` stay silent."""
     import logging
     import threading
 
@@ -506,33 +507,52 @@ def test_ensure_httpfs_auto_installs_and_warns_once_on_failure(monkeypatch, capl
         assert exec_off == []
         assert not caplog.records
 
-        # 2. auto (default) auto-installs httpfs when not yet installed.
-        wh_auto, exec_auto = _make_fake_wh()
+        # 2. auto (default) when NOT installed: never runs INSTALL, warns once.
+        wh_auto, exec_auto = _make_fake_wh(row=(False, False))
         monkeypatch.delenv("DATACHAIN_DUCKDB_HTTPFS", raising=False)
-        assert ensure_httpfs(wh_auto) is True  # type: ignore[arg-type]
-        assert any("INSTALL httpfs; LOAD httpfs" in q for q in exec_auto)
+        with _suppress_remote_scan_warning():
+            assert ensure_httpfs(wh_auto) is False  # type: ignore[arg-type]
         assert not caplog.records
+        assert ensure_httpfs(wh_auto) is False  # type: ignore[arg-type]
+        assert ensure_httpfs(wh_auto) is False  # type: ignore[arg-type]
+        assert not any("INSTALL httpfs" in q for q in exec_auto)
+        warnings = [
+            r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+        ]
+        assert warnings == [
+            "DuckDB remote reader unavailable; using slower fallback reader."
+        ]
 
-        # 3. install remains valid and behaves identically.
+        # 3. auto loads when already installed without running INSTALL.
+        wh_installed, exec_installed = _make_fake_wh(row=(True, False))
+        assert ensure_httpfs(wh_installed) is True  # type: ignore[arg-type]
+        assert any("LOAD httpfs" in q for q in exec_installed)
+        assert not any("INSTALL httpfs" in q for q in exec_installed)
+
+        wh_loaded, _ = _make_fake_wh(row=(True, True))
+        assert ensure_httpfs(wh_loaded) is True  # type: ignore[arg-type]
+
+        # 4. install explicitly runs INSTALL httpfs; LOAD httpfs.
         wh_inst, exec_inst = _make_fake_wh()
         monkeypatch.setenv("DATACHAIN_DUCKDB_HTTPFS", "install")
         assert ensure_httpfs(wh_inst) is True  # type: ignore[arg-type]
         assert any("INSTALL httpfs; LOAD httpfs" in q for q in exec_inst)
-        assert not caplog.records
 
-        # 4. DuckDB InterruptException raises KeyboardInterrupt cleanly.
+        # 5. DuckDB InterruptException raises KeyboardInterrupt cleanly.
+        monkeypatch.setattr(
+            duckdb_parquet, "_HTTPFS_STATE", {"warned": False, "install_failed": False}
+        )
         wh_int, _ = _make_fake_wh(fail_install=InterruptException("interrupted"))
-        monkeypatch.delenv("DATACHAIN_DUCKDB_HTTPFS", raising=False)
         with pytest.raises(KeyboardInterrupt):
             ensure_httpfs(wh_int)  # type: ignore[arg-type]
         assert duckdb_parquet._HTTPFS_STATE == {
             "warned": False,
             "install_failed": False,
         }
-        assert not caplog.records
 
-        # 5. Suppressed (require mode) failure caches install_failed without warning;
-        # a subsequent auto call emits the warning once without retrying INSTALL.
+        # 6. Suppressed (require mode) install failure caches install_failed
+        # without warning; subsequent install call warns once without retrying.
+        caplog.clear()
         wh_fail, exec_fail = _make_fake_wh(fail_install=RuntimeError("offline"))
         with _suppress_remote_scan_warning():
             assert ensure_httpfs(wh_fail) is False  # type: ignore[arg-type]
@@ -542,18 +562,11 @@ def test_ensure_httpfs_auto_installs_and_warns_once_on_failure(monkeypatch, capl
 
         install_calls = [q for q in exec_fail if "INSTALL httpfs" in q]
         assert len(install_calls) == 1
-        warnings = [
+        assert [
             r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
-        ]
-        assert warnings == [
-            "DuckDB remote reader unavailable; using slower fallback reader."
-        ]
+        ] == ["DuckDB remote reader unavailable; using slower fallback reader."]
 
-        # 6. Post-failure: installed/loaded paths still work and off stays silent.
-        wh_loaded, _ = _make_fake_wh(row=(True, True))
-        wh_installed, _ = _make_fake_wh(row=(True, False))
-        assert ensure_httpfs(wh_loaded) is True  # type: ignore[arg-type]
-        assert ensure_httpfs(wh_installed) is True  # type: ignore[arg-type]
+        # 7. off stays silent after failure.
         monkeypatch.setenv("DATACHAIN_DUCKDB_HTTPFS", "off")
         assert ensure_httpfs(wh_fail) is False  # type: ignore[arg-type]
         assert len(caplog.records) == 1

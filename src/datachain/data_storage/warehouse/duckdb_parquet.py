@@ -54,7 +54,7 @@ def _warn_httpfs_unavailable(
 
 
 def ensure_httpfs(warehouse: "DuckDBWarehouse") -> bool:  # noqa: PLR0911
-    """Ensure DuckDB's ``httpfs`` extension is installed and loaded."""
+    """Ensure DuckDB's ``httpfs`` extension is loaded without implicit downloads."""
     from datachain.query.parquet import _SUPPRESS_REMOTE_SCAN_WARNING
 
     raw = os.environ.get(HTTPFS_ENV_VAR)
@@ -90,6 +90,10 @@ def ensure_httpfs(warehouse: "DuckDBWarehouse") -> bool:  # noqa: PLR0911
             logger.debug(
                 "Failed to load DuckDB httpfs: %s", redact_url_secrets(str(exc))
             )
+            _warn_httpfs_unavailable(emit_warning=should_warn)
+            return False
+
+        if mode != "install":
             _warn_httpfs_unavailable(emit_warning=should_warn)
             return False
 
