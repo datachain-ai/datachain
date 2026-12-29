@@ -5,6 +5,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import tempfile
 import threading
 import time
@@ -60,11 +61,14 @@ quote = duckdb_dialect.identifier_preparer.quote
 
 _MANAGED_VERSION_TABLE_RE = re.compile(r"^ds_v_(\d+(?:_[0-9a-fA-F]+)?)$")
 _VERSION_PARQUET_RE = re.compile(r"^v_(\d+(?:_[0-9a-fA-F]+)?)\.parquet$")
+_VERSION_PARQUET_ID_RE = re.compile(r"^v_(\d+)(?:_[0-9a-fA-F]+)?\.parquet$")
 _ORPHAN_TMP_PARQUET_RE = re.compile(r"^\.(\d+)_[0-9a-f]{32}\.tmp\.parquet$")
 _ORPHAN_TMP_LOCK_RE = re.compile(r"^\.(\d+)_[0-9a-f]{32}\.tmp\.parquet\.lock$")
 _SPILL_DIR_RE = re.compile(r"^root_(\d+)_[0-9a-f]{8}$")
 _SPILL_LOCK_RE = re.compile(r"^root_(\d+)_[0-9a-f]{8}\.lock$")
 _ORPHAN_LOCK_MIN_AGE_SECONDS = 60.0
+_STAGING_DIR_PREFIX = ".datachain-staging-"
+_ORPHAN_MIN_AGE_SECONDS = 3600.0
 _ARROW_INSERT_MIN_ROWS = 16
 _CGROUP_V2_MEMORY_MAX = "/sys/fs/cgroup/memory.max"
 _CGROUP_V1_MEMORY_LIMIT = "/sys/fs/cgroup/memory/memory.limit_in_bytes"
@@ -245,6 +249,131 @@ def _cleanup_orphan_tmp_parquets(datasets_dir: str | None) -> int:
                         removed += 1
             elif _ORPHAN_TMP_LOCK_RE.match(fn):
                 _cleanup_stale_lock_file(path, path[:-5])
+    return removed
+
+
+def _validate_min_age_seconds(min_age_seconds: float) -> None:
+    if not math.isfinite(min_age_seconds) or min_age_seconds < 0:
+        raise ValueError("min_age_seconds must be a finite non-negative number")
+
+
+def _resolve_known_version_ids(
+    known_version_ids: set[int] | Callable[[], set[int] | None] | None,
+) -> set[int] | None:
+    if not callable(known_version_ids):
+        return known_version_ids
+    try:
+        return known_version_ids()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Skipping orphaned dataset Parquet cleanup: failed to query "
+            "metastore version IDs: %s",
+            exc,
+        )
+        return None
+
+
+def _cleanup_orphan_dataset_parquets(
+    datasets_dir: str | None,
+    *,
+    known_version_ids: set[int] | Callable[[], set[int] | None] | None,
+    min_age_seconds: float = _ORPHAN_MIN_AGE_SECONDS,
+) -> int:
+    _validate_min_age_seconds(min_age_seconds)
+    if known_version_ids is None or not datasets_dir or not os.path.isdir(datasets_dir):
+        return 0
+    now = time.time()
+    candidates: list[tuple[str, int]] = []
+    with suppress(OSError), os.scandir(datasets_dir) as entries:
+        for entry in entries:
+            if not (m := _VERSION_PARQUET_ID_RE.match(entry.name)):
+                continue
+            with suppress(OSError):
+                if entry.is_file(follow_symlinks=False):
+                    st = entry.stat(follow_symlinks=False)
+                    if (now - st.st_mtime) >= min_age_seconds:
+                        candidates.append((entry.path, int(m.group(1))))
+    if not candidates:
+        return 0
+    resolved_ids = _resolve_known_version_ids(known_version_ids)
+    if resolved_ids is None:
+        return 0
+    removed = 0
+    for path, vid in candidates:
+        if vid in resolved_ids:
+            continue
+        with suppress(OSError):
+            st = os.lstat(path)
+            if (
+                stat.S_ISREG(st.st_mode)
+                and (time.time() - st.st_mtime) >= min_age_seconds
+            ):
+                os.unlink(path)
+                removed += 1
+    return removed
+
+
+def _newest_tree_mtime(dir_path: str) -> float | None:
+    """Return newest lstat mtime across ``dir_path`` and its entries, or ``None``."""
+    try:
+        newest = os.lstat(dir_path).st_mtime
+    except OSError:
+        return None
+    stack = [dir_path]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    st = entry.stat(follow_symlinks=False)
+                    newest = max(newest, st.st_mtime)
+                    if (
+                        stat.S_ISDIR(st.st_mode)
+                        and not getattr(entry, "is_junction", lambda: False)()
+                    ):
+                        stack.append(entry.path)
+        except OSError:
+            return None
+    return newest
+
+
+def _cleanup_stale_staging_dirs(
+    staging_dirs: Sequence[str] | None,
+    *,
+    min_age_seconds: float = _ORPHAN_MIN_AGE_SECONDS,
+) -> int:
+    _validate_min_age_seconds(min_age_seconds)
+    if not staging_dirs:
+        return 0
+    removed = 0
+    seen: set[str] = set()
+    for root in staging_dirs:
+        if not root:
+            continue
+        norm = os.path.realpath(root)
+        if norm in seen or not os.path.isdir(norm):
+            continue
+        seen.add(norm)
+        with suppress(OSError), os.scandir(norm) as entries:
+            for entry in entries:
+                if not entry.name.startswith(_STAGING_DIR_PREFIX):
+                    continue
+                try:
+                    if (
+                        not entry.is_dir(follow_symlinks=False)
+                        or getattr(entry, "is_junction", lambda: False)()
+                    ):
+                        continue
+                except OSError:
+                    continue
+                newest = _newest_tree_mtime(entry.path)
+                if newest is None or not ((time.time() - newest) >= min_age_seconds):
+                    continue
+                try:
+                    shutil.rmtree(entry.path)
+                    removed += 1
+                except OSError:
+                    continue
     return removed
 
 
@@ -617,6 +746,7 @@ class _DuckDBRoot:
         self.lock = threading.RLock()
         self.attached_cps: dict[str, str] = {}
         self.cp_fallback_pins: set[tuple[str, str | None]] = set()
+        self.cp_fallback_warned: set[tuple[str, str | None]] = set()
         self.search_path_gen, self.closed = 0, False
         self._root_temp_dir: str | None = None
         self._root_temp_lock: Any = None
@@ -686,6 +816,7 @@ class _DuckDBRoot:
             if self.conn is None or self.closed:
                 self.attached_cps.clear()
                 self.cp_fallback_pins.clear()
+                self.cp_fallback_warned.clear()
                 self.search_path_gen += 1
                 self.conn, self.closed = self._open_root(), False
 
@@ -697,6 +828,7 @@ class _DuckDBRoot:
             self.conn, self.closed = None, True
             self.attached_cps.clear()
             self.cp_fallback_pins.clear()
+            self.cp_fallback_warned.clear()
             if self._root_temp_dir:
                 shutil.rmtree(self._root_temp_dir, ignore_errors=True)
                 self._root_temp_dir = None
@@ -899,11 +1031,29 @@ class DuckDBDatabaseEngine(DatabaseEngine):
         if self._owns_root:
             self._root.close()
 
-    def cleanup_orphan_files(self) -> None:
+    def cleanup_orphan_files(
+        self,
+        *,
+        known_version_ids: set[int] | Callable[[], set[int] | None] | None = None,
+        staging_dirs: Sequence[str] | None = None,
+        min_age_seconds: float = _ORPHAN_MIN_AGE_SECONDS,
+    ) -> int:
+        _validate_min_age_seconds(min_age_seconds)
         if self._root.read_only:
-            return
-        _cleanup_orphan_tmp_parquets(self._root.datasets_dir)
-        _cleanup_stale_spill_dirs(self._root.temp_dir)
+            return 0
+        return (
+            _cleanup_orphan_tmp_parquets(self._root.datasets_dir)
+            + _cleanup_stale_spill_dirs(self._root.temp_dir)
+            + _cleanup_orphan_dataset_parquets(
+                self._root.datasets_dir,
+                known_version_ids=known_version_ids,
+                min_age_seconds=min_age_seconds,
+            )
+            + _cleanup_stale_staging_dirs(
+                staging_dirs,
+                min_age_seconds=min_age_seconds,
+            )
+        )
 
     def parquet_path_for_table(self, name: str) -> str | None:
         if self._root.datasets_dir is None or not (
@@ -1000,8 +1150,22 @@ class DuckDBDatabaseEngine(DatabaseEngine):
             if _is_duckdb_lock_error(exc, _import_duckdb()):
                 if pin is not None:
                     self._root.cp_fallback_pins.add(pin)
+                warn_key = pin if pin is not None else (rg, None)
+                if (pin is not None or create) and (
+                    warn_key not in self._root.cp_fallback_warned
+                ):
+                    self._root.cp_fallback_warned.add(warn_key)
+                    logger.warning(
+                        "Checkpoint database for run group %r is locked by another "
+                        "process; falling back to volatile in-memory storage "
+                        "(checkpoint durability is degraded for this run group).",
+                        rg,
+                    )
                 return None
             raise
+        self._root.cp_fallback_warned = {
+            k for k in self._root.cp_fallback_warned if k[0] != rg
+        }
         self._root.attached_cps[rg] = alias
         self._bump_search_path()
         return alias
@@ -1041,6 +1205,9 @@ class DuckDBDatabaseEngine(DatabaseEngine):
     def _detach_checkpoint_db_locked(self, run_group_id: str) -> bool:
         self._root.cp_fallback_pins = {
             k for k in self._root.cp_fallback_pins if k[0] != run_group_id
+        }
+        self._root.cp_fallback_warned = {
+            k for k in self._root.cp_fallback_warned if k[0] != run_group_id
         }
         if (alias := self._root.attached_cps.get(run_group_id)) is None:
             return True
@@ -1867,8 +2034,20 @@ class DuckDBWarehouse(AbstractWarehouse):
     ) -> None:
         return  # Version-ID Parquet files make dataset renames/moves metadata-only.
 
-    def cleanup_orphan_files(self) -> None:
-        self.db.cleanup_orphan_files()
+    def cleanup_orphan_files(
+        self,
+        *,
+        known_version_ids: set[int] | Callable[[], set[int] | None] | None = None,
+        staging_dirs: Sequence[str] | None = None,
+        min_age_seconds: float = _ORPHAN_MIN_AGE_SECONDS,
+    ) -> int:
+        if known_version_ids is None and (ms := self._get_metastore()) is not None:
+            known_version_ids = ms.get_all_dataset_version_ids
+        return self.db.cleanup_orphan_files(
+            known_version_ids=known_version_ids,
+            staging_dirs=staging_dirs,
+            min_age_seconds=min_age_seconds,
+        )
 
     def cleanup_checkpoint_tables(
         self,

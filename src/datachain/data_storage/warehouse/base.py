@@ -1348,8 +1348,23 @@ class AbstractWarehouse(ABC, Serializable):
         for name in set(names):
             self.drop_table(name, if_exists=True)
 
-    def cleanup_orphan_files(self) -> None:
-        """Remove dead-process temporary files or spill directories if any."""
+    def cleanup_orphan_files(
+        self,
+        *,
+        known_version_ids: set[int] | Callable[[], set[int] | None] | None = None,
+        staging_dirs: Sequence[str] | None = None,
+        min_age_seconds: float = 3600.0,
+    ) -> int:
+        """Remove dead-process temporary files, spill directories, stale staging
+        directories, and unreferenced dataset files if any.
+
+        Callers should pass a callable (rather than a pre-fetched set) for
+        ``known_version_ids`` whenever ``min_age_seconds`` is small or concurrent
+        writers may exist, so metastore IDs are queried after scanning disk.
+
+        Returns the number of removed files/directories.
+        """
+        return 0
 
     def cleanup_checkpoint_tables(
         self,
