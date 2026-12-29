@@ -16,7 +16,7 @@ def _require_native_parquet(request):
     if "test_session" not in request.fixturenames:
         return
     test_session = request.getfixturevalue("test_session")
-    if not test_session.catalog.warehouse.supports_native_scan:
+    if not test_session.catalog.warehouse.supports_local_native_scan:
         pytest.skip("Warehouse does not support native Parquet ingestion")
 
 
