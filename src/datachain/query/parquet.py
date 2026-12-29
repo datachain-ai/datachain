@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 from urllib.parse import unquote
 
 import sqlalchemy as sa
@@ -1142,7 +1142,7 @@ def _is_prefix_safe(steps: Sequence["Step"]) -> bool:
             if not s.from_storage or any(
                 (q.starting_step is not None and q.starting_step.is_external)
                 or not _is_prefix_safe(q.steps)
-                for q in (s.query1, s.query2)
+                for q in s.queries
             ):
                 return False
         elif not isinstance(s, allowed):
@@ -1176,7 +1176,10 @@ def _locate_single_pass_gen(steps: Sequence["Step"]) -> int | None:
     if spec is None or not _is_prefix_safe(steps[:idx]):
         return None
     suffix = steps[idx + 1 :]
+    if spec.plan is None and not (spec.format == "parquet" and spec.projectable):
+        return None
     if _format_rules(spec.format).single_pass_arbitrary_sql:
+        last_idx = len(suffix) - 1
         ok = all(
             isinstance(
                 s,
@@ -1188,9 +1191,12 @@ def _locate_single_pass_gen(steps: Sequence["Step"]) -> int | None:
                     ds.SQLOrderBy,
                     ds.SQLLimit,
                     ds.SQLOffset,
+                    ds.SQLGroupBy,
+                    ds.SQLDistinct,
                 ),
             )
-            for s in suffix
+            or (isinstance(s, ds.SQLCount) and i == last_idx)
+            for i, s in enumerate(suffix)
         )
     else:
         ok = all(
@@ -1260,6 +1266,8 @@ def _predict_final_columns(
 
     names = set(initial_names)
     for step in later_steps:
+        if isinstance(step, (ds.SQLCount, ds.SQLGroupBy)):
+            return None
         if isinstance(step, ds.SQLMutate):
             keep = set(step.new_schema.db_signals())
             to_mutate = {c.name for c in step.args}
@@ -1290,8 +1298,27 @@ def _predict_final_columns(
     return names
 
 
+def _select_referenced_cols(step: Any, prev_live: set[str]) -> set[str]:
+    import datachain.query.dataset as ds
+
+    live: set[str] = set()
+    for sel_arg in step.parse_cols(step.args):
+        sel_any: Any = sel_arg
+        out_name = (
+            sel_any if isinstance(sel_any, str) else getattr(sel_any, "name", None)
+        )
+        if out_name is None or out_name in prev_live:
+            if isinstance(sel_any, str):
+                live.add(sel_any)
+            elif used := ds._expr_columns([sel_any]):
+                live |= used
+    return live
+
+
 def _referenced_scan_columns(
-    later_steps: Sequence["Step"], final_names: set[str]
+    later_steps: Sequence["Step"],
+    final_names: set[str],
+    initial_names: set[str] | None = None,
 ) -> set[str]:
     """Backward liveness over ``later_steps``: return scan column names actually
     referenced to produce ``final_names`` (not merely overwritten by name)."""
@@ -1299,7 +1326,22 @@ def _referenced_scan_columns(
 
     live = set(final_names)
     for step in reversed(later_steps):
-        if isinstance(step, (ds.SQLFilter, ds.SQLOrderBy)):
+        if isinstance(step, ds.SQLCount):
+            live = set()
+        elif isinstance(step, ds.SQLGroupBy):
+            used = step.used_columns()
+            live = (
+                set(initial_names)
+                if used is None and initial_names is not None
+                else set(used or ())
+            )
+        elif isinstance(step, ds.SQLDistinct):
+            used = step.used_columns()
+            if used is None and initial_names is not None:
+                live = set(initial_names)
+            elif used:
+                live |= used
+        elif isinstance(step, (ds.SQLFilter, ds.SQLOrderBy)):
             live |= step.used_columns() or set()
         elif isinstance(step, ds.SQLMutate):
             prev_live = live
@@ -1308,19 +1350,7 @@ def _referenced_scan_columns(
                 if arg.name in prev_live and (used := ds._expr_columns([arg])):
                     live |= used
         elif isinstance(step, ds.SQLSelect) and step.args:
-            prev_live, live = live, set()
-            for sel_arg in step.parse_cols(step.args):
-                sel_any: Any = sel_arg
-                out_name = (
-                    sel_any
-                    if isinstance(sel_any, str)
-                    else getattr(sel_any, "name", None)
-                )
-                if out_name is None or out_name in prev_live:
-                    if isinstance(sel_any, str):
-                        live.add(sel_any)
-                    elif used := ds._expr_columns([sel_any]):
-                        live |= used
+            live = _select_referenced_cols(step, live)
     return live
 
 
@@ -1358,7 +1388,7 @@ def _build_fused_query(
             row_offsets=row_offsets,
         )
         final_names = {c.name for c in fused_res.query_generator.columns}
-    live_scan_cols = _referenced_scan_columns(later_steps, final_names)
+    live_scan_cols = _referenced_scan_columns(later_steps, final_names, initial_names)
     already_val = {c.name for c in narrowed.validate_only}
     dropped = tuple(
         c
@@ -1459,7 +1489,17 @@ def _try_single_pass_native_copy(
                 or any(c.not_null for c in (*narrowed.columns, *narrowed.validate_only))
             )
             and any(
-                isinstance(s, (ds.SQLFilter, ds.SQLLimit, ds.SQLOffset))
+                isinstance(
+                    s,
+                    (
+                        ds.SQLFilter,
+                        ds.SQLLimit,
+                        ds.SQLOffset,
+                        ds.SQLGroupBy,
+                        ds.SQLDistinct,
+                        ds.SQLCount,
+                    ),
+                )
                 for s in later_steps
             )
         )
@@ -1555,8 +1595,7 @@ def run_with_single_pass(
             dq, execute_fn, uses_sys=uses_sys
         )
         if sp_status == "done":
-            assert value is not None
-            return value
+            return cast("_T", value)
     if sp_status == "fallback_python":
         fallback_dq = dq.clone(new_table=False)
         fallback_dq.ext_settings = {**dq.ext_settings, "native_scan": "off"}

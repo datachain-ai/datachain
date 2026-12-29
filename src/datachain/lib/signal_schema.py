@@ -2,9 +2,11 @@ import copy
 import hashlib
 import logging
 import math
+import threading
 import types
 import warnings
 import weakref
+from collections import OrderedDict
 from collections.abc import (
     Callable,
     Iterable,
@@ -136,6 +138,44 @@ NAMES_TO_TYPES = {
 _FILE_BEARING_FIELDS: "MutableMapping[type[BaseModel], tuple]" = (
     weakref.WeakKeyDictionary()
 )
+
+_DESERIALIZE_CACHE_MAX = 256
+_DESERIALIZE_CACHE_LOCK = threading.RLock()
+
+
+class _CachedDeserializedSchema(NamedTuple):
+    values: dict[str, DataType]
+    tree: dict[str, Any]
+    deps: tuple[tuple[str, int, str | None, type | None], ...]
+    synthetics: tuple[tuple[str, int, type], ...]
+
+
+_DESERIALIZE_CACHE: OrderedDict[str, _CachedDeserializedSchema] = OrderedDict()
+
+
+def _copy_schema_tree(tree: dict[str, Any]) -> dict[str, Any]:
+    return {
+        k: (t, _copy_schema_tree(sub) if sub is not None else None)
+        for k, (t, sub) in tree.items()
+    }
+
+
+def _all_keys_str(obj: Any) -> bool:
+    if isinstance(obj, dict):
+        return all(isinstance(k, str) and _all_keys_str(v) for k, v in obj.items())
+    if isinstance(obj, list):
+        return all(_all_keys_str(v) for v in obj)
+    return True
+
+
+def _cached_schema_valid(entry: _CachedDeserializedSchema) -> bool:
+    return all(
+        ModelStore.get(name, ver, module=mod, autoload=False) is expected
+        for name, ver, mod, expected in entry.deps
+    ) and all(
+        ModelStore.get(sname, ver, autoload=False) is scls
+        for sname, ver, scls in entry.synthetics
+    )
 
 
 class SignalSchemaError(DataChainParamsError):
@@ -700,7 +740,11 @@ class SignalSchema:
 
     @staticmethod
     def _deserialize_custom_type(
-        type_name: str, custom_types: dict[str, Any]
+        type_name: str,
+        custom_types: dict[str, Any],
+        _deps: list[tuple[str, int, str | None]] | None = None,
+        _synthetics: list[tuple[str, int, type]] | None = None,
+        _unresolved: list[bool] | None = None,
     ) -> type | None:
         """Given a type name like MyType@v1 gets a type from ModelStore or recreates
         it based on the information from the custom types dict that includes fields and
@@ -716,6 +760,8 @@ class SignalSchema:
                 ) from exc
 
             module = ct.bases[0][1] if ct.bases else None
+            if _deps is not None:
+                _deps.append((model_name, target_version, module))
             existing = ModelStore.get(
                 model_name, target_version, module=module, autoload=bool(ct.bases)
             )
@@ -738,10 +784,17 @@ class SignalSchema:
                 return existing
 
             fields = {
-                field_name: SignalSchema._resolve_type(field_type_str, custom_types)
+                field_name: SignalSchema._resolve_type(
+                    field_type_str, custom_types, _deps, _synthetics, _unresolved
+                )
                 for field_name, field_type_str in ct.fields.items()
             }
 
+            if _deps is not None:
+                for _, base_module, model_store_name in ct.bases[1:]:
+                    if model_store_name:
+                        bname, bver = ModelStore.parse_name_version(model_store_name)
+                        _deps.append((bname, bver, base_module))
             base_model = resolve_base_model(ct)
 
             if base_model is not None and issubclass(base_model, File):
@@ -754,7 +807,7 @@ class SignalSchema:
                     ):
                         del fields[added_field]
 
-            return get_or_create_synthetic_model(
+            synth = get_or_create_synthetic_model(
                 type_name,
                 model_name,
                 target_version,
@@ -763,11 +816,20 @@ class SignalSchema:
                 ct,
                 module,
             )
+            if _synthetics is not None:
+                _synthetics.append((synth.__name__, target_version, synth))
+            return synth
+        if _deps is not None:
+            _deps.append((model_name, target_version, None))
         return ModelStore.get(model_name, target_version)
 
     @staticmethod
     def _resolve_type(  # noqa: PLR0911
-        type_name: str, custom_types: dict[str, Any]
+        type_name: str,
+        custom_types: dict[str, Any],
+        _deps: list[tuple[str, int, str | None]] | None = None,
+        _synthetics: list[tuple[str, int, type]] | None = None,
+        _unresolved: list[bool] | None = None,
     ) -> object | None:
         """Convert a string-based type back into a python type."""
         type_name = type_name.strip()
@@ -795,7 +857,9 @@ class SignalSchema:
             subtypes = tuple(
                 Ellipsis
                 if st == "..."
-                else SignalSchema._resolve_type(st, custom_types)
+                else SignalSchema._resolve_type(
+                    st, custom_types, _deps, _synthetics, _unresolved
+                )
                 for st in subtype_names
             )
             type_name = type_name[:bracket_idx].strip()
@@ -815,12 +879,16 @@ class SignalSchema:
                 return fr[subtypes]  # type: ignore[index]
             return fr  # type: ignore[return-value]
 
-        fr = SignalSchema._deserialize_custom_type(type_name, custom_types)
+        fr = SignalSchema._deserialize_custom_type(
+            type_name, custom_types, _deps, _synthetics, _unresolved
+        )
         if fr:
             return fr
 
         # This can occur if a third-party or custom type is used, which is not available
         # when deserializing.
+        if _unresolved is not None:
+            _unresolved[0] = True
         warnings.warn(
             f"Could not resolve type: '{type_name}'.",
             SignalSchemaWarning,
@@ -829,9 +897,43 @@ class SignalSchema:
         return Any  # type: ignore[return-value]
 
     @staticmethod
+    def _from_cached(entry: _CachedDeserializedSchema) -> "SignalSchema":
+        obj = object.__new__(SignalSchema)
+        obj.values = dict(entry.values)
+        obj.tree = _copy_schema_tree(entry.tree)
+        obj.setup_func = {}
+        obj.setup_values = None
+        return obj
+
+    @staticmethod
     def deserialize(schema: dict[str, Any]) -> "SignalSchema":
         if not isinstance(schema, dict):
             raise SignalSchemaError(f"cannot deserialize signal schema: {schema}")
+
+        cache_key: str | None = None
+        if _all_keys_str(schema):
+            try:
+                # Keep dict insertion order so column and field order are preserved.
+                cache_key = json.dumps(schema, sort_keys=False, separators=(",", ":"))
+            except (TypeError, ValueError):
+                cache_key = None
+
+        if cache_key is not None:
+            with _DESERIALIZE_CACHE_LOCK:
+                cached = _DESERIALIZE_CACHE.get(cache_key)
+                if cached is not None:
+                    if _cached_schema_valid(cached):
+                        _DESERIALIZE_CACHE.move_to_end(cache_key)
+                        return SignalSchema._from_cached(cached)
+                    _DESERIALIZE_CACHE.pop(cache_key, None)
+
+        raw_deps: list[tuple[str, int, str | None]] | None = (
+            [] if cache_key is not None else None
+        )
+        raw_synthetics: list[tuple[str, int, type]] | None = (
+            [] if cache_key is not None else None
+        )
+        unresolved_flag = [False]
 
         signals: dict[str, DataType] = {}
         custom_types: dict[str, Any] = schema.get("_custom_types", {})
@@ -846,12 +948,15 @@ class SignalSchema:
                     "serialized types must be a string"
                 )
             try:
-                fr = SignalSchema._resolve_type(type_name, custom_types)
+                fr = SignalSchema._resolve_type(
+                    type_name, custom_types, raw_deps, raw_synthetics, unresolved_flag
+                )
                 unresolved = fr is Any or (
                     get_origin(fr) in (Union, types.UnionType)
                     and any(a is Any for a in get_args(fr))
                 )
                 if unresolved:
+                    unresolved_flag[0] = True
                     # Skip if the type is not found, so all data can be displayed.
                     warnings.warn(
                         f"In signal '{signal}': "
@@ -867,7 +972,26 @@ class SignalSchema:
                 ) from err
             signals[signal] = fr  # type: ignore[assignment]
 
-        return SignalSchema(signals)
+        result = SignalSchema(signals)
+        if cache_key is not None and not unresolved_flag[0]:
+            assert raw_deps is not None and raw_synthetics is not None
+            deps = tuple(
+                (n, v, m, ModelStore.get(n, v, module=m, autoload=False))
+                for n, v, m in dict.fromkeys(raw_deps)
+            )
+            synthetics = tuple(dict.fromkeys(raw_synthetics))
+            entry = _CachedDeserializedSchema(
+                values=dict(result.values),
+                tree=_copy_schema_tree(result.tree),
+                deps=deps,
+                synthetics=synthetics,
+            )
+            with _DESERIALIZE_CACHE_LOCK:
+                _DESERIALIZE_CACHE[cache_key] = entry
+                _DESERIALIZE_CACHE.move_to_end(cache_key)
+                if len(_DESERIALIZE_CACHE) > _DESERIALIZE_CACHE_MAX:
+                    _DESERIALIZE_CACHE.popitem(last=False)
+        return result
 
     @staticmethod
     def get_flatten_hidden_fields(schema: dict):

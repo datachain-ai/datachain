@@ -11,6 +11,7 @@ import threading
 import time
 import warnings
 import weakref
+from collections import OrderedDict
 from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from datetime import datetime
@@ -73,6 +74,7 @@ _SPILL_DIR_RE = re.compile(r"^root_(\d+)_[0-9a-f]{8}$")
 _STAGING_DIR_PREFIX = ".datachain-staging-"
 _ORPHAN_MIN_AGE_SECONDS = 3600.0
 _ARROW_INSERT_MIN_ROWS = 16
+_PARQUET_SELECTABLE_CACHE_MAX = 256
 _CGROUP_V2_MEMORY_MAX = "/sys/fs/cgroup/memory.max"
 _CGROUP_V1_MEMORY_LIMIT = "/sys/fs/cgroup/memory/memory.limit_in_bytes"
 _PROC_SELF_CGROUP = "/proc/self/cgroup"
@@ -633,6 +635,22 @@ def _resolve_duckdb_memory_limit(*, in_memory: bool = False) -> str | None:
     return f"{min(effective_ram, max(128 * 1024 * 1024, effective_ram // 2))}B"
 
 
+def _sql_type_cache_key(t: Any) -> Any:
+    if isinstance(t, type):
+        if issubclass(t, dc_types.Array):
+            return (t,)
+        t = t()
+    if isinstance(t, dc_types.Array):
+        return (
+            type(t),
+            getattr(t, "dc_nullable", False),
+            _sql_type_cache_key(t.item_type),
+        )
+    if isinstance(t, dc_types.SQLType):
+        return (type(t), getattr(t, "dc_nullable", False))
+    return (type(t), repr(t))
+
+
 class _DuckDBRoot:
     """Shared root DuckDB `:memory:` instance and catalog state for a process."""
 
@@ -661,6 +679,7 @@ class _DuckDBRoot:
         self.search_path_gen, self.closed = 0, False
         self._root_temp_dir: str | None = None
         self.conn: Any = None
+        self.parquet_selectables: OrderedDict[Any, Any] = OrderedDict()
 
     def _open_root(self):
         mem_limit = _resolve_duckdb_memory_limit(in_memory=self.in_memory)
@@ -727,6 +746,7 @@ class _DuckDBRoot:
             self.attached_cps.clear()
             self.cp_fallback_pins.clear()
             self.cp_fallback_warned.clear()
+            self.parquet_selectables.clear()
             if self._root_temp_dir:
                 shutil.rmtree(self._root_temp_dir, ignore_errors=True)
                 self._root_temp_dir = None
@@ -861,6 +881,17 @@ class DuckDBDatabaseEngine(DatabaseEngine):
         for name in names:
             if (cached := self.metadata.tables.get(name)) is not None:
                 self.metadata.remove(cached)
+        if names:
+            drop_names = set(names)
+            drop_paths = {
+                p for n in names if (p := self.parquet_path_for_table(n)) is not None
+            }
+            with self._root.lock:
+                cache = self._root.parquet_selectables
+                for key in [
+                    k for k in cache if k[1] in drop_names or k[0] in drop_paths
+                ]:
+                    cache.pop(key, None)
 
     def _tables_query(self, col: str, where: str = "", params: Any = None) -> list[Any]:
         sql = f"SELECT {col} FROM duckdb_tables() WHERE schema_name = 'main'{where}"  # noqa: S608
@@ -964,7 +995,37 @@ class DuckDBDatabaseEngine(DatabaseEngine):
         column_types: dict[str, Any] | None = None,
         *,
         columns: Sequence[sa.Column] | None = None,
+        _file_sig: tuple[int, int, int] | None = None,
     ) -> "FromClause":
+        cache_key: Any = None
+        if (
+            columns is None
+            and self._root.datasets_dir is not None
+            and os.path.dirname(path) == self._root.datasets_dir
+            and _VERSION_PARQUET_RE.match(os.path.basename(path))
+        ):
+            file_sig = _file_sig
+            if file_sig is None:
+                with suppress(OSError):
+                    st = os.stat(path)
+                    file_sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+            if file_sig is not None:
+                col_types_key = (
+                    tuple(
+                        (k, _sql_type_cache_key(v))
+                        for k, v in sorted(column_types.items())
+                    )
+                    if column_types
+                    else ()
+                )
+                cache_key = (path, name, col_types_key, file_sig)
+                with self._root.lock:
+                    if (
+                        cached := self._root.parquet_selectables.get(cache_key)
+                    ) is not None:
+                        self._root.parquet_selectables.move_to_end(cache_key)
+                        return cached
+
         path_lit = _parquet_path_literal(path)
         if columns is not None:
             cols = [sa.column(c.name, c.type) for c in columns]
@@ -988,10 +1049,20 @@ class DuckDBDatabaseEngine(DatabaseEngine):
                 )
                 for cn, ct, *_ in desc
             ]
-        return sa.func.read_parquet(
+        sel = sa.func.read_parquet(
             sa.literal_column(path_lit),
             sa.literal_column("hive_partitioning=false"),
         ).table_valued(*cols, name=name)
+        if cache_key is not None:
+            # Materialize the immutable column collection before sharing across queries.
+            _ = sel.columns
+            with self._root.lock:
+                cache = self._root.parquet_selectables
+                cache[cache_key] = sel
+                cache.move_to_end(cache_key)
+                if len(cache) > _PARQUET_SELECTABLE_CACHE_MAX:
+                    cache.popitem(last=False)
+        return sel
 
     def managed_selectable(
         self,
@@ -1002,9 +1073,19 @@ class DuckDBDatabaseEngine(DatabaseEngine):
     ) -> "FromClause | None":
         if (pq := self.parquet_path_for_table(name)) is None:
             return None
-        if not os.path.isfile(pq):
+        try:
+            st = os.stat(pq)
+        except OSError:
+            raise TableMissingError(f"Table '{name}' not found") from None
+        if not stat.S_ISREG(st.st_mode):
             raise TableMissingError(f"Table '{name}' not found")
-        return self.parquet_selectable(name, pq, column_types, columns=columns)
+        return self.parquet_selectable(
+            name,
+            pq,
+            column_types,
+            columns=columns,
+            _file_sig=(st.st_mtime_ns, st.st_size, st.st_ino),
+        )
 
     def _iter_managed_parquet_names(self) -> Iterator[str]:
         if (d := self._root.datasets_dir) and os.path.isdir(d):
@@ -1620,7 +1701,7 @@ class DuckDBDatabaseEngine(DatabaseEngine):
                 raise TableRenameError(
                     f"Failed to rename '{old_name}' to '{new_name}': {e}"
                 ) from e
-        self._drop_cached(old_name, new_name)
+            self._drop_cached(old_name, new_name)
 
 
 class DuckDBDataTable(DataTable):

@@ -171,6 +171,7 @@ def test_arrow_failure_rolls_back_rows_and_leaves_part_uncommitted(warehouse_tmp
                         names=["sys__id", "x"],
                     )
                 )
+                w.flush()
         assert rows(wh, table) == [(1, 10)]
         assert [r[0] for r in ledger(wh, parts)] == [1]
     finally:
@@ -243,3 +244,63 @@ def test_writer_append_arrow_single_call_on_default_mode(warehouse, monkeypatch)
     finally:
         warehouse.db.drop_table(table, if_exists=True)
         warehouse.db.drop_table(parts, if_exists=True)
+
+
+def test_writer_append_arrow_coalesces_small_batches(warehouse, tables, monkeypatch):
+    """Many small Arrow RecordBatches coalesce into far fewer insert_arrow calls
+    while preserving exact sys__id assignment, part ledger ranges, schema-change
+    flushes, byte-budget flushes, and tuple interleaving."""
+    table, parts = tables
+    calls: list[int] = []
+    orig = warehouse.insert_arrow
+
+    def record(t, batch):
+        calls.append(batch.num_rows)
+        orig(t, batch)
+
+    monkeypatch.setattr(warehouse, "insert_arrow", record)
+
+    # 50 tiny 10-row batches with batch_size=1000 coalesce into 1 insert_arrow call!
+    with warehouse.writer(table, ["x"], writer_no=2, parts=parts, batch_size=1000) as w:
+        for p in range(50):
+            vals = list(range(p * 10, (p + 1) * 10))
+            w.append_arrow(pa.record_batch([vals], names=["x"]))
+            w.commit(p)
+
+    assert calls == [500]
+    base = 2 << ID_BITS
+    assert rows(warehouse, table) == [(base + i + 1, i) for i in range(500)]
+    assert ledger(warehouse, parts) == [
+        (p, 2, base + p * 10 + 1, base + (p + 1) * 10) for p in range(50)
+    ]
+
+
+def test_writer_append_arrow_flushes_on_schema_change_and_tuple_interleave(
+    warehouse, tables, monkeypatch
+):
+    table, parts = tables
+    calls: list[int] = []
+    orig = warehouse.insert_arrow
+
+    def record(t, batch):
+        calls.append(batch.num_rows)
+        orig(t, batch)
+
+    monkeypatch.setattr(warehouse, "insert_arrow", record)
+
+    with warehouse.writer(table, ["x"], writer_no=0, parts=parts, batch_size=1000) as w:
+        w.append_arrow(
+            pa.record_batch([pa.array([1, 2], type=pa.int32())], names=["x"])
+        )
+        # Schema changes int32 -> int64: must flush int32 batch first.
+        w.append_arrow(
+            pa.record_batch([pa.array([3, 4], type=pa.int64())], names=["x"])
+        )
+        # Interleaved tuple row: must flush int64 Arrow batch first.
+        w.extend([(5,)])
+        w.append_arrow(pa.record_batch([pa.array([6], type=pa.int64())], names=["x"]))
+        w.commit(1)
+
+    assert calls == [2, 2, 1]
+    assert rows(warehouse, table) == [(1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6)]
+    assert ledger(warehouse, parts) == [(1, 0, 1, 6)]

@@ -298,7 +298,7 @@ def test_object_info_leaves_loop_executor_available(
     assert (rows if saved else sorted(rows)) == [p.name for p in paths]
 
 
-def test_four_storage_snapshots_hash_as_two_ordered_union_pairs(test_session, tmp_path):
+def test_four_storage_snapshots_hash_as_flat_ordered_union(test_session, tmp_path):
     uris = [f"{tmp_path}/{name}/" for name in "abcd"]
     for name in "abcd":
         (tmp_path / name).mkdir()
@@ -307,10 +307,11 @@ def test_four_storage_snapshots_hash_as_two_ordered_union_pairs(test_session, tm
     combined = dc.read_storage(uris, session=test_session)
     balanced = a.union(b).union(c.union(d))
     linear = a.union(b).union(c).union(d)
-    for chain in [combined, balanced, linear]:
+    reversed_order = dc.read_storage(list(reversed(uris)), session=test_session)
+    for chain in [combined, balanced, linear, reversed_order]:
         chain._query.resolve_all_listings()
-    assert combined._query.hash() == balanced._query.hash()
-    assert combined._query.hash() != linear._query.hash()
+    assert combined._query.hash() == balanced._query.hash() == linear._query.hash()
+    assert combined._query.hash() != reversed_order._query.hash()
 
 
 def test_nested_scan_releases_request_slot_before_buffering(tmp_path, mocker):

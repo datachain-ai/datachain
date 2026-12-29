@@ -1,6 +1,8 @@
+import asyncio
 import os
 import posixpath
-from collections.abc import Iterator
+import stat
+from collections.abc import AsyncGenerator, Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -9,9 +11,11 @@ from fsspec.implementations.local import LocalFileSystem
 
 from datachain.fs.utils import path_to_fsspec_uri
 from datachain.lib.external_storage import blob_sha1
-from datachain.lib.file import File
+from datachain.lib.file import File, FileRow
+from datachain.progress import tqdm
 
 from .fsspec import Client
+from .ranges import LIST_WORKERS
 
 if TYPE_CHECKING:
     from datachain.cache import Cache
@@ -45,6 +49,7 @@ class FileClient(Client):
     PREFIX = "file://"
     protocol = "file"
     NEEDS_PREFETCH = False
+    LIST_PAGE_SIZE = 10_000
 
     @staticmethod
     def format_etag(etag: str) -> str:
@@ -285,6 +290,150 @@ class FileClient(Client):
             rpath,
             callback=callback,
         )
+
+    @staticmethod
+    def _classify_scandir_entry(
+        entry: "os.DirEntry[str]", is_nt: bool
+    ) -> tuple[bool, os.stat_result | None]:
+        """Classify a local scandir entry as ``(is_real_dir, stat_or_none)``.
+
+        Returns ``(True, None)`` for non-symlink directories to descend into,
+        ``(False, stat_result)`` for files (following file symlinks so mtimes
+        match ``check_unchanged``), and ``(False, None)`` for entries to skip
+        (broken symlinks, directory symlinks, or entries vanished mid-scan).
+        """
+        try:
+            if not entry.is_symlink():
+                if is_nt and getattr(entry, "is_junction", lambda: False)():
+                    return False, None
+                if entry.is_dir(follow_symlinks=False):
+                    return True, None
+                return False, entry.stat(follow_symlinks=False)
+            st = entry.stat(follow_symlinks=True)
+            if stat.S_ISDIR(st.st_mode):
+                return False, None
+            return False, st
+        except OSError:
+            return False, None
+
+    def _iter_scandir_entries(
+        self, start_prefix: str, *, as_rows: bool = False
+    ) -> Iterator[list[Any]]:
+        """Synchronously walk a local directory tree with ``os.scandir``.
+
+        Bypasses ``asyncio`` task-per-directory scheduling and
+        ``fsspec.LocalFileSystem.ls``, skips ``.datachain-staging-*`` entries
+        without descending, and resolves symlink targets via
+        ``stat(follow_symlinks=True)`` so symlink mtimes match
+        ``check_unchanged()``.
+        """
+        stripped = start_prefix.strip("/")
+        norm = posixpath.normpath(stripped) if stripped else ""
+        clean_prefix = "" if norm in ("", ".") else norm
+        if clean_prefix and any(
+            p.startswith(".datachain-staging-") for p in clean_prefix.split("/")
+        ):
+            return
+
+        os_prefix = clean_prefix.replace("/", os.sep) if os.sep != "/" else clean_prefix
+        root_dir = os.path.join(self.name, os_prefix) if os_prefix else self.name
+        is_nt = os.name == "nt"
+        uri = self.uri
+        fromtimestamp = datetime.fromtimestamp
+        page_size = self.LIST_PAGE_SIZE
+        classify = self._classify_scandir_entry
+
+        stack: list[tuple[str, str, bool]] = [(root_dir, clean_prefix, True)]
+        page: list[Any] = []
+        dir_count = 0
+
+        progress_bar = tqdm(desc=f"Listing {uri}", unit=" objects", leave=False)
+        try:
+            while stack:
+                dir_path, rel_prefix, is_root = stack.pop()
+                try:
+                    scanner = os.scandir(dir_path)
+                except NotADirectoryError:
+                    if is_root:
+                        return
+                    continue
+                except FileNotFoundError:
+                    if is_root:
+                        raise
+                    continue
+
+                with scanner as entries:
+                    for entry in entries:
+                        name = entry.name
+                        if name.startswith(".datachain-staging-"):
+                            continue
+                        rel_path = f"{rel_prefix}/{name}" if rel_prefix else name
+                        is_dir, st = classify(entry, is_nt)
+                        if is_dir:
+                            stack.append((entry.path, rel_path, False))
+                            dir_count += 1
+                            continue
+                        if st is None:
+                            continue
+
+                        mtime = st.st_mtime
+                        if as_rows:
+                            page.append(
+                                FileRow(
+                                    uri,
+                                    rel_path,
+                                    st.st_size,
+                                    "",
+                                    mtime.hex(),
+                                    True,
+                                    fromtimestamp(mtime, UTC),
+                                    None,
+                                    "",
+                                    False,
+                                )
+                            )
+                        else:
+                            page.append(
+                                File(
+                                    source=uri,
+                                    path=rel_path,
+                                    size=st.st_size,
+                                    etag=mtime.hex(),
+                                    is_latest=True,
+                                    last_modified=fromtimestamp(mtime, UTC),
+                                )
+                            )
+
+                        if len(page) >= page_size:
+                            progress_bar.update(len(page) + dir_count)
+                            dir_count = 0
+                            yield page
+                            page = []
+
+            if page:
+                progress_bar.update(len(page) + dir_count)
+                yield page
+            elif dir_count:
+                progress_bar.update(dir_count)
+        finally:
+            progress_bar.close()
+
+    async def scandir(
+        self,
+        start_prefix: str,
+        method: str = "default",
+        *,
+        queue_size: int = 2 * LIST_WORKERS,
+        **scan: Any,
+    ) -> AsyncGenerator[Sequence[Any], None]:
+        if method not in ("default", "nested"):
+            raise ValueError(f"Unknown indexing method '{method}'")
+        as_rows = self.encode_page is not None
+        for page in self._iter_scandir_entries(start_prefix, as_rows=as_rows):
+            yield page
+            await asyncio.sleep(0)
+
+    _DEFAULT_SCANDIR = scandir
 
     async def ls_dir(self, path):
         return [

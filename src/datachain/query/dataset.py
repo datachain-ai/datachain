@@ -2205,6 +2205,19 @@ class RowGenerator(UDFStep):
         return q, list(udf_table_query.columns)
 
 
+def _keep_or_select_result(new_query: Any) -> StepResult:
+    selected = tuple(new_query.selected_columns)
+
+    def q(*columns):
+        if len(columns) == len(selected) and all(
+            a is b for a, b in zip(columns, selected, strict=True)
+        ):
+            return new_query
+        return new_query.with_only_columns(*columns)
+
+    return step_result(q, selected)
+
+
 @frozen
 class SQLClause(Step, ABC):
     resets_query_state_after_apply: ClassVar[bool] = False
@@ -2224,10 +2237,7 @@ class SQLClause(Step, ABC):
         new_query = state.warehouse.normalize_limit_offset(new_query)
         self.update_query_state(state)
 
-        def q(*columns):
-            return new_query.with_only_columns(*columns)
-
-        return step_result(q, new_query.selected_columns)
+        return _keep_or_select_result(new_query)
 
     def parse_cols(
         self,
@@ -2273,10 +2283,7 @@ class RegenerateSystemColumns(Step):
         if new_query is not query:
             state.reset()
 
-        def q(*columns):
-            return new_query.with_only_columns(*columns)
-
-        return step_result(q, new_query.selected_columns)
+        return _keep_or_select_result(new_query)
 
 
 @frozen
@@ -2540,20 +2547,25 @@ class SQLUnion(Step):
     query1: "DatasetQuery"
     query2: "DatasetQuery"
     from_storage: bool = False
+    extra_queries: tuple["DatasetQuery", ...] = ()
+
+    @property
+    def queries(self) -> tuple["DatasetQuery", ...]:
+        return (self.query1, self.query2, *self.extra_queries)
 
     def hash_inputs(self) -> str:
         return hashlib.sha256(
-            bytes.fromhex(self.query1.hash()) + bytes.fromhex(self.query2.hash())
+            b"".join(bytes.fromhex(q.hash()) for q in self.queries)
         ).hexdigest()
 
     def collect_delta_sources(
         self,
     ) -> list["DatasetQuery"]:
-        return [*self.query1.delta_sources(), *self.query2.delta_sources()]
+        return [src for q in self.queries for src in q.delta_sources()]
 
     @property
     def sub_queries(self) -> list["DatasetQuery"]:
-        return [self.query1, self.query2]
+        return list(self.queries)
 
     def replace_sources(
         self,
@@ -2563,6 +2575,9 @@ class SQLUnion(Step):
             self,
             query1=self.query1.replace_sources(replacements),
             query2=self.query2.replace_sources(replacements),
+            extra_queries=tuple(
+                q.replace_sources(replacements) for q in self.extra_queries
+            ),
         )
 
     def apply(
@@ -2572,27 +2587,52 @@ class SQLUnion(Step):
         state: "QueryState",
         **kwargs,
     ) -> StepResult:
-        q1 = _apply_child_query(self.query1, temp_tables).subquery()
-        q2 = _apply_child_query(self.query2, temp_tables).subquery()
-
-        columns1 = _drop_system_columns(q1.columns)
-        columns2 = _drop_system_columns(q2.columns)
-        columns1, columns2 = _order_columns(columns1, columns2)
+        subqueries = [
+            _apply_child_query(dq, temp_tables).subquery() for dq in self.queries
+        ]
+        col_lists = [_drop_system_columns(sq.columns) for sq in subqueries]
+        base_cols = col_lists[0]
+        aligned = [base_cols]
+        for branch_cols in col_lists[1:]:
+            base_cols, ordered_branch = _order_columns(base_cols, branch_cols)
+            aligned.append(ordered_branch)
+        aligned[0] = base_cols
 
         def q(*columns):
             selected_names = [c.name for c in columns]
-            col1 = [c for c in columns1 if c.name in selected_names]
-            col2 = [c for c in columns2 if c.name in selected_names]
-            union_query = sqlalchemy.select(*col1).union_all(sqlalchemy.select(*col2))
+            selected_set = set(selected_names)
+            branch_selects = [
+                sqlalchemy.select(*(c for c in cols if c.name in selected_set))
+                for cols in aligned
+            ]
+            # Chunk large unions into groups of <= 250 branches so SQLite's
+            # SQLITE_MAX_COMPOUND_SELECT (500) is never exceeded at O(1) depth.
+            max_terms = 250
+            if len(branch_selects) <= max_terms:
+                union_query = sqlalchemy.union_all(*branch_selects)
+            else:
+                chunks = [
+                    sqlalchemy.union_all(*branch_selects[i : i + max_terms]).cte()
+                    for i in range(0, len(branch_selects), max_terms)
+                ]
+                union_query = sqlalchemy.union_all(
+                    *(
+                        sqlalchemy.select(*(cte.c[name] for name in selected_names))
+                        for cte in chunks
+                    )
+                )
 
             union_cte = union_query.cte()
             select_cols = [union_cte.c[name] for name in selected_names]
             return sqlalchemy.select(*select_cols)
 
+        deps: set[DatasetDependencyType] = set()
+        for dq in self.queries:
+            deps.update(dq.dependencies)
         return step_result(
             q,
-            columns1,
-            dependencies=self.query1.dependencies | self.query2.dependencies,
+            aligned[0],
+            dependencies=deps,
         )
 
 
@@ -3500,14 +3540,30 @@ class DatasetQuery:
                 result.close()
             self.cleanup()
 
+    def _exec_single_pass(
+        self, reader: Callable[[Select], Any], *, uses_sys: bool = False
+    ) -> Any:
+        from datachain.query.parquet import run_with_single_pass
+
+        def _exec(qg: QueryGenerator, run_copy: Any) -> Any:
+            query = qg.select()
+            return (
+                run_copy(lambda: reader(query))
+                if run_copy is not None
+                else reader(query)
+            )
+
+        try:
+            return run_with_single_pass(self, _exec, save=False, uses_sys=uses_sys)
+        finally:
+            self.cleanup()
+
     def as_arrow_table(self, *, uses_sys: bool = False) -> "pa.Table | None":
         if not self.catalog.warehouse.supports_arrow_export:
             return None
-        try:
-            query = self.apply_steps(uses_sys=uses_sys).select()
-            return self.catalog.warehouse.dataset_rows_arrow(query)
-        finally:
-            self.cleanup()
+        return self._exec_single_pass(
+            self.catalog.warehouse.dataset_rows_arrow, uses_sys=uses_sys
+        )
 
     def sample(self, n) -> "Self":
         """
@@ -3742,9 +3798,22 @@ class DatasetQuery:
         return query
 
     def as_scalar(self) -> Any:
-        with self.as_iterable() as rows:
-            row = next(iter(rows))
-        return row[0]
+        uses_sys = False
+        for step in reversed(self.steps):
+            if isinstance(step, RowGenerator):
+                break
+            cols = step.used_columns()
+            if cols is not None and _names_sys(cols):
+                uses_sys = True
+                break
+
+        def _read(query: Select) -> Any:
+            with safe_closing(
+                self.catalog.warehouse.dataset_rows_select(query)
+            ) as rows:
+                return next(iter(rows))[0]
+
+        return self._exec_single_pass(_read, uses_sys=uses_sys)
 
     def count(self) -> int:
         if (
@@ -3922,9 +3991,27 @@ class DatasetQuery:
         self._check_same_database(dataset_query)
         left = self.clone()
         right = dataset_query.clone()
+        branches: list[DatasetQuery] = []
+        for side in (left, right):
+            if (
+                side.starting_step is None
+                and len(side.steps) == 1
+                and isinstance(side.steps[0], SQLUnion)
+                and not side.steps[0].from_storage
+                and side.delta_spec is None
+            ):
+                branches.extend(side.steps[0].queries)
+            else:
+                branches.append(side)
         return DatasetQuery(
             session=self._session_reading(dataset_query),
-            steps=[SQLUnion(left, right)],
+            steps=[
+                SQLUnion(
+                    branches[0],
+                    branches[1],
+                    extra_queries=tuple(branches[2:]),
+                )
+            ],
             checkpoints_enabled=self.checkpoints_enabled,
         )
 

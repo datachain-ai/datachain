@@ -3274,11 +3274,40 @@ class DataChain:
         import pandas as pd
 
         dc = self.limit(limit) if limit > 0 else self  # type: ignore[misc]
-        df = dc.to_pandas(
-            flatten,
-            include_hidden=include_hidden,
-            as_object=True,
+        effective_schema = dc._effective_signals_schema
+        headers, max_length = effective_schema.get_headers_with_length(
+            include_hidden=include_hidden
         )
+        columns: list[str] | pd.MultiIndex
+        if flatten or max_length < 2:
+            columns = [".".join(filter(None, header)) for header in headers]
+        else:
+            columns = pd.MultiIndex.from_tuples(map(tuple, headers))
+
+        tbl, db_cols = dc._fetch_arrow(
+            effective_schema,
+            include_hidden=include_hidden,
+            include_sentinels=False,
+        )
+        if tbl is not None:
+            from datachain.lib.arrow_io import arrow_col_to_pylist
+
+            if tbl.num_rows:
+                col_lists = [
+                    arrow_col_to_pylist(col, sql_t)
+                    for col, (_, sql_t) in zip(tbl.columns, db_cols, strict=True)
+                ]
+                rows_data: list[tuple[Any, ...]] = list(zip(*col_lists, strict=True))
+            else:
+                rows_data = []
+            df = pd.DataFrame(rows_data, columns=columns, dtype=object)
+            df.where(pd.notna(df), None, inplace=True)
+        else:
+            df = dc.to_pandas(
+                flatten,
+                include_hidden=include_hidden,
+                as_object=True,
+            )
 
         if df.empty:
             print("Empty result")
