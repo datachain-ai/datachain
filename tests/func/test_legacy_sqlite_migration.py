@@ -184,7 +184,7 @@ def test_one_time_migration_all_types_numeric_arrays_idempotent_and_move(tmp_pat
             json.dumps([]),
         ),
     ]
-    _create_legacy_dataset(
+    _, version_id = _create_legacy_dataset(
         db_file,
         "legacy_all_types",
         "1.0.0",
@@ -306,7 +306,7 @@ def test_separate_metastore_preserves_array_float_and_readonly_legacy_db(tmp_pat
     wh_db = tmp_path / "legacy_wh.db"
     datasets_dir = tmp_path / "datasets"
 
-    _create_legacy_dataset(
+    _, ver_id = _create_legacy_dataset(
         ms_db,
         "sep_floats",
         "1.0.0",
@@ -359,7 +359,7 @@ def test_one_time_migration_empty_source_skips_incomplete_external_orphans(tmp_p
         "sys__rand": Int64(),
         "x": Int64(),
     }
-    _create_legacy_dataset(
+    _, empty_vid = _create_legacy_dataset(
         db_file,
         "empty_legacy",
         "1.0.0",
@@ -368,7 +368,7 @@ def test_one_time_migration_empty_source_skips_incomplete_external_orphans(tmp_p
         schema_types,
         SignalSchema({"x": int}).serialize(),
     )
-    _create_legacy_dataset(
+    _, src_vid = _create_legacy_dataset(
         db_file,
         "file:///legacy_src",
         "1.0.0",
@@ -1149,3 +1149,65 @@ def test_version_uuid_mismatch_blocks_stale_migration_on_reused_version_id(tmp_p
             is False
         )
         assert not list(datasets_dir.glob(f"v_{vid}*.parquet"))
+
+
+def test_parallel_udf_reads_unmigrated_legacy_sqlite_dataset(tmp_path):
+    """A parallel=2 UDF reading an unmigrated legacy SQLite dataset triggers
+    on-demand migration via the coordinator and succeeds on first read."""
+    db_file = tmp_path / "db"
+    datasets_dir = tmp_path / "datasets"
+    schema_types: dict[str, SQLType] = {
+        "sys__id": Int64(),
+        "sys__rand": Int64(),
+        "val": Int64(),
+    }
+    _, vid = _create_legacy_dataset(
+        db_file,
+        "legacy_lookup",
+        "1.0.0",
+        "sys__id INTEGER PRIMARY KEY, sys__rand BIGINT NOT NULL, val BIGINT",
+        [(1, 10, 100), (2, 20, 200), (3, 30, 300)],
+        schema_types,
+        SignalSchema({"val": int}).serialize(),
+    )
+
+    def sum_lookup(x: int) -> int:
+        total = x
+        for v in dc.read_dataset("legacy_lookup").to_values("val"):
+            assert isinstance(v, int)
+            total += v
+        return total
+
+    with (
+        SQLiteMetastore(db_file=str(db_file)) as ms,
+        DuckDBWarehouse(
+            datasets_dir=str(datasets_dir),
+            checkpoints_dir=str(tmp_path / "cp"),
+            temp_dir=str(tmp_path / "tmp"),
+            legacy_sqlite_db=str(db_file),
+        ) as wh,
+        Catalog(ms, wh) as cat,
+        Session("parallellegacy", catalog=cat) as session,
+    ):
+        # Dataset must still be unmigrated before the parallel UDF runs.
+        assert not list(datasets_dir.glob(f"v_{vid}*.parquet"))
+
+        res = (
+            dc.read_values(x=[1, 2, 3, 4], session=session)
+            .settings(parallel=2)
+            .map(total=sum_lookup, output=int)
+            .order_by("x")
+            .to_values("total")
+        )
+        assert res == [601, 602, 603, 604]
+        assert list(datasets_dir.glob(f"v_{vid}*.parquet"))
+
+        # Subsequent parallel run reads the migrated Parquet directly.
+        res2 = (
+            dc.read_values(x=[5, 6], session=session)
+            .settings(parallel=2)
+            .map(total=sum_lookup, output=int)
+            .order_by("x")
+            .to_values("total")
+        )
+        assert res2 == [605, 606]

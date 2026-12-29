@@ -32,7 +32,7 @@ from datachain.data_storage.warehouse.base import (
     UnnestColumnSpec,
 )
 from datachain.data_storage.warehouse.writer import ID_BITS, LEDGER_COLUMNS
-from datachain.dataset import DatasetRecord, StorageURI
+from datachain.dataset import DatasetRecord, DatasetStatus, StorageURI
 from datachain.error import (
     DataChainError,
     DatasetNotFoundError,
@@ -1678,6 +1678,7 @@ class DuckDBWarehouse(AbstractWarehouse):
         super().__init__()
         self.team_id = team_id
         self._metastore_ref: weakref.ref[AbstractMetastore] | None = None
+        self._migrate_legacy_hook: Callable[[DatasetRecord, str], None] | None = None
         self.db = db or DuckDBDatabaseEngine(
             datasets_dir=datasets_dir,
             checkpoints_dir=checkpoints_dir,
@@ -1758,13 +1759,20 @@ class DuckDBWarehouse(AbstractWarehouse):
         )
 
     def _ensure_legacy_migrated(self, dataset: DatasetRecord, version: str) -> None:
-        if self.db._root.read_only or not self.db.datasets_dir:
+        if not self.db.datasets_dir or not dataset.has_version(version):
+            return
+        dv = dataset.get_version(version)
+        if dv.is_external or dv.status != DatasetStatus.COMPLETE:
             return
         name = self.dataset_table_name(dataset, version)
         pq_path = self.db.parquet_path_for_table(name)
         if not pq_path or os.path.isfile(pq_path):
             return
-        if not (legacy_db := self._resolve_legacy_sqlite_db()):
+        if not (legacy_db := self._resolve_legacy_sqlite_db(self._get_metastore())):
+            return
+        if self.db._root.read_only:
+            if self._migrate_legacy_hook is not None:
+                self._migrate_legacy_hook(dataset, version)
             return
         from datachain.data_storage.warehouse.legacy_sqlite_migration import (
             migrate_legacy_sqlite_dataset_version,
@@ -1894,6 +1902,7 @@ class DuckDBWarehouse(AbstractWarehouse):
     def clone(self, use_new_connection: bool = False) -> "DuckDBWarehouse":
         cloned = DuckDBWarehouse(db=self.db.clone())
         cloned._metastore_ref = self._metastore_ref
+        cloned._migrate_legacy_hook = self._migrate_legacy_hook
         return cloned
 
     def clone_params(self) -> tuple[Callable[..., Any], list[Any], dict[str, Any]]:
