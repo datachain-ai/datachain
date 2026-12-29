@@ -105,6 +105,9 @@ class AbstractWarehouse(ABC, Serializable):
         """Return query adjusted for warehouse-specific LIMIT/OFFSET semantics."""
         return query
 
+    def validate_column_names(self, names: Iterable[str]) -> None:
+        """Reject physical column names the warehouse cannot distinguish."""
+
     def type_codec(self, sql_type: Any) -> TypeCodec:
         """How this warehouse stores and reads back values of `sql_type`.
 
@@ -1072,6 +1075,7 @@ class AbstractWarehouse(ABC, Serializable):
             *self.dataset_row_cls.sys_columns(),
             *columns,
         )
+        self.validate_column_names(c.name for c in tbl.c)
         self.db.create_table(tbl, if_not_exists=True, kind="udf")
         return tbl
 

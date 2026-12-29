@@ -3374,6 +3374,12 @@ class DatasetQuery:
                 hash_output=hash_output,
                 checkpoints_enabled=step_checkpoints,
             )  # a chain of steps linked by results
+            # A rename can drop a signal while SQL still projects its column.
+            state.warehouse.validate_column_names(
+                c.name
+                for c in result.query_generator.columns
+                if isinstance(c, (ColumnClause, Label))
+            )
             self.dependencies.update(result.dependencies)
             # Most non-SQLClause steps materialize a fresh relation, so any
             # prior query-state flags no longer apply. Steps that preserve the

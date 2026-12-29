@@ -27,6 +27,7 @@ from datachain.error import TableMissingError
 from datachain.lib.file import File
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.udf import JsonSerializationError, OutputRows, UdfError
+from datachain.lib.utils import DataChainColumnError
 from datachain.sql.sqlite.base import adapt_datetime
 from datachain.sql.types import (
     JSON,
@@ -260,6 +261,93 @@ def test_empty_rows_insert_defaults(sqlite_db):
 
     query = sa.select(table.c.value)
     assert list(warehouse.dataset_rows_select(query)) == [(None,), (None,)]
+
+
+@pytest.mark.parametrize(
+    "transform, expected",
+    [
+        pytest.param(lambda c: c.mutate(xY=dc.C("xy") + 1), 11, id="mutate"),
+        pytest.param(
+            lambda c: c.mutate(xY=dc.C("xy") + 1).filter(dc.C("xY") > 10),
+            11,
+            id="filter",
+        ),
+        pytest.param(lambda c: c.map(xY=lambda xy: xy + 1, output=int), 11, id="map"),
+        pytest.param(
+            lambda c: c.group_by(xY=dc.func.count(), partition_by="xy"), 1, id="group"
+        ),
+        pytest.param(
+            lambda c: c.merge(c.select("key").mutate(xY=20), on="key"), 20, id="merge"
+        ),
+    ],
+)
+def test_case_distinct_query_columns(test_session, warehouse, transform, expected):
+    source = dc.read_values(key=[1], xy=[10], session=test_session)
+    chain = transform(source)
+    if isinstance(warehouse, SQLiteWarehouse):
+        with pytest.raises(DataChainColumnError, match=r"xY.*xy"):
+            chain.to_list("xy", "xY")
+    else:
+        assert chain.to_list("xy", "xY") == [(10, expected)]
+
+
+@skip_if_not_sqlite
+def test_sqlite_rejects_case_collision_even_if_rename_hides_one_column(test_session):
+    source = dc.read_values(xy=[10], session=test_session)
+    chain = source.mutate(xy=dc.C("xy") + 1, xY=dc.C("xy"))
+    with pytest.raises(DataChainColumnError, match=r"xY.*xy"):
+        chain.to_list("xY")
+
+
+@skip_if_not_sqlite
+def test_sqlite_rejects_case_collision_in_flattened_model_columns(test_session):
+    class Item(dc.DataModel):
+        x: int
+
+    source = dc.read_values(item=[Item(x=10)], session=test_session)
+    chain = source.mutate(item__x=dc.C("item.x") + 1, Item=dc.C("item"))
+    with pytest.raises(DataChainColumnError, match=r"Item__x.*item__x"):
+        chain.to_records()
+
+
+@skip_if_not_sqlite
+def test_sqlite_rejects_case_collisions_before_saving(test_session):
+    source = dc.read_values(xy=[10], session=test_session)
+    with pytest.raises(DataChainColumnError, match=r"xY.*xy"):
+        source.mutate(xY=dc.C("xy") + 1).save("case_example")
+
+
+@skip_if_not_sqlite
+def test_sqlite_rejects_case_collisions_in_generated_tables(test_session):
+    with pytest.raises(DataChainColumnError, match=r"xY.*xy"):
+        dc.read_values(xy=[10], xY=[11], session=test_session).to_list()
+
+
+@skip_if_not_sqlite
+def test_sqlite_rejects_case_collisions_in_multi_output_maps(test_session):
+    source = dc.read_values(n=[10], session=test_session)
+    with pytest.raises(DataChainColumnError, match=r"xY.*xy"):
+        source.map(lambda n: (n, n + 1), output={"xy": int, "xY": int}).to_list()
+
+
+def test_case_only_rename_keeps_the_single_column(test_session):
+    source = dc.read_values(xy=[10], session=test_session)
+    renamed = source.mutate(xY=dc.C("xy")).save("renamed")
+    assert renamed.to_records() == [{"xY": 10}]
+    assert source.to_records() == [{"xy": 10}]
+
+
+def test_count_with_an_unnamed_expression(test_session):
+    query = dc.read_values(xy=[10], session=test_session)._query
+    assert query.select(dc.C("xy") + 1).count() == 1
+
+
+@pytest.mark.parametrize(
+    "first, second", [("Ä", "ä"), ("x__", "X"), ("a____b", "a__B")]
+)
+def test_distinct_physical_column_names(test_session, first, second):
+    chain = dc.read_values(session=test_session, **{first: [10], second: [11]})
+    assert chain.to_list(first, second) == [(10, 11)]
 
 
 def test_output_rows_validate_tuples(sqlite_db):

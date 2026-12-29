@@ -3,10 +3,11 @@ import math
 import os
 import sqlite3
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import contextmanager
 from datetime import date, datetime, time
 from functools import cached_property, partial, wraps
+from string import ascii_lowercase, ascii_uppercase
 from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -52,7 +53,7 @@ from datachain.error import (
     OutdatedDatabaseSchemaError,
     TableMissingError,
 )
-from datachain.lib.utils import unique_name
+from datachain.lib.utils import DataChainColumnError, unique_name
 from datachain.namespace import Namespace
 from datachain.progress import tqdm
 from datachain.project import Project
@@ -87,6 +88,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger("datachain")
 
 _SQLITE_ADAPTER_LOCK = threading.Lock()
+_ASCII_LOWER = str.maketrans(ascii_uppercase, ascii_lowercase)
 _PANDAS_SQLITE_ADAPTER_KEYS = (
     (date, sqlite3.PrepareProtocol),
     (datetime, sqlite3.PrepareProtocol),
@@ -931,6 +933,15 @@ class SQLiteWarehouse(AbstractWarehouse):
         (db_class, db_args, db_kwargs) = db_clone_params
         return cls(db=db_class(*db_args, **db_kwargs))
 
+    def validate_column_names(self, names: Iterable[str]) -> None:
+        seen: dict[str, str] = {}
+        for name in names:
+            other = seen.setdefault(name.translate(_ASCII_LOWER), name)
+            if other != name:
+                raise DataChainColumnError(
+                    name, f"conflicts with '{other}' because SQLite ignores ASCII case"
+                )
+
     def create_dataset_rows_table(
         self,
         name: str,
@@ -946,6 +957,7 @@ class SQLiteWarehouse(AbstractWarehouse):
             columns=columns,
             metadata=self.db.metadata,
         )
+        self.validate_column_names(c.name for c in table.c)
         self.db.create_table(table, if_not_exists=if_not_exists)
         return table
 
