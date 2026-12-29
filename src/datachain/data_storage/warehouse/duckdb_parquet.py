@@ -114,9 +114,7 @@ def _execute_with_http_headers(
         if batch.is_remote:
             redacted = redact_url_secrets(str(exc))
             if redacted != str(exc):
-                raise DataChainError(
-                    f"Remote Parquet scan failed: {redacted}"
-                ) from None
+                raise DataChainError(f"Remote native scan failed: {redacted}") from None
         raise
 
 
@@ -391,7 +389,7 @@ def _build_hive_join(
             _sql_error_if_null(
                 meta_sub.c[meta_uri_col],
                 h.sql_type,
-                "Unmatched filename in native Parquet scan",
+                "Unmatched filename in native scan",
                 else_expr=meta_sub.c[h.name],
             ).label(h.name)
             for h in plan.hive

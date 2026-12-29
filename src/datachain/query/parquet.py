@@ -429,7 +429,7 @@ def _narrow_plan(
                         msg = (
                             "source.index requires Python reader on this "
                             "warehouse; pass source=False or .select(...) "
-                            "for native Parquet scan"
+                            f"for native {plan.format} scan"
                         )
                         raise NativeScanDeclined((msg,))
                     if "file_row_number" in {n.lower() for n in plan.physical_names}:
@@ -443,7 +443,7 @@ def _narrow_plan(
             if not live_src or handled != len(live_src):
                 msg = (
                     "source=True requires Python reader; pass source=False or "
-                    ".select(...) for native Parquet scan"
+                    f".select(...) for native {plan.format} scan"
                 )
                 raise NativeScanDeclined((msg,))
     narrowed = replace(
@@ -512,8 +512,9 @@ def _iter_batches(
             if remote_ok is None:
                 remote_ok = bool(warehouse.supports_remote_native_scan())
             if not remote_ok:
+                hint = getattr(warehouse, "remote_native_scan_hint", "")
                 raise NativeScanDeclined(
-                    ("warehouse remote HTTPS Parquet reader is unavailable",)
+                    (f"warehouse remote HTTPS reader is unavailable{hint}",)
                 )
             assert pf.file is not None
             access, err = resolve_http_access(
