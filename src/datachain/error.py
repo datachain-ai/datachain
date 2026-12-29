@@ -1,5 +1,21 @@
+from collections.abc import Sequence
+
+
 class DataChainError(RuntimeError):
     pass
+
+
+class NativeScanDeclined(DataChainError):  # noqa: N818
+    """Raised when ``native_scan='require'`` and a native scan or export is declined."""
+
+    def __init__(
+        self, reasons: Sequence[str], *, runtime_failure: bool = False
+    ) -> None:
+        self.reasons = tuple(reasons) or ("not eligible for native file scan",)
+        self.runtime_failure = runtime_failure
+        super().__init__(
+            "Native scan required but declined: " + "; ".join(self.reasons)
+        )
 
 
 class SchemaDriftError(DataChainError):

@@ -1476,6 +1476,11 @@ class AbstractWarehouse(ABC, Serializable):
     remote_native_scan_hint: str = ""
     supports_local_native_export: bool = False
     supports_single_pass_native_copy: bool = False
+    supports_arrow_export: bool = False
+
+    def dataset_rows_arrow(self, query: "sa.Select") -> "pa.Table":
+        """Fetch dataset rows from database as a PyArrow Table."""
+        raise NotImplementedError
 
     def can_single_pass_copy(self, *, save: bool = False) -> bool:
         return bool(self.supports_single_pass_native_copy)

@@ -107,6 +107,7 @@ from datachain.utils import (
 if TYPE_CHECKING:
     from typing import Concatenate, Self
 
+    import pyarrow as pa
     from sqlalchemy.sql.schema import Table
     from typing_extensions import ParamSpec
 
@@ -3514,6 +3515,15 @@ class DatasetQuery:
         finally:
             if result is not None:
                 result.close()
+            self.cleanup()
+
+    def as_arrow_table(self, *, uses_sys: bool = False) -> "pa.Table | None":
+        if not self.catalog.warehouse.supports_arrow_export:
+            return None
+        try:
+            query = self.apply_steps(uses_sys=uses_sys).select()
+            return self.catalog.warehouse.dataset_rows_arrow(query)
+        finally:
             self.cleanup()
 
     def sample(self, n) -> "Self":
