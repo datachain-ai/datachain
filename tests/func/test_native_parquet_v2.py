@@ -713,3 +713,67 @@ def test_verify_parquet_batch_schemas_catches_type_mismatch(tmp_path, test_sessi
             insert_native_files(wh, tbl, plan, batch)
     finally:
         wh.drop_table(tbl)
+
+
+def test_native_scan_warns_on_runtime_failure_not_upfront_decline(
+    tmp_path, test_session, monkeypatch, caplog
+):
+    """Runtime native scan failure emits a redacted WARNING; upfront declines do not."""
+    import logging
+
+    f = tmp_path / "data.parquet"
+    pq.write_table(pa.table({"id": pa.array([1, 2, 3], type=pa.int64())}), f)
+
+    with caplog.at_level(logging.INFO, logger="datachain"):
+        # Upfront eligibility declines (nested column= and limit/nrows) must NOT warn.
+        caplog.clear()
+        recs = (
+            dc.read_parquet(str(f), session=test_session, column="rec", source=False)
+            .settings(native_scan="auto")
+            .to_values("rec.id")
+        )
+        assert sorted(recs) == [1, 2, 3]
+        lim = (
+            dc.read_parquet(str(f), session=test_session, source=False)
+            .settings(native_scan="auto")
+            .limit(2)
+            .to_values("id")
+        )
+        assert len(lim) == 2
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+        # Runtime scan failure in auto mode emits one redacted WARNING and falls back.
+        caplog.clear()
+        wh = test_session.catalog.warehouse
+
+        def _boom(*args, **kwargs):
+            raise RuntimeError(
+                "HTTP 500 on https://b.s3.amazonaws.com/a.parquet"
+                "?X-Amz-Signature=SECRET_SIG_999"
+            )
+
+        monkeypatch.setattr(wh, "insert_native_files", _boom)
+        vals = (
+            dc.read_parquet(str(f), session=test_session, source=False)
+            .settings(native_scan="auto")
+            .to_values("id")
+        )
+        assert sorted(vals) == [1, 2, 3]
+        warnings = [
+            r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+        ]
+        assert len(warnings) == 1
+        assert warnings[0].startswith("Fast parquet scan failed (")
+        assert warnings[0].endswith("); retrying with slower fallback reader.")
+        assert "SECRET_SIG_999" not in warnings[0]
+        assert "<REDACTED>" in warnings[0]
+
+        # In require mode, runtime failure raises NativeScanDeclined without warning.
+        caplog.clear()
+        with pytest.raises(NativeScanDeclined):
+            (
+                dc.read_parquet(str(f), session=test_session, source=False)
+                .settings(native_scan="require")
+                .to_values("id")
+            )
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
