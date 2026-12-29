@@ -209,7 +209,9 @@ jobs:
         shell: bash
 
       - name: Run E2E tests
-        run: nox -s e2e-${{ matrix.pyv }} -- $SPLIT_ARGS
+        env:
+          NO_COV: "1"
+        run: nox -R -s tests-${{ matrix.pyv }} -- -m e2e --durations=0 $SPLIT_ARGS
         shell: bash
 
       - name: Upload coverage report
