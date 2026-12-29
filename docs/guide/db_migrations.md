@@ -16,7 +16,7 @@ When upgrading from an older DataChain version that stored dataset rows inside `
 - **On-demand migration:** Legacy datasets are converted to `.datachain/datasets/v_<version_id>_<uuid>.parquet` automatically the first time each dataset is read (`.datachain/db` is opened read-only; unread datasets are untouched).
 - **Bulk migration & disk cleanup:** While unmigrated legacy datasets remain, DataChain emits a one-time warning per process. Run `datachain migrate` to convert all remaining datasets at once, or `datachain migrate --prune` to also drop migrated legacy tables from `.datachain/db` and run `VACUUM` to reclaim disk space.
 - Active legacy SQLite UDF checkpoints (`udf_*`) are marked `EXPIRED` and recomputed on rerun.
-- Datasets created after upgrading are not visible to older DataChain versions.
+- Older DataChain versions still see newly created dataset entries in `.datachain/db`, but cannot read their DuckDB Parquet tables and will fail with a missing-table error.
 
 ## Schema Mismatch Detection
 

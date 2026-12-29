@@ -403,3 +403,44 @@ def test_resolve_http_access_declines_s3_requester_pays():
     )
     assert acc is None
     assert err is not None and "requester_pays" in err
+
+
+def test_remote_unavailable_includes_duckdb_httpfs_hint_and_format_message(monkeypatch):
+    """Decline messages include actionable DuckDB httpfs hint and plan.format."""
+    from datachain.lib.arrow_native import FileScanPlan
+    from datachain.query.parquet import (
+        FileScanFile,
+        NativeScanDeclined,
+        _iter_batches,
+        _narrow_plan,
+    )
+
+    wh = DuckDBWarehouse(in_memory=True)
+    try:
+        monkeypatch.setenv("DATACHAIN_DUCKDB_HTTPFS", "off")
+        pf = FileScanFile(uri="https://example.com/a.parquet", is_remote=True)
+        with pytest.raises(NativeScanDeclined, match="DATACHAIN_DUCKDB_HTTPFS=install"):
+            list(_iter_batches(iter([pf]), warehouse=wh))
+    finally:
+        wh.close()
+
+    csv_plan = FileScanPlan(
+        columns=(),
+        hive=(),
+        format="csv",
+        source_col_name="source",
+    )
+    with pytest.raises(NativeScanDeclined, match="for native csv scan"):
+        _narrow_plan(
+            csv_plan,
+            {"source__index"},
+            {"source__index"},
+            supports_file_row_number=False,
+        )
+    with pytest.raises(NativeScanDeclined, match="for native csv scan"):
+        _narrow_plan(
+            csv_plan,
+            {"source__unknown"},
+            {"source__unknown"},
+            supports_file_row_number=True,
+        )
