@@ -2,6 +2,7 @@
 
 import logging
 import os
+import threading
 from collections.abc import Sequence
 from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING, Any
@@ -25,10 +26,37 @@ logger = logging.getLogger("datachain")
 HTTPFS_ENV_VAR = "DATACHAIN_DUCKDB_HTTPFS"
 _HTTPFS_MODES = frozenset({"auto", "off", "install"})
 _HTTP_SECRET_NAME = "__dc_http_hdr"  # noqa: S105
+_HTTPFS_UNAVAILABLE_MSG = (
+    "DuckDB remote reader unavailable; using slower fallback reader."
+)
+_HTTPFS_STATE_LOCK = threading.Lock()
+_HTTPFS_STATE: dict[str, bool] = {"warned": False, "install_failed": False}
+
+
+def _is_interrupt(exc: BaseException) -> bool:
+    return exc.__class__.__name__ == "InterruptException" or (
+        isinstance(exc, RuntimeError) and "Query interrupted" in str(exc)
+    )
+
+
+def _warn_httpfs_unavailable(
+    *, mark_install_failed: bool = False, emit_warning: bool = True
+) -> None:
+    emit = False
+    with _HTTPFS_STATE_LOCK:
+        if mark_install_failed:
+            _HTTPFS_STATE["install_failed"] = True
+        if emit_warning and not _HTTPFS_STATE["warned"]:
+            _HTTPFS_STATE["warned"] = True
+            emit = True
+    if emit:
+        logger.warning(_HTTPFS_UNAVAILABLE_MSG)
 
 
 def ensure_httpfs(warehouse: "DuckDBWarehouse") -> bool:  # noqa: PLR0911
-    """Ensure DuckDB's ``httpfs`` extension is loaded without implicit downloads."""
+    """Ensure DuckDB's ``httpfs`` extension is installed and loaded."""
+    from datachain.query.parquet import _SUPPRESS_REMOTE_SCAN_WARNING
+
     raw = os.environ.get(HTTPFS_ENV_VAR)
     mode = raw.strip().lower() if raw else "auto"
     if mode not in _HTTPFS_MODES:
@@ -37,6 +65,7 @@ def ensure_httpfs(warehouse: "DuckDBWarehouse") -> bool:  # noqa: PLR0911
         )
     if mode == "off":
         return False
+    should_warn = not _SUPPRESS_REMOTE_SCAN_WARNING.get()
     db = warehouse.db
     with db._root.lock:
         db._ensure_open()
@@ -47,6 +76,7 @@ def ensure_httpfs(warehouse: "DuckDBWarehouse") -> bool:  # noqa: PLR0911
                 "WHERE extension_name = 'httpfs'"
             ).fetchone()
             if not row:
+                _warn_httpfs_unavailable(emit_warning=should_warn)
                 return False
             installed, loaded = bool(row[0]), bool(row[1])
             if loaded:
@@ -54,13 +84,32 @@ def ensure_httpfs(warehouse: "DuckDBWarehouse") -> bool:  # noqa: PLR0911
             if installed:
                 conn.execute("LOAD httpfs")
                 return True
-            if mode == "install":
-                conn.execute("INSTALL httpfs; LOAD httpfs")
-                return True
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Failed to prepare DuckDB httpfs: %s", exc)
+        except Exception as exc:
+            if _is_interrupt(exc):
+                raise KeyboardInterrupt from exc
+            logger.debug(
+                "Failed to load DuckDB httpfs: %s", redact_url_secrets(str(exc))
+            )
+            _warn_httpfs_unavailable(emit_warning=should_warn)
             return False
-        return False
+
+        with _HTTPFS_STATE_LOCK:
+            install_failed = _HTTPFS_STATE["install_failed"]
+        if install_failed:
+            _warn_httpfs_unavailable(emit_warning=should_warn)
+            return False
+
+        try:
+            conn.execute("INSTALL httpfs; LOAD httpfs")
+            return True
+        except Exception as exc:
+            if _is_interrupt(exc):
+                raise KeyboardInterrupt from exc
+            logger.debug(
+                "Failed to install DuckDB httpfs: %s", redact_url_secrets(str(exc))
+            )
+            _warn_httpfs_unavailable(mark_install_failed=True, emit_warning=should_warn)
+            return False
 
 
 @contextmanager
@@ -107,9 +156,7 @@ def _execute_with_http_headers(
             row = next(warehouse.db.execute(ins), None)
             return int(row[0]) if row and row[0] is not None else 0
     except Exception as exc:
-        if exc.__class__.__name__ == "InterruptException" or (
-            isinstance(exc, RuntimeError) and "Query interrupted" in str(exc)
-        ):
+        if _is_interrupt(exc):
             raise KeyboardInterrupt from exc
         if batch.is_remote:
             redacted = redact_url_secrets(str(exc))

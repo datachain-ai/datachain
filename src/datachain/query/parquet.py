@@ -5,6 +5,7 @@ Shared by DuckDB (CLI) and ClickHouse (Studio). Materializes eligible
 ``warehouse.insert_native_files(...)`` batches.
 """
 
+import contextvars
 import itertools
 import json
 import logging
@@ -12,6 +13,7 @@ import os
 import re
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote
@@ -68,11 +70,45 @@ _NATIVE_SOURCE_META: dict[str, dc_types.SQLType] = {
 class NativeScanDeclined(DataChainError):  # noqa: N818
     """Raised when ``native_scan='require'`` and a Parquet scan cannot run natively."""
 
-    def __init__(self, reasons: Sequence[str]) -> None:
+    def __init__(
+        self, reasons: Sequence[str], *, runtime_failure: bool = False
+    ) -> None:
         self.reasons = tuple(reasons) or ("not eligible for native Parquet scan",)
+        self.runtime_failure = runtime_failure
         super().__init__(
             "Native Parquet scan required but declined: " + "; ".join(self.reasons)
         )
+
+
+_SUPPRESS_REMOTE_SCAN_WARNING: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_dc_suppress_remote_scan_warning", default=False
+)
+
+
+@contextmanager
+def _suppress_remote_scan_warning() -> Iterator[None]:
+    token = _SUPPRESS_REMOTE_SCAN_WARNING.set(True)
+    try:
+        yield
+    finally:
+        _SUPPRESS_REMOTE_SCAN_WARNING.reset(token)
+
+
+def _log_native_scan_decline(
+    exc: NativeScanDeclined,
+    *,
+    fmt: str | None,
+    info_prefix: str = "Native file scan declined",
+) -> None:
+    reason = "; ".join(exc.reasons)
+    if exc.runtime_failure:
+        logger.warning(
+            "Fast %s scan failed (%s); retrying with slower fallback reader.",
+            fmt or "file",
+            reason,
+        )
+    else:
+        logger.info("%s: %s", info_prefix, reason)
 
 
 def resolve_native_scan_mode(
@@ -570,6 +606,8 @@ def _materialize_batches(
                     next_id += warehouse.insert_native_files(
                         table, plan, batch, first_id=next_id
                     )
+                except NativeScanDeclined:
+                    raise
                 except Exception as exc:
                     try:
                         _verify_unpinned_files(batch.files)
@@ -588,7 +626,8 @@ def _materialize_batches(
                     ):
                         kind = "remote" if batch.is_remote else "local"
                         raise NativeScanDeclined(
-                            (f"{kind} native scan failed: {redact_url_secrets(msg)}",)
+                            (f"{kind} native scan failed: {redact_url_secrets(msg)}",),
+                            runtime_failure=True,
                         ) from None
                     raise
                 else:
@@ -601,7 +640,7 @@ def _materialize_batches(
                             "post-insert verification failed: "
                             f"{redact_url_secrets(str(exc))}"
                         )
-                        raise NativeScanDeclined((msg,)) from None
+                        raise NativeScanDeclined((msg,), runtime_failure=True) from None
     except BaseException:
         warehouse.drop_table(table)
         raise
@@ -697,13 +736,14 @@ def execute_native_file_scan(
             read_md5=read_md5,
             read_is_deleted=read_is_deleted,
         )
-        table = _materialize_batches(
-            warehouse, narrowed, file_stream, temp_tables=temp_tables
-        )
+        with _suppress_remote_scan_warning() if mode == "require" else nullcontext():
+            table = _materialize_batches(
+                warehouse, narrowed, file_stream, temp_tables=temp_tables
+            )
     except NativeScanDeclined as exc:
         if mode == "require":
             raise
-        logger.info("Native file scan declined: %s", "; ".join(exc.reasons))
+        _log_native_scan_decline(exc, fmt=plan.format if plan is not None else None)
         return None
 
     def q_scan(*columns: Any) -> Select:
