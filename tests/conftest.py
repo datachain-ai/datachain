@@ -11,7 +11,7 @@ import tarfile
 import threading
 import uuid
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime
 from pathlib import Path, PosixPath
 from time import sleep
@@ -275,6 +275,9 @@ def cleanup_udf_tables(warehouse):
     UDF tables are shared across jobs and persist after chain finishes,
     so we need to clean them up after each test to prevent interference.
     """
+    root = getattr(getattr(warehouse, "db", None), "_root", None)
+    if root is not None and (root.conn is None or root.closed):
+        return
     for table_name in warehouse.list_tables(
         pattern=f"{warehouse.UDF_TABLE_NAME_PREFIX}%"
     ):
@@ -294,12 +297,16 @@ def _duckdb_test_warehouse(tmp_path_factory: TempPathFactory):
         temp_dir=str(duck_dir / "tmp"),
     )
     try:
-        yield _warehouse
         try:
-            check_temp_tables_cleaned_up(_warehouse)
-        finally:
-            cleanup_udf_tables(_warehouse)
+            yield _warehouse
+        except BaseException:
+            with suppress(Exception):
+                Session.cleanup_for_tests()
+            raise
+        Session.cleanup_for_tests()
+        check_temp_tables_cleaned_up(_warehouse)
     finally:
+        cleanup_udf_tables(_warehouse)
         _warehouse.close_on_exit()
 
 
@@ -325,11 +332,10 @@ def warehouse(metastore, tmp_path_factory):
 
 @pytest.fixture
 def catalog(metastore, warehouse):
-    with Catalog(metastore=metastore, warehouse=warehouse) as catalog:
-        yield catalog
-
-    # Clean up job-related atexit hooks to prevent errors during pytest shutdown
-    reset_session_job_state()
+    try:
+        yield Catalog(metastore=metastore, warehouse=warehouse)
+    finally:
+        reset_session_job_state()
 
 
 @pytest.fixture
@@ -447,8 +453,10 @@ def warehouse_tmpfile(tmp_path, tmp_path_factory, metastore_tmpfile):
 def catalog_tmpfile(metastore_tmpfile, warehouse_tmpfile):
     # For testing parallel and distributed processing, as these cannot use
     # in-memory databases.
-    with Catalog(metastore=metastore_tmpfile, warehouse=warehouse_tmpfile) as catalog:
-        yield catalog
+    try:
+        yield Catalog(metastore=metastore_tmpfile, warehouse=warehouse_tmpfile)
+    finally:
+        reset_session_job_state()
 
 
 @pytest.fixture
@@ -520,6 +528,9 @@ def test_config(request):
 
 
 def pytest_configure(config):
+    if os.environ.get("PYTEST_XDIST_WORKER") or hasattr(config, "workerinput"):
+        os.environ.setdefault("DATACHAIN_DUCKDB_THREADS", "1")
+
     config.datachain_config = DataChainTestConfig()
 
     config.datachain_config.datachain_bin = config.getoption("--datachain-bin")
@@ -790,8 +801,6 @@ def cloud_test_catalog(
     try:
         yield catalog
     finally:
-        # Ensure catalog shuts down its metastore/warehouse connections between tests
-        catalog.catalog.close()
         reset_session_job_state()
 
 
@@ -835,10 +844,6 @@ def cloud_test_catalog_tmpfile(
     try:
         yield catalog
     finally:
-        # Clean up job-related atexit hooks to prevent errors during pytest shutdown
-        from tests.utils import reset_session_job_state
-
-        catalog.catalog.close()
         reset_session_job_state()
 
 

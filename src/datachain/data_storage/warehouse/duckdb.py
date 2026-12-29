@@ -77,6 +77,7 @@ _PROC_SELF_MOUNTINFO = "/proc/self/mountinfo"
 _CGROUP_UNLIMITED_SENTINEL = 1 << 60
 _MOUNTINFO_OCTAL_RE = re.compile(r"\\([0-7]{3})")
 _DUCKDB_MEMORY_LIMIT_ENV = "DATACHAIN_DUCKDB_MEMORY_LIMIT"
+_DUCKDB_THREADS_ENV = "DATACHAIN_DUCKDB_THREADS"
 _MEMORY_LIMIT_RE = re.compile(
     r"^\s*(\d+(?:\.\d+)?)\s*(B|KB|MB|GB|TB|KiB|MiB|GiB|TiB)\s*$", re.IGNORECASE
 )
@@ -722,6 +723,22 @@ def _resolve_duckdb_memory_limit(*, in_memory: bool = False) -> str | None:
     return f"{min(effective_ram, max(128 * 1024 * 1024, effective_ram // 2))}B"
 
 
+def _resolve_duckdb_threads() -> int | None:
+    raw_env = os.environ.get(_DUCKDB_THREADS_ENV)
+    if raw_env is None or not (env_val := raw_env.strip()):
+        return None
+    try:
+        threads = int(env_val)
+    except ValueError:
+        threads = 0
+    if not (0 < threads <= (1 << 31) - 1):
+        raise DataChainError(
+            f"Invalid {_DUCKDB_THREADS_ENV}={raw_env!r}: "
+            "expected positive 32-bit integer"
+        )
+    return threads
+
+
 class _DuckDBRoot:
     """Shared root DuckDB `:memory:` instance and catalog state for a process."""
 
@@ -756,7 +773,13 @@ class _DuckDBRoot:
 
     def _open_root(self):
         mem_limit = _resolve_duckdb_memory_limit(in_memory=self.in_memory)
-        conn = _import_duckdb().connect(":memory:")
+        threads = _resolve_duckdb_threads()
+        ddb = _import_duckdb()
+        conn = (
+            ddb.connect(":memory:", config={"threads": threads})
+            if threads is not None
+            else ddb.connect(":memory:")
+        )
         try:
             conn.execute("SET GLOBAL TimeZone = 'UTC'; SET TimeZone = 'UTC'")
             if self.in_memory:
@@ -1469,8 +1492,13 @@ class DuckDBDatabaseEngine(DatabaseEngine):
 
     def list_tables(self, pattern: str = "") -> list[str]:
         self._ensure_open()
-        if not pattern or pattern.startswith(AbstractWarehouse.UDF_TABLE_NAME_PREFIX):
-            self.ensure_checkpoint_db()
+        if not pattern or pattern.startswith(
+            (
+                AbstractWarehouse.UDF_TABLE_NAME_PREFIX,
+                AbstractWarehouse.TMP_TABLE_NAME_PREFIX,
+            )
+        ):
+            self.ensure_checkpoint_db(create=False)
         names = {r[0] for r in self._tables_query("table_name")} | set(
             self._iter_managed_parquet_names()
         )
@@ -2234,6 +2262,15 @@ class DuckDBWarehouse(AbstractWarehouse):
 
     def get_table(self, name: str) -> Table:
         return self.db.reflect_table(name)
+
+    def get_temp_table_names(self) -> list[str]:
+        if self.db._root.conn is None or self.db._root.closed:
+            return []
+        return [
+            t
+            for t in self.list_tables(pattern=f"{self.TMP_TABLE_NAME_PREFIX}%")
+            if self.is_temp_table_name(t)
+        ]
 
     def rename_table(self, old_table: Table, new_name: str) -> Table:
         if not self.db.is_managed_parquet_name(new_name):

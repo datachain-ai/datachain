@@ -2252,3 +2252,95 @@ def test_gc_reaps_stale_staging_dirs(tmp_path, capsys):
         assert unrelated.exists()
     finally:
         cat.close()
+
+
+def test_threads_env_override_applies_to_duckdb_engine(tmp_path, monkeypatch):
+    from datachain.data_storage import duckdb as ddb
+    from datachain.error import DataChainError
+
+    monkeypatch.delenv(ddb._DUCKDB_THREADS_ENV, raising=False)
+    assert ddb._resolve_duckdb_threads() is None
+
+    monkeypatch.setenv(ddb._DUCKDB_THREADS_ENV, "   ")
+    assert ddb._resolve_duckdb_threads() is None
+
+    monkeypatch.setenv(ddb._DUCKDB_THREADS_ENV, " 1 ")
+    assert ddb._resolve_duckdb_threads() == 1
+
+    w = DuckDBWarehouse(
+        datasets_dir=str(tmp_path / "ds"),
+        checkpoints_dir=str(tmp_path / "cp"),
+        temp_dir=str(tmp_path / "tmp"),
+    )
+    try:
+        w.db._ensure_open()
+        (threads_setting,) = w.db.conn.execute(
+            "SELECT current_setting('threads')"
+        ).fetchone()
+        assert int(threads_setting) == 1
+    finally:
+        w.close_on_exit()
+
+    w_mem = DuckDBWarehouse(in_memory=True)
+    try:
+        w_mem.db._ensure_open()
+        (threads_setting,) = w_mem.db.conn.execute(
+            "SELECT current_setting('threads')"
+        ).fetchone()
+        assert int(threads_setting) == 1
+    finally:
+        w_mem.close_on_exit()
+
+    for bad in ("0", "-2", "not-an-int", str(10**30)):
+        monkeypatch.setenv(ddb._DUCKDB_THREADS_ENV, bad)
+        w_bad = DuckDBWarehouse(in_memory=True)
+        try:
+            with pytest.raises(DataChainError, match=ddb._DUCKDB_THREADS_ENV):
+                w_bad.db._ensure_open()
+            assert w_bad.db._root.conn is None
+        finally:
+            w_bad.close_on_exit()
+
+
+def test_teardown_catches_leaked_temp_table(tmp_path_factory):
+    from tests.conftest import _duckdb_test_warehouse
+
+    with (
+        pytest.raises(
+            AssertionError,
+            match=r"Temporary tables not cleaned up: \['tmp_leaked_table'\]",
+        ),
+        _duckdb_test_warehouse(tmp_path_factory) as wh,
+    ):
+        wh.create_dataset_rows_table("tmp_leaked_table")
+
+    with _duckdb_test_warehouse(tmp_path_factory) as unused_wh:
+        assert unused_wh.db._root.conn is None
+    assert unused_wh.db._root.conn is None
+
+
+def test_get_temp_table_names_does_not_create_checkpoint_db(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from datachain.query.session import Session
+
+    cp_dir = tmp_path / "checkpoints"
+    w = DuckDBWarehouse(
+        datasets_dir=str(tmp_path / "datasets"),
+        checkpoints_dir=str(cp_dir),
+        temp_dir=str(tmp_path / "tmp"),
+    )
+    try:
+        monkeypatch.setattr(
+            Session,
+            "_CURRENT_JOB",
+            SimpleNamespace(id="job-1", run_group_id="rg-1"),
+        )
+        w.create_dataset_rows_table("tmp_check_me")
+        assert w.get_temp_table_names() == ["tmp_check_me"]
+        assert w.list_tables(pattern="udf_%") == []
+        assert w.list_tables() == ["tmp_check_me"]
+        assert w.db._root.attached_cps == {}
+        assert not cp_dir.exists()
+    finally:
+        w.close_on_exit()
