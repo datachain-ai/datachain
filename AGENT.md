@@ -45,11 +45,11 @@ paths are similar.
 ## Backends diverge — design for the set, not for one
 
 Today: DuckDB over Parquet files (local default) and ClickHouse (SaaS); BigQuery and
-Snowflake next; Postgres and others later. SQLite remains as the local metastore;
-datasets saved before DuckDB stay in it until they are migrated to Parquet. They differ
-in **load-bearing** ways — null handling and its cost, null ordering,
-aggregate-over-null semantics, supported types, even how an expression evaluates over a
-join. Two consequences:
+Snowflake next; Postgres and others later. Locally, SQLite is the transactional
+metastore (dataset metadata, versions, schemas, jobs) while DuckDB handles all data
+processing and queries. They differ in **load-bearing** ways — null handling and its
+cost, null ordering, aggregate-over-null semantics, supported types, even how an
+expression evaluates over a join. Two consequences:
 
 - **Keep the shared (logical) layer SQL-standard; push each backend's quirks into that
   backend's converter.** Never bake one backend's behavior into the shared layer.
@@ -63,13 +63,11 @@ ClickHouse-converter concern. A derived or composed expression over a nullable i
 itself nullable — propagate nullability through `Func` composition, not per leaf only.
 
 `NaN` and `None` are distinct in storage on every backend (IEEE): an `Optional[float]`
-`NaN` reads back as `NaN`. The exception is stored data, not a backend: the legacy
-SQLite warehouse stored a scalar `NaN` as `NULL`, and a migrated dataset keeps that
-`NULL`. How an operation treats `NaN` is decided per function, not globally: on DuckDB
-`sum`, `avg` and `count` take it as a value, while `min`, `max` and `order_by` treat it
-like `NULL`. When one backend is the outlier on some axis, conform to the
-standard/majority; document the lone backend's limit rather than contorting the others
-to match it.
+`NaN` reads back as `NaN`. How an operation treats `NaN` is decided per function, not
+globally: on DuckDB `sum`, `avg` and `count` take it as a value, while `min`, `max` and
+`order_by` treat it like `NULL`. When one backend is the outlier on some axis, conform
+to the standard/majority; document the lone backend's limit rather than contorting the
+others to match it.
 
 Two divergences go beyond null *handling* and can't be converted away:
 

@@ -361,11 +361,16 @@ def test_save_to_failure_lifecycle(tmp_dir, test_session, monkeypatch, fmt):
     def raise_err(exc):
         raise exc
 
+    pre_publish_hook = (
+        (cat.warehouse, "copy_query_to_file", "boom before publish")
+        if fmt == "parquet" and cat.warehouse.supports_local_native_export
+        else (arrow_write, "_tables", "boom before publish")
+    )
     path_pre = tmp_dir / f"pre_fail.{fmt}"
     for obj, attr, msg in (
         (import_module("datachain.lib.dc.register"), "local_storage_uri", "in path"),
         (DatasetQuery, "apply_steps", "boom in planning"),
-        (arrow_write, "_tables", "boom before publish"),
+        pre_publish_hook,
     ):
         with monkeypatch.context() as m:
             m.setattr(obj, attr, lambda *a, msg=msg, **kw: raise_err(RuntimeError(msg)))

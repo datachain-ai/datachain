@@ -620,10 +620,9 @@ class DataChain:
                 credentials, `api_base`). Either a dict, or a no-argument callable
                 returning a dict that is resolved per-worker (so secrets are never
                 serialized into the task).
-            native_scan: Control direct Parquet ingestion into the warehouse:
-                `"auto"` (default, falls back to Python/PyArrow when ineligible),
-                `"off"` (always use Python/PyArrow), or `"require"` (raise an error
-                if direct ingestion is declined). Overrides `DATACHAIN_NATIVE_SCAN`.
+            native_scan: Control warehouse-native file I/O (Parquet, CSV, JSONL):
+                `"auto"` (default, falls back to Python), `"off"`, or `"require"`
+                (raise `NativeScanDeclined`). Overrides `DATACHAIN_NATIVE_SCAN`.
 
         Example:
             ```py
@@ -3472,6 +3471,13 @@ class DataChain:
         Returns:
             File: The stored file.
         """
+        from datachain.client.publish import write_target
+        from datachain.lib.native_export import try_native_export_jsonl
+
+        target = write_target(path, self.session)
+        native = try_native_export_jsonl(self, target, fs_kwargs=fs_kwargs)
+        if native is not None:
+            return native
         return self.to_json(path, fs_kwargs, include_outer_list=False)
 
     def to_database(

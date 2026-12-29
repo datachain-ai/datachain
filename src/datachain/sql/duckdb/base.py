@@ -484,6 +484,17 @@ def sql_str_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def quote_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def escape_glob_sql(path: str) -> str:
+    """Escape DuckDB read_parquet glob metacharacters (*, ?, [) and SQL quotes."""
+    return sql_str_literal(
+        path.replace("[", "[[]").replace("*", "[*]").replace("?", "[?]")
+    )
+
+
 class DuckDBSQLCompiler(PGCompiler):
     def group_by_clause(self, select: Any, **kw: Any) -> str:
         if not (clauses := select._group_by_clauses):

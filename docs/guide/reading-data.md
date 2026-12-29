@@ -64,13 +64,17 @@ data = dc.read_lance("s3://bucket/table.lance")
 data = dc.read_lance("s3://bucket/shards/*.lance")
 ```
 
-### Direct Parquet ingestion
+### Direct native ingestion (Parquet, CSV, JSONL)
 
-When eligible, `dc.read_parquet()` ingests Parquet files directly into the SQL warehouse (in-memory DuckDB locally, ClickHouse in Studio) without streaming rows through Python. Projection, Hive partition pruning, `source=True`, and `delta=True` work on this path; unsupported shapes (such as heterogeneous schemas or HuggingFace metadata) fall back transparently to the Python reader.
+When eligible, `dc.read_parquet()`, `dc.read_csv()`, and `dc.read_json(..., format="jsonl")` ingest files directly into the SQL warehouse (in-memory DuckDB locally; Parquet also on ClickHouse in Studio) without streaming rows through Python. Unsupported shapes fall back transparently to the Python reader.
 
-- **Many files (`100k+`):** Pass `uniform_schema=True` to inspect only the first file's footer (O(1) discovery instead of opening every file):
+- **Parquet:** Supports column projection, Hive partition pruning, `source=True`, and `delta=True`. Heterogeneous schemas or HuggingFace metadata fall back to Python.
+- **CSV:** Supports `source=True`, gzip/zstd compression, typed parsing, and projection. When projecting a few columns from a wide CSV, pass `.settings(native_scan="off")` to use PyArrow's column-skipping reader.
+- **JSONL (`format="jsonl"`):** Supports gzip/zstd compression and flat Pydantic models with scalar or `list[scalar]` fields; nested models, `dict` fields, `jmespath`, `nrows`, or custom validators/serializers fall back to Python.
+- **Many files (`100k+`):** Pass `uniform_schema=True` to `read_parquet()` or `read_csv()` to inspect only the first file for schema discovery (avoiding multi-file schema sampling; CSV ingestion still validates file headers):
   ```python
   data = dc.read_parquet("s3://bucket/logs/*.parquet", uniform_schema=True)
+  labels = dc.read_csv("s3://bucket/labels/*.csv", uniform_schema=True)
   ```
 - **Control & remote DuckDB reads:** Override per chain with `.settings(native_scan="auto" | "off" | "require")` or via `DATACHAIN_NATIVE_SCAN`. Remote S3/GCS/HTTPS direct reads in DuckDB use `httpfs` (`DATACHAIN_DUCKDB_HTTPFS=auto|install|off`; see [Environment Variables](env.md#duckdb-and-parquet)).
 
@@ -168,6 +172,9 @@ Each field must have the shape of the signal it reads: a model for a model, opti
 A file written by a newer DataChain, in a format this version doesn't read, raises an error that asks to upgrade `datachain` instead of reading wrong values.
 
 With `output=`, one read can't mix these files with ordinary Parquet files. With `source=True`, the default, the reader adds its own `source`, which replaces a `source` stored by an earlier read (or is named `c0_source` if a non-`ArrowRow` signal named `source` already exists).
+
+!!! note "Internal warehouse Parquet files"
+    Only files exported via `to_parquet()` (or `save(..., to=...)`) carry this embedded DataChain schema metadata. Internal warehouse files under `.datachain/datasets/*.parquet` store flat DuckDB columns whose schema lives in `.datachain/db` — read them via `dc.read_dataset()`, or export with `to_parquet()` for portable Parquet files.
 
 #### Lance tables
 

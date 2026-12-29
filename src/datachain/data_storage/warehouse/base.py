@@ -1474,6 +1474,37 @@ class AbstractWarehouse(ABC, Serializable):
     supported_native_formats: frozenset[str] = frozenset()
     supported_native_compressions: frozenset[str] = frozenset({"uncompressed"})
     remote_native_scan_hint: str = ""
+    supports_local_native_export: bool = False
+
+    def copy_query_to_file(
+        self,
+        query: "sa.Select",
+        projections_sql: str,
+        path: str,
+        fmt: str,
+        options_sql: str = "",
+    ) -> None:
+        """Export ``query`` directly to a local file via native SQL COPY."""
+        raise NotImplementedError
+
+    def rewrite_parquet_kv_metadata(
+        self,
+        path: str,
+        columns: Sequence[str],
+        options_sql: str,
+    ) -> None:
+        """Rewrite a local Parquet file in-place with updated COPY options."""
+        raise NotImplementedError
+
+    def read_parquet_stats_and_preview(
+        self,
+        path: str,
+        columns: Sequence[str],
+        size_columns: Sequence[str],
+        preview_limit: int,
+    ) -> tuple[int, list[tuple[Any, ...]]]:
+        """Return ``(total_size, raw_preview_rows)`` from a local Parquet file."""
+        raise NotImplementedError
 
     def supports_remote_native_scan(self) -> bool:
         """Return True if this warehouse can read HTTPS scan URLs right now."""

@@ -8,7 +8,6 @@ Shared by DuckDB (CLI) and ClickHouse (Studio). Materializes eligible
 import contextvars
 import csv
 import itertools
-import json
 import logging
 import os
 import re
@@ -24,6 +23,7 @@ import sqlalchemy as sa
 from fsspec.implementations.local import LocalFileSystem
 from sqlalchemy.sql.selectable import Select
 
+from datachain.data_storage.codec import to_json_text
 from datachain.error import DataChainError
 from datachain.lib.arrow_native import (
     FileScanColumn,
@@ -992,7 +992,7 @@ def execute_native_file_scan(
                 ("unverified delta_key mapping requires Python reader",)
             )
         source_kwargs_json = (
-            json.dumps(spec.source_kwargs or {}, separators=(",", ":"))
+            to_json_text(spec.source_kwargs or {})
             if any(attr == "kwargs" for _, attr in meta_cols)
             else "{}"
         )

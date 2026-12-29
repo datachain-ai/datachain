@@ -21,7 +21,7 @@ class SettingsError(DataChainParamsError):
 
 class Settings:
     """Execution settings for a DataChain (caching, prefetch, parallelism, LLM,
-    and `native_scan` mode for direct Parquet ingestion)."""
+    and `native_scan` mode for direct native Parquet/CSV/JSONL I/O and exports)."""
 
     _cache: bool | None
     _prefetch: int | None

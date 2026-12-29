@@ -44,7 +44,13 @@ from datachain.error import (
 from datachain.progress import tqdm
 from datachain.sql import types as dc_types
 from datachain.sql.duckdb import duckdb_dialect
-from datachain.sql.duckdb.base import RAND_INT_SQL, DeriveSysRand, sql_str_literal
+from datachain.sql.duckdb.base import (
+    RAND_INT_SQL,
+    DeriveSysRand,
+    escape_glob_sql,
+    quote_ident,
+    sql_str_literal,
+)
 from datachain.utils import DataChainDir, interprocess_file_lock
 
 if TYPE_CHECKING:
@@ -1565,14 +1571,21 @@ class DuckDBDatabaseEngine(DatabaseEngine):
             return int(rows[0][0])
         return None
 
-    def copy_query_to_parquet(
-        self, projections_sql: str, query: "Select", tmp_pq: str
+    def copy_query_to_file(
+        self,
+        query: "Select",
+        projections_sql: str,
+        path: str,
+        fmt: str,
+        options_sql: str = "",
     ) -> None:
         args = self.compile_to_args(query)
+        opts = f"FORMAT {fmt}, {options_sql}" if options_sql else f"FORMAT {fmt}"
+        null_join = ", (SELECT false AS f) AS __dc_null" if fmt == "PARQUET" else ""
         copy_sql = (
             f"COPY (SELECT {projections_sql} "  # noqa: S608
-            f"FROM ({args[0]}) AS __dc_src) "
-            f"TO {sql_str_literal(tmp_pq)} (FORMAT PARQUET, COMPRESSION ZSTD)"
+            f"FROM ({args[0]}) AS __dc_src{null_join}) "
+            f"TO {sql_str_literal(path)} ({opts})"
         )
         with self._root.lock:
             self._root.ensure_spill_dir()
@@ -1978,6 +1991,65 @@ class DuckDBWarehouse(AbstractWarehouse):
         {"uncompressed", "gzip", "zstd"}
     )
     remote_native_scan_hint: str = " (for DuckDB, set DATACHAIN_DUCKDB_HTTPFS=install)"
+    supports_local_native_export: bool = True
+
+    def copy_query_to_file(
+        self,
+        query: "Select",
+        projections_sql: str,
+        path: str,
+        fmt: str,
+        options_sql: str = "",
+    ) -> None:
+        self.db.copy_query_to_file(query, projections_sql, path, fmt, options_sql)
+
+    def rewrite_parquet_kv_metadata(
+        self, path: str, columns: Sequence[str], options_sql: str
+    ) -> None:
+        rewritten = path + ".rewrite.parquet"
+        cols = ", ".join(
+            f"CASE WHEN __dc_null.f THEN NULL ELSE __dc_src.{quote_ident(c)} END"
+            f" AS {quote_ident(c)}"
+            for c in columns
+        )
+        opts = f"FORMAT PARQUET, {options_sql}" if options_sql else "FORMAT PARQUET"
+        src = f"read_parquet({escape_glob_sql(path)}, hive_partitioning=false)"
+        sql = (
+            f"COPY (SELECT {cols} FROM {src} AS __dc_src,"  # noqa: S608
+            f" (SELECT false AS f) AS __dc_null)"
+            f" TO {sql_str_literal(rewritten)} ({opts})"
+        )
+        try:
+            with self.db._root.lock:
+                self.db._execute_raw(sql)
+            os.replace(rewritten, path)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(rewritten)
+            raise
+
+    def read_parquet_stats_and_preview(
+        self,
+        path: str,
+        columns: Sequence[str],
+        size_columns: Sequence[str],
+        preview_limit: int,
+    ) -> tuple[int, list[tuple[Any, ...]]]:
+        src = f"read_parquet({escape_glob_sql(path)}, hive_partitioning=false)"
+        total_size = 0
+        cols = ", ".join(quote_ident(c) for c in columns)
+        with self.db._root.lock:
+            if size_columns:
+                sum_expr = " + ".join(
+                    f"COALESCE(SUM(CAST({quote_ident(c)} AS HUGEINT)), 0)"
+                    for c in size_columns
+                )
+                row = next(self.db.execute_str(f"SELECT {sum_expr} FROM {src}"), (0,))  # noqa: S608
+                total_size = int(row[0] or 0)
+            preview = list(
+                self.db.execute_str(f"SELECT {cols} FROM {src} LIMIT {preview_limit}")  # noqa: S608
+            )
+        return total_size, preview
 
     def supports_remote_native_scan(self) -> bool:
         from datachain.data_storage.warehouse.duckdb_parquet import ensure_httpfs
@@ -2599,7 +2671,9 @@ class DuckDBWarehouse(AbstractWarehouse):
         lock_path = _tmp_lock_path(tmp_pq)
         lock = _acquire_nonblocking_file_lock(lock_path)
         try:
-            self.db.copy_query_to_parquet(", ".join(projections), query, tmp_pq)
+            self.db.copy_query_to_file(
+                query, ", ".join(projections), tmp_pq, "PARQUET", "COMPRESSION ZSTD"
+            )
         except BaseException:
             with suppress(OSError):
                 os.unlink(tmp_pq)
