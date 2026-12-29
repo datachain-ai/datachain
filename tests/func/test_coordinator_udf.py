@@ -604,7 +604,7 @@ def test_coordinator_worker_metastore_access_and_in_memory_session(
     def probe_worker(num: int) -> int:
         # Read-only dataset lookups work (missing dataset raises DatasetNotFoundError).
         with pytest.raises(DatasetNotFoundError):
-            dc.read_dataset("nonexistent")
+            dc.read_dataset("nonexistent", namespace="local", project="local")
 
         # Write metastore operations remain blocked inside parallel UDF workers.
         with pytest.raises(

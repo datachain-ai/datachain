@@ -127,9 +127,14 @@ def _describe_ro_metastore(metastore: Any) -> tuple[str, Any] | None:
 
 
 def _describe_ro_warehouse(warehouse: Any) -> tuple[str, Any] | None:
-    """Return a pickle-free, import-free descriptor for lazy read-only worker access."""
+    """Return a descriptor for lazy read-only worker access."""
     db = getattr(warehouse, "db", None)
-    if getattr(db, "in_memory", False):
+    if (
+        getattr(db, "in_memory", False)
+        or getattr(warehouse, "in_memory", False)
+        or getattr(db, "db_file", None) == ":memory:"
+        or (db is not None and hasattr(db, "datasets_dir") and db.datasets_dir is None)
+    ):
         return None
     if (ds_dir := getattr(db, "datasets_dir", None)) is not None:
         root = getattr(db, "_root", None)
@@ -142,8 +147,13 @@ def _describe_ro_warehouse(warehouse: Any) -> tuple[str, Any] | None:
             },
         )
     db_file = getattr(db, "db_file", None)
-    if isinstance(db_file, str) and db_file and db_file != ":memory:":
+    if isinstance(db_file, str) and db_file:
         return ("sqlite", db_file)
+    if hasattr(warehouse, "clone_params"):
+        with contextlib.suppress(Exception):
+            params = warehouse.clone_params()
+            if isinstance(params, tuple) and len(params) == 3 and callable(params[0]):
+                return ("clone_params", params)
     return None
 
 
@@ -163,50 +173,53 @@ class _WorkerMetastore:
         self.allows_local_storage = allows_local_storage
         self._ro_spec = ro_spec
         self._real: Any = None
+        self._open_lock = threading.Lock()
 
     @property
     def db(self) -> Any:
         return self._real.db if self._real is not None else None
 
     def _open_ro(self) -> Any:
-        if self._real is not None:
+        with self._open_lock:
+            if self._real is not None:
+                return self._real
+            if self._ro_spec is None:
+                raise DataChainError(
+                    "Metastore/dataset operations are not available inside "
+                    "parallel UDF workers"
+                )
+            kind, payload = self._ro_spec
+            if kind == "sqlite":
+                try:
+                    from datachain.data_storage.metastore.sqlite import (
+                        SQLiteDatabaseEngine,
+                        SQLiteMetastore,
+                    )
+                except ImportError:
+                    from datachain.data_storage.sqlite import (  # type: ignore[no-redef]
+                        SQLiteDatabaseEngine,
+                        SQLiteMetastore,
+                    )
+
+                db = SQLiteDatabaseEngine.from_db_file(payload, read_only=True)
+                self._real = SQLiteMetastore(db=db, _initialize=False)
+            elif kind == "serialized":
+                from datachain.data_storage.serializer import deserialize
+
+                self._real = deserialize(payload)
+            else:
+                raise DataChainError(f"Unsupported worker metastore spec: {kind!r}")
             return self._real
-        if self._ro_spec is None:
-            raise DataChainError(
-                "Metastore/dataset operations are not available inside "
-                "parallel UDF workers"
-            )
-        kind, payload = self._ro_spec
-        if kind == "sqlite":
-            try:
-                from datachain.data_storage.metastore.sqlite import (
-                    SQLiteDatabaseEngine,
-                    SQLiteMetastore,
-                )
-            except ImportError:
-                from datachain.data_storage.sqlite import (  # type: ignore[no-redef]
-                    SQLiteDatabaseEngine,
-                    SQLiteMetastore,
-                )
-
-            db = SQLiteDatabaseEngine.from_db_file(payload, read_only=True)
-            self._real = SQLiteMetastore(db=db, _initialize=False)
-        elif kind == "serialized":
-            from datachain.data_storage.serializer import deserialize
-
-            self._real = deserialize(payload)
-        else:
-            raise DataChainError(f"Unsupported worker metastore spec: {kind!r}")
-        return self._real
 
     def record_dataset_version_access(self, *args: Any, **kwargs: Any) -> None:
         pass
 
     def close_on_exit(self) -> None:
-        if self._real is not None:
-            with contextlib.suppress(Exception):
-                self._real.close_on_exit()
-            self._real = None
+        with self._open_lock:
+            if self._real is not None:
+                with contextlib.suppress(Exception):
+                    self._real.close_on_exit()
+                self._real = None
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("__") and name.endswith("__"):
@@ -235,6 +248,7 @@ class _ReadOnlyWorkerWarehouse:
         self._ro_spec = ro_spec
         self._row_codecs = row_codecs or {}
         self._real: Any = None
+        self._open_lock = threading.Lock()
 
     @property
     def db(self) -> Any:
@@ -252,49 +266,54 @@ class _ReadOnlyWorkerWarehouse:
         pass
 
     def _open_ro(self) -> Any:
-        if self._real is not None:
-            return self._real
-        if self._ro_spec is None:
-            raise DataChainError(
-                "Warehouse read operations are not available inside parallel "
-                "UDF workers with an in-memory warehouse"
-            )
-        kind, payload = self._ro_spec
-        if kind == "duckdb":
-            try:
-                from datachain.data_storage.warehouse.duckdb import DuckDBWarehouse
-            except ImportError:
-                from datachain.data_storage.duckdb import (  # type: ignore[no-redef]
-                    DuckDBWarehouse,
+        with self._open_lock:
+            if self._real is not None:
+                return self._real
+            if self._ro_spec is None:
+                raise DataChainError(
+                    "Warehouse read operations are not available inside parallel "
+                    "UDF workers with an in-memory warehouse"
+                )
+            kind, payload = self._ro_spec
+            if kind == "duckdb":
+                try:
+                    from datachain.data_storage.warehouse.duckdb import DuckDBWarehouse
+                except ImportError:
+                    from datachain.data_storage.duckdb import (  # type: ignore[no-redef]
+                        DuckDBWarehouse,
+                    )
+
+                self._real = DuckDBWarehouse(
+                    datasets_dir=payload["datasets_dir"],
+                    checkpoints_dir=None,
+                    temp_dir=payload["temp_dir"],
+                    legacy_sqlite_db=payload["legacy_sqlite_db"],
+                    read_only=True,
+                )
+            elif kind == "sqlite":
+                from datachain.data_storage.sqlite import (
+                    SQLiteDatabaseEngine,
+                    SQLiteWarehouse,
                 )
 
-            self._real = DuckDBWarehouse(
-                datasets_dir=payload["datasets_dir"],
-                checkpoints_dir=None,
-                temp_dir=payload["temp_dir"],
-                legacy_sqlite_db=payload["legacy_sqlite_db"],
-                read_only=True,
-            )
-        elif kind == "sqlite":
-            from datachain.data_storage.sqlite import (
-                SQLiteDatabaseEngine,
-                SQLiteWarehouse,
-            )
-
-            db = SQLiteDatabaseEngine.from_db_file(payload, read_only=True)
-            self._real = SQLiteWarehouse(db=db)
-        else:
-            raise DataChainError(f"Unsupported worker warehouse spec: {kind!r}")
-        return self._real
+                db = SQLiteDatabaseEngine.from_db_file(payload, read_only=True)
+                self._real = SQLiteWarehouse(db=db)
+            elif kind == "clone_params":
+                wh_cls, wh_args, wh_kwargs = payload
+                self._real = wh_cls(*wh_args, **wh_kwargs)
+            else:
+                raise DataChainError(f"Unsupported worker warehouse spec: {kind!r}")
+            return self._real
 
     def record_dataset_version_access(self, *args: Any, **kwargs: Any) -> None:
         pass
 
     def close_on_exit(self) -> None:
-        if self._real is not None:
-            with contextlib.suppress(Exception):
-                self._real.close_on_exit()
-            self._real = None
+        with self._open_lock:
+            if self._real is not None:
+                with contextlib.suppress(Exception):
+                    self._real.close_on_exit()
+                self._real = None
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("__") and name.endswith("__"):

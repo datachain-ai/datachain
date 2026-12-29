@@ -708,6 +708,90 @@ def test_read_only_worker_warehouse_allows_add_node_type_where_blocks_writes():
             getattr(ro_wh, write_attr)
 
 
+def test_read_only_worker_warehouse_supports_multi_connection_clone_params():
+    from types import SimpleNamespace
+
+    from cloudpickle import loads
+
+    from datachain.error import DataChainError
+    from datachain.query.coordinator import (
+        _describe_ro_warehouse,
+        _ReadOnlyWorkerWarehouse,
+    )
+    from datachain.utils import filtered_cloudpickle_dumps
+
+    class _FakeMultiConnWarehouse:
+        def __init__(self, endpoint: str, *, team_id: str = "") -> None:
+            self.endpoint = endpoint
+            self.team_id = team_id
+            self.db = SimpleNamespace(in_memory=False)
+            self.closed = False
+
+        @classmethod
+        def init_after_clone(cls, endpoint: str, *, team_id: str = ""):
+            return cls(endpoint, team_id=team_id)
+
+        def clone_params(self):
+            return (
+                type(self).init_after_clone,
+                [self.endpoint],
+                {"team_id": self.team_id},
+            )
+
+        def dataset_rows(self, name: str):
+            return (self.endpoint, self.team_id, name)
+
+        def insert_block(self, *_a, **_kw):
+            raise AssertionError("writes must stay blocked")
+
+        def close_on_exit(self) -> None:
+            self.closed = True
+
+    src_wh = _FakeMultiConnWarehouse("clickhouse://host:8123", team_id="t1")
+    spec = _describe_ro_warehouse(src_wh)
+    assert spec is not None
+    assert spec[0] == "clone_params"
+
+    # In-memory / :memory: warehouses must still return None.
+    assert (
+        _describe_ro_warehouse(SimpleNamespace(db=SimpleNamespace(in_memory=True)))
+        is None
+    )
+    assert (
+        _describe_ro_warehouse(SimpleNamespace(db=SimpleNamespace(db_file=":memory:")))
+        is None
+    )
+    assert (
+        _describe_ro_warehouse(
+            SimpleNamespace(
+                db=SimpleNamespace(in_memory=False, datasets_dir=None),
+                clone_params=lambda: (object, [], {}),
+            )
+        )
+        is None
+    )
+
+    # Round-trip through the same serializer used for worker base_spec.
+    roundtripped = loads(filtered_cloudpickle_dumps(spec))
+    ro_wh = _ReadOnlyWorkerWarehouse(roundtripped)
+    assert ro_wh._real is None  # Lazy: no connection opened until a read occurs.
+
+    assert ro_wh.dataset_rows("lookup") == ("clickhouse://host:8123", "t1", "lookup")
+    real_wh = ro_wh._real
+    assert real_wh is not None
+    assert real_wh.closed is False
+
+    with pytest.raises(
+        DataChainError,
+        match="Write warehouse operations are not available inside parallel UDF",
+    ):
+        ro_wh.insert_block()
+
+    ro_wh.close_on_exit()
+    assert real_wh.closed is True
+    assert ro_wh._real is None
+
+
 def test_coordinator_worker_acks_after_yield_and_rejects_early_stop(warehouse):
     from datachain.query import coordinator
     from datachain.query.session import Session
