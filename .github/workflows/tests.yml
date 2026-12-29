@@ -89,7 +89,7 @@ jobs:
         # Split each combination across runners (pytest-split):
         # 4 shards on Windows, 3 on Ubuntu, 2 on macOS
         shard: [1, 2, 3, 4]
-        scope: ${{ fromJSON((github.event_name == 'pull_request' && github.event.pull_request.draft) && '["draft"]' || (github.event_name == 'pull_request' || github.event_name == 'push') && '["fast"]' || '["full"]') }}
+        scope: ${{ fromJSON((github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.draft)) && '["minimal"]' || github.event_name == 'pull_request' && '["fast"]' || '["full"]') }}
         exclude:
           # Per-OS shard limits (Windows: 4, Ubuntu: 3, macOS: 2)
           - {os: ubuntu-latest, shard: 4}
@@ -101,13 +101,13 @@ jobs:
           - {os: macos-latest, pyv: '3.13'}
           - {os: windows-latest, pyv: '3.12'}
           - {os: windows-latest, pyv: '3.13'}
-          # Draft PRs test only Ubuntu 3.14
-          - {scope: draft, os: macos-latest}
-          - {scope: draft, os: windows-latest}
-          - {scope: draft, os: ubuntu-latest, pyv: '3.11'}
-          - {scope: draft, os: ubuntu-latest, pyv: '3.12'}
-          - {scope: draft, os: ubuntu-latest, pyv: '3.13'}
-          # Pull requests and main pushes test Ubuntu 3.14 and Windows 3.11;
+          # Draft PRs and main pushes test only Ubuntu 3.14 (coverage baseline)
+          - {scope: minimal, os: macos-latest}
+          - {scope: minimal, os: windows-latest}
+          - {scope: minimal, os: ubuntu-latest, pyv: '3.11'}
+          - {scope: minimal, os: ubuntu-latest, pyv: '3.12'}
+          - {scope: minimal, os: ubuntu-latest, pyv: '3.13'}
+          # Ready pull requests test Ubuntu 3.14 and Windows 3.11;
           # the merge queue and manual runs test the full matrix
           - {scope: fast, os: macos-latest}
           - {scope: fast, os: ubuntu-latest, pyv: '3.11'}
