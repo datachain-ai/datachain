@@ -160,12 +160,14 @@ def test_native_jsonl_declines_cleanly_on_jmespath_bad_rows_and_compressed(
             settings={"native_scan": "require"},
         ).to_list("jsonl.id")
 
-    # 4. Compressed .jsonl.gz declines cleanly
-    gz = tmp_path / "c.jsonl.gz"
-    gz.write_bytes(gzip.compress(b'{"id": 1, "name": "z"}\n'))
+    # 4. Unsupported compressed .jsonl.bz2 declines cleanly
+    import bz2
+
+    bz2_p = tmp_path / "c.jsonl.bz2"
+    bz2_p.write_bytes(bz2.compress(b'{"id": 1, "name": "z"}\n'))
     with pytest.raises(NativeScanDeclined, match="compressed JSONL"):
         dc.read_json(
-            gz.as_uri(),
+            bz2_p.as_uri(),
             format="jsonl",
             spec=_Event,
             schema_from=None,
@@ -354,3 +356,180 @@ def test_native_jsonl_extra_allow_str_max_length_zero_and_bom(tmp_path, test_ses
         ),
         test_session,
     ) == [(1, "alice"), (2, "bob")]
+
+
+def test_native_jsonl_compressed_gzip_zstd_mixed_and_fallback(
+    tmp_path, test_session, monkeypatch
+):
+    import bz2
+
+    import pyarrow as pa
+
+    def _write_zst(path, data: bytes) -> None:
+        with pa.CompressedOutputStream(str(path), "zstd") as out:
+            out.write(data)
+
+    # 1. Single .jsonl.gz and .jsonl.zst native parity (both explicit spec and auto)
+    gz = tmp_path / "single.jsonl.gz"
+    gz.write_bytes(
+        gzip.compress(b'{"id": 1, "name": "alice"}\n{"id": 2, "name": "bob"}\n')
+    )
+    zst = tmp_path / "single.jsonl.zst"
+    _write_zst(zst, b'{"id": 3, "name": "carol"}\n{"id": 4, "name": "dave"}\n')
+
+    for p, expected in (
+        (gz, [(1, "alice"), (2, "bob")]),
+        (zst, [(3, "carol"), (4, "dave")]),
+    ):
+        assert (
+            _run_both(
+                lambda s, m, fp=p: (
+                    dc.read_json(
+                        fp.as_uri(),
+                        format="jsonl",
+                        spec=_Event,
+                        schema_from=None,
+                        session=s,
+                        settings={"native_scan": m},
+                    )
+                    .order_by("jsonl.id")
+                    .to_list("jsonl.id", "jsonl.name")
+                ),
+                test_session,
+            )
+            == expected
+        )
+        assert (
+            _run_both(
+                lambda s, m, fp=p: (
+                    dc.read_json(
+                        fp.as_uri(),
+                        format="jsonl",
+                        session=s,
+                        settings={"native_scan": m},
+                    )
+                    .order_by("jsonl.id")
+                    .to_list("jsonl.id", "jsonl.name")
+                ),
+                test_session,
+            )
+            == expected
+        )
+
+    # 2. Mixed uncompressed + .jsonl.gz + .jsonl.zst directory splits cleanly by codec
+    mixed = tmp_path / "mixed"
+    mixed.mkdir()
+    (mixed / "01_plain.jsonl").write_text(
+        '{"id": 1, "name": "a"}\n{"id": 2, "name": "b"}\n', encoding="utf-8"
+    )
+    (mixed / "02_gzip.jsonl.gz").write_bytes(
+        gzip.compress(b'{"id": 3, "name": "c"}\n{"id": 4, "name": "d"}\n')
+    )
+    _write_zst(
+        mixed / "03_zstd.jsonl.zst",
+        b'{"id": 5, "name": "e"}\n{"id": 6, "name": "f"}\n',
+    )
+
+    wh = test_session.catalog.warehouse
+    seen_codecs: list[str] = []
+    orig_insert = wh.insert_native_files
+
+    def _spy(table, plan, batch, *, first_id=1):
+        seen_codecs.append(batch.compression)
+        return orig_insert(table, plan, batch, first_id=first_id)
+
+    monkeypatch.setattr(wh, "insert_native_files", _spy)
+    rows = (
+        dc.read_json(
+            mixed.as_uri(),
+            format="jsonl",
+            spec=_Event,
+            schema_from=None,
+            session=test_session,
+            settings={"native_scan": "require"},
+        )
+        .order_by("jsonl.id")
+        .to_list("jsonl.id", "jsonl.name")
+    )
+    monkeypatch.undo()
+    assert rows == [
+        (1, "a"),
+        (2, "b"),
+        (3, "c"),
+        (4, "d"),
+        (5, "e"),
+        (6, "f"),
+    ]
+    assert set(seen_codecs) == {"uncompressed", "gzip", "zstd"}
+
+    # 3. Bad-row fallback on .jsonl.gz matches Python ("auto" == "off")
+    bad_gz = tmp_path / "bad.jsonl.gz"
+    bad_gz.write_bytes(
+        gzip.compress(
+            b'{"id": 1, "name": "ok"}\n'
+            b'{"id": "not_int", "name": "bad"}\n'
+            b'{"id": 2, "name": "also_ok"}\n'
+        )
+    )
+    with pytest.raises(NativeScanDeclined):
+        dc.read_json(
+            bad_gz.as_uri(),
+            format="jsonl",
+            spec=_Event,
+            schema_from=None,
+            session=test_session,
+            settings={"native_scan": "require"},
+        ).to_list("jsonl.id", "jsonl.name")
+
+    auto_rows = (
+        dc.read_json(
+            bad_gz.as_uri(),
+            format="jsonl",
+            spec=_Event,
+            schema_from=None,
+            session=test_session,
+            settings={"native_scan": "auto"},
+        )
+        .order_by("jsonl.id")
+        .to_list("jsonl.id", "jsonl.name")
+    )
+    off_rows = (
+        dc.read_json(
+            bad_gz.as_uri(),
+            format="jsonl",
+            spec=_Event,
+            schema_from=None,
+            session=test_session,
+            settings={"native_scan": "off"},
+        )
+        .order_by("jsonl.id")
+        .to_list("jsonl.id", "jsonl.name")
+    )
+    assert auto_rows == off_rows == [(1, "ok"), (2, "also_ok")]
+
+    # 4. Unsupported .jsonl.bz2 and warehouse without gzip decline cleanly
+    bz2_p = tmp_path / "unsupported.jsonl.bz2"
+    bz2_p.write_bytes(bz2.compress(b'{"id": 1, "name": "x"}\n'))
+    with pytest.raises(NativeScanDeclined, match="compressed JSONL"):
+        dc.read_json(
+            bz2_p.as_uri(),
+            format="jsonl",
+            spec=_Event,
+            schema_from=None,
+            session=test_session,
+            settings={"native_scan": "require"},
+        ).to_list("jsonl.id")
+
+    monkeypatch.setattr(
+        wh, "supported_native_compressions", frozenset({"uncompressed"})
+    )
+    with pytest.raises(NativeScanDeclined, match="compressed JSONL"):
+        dc.read_json(
+            gz.as_uri(),
+            format="jsonl",
+            spec=_Event,
+            schema_from=None,
+            session=test_session,
+            settings={"native_scan": "require"},
+        ).to_list("jsonl.id")
+    monkeypatch.undo()

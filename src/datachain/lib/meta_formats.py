@@ -1,9 +1,14 @@
 import csv
+import gzip
+import io
 import sys
 import tempfile
 import uuid
+import zlib
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import jmespath as jsp
 from pydantic import BaseModel, ConfigDict, Field, ValidationError  # noqa: F401
@@ -68,6 +73,32 @@ def pick_datamodel_target_python_version(python_version_enum, major: int, minor:
     return list(python_version_enum)[-1]
 
 
+@contextmanager
+def _open_jsonl_text(file: TextFile) -> Iterator[Any]:
+    low = file.path.lower()
+    if low.endswith((".gz", ".gzip")):
+        with (
+            file.open("rb") as raw,
+            gzip.GzipFile(fileobj=raw, mode="rb") as gz,
+            io.TextIOWrapper(gz, encoding="utf-8") as text,
+        ):
+            yield text
+        return
+    if low.endswith((".zst", ".zstd")):
+        import pyarrow as pa
+
+        with (
+            file.open("rb") as raw,
+            pa.PythonFile(raw, mode="r") as pyf,
+            pa.CompressedInputStream(pyf, "zstd") as zst,
+            io.TextIOWrapper(io.BufferedReader(zst), encoding="utf-8") as text,
+        ):
+            yield text
+        return
+    with file.open(encoding="utf-8") as text:
+        yield text
+
+
 def gen_datamodel_code(
     source_file, format="json", jmespath=None, model_name=None
 ) -> str:
@@ -82,15 +113,16 @@ def gen_datamodel_code(
         uid_str = str(generate_uuid()).replace("-", "")
         model_name = f"Model{format}{uid_str}"
 
-    open_kw = {"encoding": "utf-8"} if format == "jsonl" else {}
-    with source_file.open(**open_kw) as fd:  # CSV can be larger than memory
-        if format == "csv":
-            data_string += fd.readline().replace("\r", "")
-            data_string += fd.readline().replace("\r", "")
-        elif format == "jsonl":
+    if format == "jsonl":
+        with _open_jsonl_text(source_file) as fd:
             data_string = fd.readline().removeprefix("\ufeff").replace("\r", "")
-        else:
-            data_string = fd.read()  # other meta must fit into RAM
+    else:
+        with source_file.open() as fd:  # CSV can be larger than memory
+            if format == "csv":
+                data_string += fd.readline().replace("\r", "")
+                data_string += fd.readline().replace("\r", "")
+            else:
+                data_string = fd.read()  # other meta must fit into RAM
 
     if format in ("json", "jsonl"):
         json_object = process_json(data_string, jmespath)
@@ -215,7 +247,7 @@ def read_meta(  # noqa: C901
         if format == "jsonl":
             try:
                 nrow = 0
-                with file.open(encoding="utf-8") as fd:
+                with _open_jsonl_text(file) as fd:
                     data_string = fd.readline().removeprefix("\ufeff").replace("\r", "")
                     while data_string:
                         nrow = nrow + 1
@@ -224,7 +256,7 @@ def read_meta(  # noqa: C901
                         json_object = process_json(data_string, jmespath)
                         data_string = fd.readline()
                         yield from validator(json_object, nrow)
-            except OSError as e:
+            except (OSError, EOFError, zlib.error) as e:
                 print(f"An unexpected file error occurred in file {file.name}: {e}")
 
     return parse_data
