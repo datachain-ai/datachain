@@ -1411,6 +1411,7 @@ class AbstractWarehouse(ABC, Serializable):
 
     supports_native_scan: bool = False
     supports_local_native_scan: bool = False
+    supports_native_file_row_number: bool = False
     supports_generic_http_native_scan: bool = False
     supported_native_formats: frozenset[str] = frozenset()
 

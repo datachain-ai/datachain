@@ -349,6 +349,67 @@ def _verify_parquet_batch_schemas(
                 raise NativeScanDeclined((msg,))
 
 
+def _build_hive_join(
+    src_q: Any,
+    uri_array: Any,
+    fn_col: str,
+    plan: "FileScanPlan",
+    batch: "FileScanBatch",
+    *,
+    need_fn: bool,
+) -> tuple[Any, list[Any], Any | None]:
+    if need_fn:
+        used_hive = {h.name.lower() for h in plan.hive}
+        meta_uri_col = "__dc_meta_uri"
+        while meta_uri_col.lower() in used_hive:
+            meta_uri_col += "_"
+        ord_col = "__dc_meta_ord"
+        while ord_col.lower() in used_hive or ord_col.lower() == meta_uri_col.lower():
+            ord_col += "_"
+        ord_bp = sa.bindparam(
+            "dc_pq_ords",
+            list(range(len(batch.files))),
+            type_=sa.types.NullType(),
+        )
+        meta_cols_sel: list[Any] = [
+            func.unnest(uri_array).label(meta_uri_col),
+            func.unnest(sa.cast(ord_bp, dc_types.Array(dc_types.Int64()))).label(
+                ord_col
+            ),
+        ]
+        for idx, h in enumerate(plan.hive):
+            vals = [f.hive_values[h.name] for f in batch.files]
+            bp = sa.bindparam(f"dc_h_{idx}", vals, type_=sa.types.NullType())
+            meta_cols_sel.append(
+                func.unnest(sa.cast(bp, dc_types.Array(h.sql_type))).label(h.name)
+            )
+        meta_sub = sa.select(*meta_cols_sel).subquery("__dc_pq_meta")
+        from_clause = src_q.outerjoin(
+            meta_sub, src_q.c[fn_col] == meta_sub.c[meta_uri_col]
+        )
+        hive_exprs = [
+            _sql_error_if_null(
+                meta_sub.c[meta_uri_col],
+                h.sql_type,
+                "Unmatched filename in native Parquet scan",
+                else_expr=meta_sub.c[h.name],
+            ).label(h.name)
+            for h in plan.hive
+        ]
+        return from_clause, hive_exprs, meta_sub.c[ord_col]
+    if plan.hive:
+        hvals = batch.files[0].hive_values
+        return (
+            src_q,
+            [
+                sa.cast(sa.literal(hvals[h.name]), h.sql_type).label(h.name)
+                for h in plan.hive
+            ],
+            None,
+        )
+    return src_q, [], None
+
+
 def insert_native_files(
     warehouse: "DuckDBWarehouse",
     table: Table,
@@ -358,19 +419,15 @@ def insert_native_files(
     first_id: int = 1,
 ) -> int:
     """Insert one bounded ``FileScanBatch`` into ``table`` via DuckDB
-    ``INSERT INTO ... SELECT ... FROM read_parquet(...)``."""
+    ``INSERT INTO ... SELECT ... FROM read_<format>(...)``."""
     if not batch.files:
         return 0
     if plan.format != "parquet":
         raise NotImplementedError(f"Unsupported native scan format: {plan.format!r}")
 
     uris = [f.uri for f in batch.files]
-    uri_array = sa.cast(
-        sa.bindparam("dc_pq_uris", uris, type_=sa.types.NullType()),
-        dc_types.Array(dc_types.String()),
-    )
-
-    need_fn = len(batch.files) > 1 and bool(plan.hive)
+    need_fn = len(batch.files) > 1 and (bool(plan.hive) or bool(plan.source_index_col))
+    need_rn = need_fn or bool(plan.source_index_col)
     fn_col = "__dc_fn"
     if need_fn:
         used_phys = {n.lower() for n in plan.physical_names}
@@ -384,13 +441,18 @@ def insert_native_files(
         read_cols.append(sa.column("sys.rand", dc_types.Int64()))
     if need_fn:
         read_cols.append(sa.column(fn_col, dc_types.String()))
+    if need_rn:
+        read_cols.append(sa.column("file_row_number", dc_types.Int64()))
 
-    rp_args: list[Any] = [
-        uri_array,
-        sa.literal_column("hive_partitioning=false"),
-    ]
+    uri_array = sa.cast(
+        sa.bindparam("dc_pq_uris", uris, type_=sa.types.NullType()),
+        dc_types.Array(dc_types.String()),
+    )
+    rp_args: list[Any] = [uri_array, sa.literal_column("hive_partitioning=false")]
     if need_fn:
         rp_args.append(sa.literal_column(f"filename={sql_str_literal(fn_col)}"))
+    if need_rn:
+        rp_args.append(sa.literal_column("file_row_number=true"))
     rp_call = func.read_parquet(*rp_args)
     src_q = (
         rp_call.table_valued(*read_cols, name="__dc_pq_src")
@@ -398,45 +460,33 @@ def insert_native_files(
         else rp_call.alias("__dc_pq_src")
     )
 
-    hive_exprs: list[Any] = []
-    if need_fn:
-        uri_lookup = sa.bindparam("dc_pq_uris_h", uris, type_=sa.types.NullType())
-        pos_expr = func.list_position(
-            sa.cast(uri_lookup, dc_types.Array(dc_types.String())),
-            src_q.c[fn_col],
-        )
-        for idx, h in enumerate(plan.hive):
-            vals = [f.hive_values[h.name] for f in batch.files]
-            bp = sa.bindparam(f"dc_h_{idx}", vals, type_=sa.types.NullType())
-            hive_exprs.append(
-                _sql_error_if_null(
-                    pos_expr,
-                    h.sql_type,
-                    "Unmatched filename in native Parquet scan",
-                    else_expr=func.list_extract(
-                        sa.cast(bp, dc_types.Array(h.sql_type)), pos_expr
-                    ),
-                ).label(h.name)
-            )
-    elif plan.hive:
-        hvals = batch.files[0].hive_values
-        for h in plan.hive:
-            hive_exprs.append(
-                sa.cast(sa.literal(hvals[h.name]), h.sql_type).label(h.name)
-            )
+    from_clause, hive_exprs, ord_expr = _build_hive_join(
+        src_q, uri_array, fn_col, plan, batch, need_fn=need_fn
+    )
 
-    sys_id_expr = (
-        sa.cast(func.row_number().over(), dc_types.Int64()) + (first_id - 1)
-    ).label("sys__id")
+    # Preserve manifest file order + file-relative row order when joining
+    # metadata so sys__id / sys__rand stay identical with and without source=True.
+    rn_over = (
+        func.row_number().over(order_by=[ord_expr, src_q.c["file_row_number"]])
+        if ord_expr is not None
+        else func.row_number().over()
+    )
+    sys_id_expr = (sa.cast(rn_over, dc_types.Int64()) + (first_id - 1)).label("sys__id")
     data_exprs = [
         _parquet_col_expr(src_q.c[c.physical_name], c).label(c.name)
         for c in plan.columns
     ]
     inner_cols: list[Any] = [sys_id_expr, *data_exprs, *hive_exprs]
+    if plan.source_index_col:
+        inner_cols.append(
+            sa.cast(src_q.c["file_row_number"], dc_types.Int64()).label(
+                plan.source_index_col
+            )
+        )
     if plan.stored_rand:
         inner_cols.append(src_q.c["sys.rand"].label("__dc_stored_rand"))
 
-    inner = sa.select(*inner_cols).select_from(src_q).subquery("__dc_pq_id")
+    inner = sa.select(*inner_cols).select_from(from_clause).subquery("__dc_pq_id")
     rand_expr: Any = (
         _sql_error_if_null(
             inner.c["__dc_stored_rand"],
@@ -447,7 +497,11 @@ def insert_native_files(
         else DeriveSysRand(inner.c["sys__id"])
     )
 
-    out_names = [*(c.name for c in plan.columns), *(h.name for h in plan.hive)]
+    out_names = [
+        *(c.name for c in plan.columns),
+        *(h.name for h in plan.hive),
+        *((plan.source_index_col,) if plan.source_index_col else ()),
+    ]
     select_q = sa.select(
         inner.c["sys__id"],
         rand_expr.label("sys__rand"),
