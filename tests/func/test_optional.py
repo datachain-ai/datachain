@@ -970,6 +970,23 @@ def test_flat_export_optional_datamodel_leaf_none(test_session):
     assert pd.isna(label[1])
 
 
+def test_to_records_type_tag_preserves_present_all_null_model(test_session):
+    schema = {"item": Optional[_Payload], "id": int}
+    items = [None, _Payload(), _Payload(name="cat")]
+    chain = dc.read_values(
+        item=items, id=[1, 2, 3], output=schema, session=test_session
+    ).order_by("id")
+
+    records = chain.to_records(include_type_tag=True)
+    restored = dc.read_records(records, schema=schema, session=test_session)
+    assert restored.order_by("id").to_values("item") == items
+    assert chain.to_records() == [
+        {"item__name": None, "id": 1},
+        {"item__name": None, "id": 2},
+        {"item__name": "cat", "id": 3},
+    ]
+
+
 def test_type_tag_hidden_from_flat_exports(test_session, tmp_path):
     """Flat exports hide the `_type_tag` discriminator; parquet carries it so unions
     round-trip exactly. Absent parents read back as None either way."""
