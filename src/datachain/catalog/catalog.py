@@ -1037,22 +1037,20 @@ class Catalog:
             raise ValueError(
                 "Cannot update warehouse info on an external dataset version"
             )
-        if not dataset_version.num_objects:
-            num_objects, size = self.warehouse.dataset_stats(dataset, version)
+        include_stats = not dataset_version.num_objects
+        num_objects, size, preview = self.warehouse.dataset_version_info(
+            dataset,
+            version,
+            include_stats=include_stats,
+            preview_limit=DATASET_PREVIEW_ROWS,
+        )
+        if include_stats:
             stats_num_objects = num_objects
             stats_size = size
             if num_objects != dataset_version.num_objects:
                 values["num_objects"] = num_objects
             if size != dataset_version.size:
                 values["size"] = size
-
-        table = self.warehouse.dataset_rows(dataset, version).get_table()
-        preview = [
-            dict(zip(table.c.keys(), row, strict=True))
-            for row in self.warehouse.dataset_rows_select(
-                table.select().limit(DATASET_PREVIEW_ROWS)
-            )
-        ]
         preview_rows = len(preview)
         values["preview"] = preview
 

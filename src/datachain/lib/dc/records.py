@@ -89,6 +89,16 @@ def _content_hash(
     return h.hexdigest()
 
 
+def _validate_schema(schema: dict[str, DataType]) -> None:
+    for signal, anno in schema.items():
+        validate_chain_type(anno)
+        if not is_chain_type(anno):
+            raise DataChainParamsError(
+                f"schema type '{getattr(anno, '__name__', anno)}' of signal"
+                f" {signal!r} is not supported"
+            )
+
+
 def create_records_dataset(
     flat_records: Iterable[dict],
     schema: dict[str, DataType],
@@ -99,20 +109,14 @@ def create_records_dataset(
 ) -> "DataChain":
     """Create a temp dataset from pre-flattened records with caller-supplied
     ``content_hash``. Pass ``content_hash=None`` to anchor identity on UUID
-    only (used by ``read_values`` to opt out of content-derived hashing).
+    only.
     """
     from .datasets import read_dataset
 
     session = Session.get(session, in_memory=in_memory)
     catalog = session.catalog
 
-    for signal, anno in schema.items():
-        validate_chain_type(anno)
-        if not is_chain_type(anno):
-            raise DataChainParamsError(
-                f"schema type '{getattr(anno, '__name__', anno)}' of signal"
-                f" {signal!r} is not supported"
-            )
+    _validate_schema(schema)
 
     name = session.generate_temp_dataset_name()
     signal_schema = SignalSchema(schema)
@@ -131,7 +135,6 @@ def create_records_dataset(
 
     warehouse = catalog.warehouse
 
-    # Create a reservation-bound staging table, populate it, then rename to final.
     assert len(dsr.versions) == 1
     version = dsr.versions[0]
     dataset_version = version.version
@@ -158,7 +161,6 @@ def create_records_dataset(
             staging_table, names, map(codec.encode, map(_row, flat_records))
         )
         warehouse.rename_table(staging_table, table_name)
-        # Finalize warehouse-derived metadata before marking the version COMPLETE.
         catalog.complete_dataset_version(dsr, dataset_version)
     except BaseException as exc:
         with contextlib.suppress(Exception):

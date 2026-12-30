@@ -234,11 +234,11 @@ class AbstractWarehouse(ABC, Serializable):
 
     def query_count(self, query: sa.Select) -> int:
         """Count the number of rows in a query."""
-        count_query = sa.select(sa.func.count(1)).select_from(query.subquery())
+        count_query = sa.select(sa.func.count()).select_from(query.subquery())
         return next(self.db.execute(count_query))[0]
 
     def table_rows_count(self, table) -> int:
-        count_query = sa.select(sa.func.count(1)).select_from(table)
+        count_query = sa.select(sa.func.count()).select_from(table)
         return next(self.db.execute(count_query))[0]
 
     def dataset_select_paginated(
@@ -502,6 +502,64 @@ class AbstractWarehouse(ABC, Serializable):
         (res,) = self.db.execute(query)
         return res[0]
 
+    def _dataset_stats_for_table(
+        self, dataset: DatasetRecord, table: "FromClause"
+    ) -> tuple[int | None, int | None]:
+        file_signals = list(
+            SignalSchema.deserialize(dataset.feature_schema).get_signals(File)
+        )
+        expressions: tuple[_ColumnsClauseArgument[Any], ...] = (
+            sa.func.count(table.c.sys__id),
+        )
+        size_column_names = [ColumnMeta.to_db_name(s) + "__size" for s in file_signals]
+        size_columns = [c for c in table.c if c.name in size_column_names]
+
+        if size_columns:
+            expressions = (*expressions, sa.func.sum(sum(size_columns)))
+        query = sa.select(*expressions)
+        ((nrows, *rest),) = self.db.execute(query)
+        return nrows, rest[0] if rest else 0
+
+    def dataset_table_for_version(
+        self, dataset: DatasetRecord, version: str
+    ) -> "FromClause":
+        if schema := dataset.get_schema(version):
+            sys_cols = self.dataset_row_cls.sys_columns()
+            sys_names = {c.name for c in sys_cols}
+            known_cols = [
+                *sys_cols,
+                *(
+                    sa.Column(name, typ() if isinstance(typ, type) else typ)
+                    for name, typ in schema.items()
+                    if name not in sys_names
+                ),
+            ]
+            return self.dataset_table_selectable(dataset, version, known_cols)
+        return self.dataset_rows(dataset, version).get_table()
+
+    def dataset_table_preview(
+        self, table: "FromClause", limit: int
+    ) -> list[dict[str, Any]]:
+        col_keys = list(table.c.keys())
+        return [
+            dict(zip(col_keys, row, strict=True))
+            for row in self.dataset_rows_select(sa.select(table).limit(limit))
+        ]
+
+    def dataset_version_info(
+        self,
+        dataset: DatasetRecord,
+        version: str,
+        *,
+        include_stats: bool,
+        preview_limit: int,
+    ) -> tuple[int | None, int | None, list[dict[str, Any]]]:
+        num_objects = size = None
+        if include_stats:
+            num_objects, size = self.dataset_stats(dataset, version)
+        table = self.dataset_rows(dataset, version).get_table()
+        return num_objects, size, self.dataset_table_preview(table, preview_limit)
+
     def dataset_stats(
         self, dataset: DatasetRecord, version: str
     ) -> tuple[int | None, int | None]:
@@ -510,24 +568,9 @@ class AbstractWarehouse(ABC, Serializable):
         """
         if not self.has_table(self.dataset_table_name(dataset, version)):
             return None, None
-
-        file_signals = list(
-            SignalSchema.deserialize(dataset.feature_schema).get_signals(File)
+        return self._dataset_stats_for_table(
+            dataset, self.dataset_table_for_version(dataset, version)
         )
-
-        dr = self.dataset_rows(dataset, version)
-        table = dr.get_table()
-        expressions: tuple[_ColumnsClauseArgument[Any], ...] = (
-            sa.func.count(table.c.sys__id),
-        )
-        size_column_names = [ColumnMeta.to_db_name(s) + "__size" for s in file_signals]
-        size_columns = [c for c in table.columns if c.name in size_column_names]
-
-        if size_columns:
-            expressions = (*expressions, sa.func.sum(sum(size_columns)))
-        query = sa.select(*expressions)
-        ((nrows, *rest),) = self.db.execute(query)
-        return nrows, rest[0] if rest else 0
 
     def insert_stored_rows(
         self,

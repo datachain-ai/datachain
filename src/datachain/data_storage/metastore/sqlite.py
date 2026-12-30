@@ -1,6 +1,8 @@
 import logging
 import os
 import sqlite3
+import sys
+import threading
 from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import datetime
@@ -84,6 +86,25 @@ def _adapt_np_generic(val: Any) -> Any:
     return val.tolist()
 
 
+_NUMPY_ADAPTERS_LOCK = threading.Lock()
+_NUMPY_ADAPTERS_REGISTERED = False
+
+
+def _register_numpy_adapters() -> None:
+    global _NUMPY_ADAPTERS_REGISTERED  # noqa: PLW0603
+    if (np := sys.modules.get("numpy")) is None:
+        return
+    with _NUMPY_ADAPTERS_LOCK:
+        if _NUMPY_ADAPTERS_REGISTERED:
+            return
+        if not (hasattr(np, "ndarray") and hasattr(np, "generic")):
+            return
+        sqlite3.register_adapter(np.ndarray, _adapt_json)
+        for sub in set(get_all_subclasses(np.generic)):
+            sqlite3.register_adapter(sub, _adapt_np_generic)
+        _NUMPY_ADAPTERS_REGISTERED = True
+
+
 def _setup_sqlite() -> None:
     if sqlite3.sqlite_version_info < (3, 31, 1):
         logger.warning(
@@ -98,14 +119,7 @@ def _setup_sqlite() -> None:
     sqlite3.register_adapter(list, _adapt_json)
     sqlite3.register_adapter(dict, _adapt_json)
     sqlite3.register_converter("ARRAY", json.loads)
-    try:
-        import numpy as np
-    except ImportError:
-        pass
-    else:
-        sqlite3.register_adapter(np.ndarray, _adapt_json)
-        for sub in set(get_all_subclasses(np.generic)):
-            sqlite3.register_adapter(sub, _adapt_np_generic)
+    _register_numpy_adapters()
 
 
 _setup_sqlite()
@@ -249,8 +263,6 @@ class SQLiteDatabaseEngine(DatabaseEngine):
             db.execute("PRAGMA case_sensitive_like = ON")
 
             if os.environ.get("DEBUG_SHOW_SQL_QUERIES"):
-                import sys
-
                 db.set_trace_callback(lambda stmt: print(stmt, file=sys.stderr))
 
             return engine, MetaData(), db, db_file
@@ -369,16 +381,22 @@ class SQLiteDatabaseEngine(DatabaseEngine):
 
     @retry_sqlite_locks
     def execute(self, query) -> sqlite3.Cursor:
+        if not _NUMPY_ADAPTERS_REGISTERED:
+            _register_numpy_adapters()
         if self.is_closed:
             self._reconnect()
         return self.db.execute(*self.compile_to_args(query))
 
     @retry_sqlite_locks
     def executemany(self, sql: str, params) -> None:
+        if not _NUMPY_ADAPTERS_REGISTERED:
+            _register_numpy_adapters()
         self.db.executemany(sql, params)
 
     @retry_sqlite_locks
     def execute_str(self, sql: str, parameters=None) -> sqlite3.Cursor:
+        if not _NUMPY_ADAPTERS_REGISTERED:
+            _register_numpy_adapters()
         if parameters is None:
             return self.db.execute(sql)
         return self.db.execute(sql, parameters)

@@ -1464,7 +1464,10 @@ class AbstractDBMetastore(AbstractMetastore):
         try:
             namespace = self.get_namespace(namespace_name)
         except NamespaceNotFoundError:
-            namespace = self.create_namespace(namespace_name, validate=validate)
+            namespace = self.create_namespace(
+                namespace_name,
+                validate=validate and namespace_name != self.default_namespace_name,
+            )
 
         query = self._projects_insert().values(
             namespace_id=namespace.id,
@@ -1513,6 +1516,11 @@ class AbstractDBMetastore(AbstractMetastore):
         rows = list(self.db.execute(query))
         if not rows:
             if create:
+                if (
+                    namespace_name == self.default_namespace_name
+                    and name != self.default_project_name
+                ):
+                    _ = self.default_project
                 return self.create_project(namespace_name, name, validate=validate)
             raise ProjectNotFoundError(
                 f"Project {name} in namespace {namespace_name} not found."
