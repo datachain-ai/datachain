@@ -827,18 +827,40 @@ class DuckDBSQLCompiler(PGCompiler):
     def _compile_glob(self, element: Any, **kw: Any) -> str:
         inner_kw = {**kw, "within_columns_clause": False}
         left = self.process(element.left, **inner_kw)
-        if isinstance(element.right, BindParameter):
+        right_type = getattr(element.right, "type", None)
+        if (
+            isinstance(element.right, BindParameter)
+            and (element.right.unique or element.right.literal_execute)
+            and (right_type is None or right_type.bind_processor(self.dialect) is None)
+        ):
             pattern = element.right.value
-            if isinstance(pattern, str) and any(c in pattern for c in "[\\?"):
-                from datachain.lib.listing import _glob_parts
-
-                parts = _glob_parts(pattern)
-                if parts is None:
-                    return f"(CASE WHEN ({left}) IS NULL THEN NULL ELSE FALSE END)"
-                return (
-                    f"regexp_full_match({left}, "
-                    f"{sql_str_literal('(?s)' + '.*'.join(parts))})"
+            if isinstance(pattern, str):
+                left_type = getattr(element.left, "type", None)
+                is_str_left = (
+                    left_type is None
+                    or isinstance(left_type, sa_types.NullType)
+                    or _is_type(left_type, String, sa_types.String)
                 )
+                if is_str_left and "?" not in pattern and "[" not in pattern:
+                    core = pattern.strip("*")
+                    if "*" not in core:
+                        lit = sql_str_literal(core)
+                        fn = {
+                            (True, True): "contains",
+                            (False, True): "starts_with",
+                            (True, False): "ends_with",
+                        }.get((pattern.startswith("*"), pattern.endswith("*")))
+                        return f"{fn}({left}, {lit})" if fn else f"({left} = {lit})"
+                if any(c in pattern for c in "[\\?"):
+                    from datachain.lib.listing import _glob_parts
+
+                    parts = _glob_parts(pattern)
+                    if parts is None:
+                        return f"(CASE WHEN ({left}) IS NULL THEN NULL ELSE FALSE END)"
+                    return (
+                        f"regexp_full_match({left}, "
+                        f"{sql_str_literal('(?s)' + '.*'.join(parts))})"
+                    )
         return f"({left} GLOB {self.process(element.right, **inner_kw)})"
 
     def visit_custom_op_binary(self, element: Any, operator: Any, **kw: Any) -> str:

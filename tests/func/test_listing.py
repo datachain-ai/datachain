@@ -732,3 +732,16 @@ def test_read_storage_in_studio_reads_a_local_file_rewritten_in_place(
     path.write_text("new")
     os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
     assert texts() == ["new"]
+
+
+def test_read_storage_negated_char_class_glob(test_session, tmp_dir):
+    """read_storage with `[^...]` glob character class excludes matched chars."""
+    (tmp_dir / "a").mkdir()
+    (tmp_dir / "d").mkdir()
+    (tmp_dir / "a" / "x.txt").write_text("keep")
+    (tmp_dir / "d" / "x.txt").write_text("skip")
+
+    files = dc.read_storage(f"{tmp_dir}/[^d]*/x*", session=test_session).to_values(
+        "file.path"
+    )
+    assert files == ["a/x.txt"]

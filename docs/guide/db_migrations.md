@@ -16,7 +16,7 @@ When upgrading from an older DataChain version that stored dataset rows inside `
 - **On-demand migration:** Legacy datasets are converted to `.datachain/datasets/v_<version_id>_<uuid>.parquet` automatically the first time each dataset is read (`.datachain/db` is opened read-only; unread datasets are untouched).
 - **Bulk migration & disk cleanup:** While unmigrated legacy datasets remain, DataChain emits a one-time warning per process. Run `datachain migrate` to convert all remaining datasets at once, or `datachain migrate --prune` to also drop migrated legacy tables from `.datachain/db` and run `VACUUM` to reclaim disk space.
 - Active legacy SQLite UDF checkpoints (`udf_*`) are marked `EXPIRED` and recomputed on rerun.
-- Datasets created after upgrading are not visible to older DataChain versions.
+- Older DataChain versions still see newly created dataset entries in `.datachain/db`, but cannot read their DuckDB Parquet tables and will fail with a missing-table error.
 
 ## Schema Mismatch Detection
 
@@ -123,3 +123,17 @@ for name, version, filepath in datasets:
 ---
 
 This export/import workflow is the recommended way to preserve your datasets during local CLI upgrades that involve database schema changes.
+
+### `NaN` handling in `sum`, `avg`, and `count`
+
+DuckDB preserves IEEE 754 `NaN` values in float columns (matching Studio/ClickHouse),
+whereas legacy SQLite stored `NaN` as `NULL`:
+
+| Input `[1.0, nan]` | `sum` | `avg` | `count` |
+| --- | --- | --- | --- |
+| Legacy SQLite | `1.0` | `1.0` | `1` |
+| DuckDB / ClickHouse | `nan` | `nan` | `2` |
+
+Datasets migrated from legacy SQLite keep their previously stored `NULL` values (so
+`avg([1.0, nan, 3.0])` remains `2.0` on a migrated dataset), while newly saved datasets
+preserve `NaN` (giving `nan`).

@@ -7,7 +7,7 @@ List of environment variables used to configure DataChain behavior.
 DataChain keeps its local state, configuration and downloaded-file cache in a `.datachain` directory:
 
 - `.datachain/db` – SQLite metastore (dataset versions, schemas, jobs).
-- `.datachain/datasets/v_<version_id>_<uuid>.parquet` – immutable ZSTD Parquet files for saved dataset versions (queried lazily by in-memory DuckDB).
+- `.datachain/datasets/v_<version_id>_<uuid>.parquet` – immutable standard Parquet files (ZSTD-compressed for smaller disk size, readable by DuckDB, Polars, Pandas, and PyArrow) for saved dataset versions, queried lazily by in-memory DuckDB.
 - `.datachain/checkpoints/<hash>.duckdb` – local UDF checkpoints (when used).
 
 Inside a Git repository, it uses the nearest `.datachain` with a `db` or `config` file between the current directory and the repository root. If none exists, it creates `.datachain` at the repository root. Outside Git, it uses the current directory. Worktrees and submodules follow the same rule. A Git repository in your home directory follows this rule too: subdirectories share its state unless they have their own `.datachain` with a `db` or `config` file, or their own Git repository.
@@ -46,7 +46,7 @@ See [Scaling and Performance](scaling.md) for how processes, workers and tasks w
 
 - `DATACHAIN_DUCKDB_MEMORY_LIMIT` – Overrides the in-memory DuckDB memory limit (e.g., `4GB`, `512MB`). Defaults to auto-detection respecting container cgroup limits.
 - `DATACHAIN_NATIVE_SCAN` – Controls direct database-native Parquet ingestion: `auto` (default, falls back to Python on unsupported shapes), `off` (always use Python/PyArrow), or `require` (raise `NativeScanDeclined` instead of falling back). Overridden per chain by `.settings(native_scan=...)`.
-- `DATACHAIN_DUCKDB_HTTPFS` – Controls DuckDB's `httpfs` extension for remote S3/GCS/HTTPS direct Parquet reads: `auto` (default, loads if installed without downloading), `install` (installs and loads), or `off` (disables remote native reads).
+- `DATACHAIN_DUCKDB_HTTPFS` – Controls DuckDB's `httpfs` extension for remote S3/GCS/HTTPS direct Parquet reads: `auto` (default, loads if already installed without downloading and falls back to Python with a warning if unavailable), `install` (installs and loads), or `off` (disables remote native reads silently).
 
 ### Checkpoints
 

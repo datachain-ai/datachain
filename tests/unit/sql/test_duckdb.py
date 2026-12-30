@@ -672,48 +672,84 @@ def test_dialect_long_identifiers_not_truncated(dconn):
 
 
 def test_glob_fast_path_compilation_and_equivalence(dconn):
-    from datachain.lib.listing import _glob_parts
-    from datachain.sql.duckdb.base import sql_str_literal
+    import sqlite3
 
     dconn.execute("CREATE TABLE gfast (id INT, s VARCHAR)")
     samples = [
         (1, "hello world"),
-        (2, "line1\nfoo.bar+(1)^$\nline3"),
+        (2, "line1\nfoo.bar+(1)^$|{}\nline3"),
         (3, "prefix_middle\nsuffix"),
         (4, "exact"),
         (5, ""),
         (6, None),
         (7, "it's a (test) [1] ? \\ path"),
         (8, "café\nnaïve"),
+        (9, "https://skills.sh/a+b(c)/foo"),
     ]
     dconn.executemany("INSERT INTO gfast VALUES (?, ?)", samples)
-    t = sa.table("gfast", sa.column("id", Int64()), sa.column("s", String()))
+    t = sa.table(
+        "gfast",
+        sa.column("id", Int64()),
+        sa.column("s", String()),
+        sa.column("pat", String()),
+    )
+
+    sconn = sqlite3.connect(":memory:")
+    sconn.execute("CREATE TABLE gfast (id INT, s TEXT)")
+    sconn.executemany("INSERT INTO gfast VALUES (?, ?)", samples)
 
     def _compile(pat):
-        expr = t.c.s.op("GLOB")(sa.literal(pat))
+        expr = t.c.s.op("GLOB", is_comparison=True)(sa.literal(pat))
         return str(sa.select(expr).compile(dialect=duckdb_dialect))
 
-    for native_pat in (
-        "*foo*",
-        "**foo**",
-        "*",
-        "pre*",
-        "*suf",
-        "exact",
-        "",
-        "*a*b*",
-        None,
-    ):
+    # Simple literal glob patterns compile to fast string primitives
+    for pat in ("*foo*", "**foo**", "*", "**", "*skills.sh*", "*\\*"):
+        sql = _compile(pat)
+        assert "contains(" in sql
+        assert "regexp_full_match(" not in sql
+        assert " GLOB " not in sql
+
+    for pat in ("pre*", "pre**", "https://skills.sh*"):
+        sql = _compile(pat)
+        assert "starts_with(" in sql
+        assert "regexp_full_match(" not in sql
+        assert " GLOB " not in sql
+
+    for pat in ("*suf", "**suf", "*\\path"):
+        sql = _compile(pat)
+        assert "ends_with(" in sql
+        assert "regexp_full_match(" not in sql
+        assert " GLOB " not in sql
+
+    for pat in ("exact", "", "a+b(c)", "a\\b"):
+        sql = _compile(pat)
+        assert " = " in sql
+        assert "regexp_full_match(" not in sql
+        assert " GLOB " not in sql
+
+    # Internal '*', None, and non-literal patterns keep DuckDB GLOB
+    for native_pat in ("*a*b*", "a*b", None):
         assert " GLOB " in _compile(native_pat)
-    # Character classes, backslashes, and '?' use regexp_full_match (UTF-8)
-    for regex_pat in ("[a-z]*", "*\\*", "*[1]*", "ex?ct", "naïv?"):
+    col_sql = str(
+        sa.select(t.c.s.op("GLOB", is_comparison=True)(t.c.pat)).compile(
+            dialect=duckdb_dialect
+        )
+    )
+    assert " GLOB " in col_sql
+
+    # Character classes, '?', and internal '*' with '\' use regexp_full_match (UTF-8)
+    for regex_pat in ("[a-z]*", "*[1]*", "ex?ct", "naïv?", "*a*\\*p*"):
         assert "regexp_full_match(" in _compile(regex_pat)
 
     patterns = [
-        "*foo.bar+(1)^$*",
+        "*skills.sh*",
+        "*a+b(c)*",
+        "*foo.bar+(1)^$|{}*",
         "*line1\nfoo*",
         "prefix_*",
+        "prefix_**",
         "*suffix",
+        "**suffix",
         "exact",
         "",
         "*",
@@ -721,21 +757,83 @@ def test_glob_fast_path_compilation_and_equivalence(dconn):
         "*it's*",
         "*café*",
         "*a*b*",
+        "a*b",
         "ex?ct",
+        "naïv?",
+        "[a-z]*",
         "*[1]*",
         "*\\*",
+        "*a*\\*p*",
+        "[abc",
     ]
     for pat in patterns:
-        expr = t.c.s.op("GLOB")(sa.literal(pat))
+        expr = t.c.s.op("GLOB", is_comparison=True)(sa.literal(pat))
         got = _exec_expr(dconn, expr, t)
-        parts = _glob_parts(pat)
-        assert parts is not None
-        ref_sql = (
-            f"SELECT regexp_full_match(s, "  # noqa: S608
-            f"{sql_str_literal('(?s)' + '.*'.join(parts))}) FROM gfast"
-        )
-        expected = dconn.execute(ref_sql).fetchall()
+        expected = [
+            (None if v is None else bool(v),)
+            for (v,) in sconn.execute(
+                "SELECT s GLOB ? FROM gfast ORDER BY id", (pat,)
+            ).fetchall()
+        ]
         assert got == expected, f"Mismatch for pattern {pat!r}: {got} != {expected}"
+
+        neg_got = _exec_expr(dconn, ~expr, t)
+        neg_expected = [(None if v is None else not v,) for (v,) in expected]
+        assert neg_got == neg_expected, (
+            f"Negated mismatch for pattern {pat!r}: {neg_got} != {neg_expected}"
+        )
+
+    # Non-string left columns must not hijack contains(list/...) or scalar = casts
+    non_str_t = sa.table(
+        "non_str",
+        sa.column("tags", Array(String())),
+        sa.column("n", Int64()),
+    )
+    arr_sql = str(
+        sa.select(non_str_t.c.tags.op("GLOB")("*foo*")).compile(dialect=duckdb_dialect)
+    )
+    int_sql = str(
+        sa.select(non_str_t.c.n.op("GLOB")("123")).compile(dialect=duckdb_dialect)
+    )
+    assert " GLOB " in arr_sql and "contains(" not in arr_sql
+    assert " GLOB " in int_sql and " = " not in int_sql
+
+    # TypeDecorator with process_bind_param must not bypass bind processing
+    class _UpperType(sa.types.TypeDecorator):
+        impl = sa.String
+        cache_ok = True
+
+        def process_bind_param(self, value, dialect):
+            return value.upper() if value is not None else value
+
+    td_sql = str(
+        sa.select(t.c.s.op("GLOB")(sa.literal("*foo*", type_=_UpperType()))).compile(
+            dialect=duckdb_dialect
+        )
+    )
+    assert " GLOB " in td_sql and "contains(" not in td_sql
+
+    # literal_execute=True bindparam (used by listing glob filters) must also
+    # compile `[^...]` character classes via regexp_full_match, not DuckDB GLOB.
+    lit_exec_bp = sa.bindparam(None, "[^d]*/x*", literal_execute=True)
+    lit_exec_sql = str(
+        sa.select(t.c.s.op("GLOB", is_comparison=True)(lit_exec_bp)).compile(
+            dialect=duckdb_dialect
+        )
+    )
+    assert "regexp_full_match(" in lit_exec_sql
+    assert " GLOB " not in lit_exec_sql
+
+    # Bound NULL on left and NULL pattern on right
+    assert _exec_expr(dconn, sa.literal(None).op("GLOB")("*foo*")) == [(None,)]
+    assert _exec_expr(dconn, sa.literal(None).op("GLOB")("pre*")) == [(None,)]
+    assert _exec_expr(dconn, sa.literal(None).op("GLOB")("*suf")) == [(None,)]
+    assert _exec_expr(dconn, sa.literal(None).op("GLOB")("exact")) == [(None,)]
+    assert _exec_expr(dconn, sa.literal(None).op("GLOB")("*")) == [(None,)]
+    assert _exec_expr(dconn, t.c.s.op("GLOB")(sa.literal(None)), t) == [
+        (None,) for _ in samples
+    ]
+    sconn.close()
 
 
 def test_qa_dialect_regressions(dconn):
