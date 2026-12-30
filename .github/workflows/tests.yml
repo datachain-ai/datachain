@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   merge_group:
   workflow_dispatch:
 
@@ -85,17 +86,28 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         pyv: ['3.11', '3.12', '3.13', '3.14']
-        # Split each combination across two runners (pytest-split)
-        shard: [1, 2]
-        scope: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'push') && '["fast"]' || '["full"]') }}
+        # Split each combination across runners (pytest-split):
+        # 4 shards on Windows, 3 on Ubuntu, 2 on macOS
+        shard: [1, 2, 3, 4]
+        scope: ${{ fromJSON((github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.draft)) && '["minimal"]' || github.event_name == 'pull_request' && '["fast"]' || '["full"]') }}
         exclude:
+          # Per-OS shard limits (Windows: 4, Ubuntu: 3, macOS: 2)
+          - {os: ubuntu-latest, shard: 4}
+          - {os: macos-latest, shard: 3}
+          - {os: macos-latest, shard: 4}
           # macOS tests Python 3.14; Windows tests oldest and newest Python
           - {os: macos-latest, pyv: '3.11'}
           - {os: macos-latest, pyv: '3.12'}
           - {os: macos-latest, pyv: '3.13'}
           - {os: windows-latest, pyv: '3.12'}
           - {os: windows-latest, pyv: '3.13'}
-          # Pull requests and main pushes test Ubuntu 3.14 and Windows 3.11;
+          # Draft PRs and main pushes test only Ubuntu 3.14 (coverage baseline)
+          - {scope: minimal, os: macos-latest}
+          - {scope: minimal, os: windows-latest}
+          - {scope: minimal, os: ubuntu-latest, pyv: '3.11'}
+          - {scope: minimal, os: ubuntu-latest, pyv: '3.12'}
+          - {scope: minimal, os: ubuntu-latest, pyv: '3.13'}
+          # Ready pull requests test Ubuntu 3.14 and Windows 3.11;
           # the merge queue and manual runs test the full matrix
           - {scope: fast, os: macos-latest}
           - {scope: fast, os: ubuntu-latest, pyv: '3.11'}
@@ -104,7 +116,7 @@ jobs:
           - {scope: fast, os: windows-latest, pyv: '3.14'}
     env:
       # No durations file: least_duration then deals tests round-robin
-      SPLIT_ARGS: --splits=2 --group=${{ matrix.shard }} --splitting-algorithm=least_duration
+      SPLIT_ARGS: --splits=${{ matrix.os == 'windows-latest' && 4 || (matrix.os == 'ubuntu-latest' && 3 || 2) }} --group=${{ matrix.shard }} --splitting-algorithm=least_duration
 
     steps:
       - name: Check out the repository
@@ -197,7 +209,9 @@ jobs:
         shell: bash
 
       - name: Run E2E tests
-        run: nox -s e2e-${{ matrix.pyv }} -- $SPLIT_ARGS
+        env:
+          NO_COV: "1"
+        run: nox -R -s tests-${{ matrix.pyv }} -- -m e2e --durations=0 $SPLIT_ARGS
         shell: bash
 
       - name: Upload coverage report
