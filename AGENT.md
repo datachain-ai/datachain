@@ -44,10 +44,12 @@ paths are similar.
 
 ## Backends diverge — design for the set, not for one
 
-Today: SQLite (local default) and ClickHouse (SaaS); BigQuery and Snowflake next;
-Postgres and others later. They differ in **load-bearing** ways — null handling and its
-cost, null ordering, aggregate-over-null semantics, supported types, even how an
-expression evaluates over a join. Two consequences:
+Today: DuckDB over Parquet files (local default) and ClickHouse (SaaS); BigQuery and
+Snowflake next; Postgres and others later. SQLite remains as the local metastore;
+datasets saved before DuckDB stay in it until they are migrated to Parquet. They differ
+in **load-bearing** ways — null handling and its cost, null ordering,
+aggregate-over-null semantics, supported types, even how an expression evaluates over a
+join. Two consequences:
 
 - **Keep the shared (logical) layer SQL-standard; push each backend's quirks into that
   backend's converter.** Never bake one backend's behavior into the shared layer.
@@ -60,11 +62,14 @@ nullability the standard way in the logical schema and make the NOT-NULL tradeof
 ClickHouse-converter concern. A derived or composed expression over a nullable input is
 itself nullable — propagate nullability through `Func` composition, not per leaf only.
 
-The outlier is per-axis, not global: on the NaN axis SQLite is the odd one. It stores
-`NaN` as `NULL`, so an `Optional[float]` `NaN` reads back as `None` and counts as null
-there, while every other backend keeps them distinct (IEEE). `None` itself round-trips
-consistently everywhere. Conform to the standard/majority; document the lone backend's
-limit rather than contorting the others to match it.
+`NaN` and `None` are distinct in storage on every backend (IEEE): an `Optional[float]`
+`NaN` reads back as `NaN`. The exception is stored data, not a backend: the legacy
+SQLite warehouse stored a scalar `NaN` as `NULL`, and a migrated dataset keeps that
+`NULL`. How an operation treats `NaN` is decided per function, not globally: on DuckDB
+`sum`, `avg` and `count` take it as a value, while `min`, `max` and `order_by` treat it
+like `NULL`. When one backend is the outlier on some axis, conform to the
+standard/majority; document the lone backend's limit rather than contorting the others
+to match it.
 
 Two divergences go beyond null *handling* and can't be converted away:
 

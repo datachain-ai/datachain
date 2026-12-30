@@ -84,10 +84,11 @@ Tools that failed on particular object keys are omitted.
 These measurements compare saved `read_storage` snapshots with the lightweight `list_storage` iterator.
 
 Each fresh process lists once, then answers totals, grouping, top 100 and modification-time questions.
-`read_storage(update=True)` saves the snapshot and queries SQLite; the lightweight path collects rows once
+`read_storage(update=True)` saves the snapshot and queries it in the local warehouse, which was SQLite when
+these were measured; the lightweight path collects rows once
 and computes the answers in Python. Modal containers have 8 CPUs and 16 GB RAM, in the
 bucket's region. There are two rounds in opposite orders; the reported values are medians, with matching
-answers in every run.
+answers in every run. The measurements have not been repeated on DuckDB.
 
 | Workload | Saved `read_storage` path | Lightweight listing path |
 |---|---:|---:|
