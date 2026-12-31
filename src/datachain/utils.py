@@ -7,14 +7,16 @@ import os.path as osp
 import random
 import re
 import sys
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 import cloudpickle
 import platformdirs
@@ -766,3 +768,51 @@ def ensure_sequence(x) -> Sequence:
     if isinstance(x, Sequence) and not isinstance(x, (str, bytes)):
         return x
     return [x]
+
+
+_K = TypeVar("_K")
+_V = TypeVar("_V")
+
+
+class BoundedLRU(Generic[_K, _V]):
+    """Thread-safe bounded LRU cache with optional external lock."""
+
+    def __init__(
+        self, maxsize: int, *, lock: AbstractContextManager[Any] | None = None
+    ) -> None:
+        self._maxsize = maxsize
+        self._lock: AbstractContextManager[Any] = (
+            lock if lock is not None else threading.RLock()
+        )
+        self._data: OrderedDict[_K, _V] = OrderedDict()
+
+    def get(self, key: _K) -> _V | None:
+        with self._lock:
+            val = self._data.get(key)
+            if val is not None:
+                self._data.move_to_end(key)
+            return val
+
+    def put(self, key: _K, value: _V) -> None:
+        with self._lock:
+            self._data[key] = value
+            self._data.move_to_end(key)
+            while len(self._data) > self._maxsize:
+                self._data.popitem(last=False)
+
+    def delete_where(self, predicate: Callable[[_K], bool]) -> None:
+        with self._lock:
+            for key in [k for k in self._data if predicate(k)]:
+                self._data.pop(key, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._data.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._data)
+
+    def __iter__(self) -> Iterator[_K]:
+        with self._lock:
+            return iter(list(self._data))

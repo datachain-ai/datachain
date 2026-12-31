@@ -702,6 +702,7 @@ def _save_to_file(
     )
     from datachain.query.parquet import (
         NativeScanDeclined,
+        _SinglePassFallbackError,
         resolve_native_scan_mode,
         run_with_single_pass,
     )
@@ -734,17 +735,13 @@ def _save_to_file(
         use_native = native_plan is not None and all(
             c in selected_columns for c in native_plan.db_signals[2:]
         )
-        if (
-            native_plan is not None
-            and not use_native
-            and (
-                copy_runner is not None
-                or resolve_native_scan_mode(exec_query.ext_settings) == "require"
-            )
-        ):
-            raise NativeScanDeclined(
-                ("missing projected column for native external save",)
-            )
+        if native_plan is not None and not use_native:
+            if resolve_native_scan_mode(exec_query.ext_settings) == "require":
+                raise NativeScanDeclined(
+                    ("missing projected column for native external save",)
+                )
+            if copy_runner is not None:
+                raise _SinglePassFallbackError
         dataset, ver, job_id = create_external_version(
             owner.session, name, project, user_schema, init_storage,
             version=version, update_version=update_version, **kwargs,

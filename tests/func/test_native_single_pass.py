@@ -1291,3 +1291,121 @@ def test_single_pass_warns_once_on_runtime_failure_not_upfront_decline(
             "Fast csv scan failed (local native csv scan failed: RuntimeError);"
             " retrying with slower fallback reader."
         )
+
+
+def test_single_pass_parquet_analytics_and_reads(
+    tmp_path, test_session, monkeypatch, capsys
+):
+    """80/20 lazy analytics pushdown: count, scalar aggs, filter+limit show/to_pandas/
+    to_arrow, group_by, and distinct run single-pass (insert == 0) on Parquet
+    while CSV/JSONL keep arbitrary SQL disabled."""
+    from datachain import func
+
+    pq_dir = tmp_path / "pq_analytics"
+    pq_dir.mkdir()
+    pq.write_table(
+        pa.table(
+            {
+                "k": pa.array(["a", "b", "a", "c", "b"], type=pa.string()),
+                "v": pa.array([10, 20, 30, 40, 50], type=pa.int64()),
+                "opt": pa.array([1, None, 3, None, 5], type=pa.int64()),
+            }
+        ),
+        pq_dir / "part0.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "k": pa.array(["a", "c"], type=pa.string()),
+                "v": pa.array([60, 70], type=pa.int64()),
+                "opt": pa.array([None, 7], type=pa.int64()),
+            }
+        ),
+        pq_dir / "part1.parquet",
+    )
+
+    def _pq(mode: str = "require"):
+        return dc.read_parquet(
+            pq_dir.as_uri(),
+            source=False,
+            session=test_session,
+            settings={"native_scan": mode},
+        )
+
+    counts = _spy_single_pass(monkeypatch)
+
+    # 1. count() & scalar aggregations (sum, min, max, avg)
+    assert _pq().count() == 7
+    assert counts["insert"] == 0
+    assert _pq().sum("v") == 280
+    assert _pq().min("v") == 10
+    assert _pq().max("v") == 70
+    assert _pq().avg("v") == 40.0
+    assert counts["insert"] == 0
+
+    # Empty / all-NULL scalar returns None cleanly through run_with_single_pass.
+    assert _pq().filter(dc.C("v") > 9999).min("v") is None
+    assert counts["insert"] == 0
+
+    # 2. filter().limit().to_arrow() / .to_pandas() / .show()
+    arr = _pq().filter(dc.C("v") >= 30).order_by("v").limit(3).to_arrow()
+    assert arr.column("v").to_pylist() == [30, 40, 50]
+    assert counts["insert"] == 0
+
+    pdf = _pq().filter(dc.C("v") >= 30).order_by("v").limit(3).to_pandas()
+    assert pdf["v"].tolist() == [30, 40, 50]
+    assert counts["insert"] == 0
+
+    _pq().filter(dc.C("v") >= 30).order_by("v").limit(3).show()
+    out = capsys.readouterr().out
+    assert "30" in out and "None" in out
+    assert counts["insert"] == 0
+
+    # 3. group_by(...).to_pandas() and .save(...)
+    gb_df = (
+        _pq()
+        .group_by(partition_by="k", cnt=func.count(), total=func.sum("v"))
+        .order_by("k")
+        .to_pandas()
+    )
+    gb_py = (
+        _pq("off")
+        .group_by(partition_by="k", cnt=func.count(), total=func.sum("v"))
+        .order_by("k")
+        .to_pandas()
+    )
+    assert gb_df.to_dict(orient="list") == gb_py.to_dict(orient="list")
+    assert counts["insert"] == 0
+
+    gb_ds = (
+        _pq()
+        .group_by(partition_by="k", cnt=func.count(), total=func.sum("v"))
+        .order_by("k")
+        .save("sp_pq_gb")
+    )
+    assert gb_ds.to_list("k", "cnt", "total") == [
+        ("a", 3, 100),
+        ("b", 2, 70),
+        ("c", 2, 110),
+    ]
+    assert counts["insert"] == 0
+
+    # 4. distinct("k").count() and distinct("k", "v").count()
+    assert _pq().distinct("k").count() == 3
+    assert _pq().distinct("k", "v").count() == 7
+    assert counts["insert"] == 0
+
+    # 5. CSV keeps single_pass_arbitrary_sql=False (no single-pass SQLCount/GroupBy).
+    csv_file = tmp_path / "analytics.csv"
+    csv_file.write_text("k,v\na,1\nb,2\na,3\n", encoding="utf-8")
+    counts["single_pass"] = counts["insert"] = 0
+    assert (
+        dc.read_csv(
+            csv_file.as_uri(),
+            source=False,
+            session=test_session,
+            settings={"native_scan": "require"},
+        ).count()
+        == 3
+    )
+    assert counts["insert"] == 1

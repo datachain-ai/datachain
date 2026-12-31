@@ -102,8 +102,18 @@ def list_pages(
     with ``encode``, ``StoredPage``s: listing children encode the pages they
     parse, and this process the rest. An ``encode`` that keeps only some rows
     lists only the part of the prefix that can hold them, where a client can."""
+    from datachain.client.local import FileClient
+
     if client is None:
         client = Client.get_client(uri, cache, **(client_config or {}))  # type: ignore[arg-type]
+    if isinstance(client, FileClient) and client.uses_sync_scandir():
+        _, path = Client.parse_url(uri)
+        with safe_closing(
+            client._iter_scandir_entries(path.removesuffix("/"), as_rows=True)
+        ) as pages:
+            for page in pages:
+                yield listing_page(page, encode)
+        return
     with safe_closing(
         iter_over_async(
             scan_pages(client, uri, scope, encode, scan_state=scan_state), get_loop()
