@@ -212,18 +212,132 @@ def _overrides_init(model: Any) -> bool:
     )
 
 
+def _is_supported_csv_arrow_type(pt: pa.DataType) -> bool:
+    import pyarrow as pa
+
+    return any(
+        pred(pt)
+        for pred in (
+            pa.types.is_string,
+            pa.types.is_large_string,
+            pa.types.is_int64,
+            pa.types.is_float64,
+            pa.types.is_boolean,
+        )
+    )
+
+
+def _is_csv_format(fmt: Any) -> bool:
+    from pyarrow.dataset import CsvFileFormat
+
+    return fmt == "csv" or isinstance(fmt, CsvFileFormat)
+
+
+def _extract_csv_options(
+    fmt: Any, phys: pa.Schema, *, gen_parse_options: Any = None
+) -> tuple[tuple[tuple[str, Any], ...], tuple[str, ...]]:
+    from pyarrow.csv import ConvertOptions
+    from pyarrow.dataset import CsvFileFormat
+
+    if not isinstance(fmt, CsvFileFormat):
+        return (), ("bare 'csv' string format requires CsvFileFormat",)
+    scan_opts = fmt.default_fragment_scan_options
+    po, ro, co = fmt.parse_options, scan_opts.read_options, scan_opts.convert_options
+    default_co = ConvertOptions()
+    enc = (ro.encoding or "utf8").lower().replace("-", "")
+    reasons = [
+        msg
+        for cond, msg in (
+            (
+                getattr(gen_parse_options, "invalid_row_handler", None) is not None
+                or getattr(po, "invalid_row_handler", None) is not None,
+                "CSV invalid_row_handler requires Python reader",
+            ),
+            (
+                not po.ignore_empty_lines,
+                "CSV ignore_empty_lines=False requires Python reader",
+            ),
+            (
+                len(phys) == 1,
+                "single-column CSV requires Python reader for blank-line parity",
+            ),
+            (po.escape_char is not False, "CSV escape_char requires Python reader"),
+            (
+                po.quote_char is not False and not po.double_quote,
+                "CSV double_quote=False with quote_char requires Python reader",
+            ),
+            (
+                bool(
+                    ro.skip_rows
+                    or ro.skip_rows_after_names
+                    or ro.autogenerate_column_names
+                ),
+                "CSV custom skip_rows/autogenerate_column_names requires Python",
+            ),
+            (
+                enc not in ("utf8", "utf_8", ""),
+                f"CSV encoding {ro.encoding!r} requires Python reader",
+            ),
+            (
+                any(po.delimiter in s for s in co.null_values),
+                f"CSV delimiter {po.delimiter!r} conflicts with null_values",
+            ),
+            (
+                bool(
+                    not co.strings_can_be_null
+                    or not co.null_values
+                    or not co.check_utf8
+                    or co.decimal_point != "."
+                    or co.include_columns
+                    or co.include_missing_columns
+                    or co.true_values != default_co.true_values
+                    or co.false_values != default_co.false_values
+                    or co.timestamp_parsers
+                ),
+                "CSV custom convert_options require Python reader",
+            ),
+        )
+        if cond
+    ]
+    if reasons:
+        return (), tuple(reasons)
+
+    csv_cols: list[str] = []
+    for f in phys:
+        if not f.name:
+            return (), ("empty physical CSV column name",)
+        if not _is_supported_csv_arrow_type(f.type):
+            return (), (f"unsupported native CSV type {f.type!r} for {f.name!r}",)
+        csv_cols.append(f.name)
+
+    quote = "" if po.quote_char is False else po.quote_char
+    escape = quote if quote and po.double_quote else ""
+
+    opts: tuple[tuple[str, Any], ...] = (
+        ("delim", po.delimiter),
+        ("header", not bool(ro.column_names)),
+        ("quote", quote),
+        ("escape", escape),
+        ("nullstr", tuple(co.null_values)),
+        ("allow_quoted_nulls", bool(co.quoted_strings_can_be_null)),
+        ("csv_columns", tuple(csv_cols)),
+    )
+    return opts, ()
+
+
 def _check_static_eligibility(
     gen: ArrowGenerator, *, is_dc: bool, column: str
 ) -> tuple[str, ...]:
     from datachain.lib.arrow import _is_value_preserving_model, get_datachain_schema
 
     kw, part = gen.kwargs, gen.kwargs.get("partitioning")
+    fmt = kw.get("format")
     reasons = [
         msg
         for cond, msg in (
             (
-                kw.get("format") != "parquet",
-                f"non-parquet format {kw.get('format')!r} is not native",
+                fmt != "parquet" and not _is_csv_format(fmt),
+                f"format {fmt!r} is not native",
             ),
             (gen.nrows is not None, "nrows limit is not supported natively"),
             (bool(column), "nested column= output is not supported natively"),
@@ -354,7 +468,7 @@ def _build_columns_and_hive(  # noqa: PLR0911
     return columns, hive_cols, ()
 
 
-def plan_native_parquet(  # noqa: PLR0911
+def plan_native_files(  # noqa: PLR0911
     gen: ArrowGenerator,
     out: Mapping[str, Any],
     full_schema: pa.Schema | None,
@@ -376,17 +490,27 @@ def plan_native_parquet(  # noqa: PLR0911
     if reasons := _check_static_eligibility(gen, is_dc=is_dc, column=column):
         return None, reasons
     if not uniform:
-        return None, ("heterogeneous Parquet schemas require Python reader",)
+        return None, ("heterogeneous file schemas require Python reader",)
 
     phys = first_physical_schema
     if full_schema is None or phys is None:
-        return None, ("missing physical Parquet schema",)
+        return None, ("missing physical file schema",)
     if (full_schema.metadata or {}).get(b"huggingface") or (phys.metadata or {}).get(
         b"huggingface"
     ):
         return None, ("HuggingFace metadata requires Python reader",)
     if has_case_collision(phys.names):
         return None, ("case-insensitive physical column collision",)
+
+    fmt = gen.kwargs.get("format")
+    fmt_kind = "csv" if _is_csv_format(fmt) else "parquet"
+    fmt_opts: tuple[tuple[str, Any], ...] = ()
+    if fmt_kind == "csv":
+        fmt_opts, csv_err = _extract_csv_options(
+            fmt, phys, gen_parse_options=gen.parse_options
+        )
+        if csv_err:
+            return None, csv_err
 
     first_k = next(iter(out), None)
     source_col = first_k if gen.source and out.get(first_k or "") is ArrowRow else None
@@ -424,6 +548,8 @@ def plan_native_parquet(  # noqa: PLR0911
         FileScanPlan(
             columns=tuple(columns),
             hive=tuple(hive_cols),
+            format=fmt_kind,
+            format_options=fmt_opts,
             stored_rand=stored_rand,
             source_col_name=source_col,
             schemas_checked=schemas_checked,

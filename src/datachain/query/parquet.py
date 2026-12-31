@@ -6,6 +6,7 @@ Shared by DuckDB (CLI) and ClickHouse (Studio). Materializes eligible
 """
 
 import contextvars
+import csv
 import itertools
 import json
 import logging
@@ -15,6 +16,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote
 
@@ -67,16 +69,203 @@ _NATIVE_SOURCE_META: dict[str, dc_types.SQLType] = {
 }
 
 
+_TEXT_COMPRESSION_EXTS: dict[str, str] = {
+    ".gz": "gzip",
+    ".gzip": "gzip",
+    ".zst": "zstd",
+    ".zstd": "zstd",
+}
+_UNSUPPORTED_TEXT_COMPRESSION_SUFFIXES = (
+    ".bz2",
+    ".lz4",
+    ".xz",
+    ".br",
+    ".brotli",
+    ".snappy",
+    ".zip",
+)
+
+
+def _detect_text_compression(path: str) -> str | None:
+    """Return DuckDB compression codec for ``path``, or ``None`` if unsupported."""
+    low = path.lower()
+    for ext, codec in _TEXT_COMPRESSION_EXTS.items():
+        if low.endswith(ext):
+            return codec
+    if low.endswith(_UNSUPPORTED_TEXT_COMPRESSION_SUFFIXES):
+        return None
+    return "uncompressed"
+
+
+_CSV_HEADER_MAX_BYTES = 65536
+
+
+def _parse_csv_header_line(
+    raw: bytes,
+    *,
+    delim: str,
+    quote: str,
+) -> tuple[str, ...]:
+    nl = raw.find(b"\n")
+    cr = raw.find(b"\r")
+    if nl == -1 and cr == -1:
+        raise NativeScanDeclined(
+            ("CSV header missing newline or too long requires Python",)
+        )
+    end = nl if cr == -1 else (cr if nl == -1 else min(nl, cr))
+    if end == cr and raw[cr : cr + 2] != b"\r\n":
+        raise NativeScanDeclined(("CSV CR-only line ending requires Python",))
+    try:
+        line = raw[:end].decode("utf-8")
+    except UnicodeDecodeError:
+        raise NativeScanDeclined(
+            ("non-UTF-8 CSV header requires Python reader",)
+        ) from None
+    if not quote:
+        return tuple(line.split(delim))
+    if line.count(quote) % 2 != 0:
+        raise NativeScanDeclined(
+            ("multiline or unclosed quoted CSV header requires Python",)
+        )
+    try:
+        parsed = next(
+            csv.reader(
+                [line],
+                delimiter=delim,
+                quotechar=quote,
+                doublequote=True,
+                strict=True,
+            ),
+            [],
+        )
+    except csv.Error:
+        raise NativeScanDeclined(
+            ("malformed CSV header requires Python reader",)
+        ) from None
+    return tuple(parsed)
+
+
+def _read_csv_prefix(pf: "FileScanFile", read_len: int) -> bytes:
+    try:
+        if pf.compression == "uncompressed":
+            if not pf.is_remote:
+                with open(pf.uri, "rb") as f:
+                    return f.read(read_len)
+            assert pf.file is not None and pf.file._catalog is not None
+            client = pf.file._catalog.get_client(pf.file.source)
+            end = min(pf.file.size, read_len) if pf.file.size > 0 else read_len
+            return client.fs.cat_file(
+                client._path_with_version(pf.file.get_fs_path(), pf.file.version),
+                start=0,
+                end=end,
+                **client._version_kwargs(pf.file.version),
+            )
+        import pyarrow as pa
+
+        if not pf.is_remote:
+            with (
+                pa.OSFile(pf.uri, "rb") as raw,
+                pa.CompressedInputStream(raw, pf.compression) as cis,
+            ):
+                return cis.read(read_len)
+        assert pf.file is not None and pf.file._catalog is not None
+        client = pf.file._catalog.get_client(pf.file.source)
+        with (
+            client.open_object(
+                pf.file, use_cache=False, block_size=max(65536, read_len)
+            ) as raw,
+            pa.PythonFile(raw, mode="r") as pyf,
+            pa.CompressedInputStream(pyf, pf.compression) as cis,
+        ):
+            return cis.read(read_len)
+    except FileChangedError:
+        raise
+    except Exception:  # noqa: BLE001
+        kind = "remote" if pf.is_remote else "local"
+        raise NativeScanDeclined((f"unable to inspect {kind} CSV header",)) from None
+
+
+def _check_csv_file_header(
+    pf: "FileScanFile",
+    *,
+    expected_header: tuple[str, ...] | None = None,
+    delim: str = ",",
+    quote: str = '"',
+) -> None:
+    """Decline native CSV on empty files, leading blank lines, or (when
+    unverified) mismatched header columns."""
+    read_len = _CSV_HEADER_MAX_BYTES if expected_header is not None else 4
+    head = _read_csv_prefix(pf, read_len)
+    body = head.removeprefix(b"\xef\xbb\xbf")
+    if not body:
+        raise NativeScanDeclined(("empty CSV file requires Python reader",))
+    if body[:1] in (b"\r", b"\n"):
+        raise NativeScanDeclined(
+            ("leading blank line before CSV header requires Python",)
+        )
+    if expected_header is not None:
+        parsed = _parse_csv_header_line(body, delim=delim, quote=quote)
+        if parsed != expected_header:
+            raise NativeScanDeclined(
+                ("CSV header mismatch across files requires Python reader",)
+            )
+
+
+def _check_csv_bom_only(pf: "FileScanFile") -> None:
+    if _read_csv_prefix(pf, 4) in (b"", b"\xef\xbb\xbf"):
+        raise NativeScanDeclined(("empty CSV file requires Python reader",))
+
+
+def _check_csv_headers(files: Sequence["FileScanFile"], plan: FileScanPlan) -> None:
+    csv_opts = dict(plan.format_options)
+    has_header = bool(csv_opts.get("header", False))
+    if not has_header and plan.all_schemas_verified:
+        return
+    if any(pf.file is not None and pf.file.size == 0 for pf in files):
+        raise NativeScanDeclined(("empty CSV file requires Python reader",))
+    if has_header:
+        expected_header = (
+            tuple(csv_opts["csv_columns"])
+            if not plan.all_schemas_verified and "csv_columns" in csv_opts
+            else None
+        )
+        check: Any = partial(
+            _check_csv_file_header,
+            expected_header=expected_header,
+            delim=str(csv_opts.get("delim", ",")),
+            quote=str(csv_opts.get("quote", '"')),
+        )
+        probe_files: Sequence[FileScanFile] = files
+    else:
+        check = _check_csv_bom_only
+        probe_files = [
+            pf
+            for pf in files
+            if pf.compression != "uncompressed"
+            or (pf.file is not None and pf.file.size == 3)
+        ]
+    remote = [pf for pf in probe_files if pf.is_remote]
+    if len(remote) > 1:
+        with ThreadPoolExecutor(max_workers=min(16, len(remote))) as pool:
+            list(pool.map(check, remote))
+    else:
+        for pf in remote:
+            check(pf)
+    for pf in probe_files:
+        if not pf.is_remote:
+            check(pf)
+
+
 class NativeScanDeclined(DataChainError):  # noqa: N818
-    """Raised when ``native_scan='require'`` and a Parquet scan cannot run natively."""
+    """Raised when ``native_scan='require'`` and a file scan cannot run natively."""
 
     def __init__(
         self, reasons: Sequence[str], *, runtime_failure: bool = False
     ) -> None:
-        self.reasons = tuple(reasons) or ("not eligible for native Parquet scan",)
+        self.reasons = tuple(reasons) or ("not eligible for native file scan",)
         self.runtime_failure = runtime_failure
         super().__init__(
-            "Native Parquet scan required but declined: " + "; ".join(self.reasons)
+            "Native scan required but declined: " + "; ".join(self.reasons)
         )
 
 
@@ -129,22 +318,24 @@ def resolve_native_scan_mode(
 
 @dataclass(frozen=True)
 class FileScanFile:
-    """One resolved Parquet file ready for warehouse ingestion."""
+    """One resolved file ready for warehouse ingestion."""
 
     uri: str = field(repr=False)
     hive_values: Mapping[str, Any] = field(default_factory=dict)
     file: File | None = field(default=None, repr=False)
     is_remote: bool = False
+    compression: str = "uncompressed"
 
 
 @dataclass(frozen=True)
 class FileScanBatch:
-    """One bounded batch of Parquet files sharing identical HTTP headers."""
+    """One bounded batch of files sharing identical HTTP headers and codec."""
 
     files: tuple[FileScanFile, ...]
     headers: tuple[tuple[str, str], ...] = field(default=(), repr=False)
     origin: str = ""
     is_remote: bool = False
+    compression: str = "uncompressed"
 
 
 def parse_hive_value(raw: str, sql_t: dc_types.SQLType) -> tuple[bool, Any]:  # noqa: PLR0911
@@ -366,6 +557,18 @@ def _iter_manifest_files(
                 if has_md5:
                     idx += 1
                 last_modified = raw_row[idx] if has_lm else TIME_ZERO
+                compression = "uncompressed"
+                if plan.format == "csv":
+                    detected = _detect_text_compression(path)
+                    if (
+                        detected is None
+                        or detected not in wh.supported_native_compressions
+                    ):
+                        safe_p = redact_url_secrets(path)
+                        raise NativeScanDeclined(
+                            (f"compressed CSV {safe_p!r} requires Python",)
+                        )
+                    compression = detected
                 uri = f"{source}/{path}"
                 f = File(
                     source=source,
@@ -394,6 +597,7 @@ def _iter_manifest_files(
                         hive_values=hive_vals,
                         file=f,
                         is_remote=True,
+                        compression=compression,
                     )
                 )
 
@@ -415,10 +619,17 @@ def _iter_manifest_files(
                 if to_cache:
                     with ThreadPoolExecutor(max_workers=min(16, len(to_cache))) as pool:
                         list(pool.map(lambda f: f.ensure_cached(), to_cache))
+            if allow_local:
+                page_files = [
+                    replace(pf, uri=lu, is_remote=False)
+                    if pf.file is not None and (lu := _resolve_local_path(pf.file))
+                    else pf
+                    for pf in page_files
+                ]
+            if plan.format == "csv":
+                _check_csv_headers(page_files, plan)
             for pf in page_files:
                 assert pf.file is not None
-                if allow_local and (local_uri := _resolve_local_path(pf.file)):
-                    pf = replace(pf, uri=local_uri, is_remote=False)
                 if meta_cols:
                     meta_vals = {
                         out_name: (
@@ -468,7 +679,9 @@ def _narrow_plan(
                             f"for native {plan.format} scan"
                         )
                         raise NativeScanDeclined((msg,))
-                    if "file_row_number" in {n.lower() for n in plan.physical_names}:
+                    if plan.format == "parquet" and "file_row_number" in {
+                        n.lower() for n in plan.physical_names
+                    }:
                         msg = (
                             "physical column 'file_row_number' conflicts "
                             "with native source.index"
@@ -489,9 +702,12 @@ def _narrow_plan(
         source_col_name=None,
         source_index_col=source_index_col,
     )
-    if narrowed.hive and "file_row_number" in {
-        n.lower() for n in narrowed.physical_names
-    }:
+    if (
+        supports_file_row_number
+        and narrowed.format == "parquet"
+        and narrowed.hive
+        and "file_row_number" in {n.lower() for n in narrowed.physical_names}
+    ):
         msg = (
             "physical column 'file_row_number' conflicts with native Hive/metadata scan"
         )
@@ -527,9 +743,13 @@ def _iter_batches(
     URLs per batch and enforcing count, byte, origin, and header boundaries."""
     max_files = max(1, DEFAULT_BATCH_MAX_FILES)
     max_bytes = DEFAULT_BATCH_MAX_DATA_BYTES
-    local_key: tuple[tuple[tuple[str, str], ...], str, bool] = ((), "", False)
     cur_files: dict[str, FileScanFile] = {}
-    cur_key = local_key
+    cur_key: tuple[tuple[tuple[str, str], ...], str, bool, str] = (
+        (),
+        "",
+        False,
+        "uncompressed",
+    )
     cur_bytes = 0
     remote_ok: bool | None = None
     url_cache: dict[str, Any] = {}
@@ -558,14 +778,15 @@ def _iter_batches(
             )
             if err is not None or access is None:
                 raise NativeScanDeclined((err or "failed to resolve HTTPS access",))
-            key: tuple[tuple[tuple[str, str], ...], str, bool] = (
+            key: tuple[tuple[tuple[str, str], ...], str, bool, str] = (
                 access.headers,
                 access.origin,
                 True,
+                pf.compression,
             )
             resolved = replace(pf, uri=access.url)
         else:
-            key = local_key
+            key = ((), "", False, pf.compression)
             resolved = pf
 
         if cur_files and (key != cur_key or resolved.uri in cur_files):
@@ -619,15 +840,22 @@ def _materialize_batches(
                             redact_url_secrets(str(v_exc)),
                         )
                     msg = str(exc)
-                    if (
-                        not isinstance(exc, FileChangedError)
-                        and "NULL value in non-nullable" not in msg
-                        and "NULL sys.rand" not in msg
+                    if not isinstance(exc, FileChangedError) and (
+                        plan.format != "parquet"
+                        or (
+                            "NULL value in non-nullable" not in msg
+                            and "NULL sys.rand" not in msg
+                        )
                     ):
                         kind = "remote" if batch.is_remote else "local"
+                        reason = (
+                            f"{kind} native {plan.format} scan failed: "
+                            f"{type(exc).__name__}"
+                            if plan.format in ("csv", "jsonl")
+                            else f"{kind} native scan failed: {redact_url_secrets(msg)}"
+                        )
                         raise NativeScanDeclined(
-                            (f"{kind} native scan failed: {redact_url_secrets(msg)}",),
-                            runtime_failure=True,
+                            (reason,), runtime_failure=True
                         ) from None
                     raise
                 else:
@@ -661,6 +889,7 @@ def execute_native_file_scan(
     delta_key: Sequence[tuple[str, str]] | None = None,
     delta_key_presence: Any = None,
     source_kwargs: Mapping[str, Any] | None = None,
+    projectable: bool = True,
 ) -> "StepResult | None":
     """Shared orchestrator for warehouse-native file scans (Parquet, CSV, JSONL)."""
     from datachain.query.dataset import step_result
@@ -694,11 +923,16 @@ def execute_native_file_scan(
         )
         requested = req.columns if req is not None else None
         effective = set(kept_signals(outputs, requested))
+        if not projectable and plan.format == "csv":
+            effective |= {c.name for c in plan.columns}
         narrowed, meta_cols = _narrow_plan(
             plan,
             effective,
             requested,
-            supports_file_row_number=warehouse.supports_native_file_row_number,
+            supports_file_row_number=(
+                warehouse.supports_native_file_row_number
+                and plan.format in ("parquet", "csv")
+            ),
         )
         if delta_key_presence or any(
             out_c != f"{plan.source_col_name}__{in_c}"
@@ -764,7 +998,10 @@ def try_native_file_scan(
 ) -> "StepResult | None":
     """Attempt to materialize an ``ArrowGenerator`` step via warehouse-native
     ``insert_native_files`` batches into a DataChain output table."""
-    if gen.kwargs.get("format") != "parquet":
+    from datachain.lib.arrow_native import _is_csv_format
+
+    fmt = gen.kwargs.get("format")
+    if fmt != "parquet" and not _is_csv_format(fmt):
         return None
     return execute_native_file_scan(
         gen.native_plan,
@@ -779,4 +1016,5 @@ def try_native_file_scan(
         delta_key=gen.delta_key,
         delta_key_presence=gen.delta_key_presence,
         source_kwargs=gen._source_kwargs(),
+        projectable=gen.projectable,
     )
