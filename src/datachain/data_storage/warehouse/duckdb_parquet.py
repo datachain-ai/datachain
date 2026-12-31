@@ -6,21 +6,23 @@ import threading
 from collections.abc import Sequence
 from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import sqlalchemy as sa
 from sqlalchemy import Table, func
 from sqlalchemy.ext.compiler import compiles
 
-from datachain.error import DataChainError
+from datachain.error import DataChainError, NativeScanDeclined
 from datachain.lib.parquet_urls import redact_url_secrets
 from datachain.lib.settings import SettingsError
 from datachain.sql import types as dc_types
 from datachain.sql.duckdb.base import DeriveSysRand, sql_str_literal
+from datachain.utils import BoundedLRU
 
 if TYPE_CHECKING:
     from datachain.data_storage.warehouse.duckdb import DuckDBWarehouse
     from datachain.lib.arrow_native import FileScanPlan
-    from datachain.query.parquet import FileScanBatch
+    from datachain.query.parquet import FileScanBatch, FileScanFile
 
 logger = logging.getLogger("datachain")
 
@@ -32,6 +34,12 @@ _HTTPFS_UNAVAILABLE_MSG = (
 )
 _HTTPFS_STATE_LOCK = threading.Lock()
 _HTTPFS_STATE: dict[str, bool] = {"warned": False, "install_failed": False}
+
+_PARQUET_SCHEMA_CACHE_MAX = 8192
+_PARQUET_SCHEMA_CACHE_MAX_COLS = 1024
+_PARQUET_SCHEMA_CACHE: BoundedLRU[tuple[Any, ...], dict[str, str | None]] = BoundedLRU(
+    _PARQUET_SCHEMA_CACHE_MAX
+)
 
 
 def _is_interrupt(exc: BaseException) -> bool:
@@ -216,9 +224,7 @@ def native_scan_context(
                     and plan.format == "parquet"
                     and not plan.all_schemas_verified
                 ):
-                    _verify_parquet_batch_schemas(
-                        warehouse, [f.uri for f in batch.files], plan
-                    )
+                    _verify_parquet_batch_schemas(warehouse, batch.files, plan)
                 yield
         else:
             yield
@@ -388,14 +394,66 @@ def _parse_parquet_schema_rows(
     return out
 
 
+def _parquet_schema_cache_key(pf: "FileScanFile") -> tuple[Any, ...] | None:
+    if pf.is_remote:
+        f = pf.file
+        if f is None:
+            return None
+        has_strong_etag = bool(
+            f.etag
+            and f.etag != "null"
+            and not f.etag.startswith("W/")
+            and '"' not in f.etag
+        )
+        has_version = bool(f.version and f.version != "null")
+        if not (has_strong_etag or has_version):
+            return None
+        p = urlsplit(pf.uri)
+        return (
+            "remote",
+            p.scheme,
+            p.netloc,
+            f.source,
+            f.path,
+            f.etag,
+            f.version,
+            f.size,
+        )
+    try:
+        st = os.stat(pf.uri)
+    except OSError:
+        return None
+    return (
+        "local",
+        pf.uri,
+        st.st_dev,
+        st.st_ino,
+        st.st_mtime_ns,
+        st.st_ctime_ns,
+        st.st_size,
+    )
+
+
+def _check_expected_parquet_schema(
+    col_sigs: dict[str, str | None],
+    expected: Sequence[tuple[str, str]],
+) -> None:
+    for phys_name, exp_sig in expected:
+        actual = col_sigs.get(phys_name)
+        if not exp_sig or actual != exp_sig:
+            msg = (
+                f"Parquet file schema mismatch for column {phys_name!r}: "
+                f"expected {exp_sig!r}, got {actual!r}"
+            )
+            raise NativeScanDeclined((msg,))
+
+
 def _verify_parquet_batch_schemas(
     warehouse: "DuckDBWarehouse",
-    uris: Sequence[str],
+    files: Sequence["FileScanFile"],
     plan: "FileScanPlan",
 ) -> None:
     """Verify every file's Parquet footer column types match ``plan``."""
-    from datachain.query.parquet import NativeScanDeclined
-
     expected: list[tuple[str, str]] = [
         (c.physical_name, c.expected_type) for c in plan.columns
     ]
@@ -404,10 +462,26 @@ def _verify_parquet_batch_schemas(
     if not expected:
         return
 
+    file_keys = [(pf.uri, _parquet_schema_cache_key(pf)) for pf in files]
+    cached_sigs: list[dict[str, str | None]] = []
+    uncached: list[tuple[str, tuple[Any, ...] | None]] = []
+    for uri, key in file_keys:
+        if key is not None and (hit := _PARQUET_SCHEMA_CACHE.get(key)) is not None:
+            cached_sigs.append(hit)
+        else:
+            uncached.append((uri, key))
+
+    for col_sigs in cached_sigs:
+        _check_expected_parquet_schema(col_sigs, expected)
+
+    if not uncached:
+        return
+
+    uncached_uris = list(dict.fromkeys(uri for uri, _ in uncached))
     rows = _parquet_tvf_rows(
         warehouse,
         "parquet_schema",
-        uris,
+        uncached_uris,
         (
             ("file_name", dc_types.String()),
             ("name", dc_types.String()),
@@ -420,22 +494,23 @@ def _verify_parquet_batch_schemas(
         ),
     )
     schemas_by_file = _parse_parquet_schema_rows(rows)
-    if len(schemas_by_file) != len(uris):
+    if len(schemas_by_file) != len(uncached_uris):
         msg = (
             f"Parquet footer schema count mismatch: expected "
-            f"{len(uris)}, got {len(schemas_by_file)}"
+            f"{len(uncached_uris)}, got {len(schemas_by_file)}"
         )
         raise NativeScanDeclined((msg,))
 
     for col_sigs in schemas_by_file.values():
-        for phys_name, exp_sig in expected:
-            actual = col_sigs.get(phys_name)
-            if not exp_sig or actual != exp_sig:
-                msg = (
-                    f"Parquet file schema mismatch for column {phys_name!r}: "
-                    f"expected {exp_sig!r}, got {actual!r}"
-                )
-                raise NativeScanDeclined((msg,))
+        _check_expected_parquet_schema(col_sigs, expected)
+
+    for uri, key in uncached:
+        if (
+            key is not None
+            and (parsed_sigs := schemas_by_file.get(uri)) is not None
+            and len(parsed_sigs) <= _PARQUET_SCHEMA_CACHE_MAX_COLS
+        ):
+            _PARQUET_SCHEMA_CACHE.put(key, parsed_sigs)
 
 
 def _row_offsets_from_fm_rows(
