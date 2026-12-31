@@ -2168,6 +2168,18 @@ class RowGenerator(UDFStep):
         temp_tables: list[str],
         sys_observable: bool = False,
     ) -> "StepResult | None":
+        if getattr(self.udf.inner, "native_scan_spec", None) is not None:
+            from datachain.query.parquet import try_native_file_scan_apply
+
+            return try_native_file_scan_apply(
+                self.udf.inner,
+                self,
+                result,
+                later_steps,
+                query=query,
+                temp_tables=temp_tables,
+                sys_observable=sys_observable,
+            )
         return self.udf.inner.try_native_apply(
             self,
             result,

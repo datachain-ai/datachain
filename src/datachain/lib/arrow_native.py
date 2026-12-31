@@ -7,7 +7,7 @@ and ClickHouse (Studio). Performs zero extra I/O and stores no per-file state.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, get_args, get_origin
+from typing import TYPE_CHECKING, Annotated, Any, get_args, get_origin
 
 from datachain.lib.data_model import is_chain_type
 from datachain.lib.signal_schema import SignalSchema
@@ -70,6 +70,20 @@ class FileScanPlan:
     all_schemas_verified: bool = True
     physical_names: frozenset[str] = frozenset()
     hive_enabled: bool = False
+
+
+@dataclass(frozen=True)
+class NativeScanSpec:
+    """Native file-scan descriptor exposed by ``Generator.native_scan_spec()``."""
+
+    format: str
+    plan: FileScanPlan | None
+    decline_reasons: Sequence[str] = ()
+    has_pushed_filter: bool = False
+    delta_key: Sequence[tuple[str, str]] = ()
+    delta_key_presence: Any = None
+    source_kwargs: Mapping[str, Any] | None = None
+    projectable: bool = True
 
 
 def has_case_collision(names: Sequence[str]) -> bool:
@@ -560,6 +574,118 @@ def plan_native_files(  # noqa: PLR0911
             ),
             physical_names=phys_names,
             hive_enabled=gen.kwargs.get("partitioning") == "hive",
+        ),
+        (),
+    )
+
+
+JSONL_SCALARS = frozenset({int, float, str, bool})
+
+
+def unwrap_jsonl_type(
+    anno: Any, *, nested_lists: bool = False
+) -> tuple[type, int, bool] | None:
+    """Return ``(scalar_type, list_depth, is_optional)`` for a natively
+    supported JSONL scalar or ``list[...]`` annotation, or ``None``."""
+    from datachain.lib.data_model import unwrap_optional
+
+    if get_origin(anno) is Annotated:
+        return None
+    inner, is_opt = unwrap_optional(anno)
+    if get_origin(inner) is Annotated:
+        return None
+    if inner in JSONL_SCALARS:
+        return inner, 0, is_opt
+    if get_origin(inner) is list and len(args := get_args(inner)) == 1:
+        if nested_lists:
+            if (sub := unwrap_jsonl_type(args[0], nested_lists=True)) is not None:
+                return sub[0], sub[1] + 1, is_opt
+        elif args[0] in JSONL_SCALARS:
+            return args[0], 1, is_opt
+    return None
+
+
+def _jsonl_model_decline_reason(model: Any) -> str | None:
+    from pydantic import BaseModel
+
+    from datachain.lib.arrow import _is_value_preserving_model
+
+    if not (isinstance(model, type) and issubclass(model, BaseModel)):
+        return "JSONL output must be a Pydantic BaseModel"
+    extra = model.model_config.get("extra")
+    if extra in ("forbid", "allow"):
+        return f"JSONL extra={extra!r} requires Python reader"
+    if (
+        not _is_value_preserving_model(model, set())
+        or _overrides_init(model)
+        or getattr(model.model_validate_json, "__func__", None)
+        is not getattr(BaseModel.model_validate_json, "__func__", None)
+    ):
+        return "non-value-preserving Pydantic model requires Python reader"
+    if not model.model_fields:
+        return "empty JSONL model requires Python reader"
+    if has_case_collision(list(model.model_fields)):
+        return "case-insensitive JSONL field collision"
+    return None
+
+
+def plan_native_jsonl(  # noqa: PLR0911
+    col_name: str,
+    model: Any,
+    *,
+    jmespath: str | None = None,
+    nrows: int | None = None,
+) -> tuple[FileScanPlan | None, tuple[str, ...]]:
+    """Build an O(columns) ``FileScanPlan`` for native JSONL ingestion."""
+    from pydantic_core import PydanticUndefined
+
+    if jmespath is not None:
+        return None, ("JSONL jmespath requires Python reader",)
+    if nrows is not None:
+        return None, ("JSONL nrows limit requires Python reader",)
+    if reason := _jsonl_model_decline_reason(model):
+        return None, (reason,)
+
+    db_cols = SignalSchema({col_name: model}).to_udf_spec()
+    columns: list[FileScanColumn] = []
+    for fname, finfo in model.model_fields.items():
+        if finfo.alias or finfo.validation_alias:
+            return None, (f"JSONL field alias on {fname!r} requires Python reader",)
+        if finfo.default_factory is not None or (
+            finfo.default is not PydanticUndefined and finfo.default is not None
+        ):
+            return None, (f"JSONL non-None default on {fname!r} requires Python",)
+        if (unwrapped := unwrap_jsonl_type(finfo.annotation)) is None:
+            return None, (f"unsupported native JSONL field type on {fname!r}",)
+        is_opt = unwrapped[2]
+        if is_opt and finfo.is_required():
+            return None, (
+                f"JSONL required nullable field {fname!r} requires Python reader",
+            )
+        db_name = f"{col_name}__{fname}" if col_name else fname
+        if db_name not in db_cols:
+            return None, (f"unsupported JSONL column name {db_name!r}",)
+        sql_t = db_cols[db_name]
+        if isinstance(sql_t, type):
+            sql_t = sql_t()
+        columns.append(
+            FileScanColumn(
+                name=db_name,
+                physical_name=fname,
+                sql_type=sql_t,
+                not_null=not is_opt,
+            )
+        )
+
+    if not any(c.not_null for c in columns):
+        return None, ("JSONL all-nullable model requires Python reader",)
+
+    return (
+        FileScanPlan(
+            columns=tuple(columns),
+            hive=(),
+            format="jsonl",
+            physical_names=frozenset(c.physical_name for c in columns),
         ),
         (),
     )
