@@ -611,11 +611,20 @@ class Listing:
 
                 def stream(source):
                     if isinstance(source, _Scan):
+                        from datachain.client.local import FileClient
+
+                        client = client_for(source.uri)
+                        scan_kw: dict = {"queue_size": 2}
+                        if (
+                            isinstance(client, FileClient)
+                            and client.uses_sync_scandir()
+                        ):
+                            scan_kw["as_rows"] = True
                         return listing_lib.scan_pages(
-                            client_for(source.uri),
+                            client,
                             source.uri,
                             source.scope,
-                            queue_size=2,
+                            **scan_kw,
                         )
                     return object_info(source)
 
@@ -694,12 +703,7 @@ class Listing:
         """
         file_type = get_file_type(type)
         catalog = self._file_catalog()
-        files = []
-        for row in self:
-            file = file_type(**row._asdict())
-            file._set_stream(catalog)
-            files.append(file)
-        return files
+        return [file_type._from_row(row, catalog) for row in self]
 
     def _file_catalog(self) -> "Catalog":
         from datachain.catalog import Catalog

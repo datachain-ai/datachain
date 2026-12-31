@@ -1469,10 +1469,34 @@ class DuckDBDatabaseEngine(DatabaseEngine):
         with self._root.lock:
             return self._detach_checkpoint_db_locked(run_group_id)
 
+    def _drop_empty_checkpoint_db_locked(self, cp_dir: str, run_group_id: str) -> bool:
+        cp_path = _checkpoint_db_path(cp_dir, run_group_id)
+        alias = self._root.attached_cps.get(run_group_id)
+        if alias is None and os.path.exists(cp_path):
+            alias = self._attach_checkpoint_db_locked(
+                cp_dir, run_group_id, create=False
+            )
+            if alias is None:
+                return False
+        if alias and self._tables_query(
+            "table_name", " AND database_name = ?", [alias]
+        ):
+            return True
+        if not self._detach_checkpoint_db_locked(run_group_id):
+            return False
+        for sfx in ("", ".wal", ".tmp"):
+            if os.path.exists(target := f"{cp_path}{sfx}"):
+                try:
+                    os.unlink(target)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    return False
+        return True
+
     def _drop_empty_checkpoint_db(self, run_group_id: str) -> bool:
         if (cp_dir := self._root.checkpoints_dir) is None or not os.path.isdir(cp_dir):
             return True
-        cp_path = _checkpoint_db_path(cp_dir, run_group_id)
         # Serialize detach + unlink with ensure_checkpoint_db via file lock so
         # another process cannot attach between detach and unlink and lose data.
         # Strict lock hierarchy: self._root.lock FIRST, interprocess_file_lock SECOND.
@@ -1480,28 +1504,7 @@ class DuckDBDatabaseEngine(DatabaseEngine):
             self._root.lock,
             interprocess_file_lock(_checkpoint_lock_path(cp_dir)),
         ):
-            alias = self._root.attached_cps.get(run_group_id)
-            if alias is None and os.path.exists(cp_path):
-                alias = self._attach_checkpoint_db_locked(
-                    cp_dir, run_group_id, create=False
-                )
-                if alias is None:
-                    return False
-            if alias and self._tables_query(
-                "table_name", " AND database_name = ?", [alias]
-            ):
-                return True
-            if not self._detach_checkpoint_db_locked(run_group_id):
-                return False
-            for sfx in ("", ".wal", ".tmp"):
-                if os.path.exists(target := f"{cp_path}{sfx}"):
-                    try:
-                        os.unlink(target)
-                    except FileNotFoundError:
-                        pass
-                    except OSError:
-                        return False
-        return True
+            return self._drop_empty_checkpoint_db_locked(cp_dir, run_group_id)
 
     def _find_table_db(self, name: str) -> str | None:
         self._ensure_open()
@@ -2476,6 +2479,133 @@ class DuckDBWarehouse(AbstractWarehouse):
             min_age_seconds=min_age_seconds,
         )
 
+    def has_checkpoint_storage(self, run_group_id: str) -> bool:
+        cp_dir = self.db.checkpoints_dir
+        if cp_dir is None:
+            return False
+        with self.db._root.lock:
+            if run_group_id in self.db._root.attached_cps:
+                return True
+        return os.path.exists(_checkpoint_db_path(cp_dir, run_group_id))
+
+    @staticmethod
+    def _checkpoint_tables_to_drop(
+        run_group_id: str,
+        checkpoints: Sequence["Checkpoint"],
+        alias_tables: set[str],
+        *,
+        inactive: bool,
+    ) -> tuple[list["Checkpoint"], set[str]]:
+        from datachain.data_storage.schema import parts_table_name
+
+        # Only UDF checkpoints are backed by tables in the checkpoint DB;
+        # dataset-save checkpoints live solely in the metastore.
+        udf_cps = [
+            ch for ch in checkpoints if ch.partial or ch.table_name in alias_tables
+        ]
+        to_drop: set[str] = set()
+        for ch in udf_cps:
+            if ch.table_name in alias_tables:
+                to_drop.add(ch.table_name)
+            if ch.partial:
+                pt = parts_table_name(ch.table_name)
+                if pt in alias_tables:
+                    to_drop.add(pt)
+                prefix = f"{ch.table_name}_"
+                to_drop.update(t for t in alias_tables if t.startswith(prefix))
+        expired_job_ids = {ch.job_id for ch in checkpoints}
+        in_prefix = f"udf_{run_group_id}_"
+        for t in alias_tables:
+            if (
+                (inactive and t.startswith("tmp_"))
+                or (inactive and t.startswith(in_prefix) and t.endswith("_input"))
+                or (
+                    t.startswith("udf_")
+                    and t.endswith("_partition")
+                    and (inactive or any(jid in t for jid in expired_job_ids))
+                )
+            ):
+                to_drop.add(t)
+        return udf_cps, to_drop
+
+    def _cleanup_group_checkpoint_db_locked(
+        self,
+        cp_dir: str,
+        run_group_id: str,
+        checkpoints: Sequence["Checkpoint"],
+        *,
+        inactive: bool,
+        cur_rg: str | None,
+        before_drop: Callable[[list["Checkpoint"]], None] | None = None,
+    ) -> tuple[list["Checkpoint"], bool]:
+        was_attached = run_group_id in self.db._root.attached_cps
+        cp_path = _checkpoint_db_path(cp_dir, run_group_id)
+        alias = self.db._root.attached_cps.get(run_group_id)
+        if alias is None and os.path.exists(cp_path):
+            alias = self.db._attach_checkpoint_db_locked(
+                cp_dir, run_group_id, create=False
+            )
+            if alias is None:
+                return [], False
+        udf_cps: list[Checkpoint] = []
+        dropped = True
+        try:
+            if alias is not None:
+                self.db._ensure_open()
+                alias_tables = {
+                    r[0]
+                    for r in self.db._tables_query(
+                        "table_name", " AND database_name = ?", [alias]
+                    )
+                }
+                udf_cps, to_drop = self._checkpoint_tables_to_drop(
+                    run_group_id, checkpoints, alias_tables, inactive=inactive
+                )
+                if before_drop is not None and udf_cps:
+                    before_drop(udf_cps)
+                for tbl_name in to_drop:
+                    self.db.conn.execute(
+                        f"DROP TABLE IF EXISTS {quote(alias)}.main.{quote(tbl_name)}"
+                    )
+            if inactive:
+                dropped = self.db._drop_empty_checkpoint_db_locked(cp_dir, run_group_id)
+        finally:
+            if run_group_id != cur_rg and not was_attached:
+                self.db._detach_checkpoint_db_locked(run_group_id)
+        return udf_cps, dropped
+
+    def cleanup_run_group_checkpoints(
+        self,
+        run_group_id: str,
+        checkpoints: Sequence["Checkpoint"],
+        *,
+        check_active: Callable[[], bool],
+        before_drop: Callable[[list["Checkpoint"]], None] | None = None,
+    ) -> list["Checkpoint"]:
+        if (cp_dir := self.db.checkpoints_dir) is None:
+            return []
+        cur_rg = self.db._current_job_and_run_group()[1]
+        # Strict lock hierarchy: self.db._root.lock FIRST,
+        # interprocess_file_lock SECOND.
+        with self.db._root.lock:
+            if not os.path.isdir(cp_dir) and run_group_id not in (
+                self.db._root.attached_cps
+            ):
+                return []
+            os.makedirs(cp_dir, exist_ok=True)
+            with interprocess_file_lock(_checkpoint_lock_path(cp_dir)):
+                if check_active():
+                    return []
+                udf_cps, dropped = self._cleanup_group_checkpoint_db_locked(
+                    cp_dir,
+                    run_group_id,
+                    checkpoints,
+                    inactive=True,
+                    cur_rg=cur_rg,
+                    before_drop=before_drop,
+                )
+                return udf_cps if dropped else []
+
     def cleanup_checkpoint_tables(
         self,
         checkpoints: Sequence["Checkpoint"],
@@ -2483,46 +2613,59 @@ class DuckDBWarehouse(AbstractWarehouse):
         *,
         job_to_group: dict[str, str] | None = None,
     ) -> list["Checkpoint"]:
-        if self.db.checkpoints_dir is None:
+        if (cp_dir := self.db.checkpoints_dir) is None:
             return super().cleanup_checkpoint_tables(
                 checkpoints, inactive_group_ids, job_to_group=job_to_group
             )
         j2g = job_to_group or {}
-        groups = [g for g in dict.fromkeys([*j2g.values(), *inactive_group_ids]) if g]
-        with self.db._root.lock:
-            pre_attached = set(self.db._root.attached_cps)
-        ready = {gid for gid in groups if self.db.is_checkpoint_group_ready(gid)}
-        cleanable = [
-            ch for ch in checkpoints if (g := j2g.get(ch.job_id)) is None or g in ready
-        ]
-        failed: set[str] = set()
+        by_group: dict[str, list[Checkpoint]] = {}
+        ungrouped: list[Checkpoint] = []
+        for ch in checkpoints:
+            if (gid := j2g.get(ch.job_id)) is None:
+                ungrouped.append(ch)
+            else:
+                by_group.setdefault(gid, []).append(ch)
+        inactive_set = set(inactive_group_ids)
+        groups = [g for g in dict.fromkeys([*by_group, *inactive_group_ids]) if g]
+        cleaned: list[Checkpoint] = []
         try:
-            if cleanable:
-                ready_inact = [g for g in inactive_group_ids if g in ready]
-                super().cleanup_checkpoint_tables(
-                    cleanable, ready_inact, job_to_group=job_to_group
+            if ungrouped:
+                cleaned.extend(
+                    super().cleanup_checkpoint_tables(
+                        ungrouped, [], job_to_group=job_to_group
+                    )
                 )
-                for g in ready_inact:
-                    with self.db._root.lock:
-                        alias = self.db._root.attached_cps.get(g)
-                    if alias:
-                        for (tmp_name,) in self.db._tables_query(
-                            "table_name",
-                            " AND database_name = ? "
-                            "AND table_name LIKE 'tmp\\_%' ESCAPE '\\'",
-                            [alias],
-                        ):
-                            self.drop_table(tmp_name, if_exists=True)
-                failed = {
-                    g for g in ready_inact if not self.db._drop_empty_checkpoint_db(g)
-                }
-        finally:
             cur_rg = self.db._current_job_and_run_group()[1]
-            for gid in groups:
-                if gid != cur_rg and gid not in pre_attached:
-                    self.db.detach_checkpoint_db(gid)
+            if groups:
+                has_storage = os.path.isdir(cp_dir)
+                if not has_storage:
+                    with self.db._root.lock:
+                        has_storage = any(
+                            g in self.db._root.attached_cps for g in groups
+                        )
+                if has_storage:
+                    os.makedirs(cp_dir, exist_ok=True)
+                    for gid in groups:
+                        group_cps = by_group.get(gid, [])
+                        with (
+                            self.db._root.lock,
+                            interprocess_file_lock(_checkpoint_lock_path(cp_dir)),
+                        ):
+                            _, ok = self._cleanup_group_checkpoint_db_locked(
+                                cp_dir,
+                                gid,
+                                group_cps,
+                                inactive=gid in inactive_set,
+                                cur_rg=cur_rg,
+                            )
+                        if ok:
+                            cleaned.extend(group_cps)
+                else:
+                    for gid in groups:
+                        cleaned.extend(by_group.get(gid, []))
+        finally:
             self.db.cleanup_orphan_files()
-        return [ch for ch in cleanable if j2g.get(ch.job_id) not in failed]
+        return cleaned
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
         if not self.db.owns_root:
@@ -2774,12 +2917,16 @@ class DuckDBWarehouse(AbstractWarehouse):
     ) -> Generator[Sequence[Any], None, None]:
         batch_size = kwargs.pop("batch_size", SELECT_BATCH_SIZE)
         codec = self.row_codec(query.selected_columns)
+        needs_decode = bool(codec._decoded)
         with self.clone(use_new_connection=True) as wh:
             cur = wh.db.execute_cursor(query)
             if cur.description is None:
                 return
             while batch := cur.fetchmany(batch_size):
-                yield from codec.decode_rows(batch)
+                if needs_decode:
+                    yield from codec.decode_rows(batch)
+                else:
+                    yield from batch
 
     def dataset_select_paginated(
         self, query: Any, page_size: int | None = None
@@ -2824,9 +2971,7 @@ class DuckDBWarehouse(AbstractWarehouse):
         if isinstance(sql_type, dc_types.DateTime):
             return codec._replace(
                 kept=frozenset(),
-                encode=partial(
-                    dc_codec.compose, dc_codec.normalize_utc_datetime, codec.encode
-                ),
+                encode=dc_codec.encode_utc_datetime,
                 encode_column=dc_codec.encode_utc_timestamp_column,
             )
         if codec.kept and (kept := next(iter(codec.kept))) in (
@@ -2852,6 +2997,31 @@ class DuckDBWarehouse(AbstractWarehouse):
         client_config: Any = None,
     ) -> None:
         raise NotImplementedError("Exporting dataset table not implemented for DuckDB")
+
+    def dataset_parquet_path(self, table_name: str) -> str | None:
+        return self.db.parquet_path_for_table(table_name)
+
+    def stage_dataset_from_parquet(self, src_pq: str) -> str:
+        """Stage an immutable managed Parquet file via hardlink (copy fallback)."""
+        datasets_dir = self.db.datasets_dir
+        assert datasets_dir is not None
+        os.makedirs(datasets_dir, exist_ok=True)
+        tmp_pq = _tmp_parquet_path(datasets_dir)
+        lock_path = _tmp_lock_path(tmp_pq)
+        lock = _acquire_nonblocking_file_lock(lock_path)
+        try:
+            try:
+                os.link(src_pq, tmp_pq)
+            except OSError:
+                shutil.copyfile(src_pq, tmp_pq)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(tmp_pq)
+            _release_and_unlink_lock(lock, lock_path)
+            raise
+        with self.db._root.lock:
+            self.db._root._staged_locks[tmp_pq] = (lock, lock_path)
+        return tmp_pq
 
     def stage_dataset_from_query(
         self,

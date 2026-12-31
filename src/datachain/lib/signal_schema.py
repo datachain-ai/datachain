@@ -2411,6 +2411,7 @@ class SignalSchema:
 
     def __or__(self, other):
         new_values = dict(self.values)
+        existing_roots = {self._extract_root(existing) for existing in new_values}
 
         for name, new_type in other.values.items():
             if name in new_values:
@@ -2423,13 +2424,14 @@ class SignalSchema:
                 continue
 
             root = self._extract_root(name)
-            if any(self._extract_root(existing) == root for existing in new_values):
+            if root in existing_roots:
                 raise DataChainColumnError(
                     name,
                     "signal root already exists in schema",
                 )
 
             new_values[name] = new_type
+            existing_roots.add(root)
 
         return self.__class__(new_values)
 

@@ -2607,3 +2607,47 @@ class Catalog:
             len(cleaned),
         )
         return len(cleaned)
+
+    def cleanup_completed_job_checkpoints(self, job: "Job") -> int:
+        """Clean up UDF checkpoint tables and `.duckdb` files for a completed job.
+
+        Preserves dataset-save checkpoints in the metastore so unmodified reruns
+        can still skip `.save()`, and skips cleanup if any other job in the same
+        run group is still active.
+        """
+        run_group_id = job.run_group_id or job.id
+        if not self.warehouse.has_checkpoint_storage(run_group_id):
+            return 0
+
+        if job.run_group_id:
+            group_job_ids = self.metastore.list_job_ids_by_run_group(job.run_group_id)
+            if job.id not in group_job_ids:
+                group_job_ids.append(job.id)
+        else:
+            group_job_ids = [job.id]
+
+        active_cps = (
+            list(
+                self.metastore.list_checkpoints(
+                    job_ids=group_job_ids, status=CheckpointStatus.ACTIVE
+                )
+            )
+            if group_job_ids
+            else []
+        )
+        cleaned = self.warehouse.cleanup_run_group_checkpoints(
+            run_group_id,
+            active_cps,
+            check_active=lambda: bool(
+                job.run_group_id
+                and self.metastore.has_active_jobs_in_run_group(job.run_group_id)
+            ),
+            before_drop=lambda cps: self.metastore.update_checkpoints(
+                [ch.id for ch in cps], status=CheckpointStatus.EXPIRED
+            ),
+        )
+        if cleaned:
+            self.metastore.update_checkpoints(
+                [ch.id for ch in cleaned], status=CheckpointStatus.DELETED
+            )
+        return len(cleaned)

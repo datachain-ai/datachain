@@ -435,6 +435,7 @@ class FileClient(Client):
         method: str = "default",
         *,
         queue_size: int = 2 * LIST_WORKERS,
+        as_rows: bool | None = None,
         **scan: Any,
     ) -> AsyncGenerator[Sequence[Any], None]:
         if method not in ("default", "nested") or not self.uses_sync_scandir():
@@ -443,8 +444,8 @@ class FileClient(Client):
             ):
                 yield page
             return
-        as_rows = self.encode_page is not None
-        it = self._iter_scandir_entries(start_prefix, as_rows=as_rows)
+        emit_rows = self.encode_page is not None if as_rows is None else as_rows
+        it = self._iter_scandir_entries(start_prefix, as_rows=emit_rows)
         state_lock = threading.Lock()
         running = False
         close_requested = threading.Event()

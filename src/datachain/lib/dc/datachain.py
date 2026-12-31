@@ -552,7 +552,11 @@ class DataChain:
         if settings is None:
             settings = self._settings
         if signal_schema is None:
-            signal_schema = copy.deepcopy(self.signals_schema)
+            signal_schema = (
+                copy.deepcopy(self.signals_schema)
+                if self.signals_schema.setup_func
+                else self.signals_schema
+            )
         if _sys is None:
             _sys = self._sys
         return type(self)(
