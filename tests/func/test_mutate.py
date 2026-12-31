@@ -14,6 +14,34 @@ def _create_test_files(names_and_sizes):
     return [File(path=name, size=size) for name, size in names_and_sizes]
 
 
+@pytest.mark.parametrize(
+    ("operation", "expected"),
+    [
+        pytest.param(lambda ds: ds.mutate(method=1), [1, 1], id="mutate"),
+        pytest.param(lambda ds: ds.select(method=1), [1, 1], id="select"),
+        pytest.param(lambda ds: ds.distinct(method=1), [1], id="distinct"),
+        pytest.param(
+            lambda ds: ds.group_by(total=func.count(), method=Column("total") + 1),
+            [3],
+            id="group_by",
+        ),
+        pytest.param(
+            lambda ds: ds.group_runs("active", time="t", method=Column("count") + 1),
+            [3],
+            id="group_runs",
+        ),
+    ],
+)
+def test_named_expressions_allow_method_column(test_session, operation, expected):
+    ds = dc.read_values(t=[1, 2], active=[True, True], session=test_session)
+    assert operation(ds).to_values("method") == expected
+
+
+def test_fillna_accepts_method_as_column_name(test_session):
+    ds = dc.read_values(method=[1, None], session=test_session)
+    assert ds.fillna(method=0).order_by("method").to_values("method") == [0, 1]
+
+
 def test_mutate_overwrite_twice(test_session):
     files = _create_test_files(
         [("file1.txt", 100), ("file2.txt", 200), ("file3.txt", 300)]
