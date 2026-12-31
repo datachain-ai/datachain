@@ -2352,6 +2352,7 @@ def test_get_temp_table_names_does_not_create_checkpoint_db(tmp_path, monkeypatc
     finally:
         w.close_on_exit()
 
+
 def _local_duckdb_subprocess_env(tmp_path) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("DATACHAIN_")}
     env["DATACHAIN_ROOT_DIR"] = str(tmp_path / "root")
