@@ -853,7 +853,9 @@ def test_native_parquet_multifile_row_offset_parity_and_no_sort(
     ]
 
     # Verify fallback to row_number() OVER (ORDER BY ...) gives identical output
-    monkeypatch.setattr(dp, "_parquet_file_row_offsets", lambda _wh, _uris: None)
+    monkeypatch.setattr(
+        dp, "inspect_parquet_batch_footers", lambda *_a, **_kw: (False, None)
+    )
     fallback_src = _run("require", source=True)
     assert fallback_src == native_src
     monkeypatch.undo()

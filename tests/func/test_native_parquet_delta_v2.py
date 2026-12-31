@@ -42,6 +42,7 @@ def test_native_parquet_delta_incremental_add_modify_delete(
         inserted_batches.append([f.uri for f in batch.files])
         return orig_insert(table, plan, batch, first_id=first_id)
 
+    monkeypatch.setattr(wh, "supports_single_pass_native_copy", False)
     monkeypatch.setattr(wh, "insert_native_files", spy_insert)
 
     def _run():
