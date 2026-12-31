@@ -208,6 +208,15 @@ def _same_origin_type(
     )
 
 
+def _same_model_identity(left: type[BaseModel], right: type[BaseModel]) -> bool:
+    if ModelStore.get_name(left) == ModelStore.get_name(right):
+        return True
+    # Reordered projections of the same model have distinct cache names.
+    left_fp = vars(left).get("_partial_fingerprint")
+    right_fp = vars(right).get("_partial_fingerprint")
+    return left_fp is not None and left_fp == right_fp
+
+
 def _same_type(t1: Any, t2: Any, _seen: set[tuple[int, int]] | None = None) -> bool:
     """Compare two annotations structurally across containers, unions, and models."""
     while get_origin(t1) is Annotated:
@@ -229,7 +238,7 @@ def _same_type(t1: Any, t2: Any, _seen: set[tuple[int, int]] | None = None) -> b
     seen.add(pair)
     try:
         return (
-            ModelStore.get_name(m1) == ModelStore.get_name(m2)
+            _same_model_identity(m1, m2)
             and m1.model_fields.keys() == m2.model_fields.keys()
             and set(getattr(m1, "_hidden_fields", ()))
             == set(getattr(m2, "_hidden_fields", ()))

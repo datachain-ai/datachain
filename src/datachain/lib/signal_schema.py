@@ -169,6 +169,19 @@ class SetupError(SignalSchemaError):
         return self.__class__, (self._name, self._msg)
 
 
+def _partial_model_key(fingerprint: str, selection: dict[str, Any]) -> str:
+    # The schema fingerprint ignores order, but a cached model fixes its field order.
+    # Keep existing names for single paths, where there is no ordering choice.
+    while len(selection) == 1:
+        child = next(iter(selection.values()))
+        if child is None:
+            return fingerprint[:10]
+        selection = child
+
+    ordered = json.dumps(selection, separators=(",", ":"))
+    return hashlib.sha256(f"{fingerprint}:{ordered}".encode()).hexdigest()[:10]
+
+
 def merge_root_mapping(
     left_roots: Iterable[str], right_roots: Iterable[str], prefix: str
 ) -> dict[str, str]:
@@ -2685,7 +2698,8 @@ class SignalSchema:
                     f"{fingerprint}:excl={','.join(excluded_added)}".encode()
                 ).hexdigest()
             base_name, _ = ModelStore.parse_name_version(ModelStore.get_name(model))
-            base_partial_name = f"{base_name}Partial_{fingerprint[:10]}"
+            key = _partial_model_key(fingerprint, selection)
+            base_partial_name = f"{base_name}Partial_{key}"
             base_hidden_fields = getattr(model, "_hidden_fields", [])
 
             version = 1
