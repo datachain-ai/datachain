@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -14,7 +15,7 @@ import weakref
 from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from datetime import datetime
-from functools import partial
+from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
@@ -70,6 +71,11 @@ _ORPHAN_LOCK_MIN_AGE_SECONDS = 60.0
 _STAGING_DIR_PREFIX = ".datachain-staging-"
 _ORPHAN_MIN_AGE_SECONDS = 3600.0
 _ARROW_INSERT_MIN_ROWS = 16
+_APPENDER_MAX_ROWS = 2048
+_APPENDER_COLD_MAX_ROWS = 10_000
+_LITERAL_INSERT_MAX_ROWS = 512
+_LITERAL_INSERT_CHUNK_SIZE = 64
+_LITERAL_MAX_BYTES = 4096
 _CGROUP_V2_MEMORY_MAX = "/sys/fs/cgroup/memory.max"
 _CGROUP_V1_MEMORY_LIMIT = "/sys/fs/cgroup/memory/memory.limit_in_bytes"
 _PROC_SELF_CGROUP = "/proc/self/cgroup"
@@ -525,6 +531,80 @@ def _insert_sql(table_ref: str, columns: Sequence[str]) -> str:
     return f"INSERT INTO {table_ref} ({names}) VALUES ({', '.join('?' * len(columns))})"  # noqa: S608
 
 
+def _sql_float_literal(v: float) -> str:
+    if math.isnan(v):
+        return "CAST('NaN' AS DOUBLE)"
+    if math.isinf(v):
+        return "CAST('Infinity' AS DOUBLE)" if v > 0 else "CAST('-Infinity' AS DOUBLE)"
+    if v == 0.0 and math.copysign(1.0, v) < 0:
+        return "CAST('-0.0' AS DOUBLE)"
+    return repr(v)
+
+
+def _has_dict(v: Any) -> bool:
+    if isinstance(v, dict):
+        return True
+    if isinstance(v, (list, tuple)):
+        return any(_has_dict(x) for x in v)
+    return False
+
+
+def _is_duckdb_fallback_error(exc: Exception) -> bool:
+    ddb = _import_duckdb()
+    return isinstance(
+        exc,
+        (
+            ddb.ConversionException,
+            ddb.InvalidInputException,
+            ddb.NotImplementedException,
+            ddb.OutOfRangeException,
+        ),
+    )
+
+
+def _sql_str_or_none(v: str) -> str | None:
+    return None if ("\x00" in v or len(v) > _LITERAL_MAX_BYTES) else sql_str_literal(v)
+
+
+def _sql_literal(v: Any) -> str | None:  # noqa: PLR0911
+    """Format a Python value as a DuckDB SQL literal, or None to fall back."""
+    if v is None:
+        return "NULL"
+    if isinstance(v, bool):
+        return "TRUE" if v else "FALSE"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        return _sql_float_literal(v)
+    if isinstance(v, str):
+        return _sql_str_or_none(v)
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        raw = bytes(v)
+        return None if len(raw) > _LITERAL_MAX_BYTES else f"from_hex('{raw.hex()}')"
+    if isinstance(v, datetime):
+        dt = dc_codec.normalize_utc_datetime(v)
+        return f"TIMESTAMPTZ {sql_str_literal(dt.isoformat())}"
+    if isinstance(v, (list, tuple)):
+        items = [_sql_literal(elem) for elem in v]
+        return None if any(i is None for i in items) else f"[{', '.join(items)}]"  # type: ignore[arg-type]
+    if isinstance(v, dict):
+        return _sql_str_or_none(dc_codec.to_json_text(v))
+    return None
+
+
+def _format_literal_rows(rows: Sequence[tuple]) -> list[str] | None:
+    formatted: list[str] = []
+    for row in rows:
+        vals: list[str] = []
+        for v in row:
+            lit = _sql_literal(v)
+            if lit is None:
+                return None
+            vals.append(lit)
+        formatted.append(f"({', '.join(vals)})")
+    return formatted
+
+
 def _sql_type_to_arrow(sql_type: Any) -> "pa.DataType | None":
     import pyarrow as pa
 
@@ -700,6 +780,33 @@ def _detect_cgroup_memory_limit_bytes() -> int | None:
     return min(limits) if limits else None
 
 
+_DEFAULT_MEMORY_DETECT = (
+    _detect_host_memory_bytes,
+    _detect_cgroup_memory_limit_bytes,
+    _CGROUP_V2_MEMORY_MAX,
+    _CGROUP_V1_MEMORY_LIMIT,
+    _PROC_SELF_CGROUP,
+    _PROC_SELF_MOUNTINFO,
+)
+
+
+def _compute_system_memory_limit() -> str | None:
+    candidates = [
+        x
+        for x in (_detect_host_memory_bytes(), _detect_cgroup_memory_limit_bytes())
+        if x is not None and x > 0
+    ]
+    if not candidates:
+        return None
+    effective_ram = min(candidates)
+    return f"{min(effective_ram, max(128 * 1024 * 1024, effective_ram // 2))}B"
+
+
+@lru_cache(maxsize=1)
+def _cached_default_memory_limit() -> str | None:
+    return _compute_system_memory_limit()
+
+
 def _resolve_duckdb_memory_limit(*, in_memory: bool = False) -> str | None:
     if raw_env := os.environ.get(_DUCKDB_MEMORY_LIMIT_ENV):
         env_val = raw_env.strip()
@@ -712,15 +819,17 @@ def _resolve_duckdb_memory_limit(*, in_memory: bool = False) -> str | None:
         return env_val
     if in_memory:
         return None
-    candidates = [
-        x
-        for x in (_detect_host_memory_bytes(), _detect_cgroup_memory_limit_bytes())
-        if x is not None and x > 0
-    ]
-    if not candidates:
-        return None
-    effective_ram = min(candidates)
-    return f"{min(effective_ram, max(128 * 1024 * 1024, effective_ram // 2))}B"
+    cur = (
+        _detect_host_memory_bytes,
+        _detect_cgroup_memory_limit_bytes,
+        _CGROUP_V2_MEMORY_MAX,
+        _CGROUP_V1_MEMORY_LIMIT,
+        _PROC_SELF_CGROUP,
+        _PROC_SELF_MOUNTINFO,
+    )
+    if cur == _DEFAULT_MEMORY_DETECT:
+        return _cached_default_memory_limit()
+    return _compute_system_memory_limit()
 
 
 def _resolve_duckdb_threads() -> int | None:
@@ -782,26 +891,7 @@ class _DuckDBRoot:
         )
         try:
             conn.execute("SET GLOBAL TimeZone = 'UTC'; SET TimeZone = 'UTC'")
-            if self.in_memory:
-                conn.execute("SET temp_directory = ''")
-            else:
-                if self.temp_dir:
-                    if not self.read_only:
-                        _cleanup_stale_spill_dirs(self.temp_dir)
-                    os.makedirs(self.temp_dir, exist_ok=True)
-                    root_tmp = os.path.join(
-                        self.temp_dir, f"root_{os.getpid()}_{uuid4().hex[:8]}"
-                    )
-                    lock_path = _tmp_lock_path(root_tmp)
-                    self._root_temp_lock = _acquire_nonblocking_file_lock(lock_path)
-                    self._root_temp_lock_path = lock_path
-                    os.makedirs(root_tmp, exist_ok=True)
-                else:
-                    root_tmp = tempfile.mkdtemp(prefix="datachain_duckdb_")
-                self._root_temp_dir = root_tmp
-                conn.execute(f"SET temp_directory = {sql_str_literal(root_tmp)}")
-                if not self.read_only:
-                    _cleanup_orphan_tmp_parquets(self.datasets_dir)
+            conn.execute("SET temp_directory = ''")
             if mem_limit:
                 try:
                     conn.execute(f"SET memory_limit = {sql_str_literal(mem_limit)}")
@@ -817,17 +907,47 @@ class _DuckDBRoot:
         except BaseException:
             with suppress(Exception):
                 conn.close()
-            if self._root_temp_dir:
-                shutil.rmtree(self._root_temp_dir, ignore_errors=True)
-                self._root_temp_dir = None
-            _release_and_unlink_lock(self._root_temp_lock, self._root_temp_lock_path)
-            self._root_temp_lock = None
-            self._root_temp_lock_path = None
-            for lock, lock_path in list(self._staged_locks.values()):
-                _release_and_unlink_lock(lock, lock_path)
-            self._staged_locks.clear()
             raise
         return conn
+
+    def ensure_spill_dir(self) -> str | None:
+        if self.in_memory:
+            return None
+        if (d := self._root_temp_dir) is not None:
+            return d
+        with self.lock:
+            if self._root_temp_dir is not None:
+                return self._root_temp_dir
+            self.ensure_open()
+            root_tmp: str | None = None
+            lock: Any = None
+            lock_path: str | None = None
+            try:
+                if self.temp_dir:
+                    if not self.read_only:
+                        _cleanup_stale_spill_dirs(self.temp_dir)
+                    os.makedirs(self.temp_dir, exist_ok=True)
+                    root_tmp = os.path.join(
+                        self.temp_dir, f"root_{os.getpid()}_{uuid4().hex[:8]}"
+                    )
+                    lock_path = _tmp_lock_path(root_tmp)
+                    lock = _acquire_nonblocking_file_lock(lock_path)
+                    os.makedirs(root_tmp, exist_ok=True)
+                else:
+                    root_tmp = tempfile.mkdtemp(prefix="datachain_duckdb_")
+                assert self.conn is not None
+                self.conn.execute(f"SET temp_directory = {sql_str_literal(root_tmp)}")
+                self._root_temp_dir = root_tmp
+                self._root_temp_lock = lock
+                self._root_temp_lock_path = lock_path
+                if not self.read_only:
+                    _cleanup_orphan_tmp_parquets(self.datasets_dir)
+                return root_tmp
+            except BaseException:
+                if root_tmp is not None:
+                    shutil.rmtree(root_tmp, ignore_errors=True)
+                _release_and_unlink_lock(lock, lock_path)
+                raise
 
     def search_path_sql(self) -> str:
         return ",".join(
@@ -993,9 +1113,21 @@ class DuckDBDatabaseEngine(DatabaseEngine):
             if (cached := self.metadata.tables.get(name)) is not None:
                 self.metadata.remove(cached)
 
-    def _tables_query(self, col: str, where: str = "", params: Any = None) -> list[Any]:
+    def _tables_query(
+        self, col: str, where: str = "", params: Sequence[str] | None = None
+    ) -> list[Any]:
+        if params is not None:
+            parts = where.split("?")
+            if len(parts) - 1 != len(params):
+                raise ValueError("Mismatched parameter count in _tables_query")
+            where = (
+                "".join(
+                    p + sql_str_literal(v) for p, v in zip(parts, params, strict=False)
+                )
+                + parts[-1]
+            )
         sql = f"SELECT {col} FROM duckdb_tables() WHERE schema_name = 'main'{where}"  # noqa: S608
-        return self.conn.execute(sql, params).fetchall()
+        return self.conn.execute(sql).fetchall()
 
     def _ensure_open(self) -> None:
         if (
@@ -1356,6 +1488,7 @@ class DuckDBDatabaseEngine(DatabaseEngine):
 
     def _execute_raw(self, sql: str, params: Any = None) -> Any:
         self._ensure_open()
+        self._root.ensure_spill_dir()
         call: tuple[Any, ...] = (sql,) if params is None else (sql, params)
         try:
             return self.conn.execute(*call)
@@ -1410,6 +1543,7 @@ class DuckDBDatabaseEngine(DatabaseEngine):
         need_count: bool = False,
     ) -> int | None:
         with self._root.lock:
+            self._root.ensure_spill_dir()
             ref = self.qualified_table_name(table_name)
             if not preserve_sys_ids:
                 sub = query.subquery()
@@ -1441,6 +1575,7 @@ class DuckDBDatabaseEngine(DatabaseEngine):
             f"TO {sql_str_literal(tmp_pq)} (FORMAT PARQUET, COMPRESSION ZSTD)"
         )
         with self._root.lock:
+            self._root.ensure_spill_dir()
             self._execute_raw(copy_sql, args[1] if len(args) == 2 else None)
 
     def claim_writer_no(self, parts_table_name: str) -> int:
@@ -1496,6 +1631,8 @@ class DuckDBDatabaseEngine(DatabaseEngine):
             (
                 AbstractWarehouse.UDF_TABLE_NAME_PREFIX,
                 AbstractWarehouse.TMP_TABLE_NAME_PREFIX,
+                "%",
+                "_",
             )
         ):
             self.ensure_checkpoint_db(create=False)
@@ -1622,6 +1759,7 @@ class DuckDBDatabaseEngine(DatabaseEngine):
             os.makedirs(os.path.dirname(dst_pq), exist_ok=True)
             _publish_no_clobber(old_pq, dst_pq)
             return
+        self._root.ensure_spill_dir()
         with parquet_publish_target(dst_pq) as tmp_pq:
             self.conn.execute(
                 f"COPY (SELECT * FROM {self.qualified_table_name(old_name)}) TO "  # noqa: S608
@@ -2019,6 +2157,35 @@ class DuckDBWarehouse(AbstractWarehouse):
         self._ensure_legacy_migrated(dataset, ver)
         return super().dataset_rows(dataset, version=version, column=column)
 
+    def dataset_table_preview(
+        self, table: "FromClause", limit: int
+    ) -> list[dict[str, Any]]:
+        preview_query = sa.select(table).limit(sa.literal_column(str(int(limit))))
+        codec = self.row_codec(preview_query.selected_columns)
+        col_keys = list(table.c.keys())
+        return [
+            dict(zip(col_keys, row, strict=True))
+            for row in codec.decode_rows(self.db.execute(preview_query))
+        ]
+
+    def dataset_version_info(
+        self,
+        dataset: DatasetRecord,
+        version: str,
+        *,
+        include_stats: bool,
+        preview_limit: int,
+    ) -> tuple[int | None, int | None, list[dict[str, Any]]]:
+        self._ensure_legacy_migrated(dataset, version)
+        table_name = self.dataset_table_name(dataset, version)
+        if not self.has_table(table_name):
+            raise TableMissingError(f"Table '{table_name}' not found")
+        table = self.dataset_table_for_version(dataset, version)
+        num_objects = size = None
+        if include_stats:
+            num_objects, size = self._dataset_stats_for_table(dataset, table)
+        return num_objects, size, self.dataset_table_preview(table, preview_limit)
+
     def dataset_stats(
         self, dataset: DatasetRecord, version: str
     ) -> tuple[int | None, int | None]:
@@ -2195,6 +2362,52 @@ class DuckDBWarehouse(AbstractWarehouse):
         if batch.num_rows:
             self.db._insert_registered(table.name, batch, batch.schema.names)
 
+    @staticmethod
+    def _needs_arrow(t: Table, cols: Sequence[str], data: Sequence[tuple]) -> bool:
+        return len(data) > _ARROW_INSERT_MIN_ROWS or any(
+            isinstance(t.c[n].type, dc_types.Array) for n in cols if n in t.c
+        )
+
+    def _insert_with_appender(
+        self, ref: str, cols: Sequence[str], data: Sequence[tuple]
+    ) -> bool:
+        try:
+            with self.db.conn.appender(ref, columns=list(cols)) as app:
+                app.append_rows(data)
+            return True
+        except (TypeError, ValueError, OverflowError) as exc:
+            logger.debug("Appender fallback for %s: %s", ref, exc)
+            return False
+        except Exception as exc:
+            if _is_duckdb_fallback_error(exc):
+                logger.debug("Appender fallback for %s: %s", ref, exc)
+                return False
+            raise
+
+    def _insert_with_literals(
+        self, ref: str, cols: Sequence[str], lit_rows: Sequence[str]
+    ) -> None:
+        names_sql = ", ".join(quote(c) for c in cols)
+        prefix = f"INSERT INTO {ref} ({names_sql}) VALUES "  # noqa: S608
+        for i in range(0, len(lit_rows), _LITERAL_INSERT_CHUNK_SIZE):
+            chunk = lit_rows[i : i + _LITERAL_INSERT_CHUNK_SIZE]
+            self.db.conn.execute(prefix + ", ".join(chunk))
+
+    def _insert_fallback(
+        self,
+        t: Table,
+        ref: str,
+        cols: Sequence[str],
+        data: Sequence[tuple],
+        batch: "pa.Table | None" = None,
+    ) -> None:
+        if batch is None and self._needs_arrow(t, cols, data):
+            batch = _rows_to_arrow_batch(t, cols, data)
+        if batch is not None:
+            self.db._insert_registered(t.name, batch, cols)
+        else:
+            self.db.executemany(_insert_sql(ref, cols), data)
+
     def insert_block(
         self,
         table: Table,
@@ -2209,27 +2422,52 @@ class DuckDBWarehouse(AbstractWarehouse):
         if ledger:
             assert parts is not None
             jobs.append((parts, LEDGER_COLUMNS, ledger))
-        prep = [
-            (
-                t,
-                cols,
-                data,
-                _rows_to_arrow_batch(t, cols, data)
-                if len(data) > _ARROW_INSERT_MIN_ROWS
-                or any(
-                    isinstance(t.c[n].type, dc_types.Array) for n in cols if n in t.c
+        active = [(t, cols, data) for t, cols, data in jobs if data]
+        if not active:
+            return
+        self.db._ensure_open()
+        has_appender = hasattr(self.db.conn, "appender")
+        cold_arrow = "pyarrow" not in sys.modules
+        appender_limit = _APPENDER_COLD_MAX_ROWS if cold_arrow else _APPENDER_MAX_ROWS
+        literal_limit = (
+            _LITERAL_INSERT_MAX_ROWS if cold_arrow else _ARROW_INSERT_MIN_ROWS
+        )
+        prep: list[tuple[Table, Sequence[str], Sequence[tuple], str, Any]] = []
+        for t, cols, data in active:
+            if (
+                has_appender
+                and cols
+                and len(data) <= appender_limit
+                and not any(_has_dict(v) for row in data for v in row)
+            ):
+                prep.append((t, cols, data, "appender", None))
+            elif (
+                not has_appender
+                and cols
+                and len(data) <= literal_limit
+                and (lit_rows := _format_literal_rows(data)) is not None
+            ):
+                prep.append((t, cols, data, "literal", lit_rows))
+            else:
+                batch = (
+                    _rows_to_arrow_batch(t, cols, data)
+                    if self._needs_arrow(t, cols, data)
+                    else None
                 )
-                else None,
-            )
-            for t, cols, data in jobs
-            if data
-        ]
+                mode = "arrow" if batch is not None else "exec"
+                prep.append((t, cols, data, mode, batch))
+
         with self.db.transaction():
-            for t, cols, data, batch in prep:
-                if batch is not None:
-                    self.db._insert_registered(t.name, batch, cols)
+            for t, cols, data, mode, payload in prep:
+                ref = self.db.qualified_table_name(t.name)
+                if mode == "appender":
+                    if not self._insert_with_appender(ref, cols, data):
+                        self._insert_fallback(t, ref, cols, data)
+                elif mode == "literal":
+                    self._insert_with_literals(ref, cols, payload)
+                elif mode == "arrow":
+                    self.db._insert_registered(t.name, payload, cols)
                 else:
-                    ref = self.db.qualified_table_name(t.name)
                     self.db.executemany(_insert_sql(ref, cols), data)
 
     def claim_writer_no(self, parts: Table) -> int:
@@ -2276,9 +2514,7 @@ class DuckDBWarehouse(AbstractWarehouse):
         if not self.db.is_managed_parquet_name(new_name):
             return super().rename_table(old_table, new_name)
         self.db.rename_table(old_table.name, new_name)
-        sel = self.db.managed_selectable(
-            new_name, column_types={c.name: c.type for c in old_table.columns}
-        )
+        sel = self.db.managed_selectable(new_name, columns=list(old_table.columns))
         assert sel is not None
         return cast("Table", sel)
 
@@ -2355,6 +2591,7 @@ class DuckDBWarehouse(AbstractWarehouse):
                 expr = f"CAST(NULL AS {ddl_type})"
             projections.append(f"{expr} AS {q_col}")
         os.makedirs(datasets_dir, exist_ok=True)
+        self.db._root.ensure_spill_dir()
         tmp_pq = _tmp_parquet_path(datasets_dir)
         lock_path = _tmp_lock_path(tmp_pq)
         lock = _acquire_nonblocking_file_lock(lock_path)

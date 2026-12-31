@@ -5,7 +5,7 @@ import re
 import sys
 import traceback
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from copy import copy
 from typing import TYPE_CHECKING, ClassVar
 from uuid import uuid4
@@ -116,6 +116,7 @@ class Session:
             client_config=client_config, in_memory=in_memory
         )
         self._cleanup_catalogs: list[Catalog] = [self.catalog]
+        self._temp_table_names: set[str] = set()
         Session._ALL_SESSIONS.add(self)
 
     def _with_catalog(self, catalog: "Catalog") -> "Session":
@@ -155,10 +156,21 @@ class Session:
             if Session.SESSION_CONTEXTS:
                 Session.SESSION_CONTEXTS.pop()
 
+    def _cleanup_temp_tables(self) -> None:
+        if not self._temp_table_names:
+            return
+        names = list(self._temp_table_names)
+        self._temp_table_names.clear()
+        for catalog in self._cleanup_catalogs:
+            with suppress(Exception):
+                with catalog.warehouse.clone(use_new_connection=True) as warehouse:
+                    warehouse.cleanup_tables(names)
+
     def _close(self) -> None:
         """Clean up this scope without changing the active session stack."""
         # Don't cleanup created versions on exception
         # Datasets should persist even if the session fails
+        self._cleanup_temp_tables()
         self._cleanup_temp_datasets()
         if self.is_new_catalog:
             self.catalog.metastore.close_on_exit()

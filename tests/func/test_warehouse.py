@@ -60,8 +60,7 @@ def test_dataset_insert_batch_size(test_session, warehouse, ignore_checkpoints):
 
     with patch.object(wh_cls, "insert_block", track_insert_block):
         dc.read_values(value=list(range(100)), session=test_session).save("values")
-        # 1 for seed row, 1 for read_values gen() output
-        assert row_insert_calls == 2
+        assert row_insert_calls == 1
         row_insert_calls = 0
 
         # Mapper

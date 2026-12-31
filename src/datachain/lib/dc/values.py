@@ -1,21 +1,86 @@
-from collections.abc import Iterator, Sequence
+import random
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
-from datachain.lib.convert.flatten import flatten_value
+import sqlalchemy as sa
+from attrs import evolve, field, frozen
+
+from datachain.error import RowEncodeError
+from datachain.lib.convert.flatten import classify_field, flatten_value, union_layout
 from datachain.lib.convert.values_to_tuples import values_to_tuples
 from datachain.lib.data_model import dict_to_data_model
-from datachain.lib.dc.records import create_records_dataset
-from datachain.lib.dc.utils import OutputType
+from datachain.lib.dc.records import _validate_schema
+from datachain.lib.dc.utils import OutputType, Sys
+from datachain.lib.settings import Settings
+from datachain.lib.signal_schema import SignalSchema, _resolve_compat_annotation
+from datachain.lib.udf import UdfError, output_value_error
+from datachain.lib.utils import assert_unique_export_columns
 from datachain.query import Session
+from datachain.query.dataset import DatasetQuery, Step, step_result
+from datachain.query.schema import DEFAULT_DELIMITER
+from datachain.telemetry import telemetry
 
 if TYPE_CHECKING:
-    from typing_extensions import ParamSpec
-
+    from datachain.catalog import Catalog
     from datachain.lib.data_model import DataType
+    from datachain.query.dataset import QueryGenerator, QueryState, StepResult
 
     from .datachain import DataChain
 
-    P = ParamSpec("P")
+
+@frozen(eq=False)
+class _ValuesStep(Step):
+    catalog: "Catalog"
+    rows_fn: Callable[[], Iterable[tuple]]
+    signal_schema: SignalSchema
+    columns: tuple[sa.Column, ...]
+    chunk: tuple[int, int] | None = None
+    _id: str = field(factory=lambda: uuid4().hex)
+
+    def with_chunk(self, index: int, total: int) -> "_ValuesStep":
+        return evolve(self, chunk=(index, total))
+
+    def apply(
+        self,
+        query_generator: "QueryGenerator",
+        temp_tables: list[str],
+        state: "QueryState",
+        **kwargs,
+    ) -> "StepResult":
+        warehouse = self.catalog.warehouse
+        table_name = warehouse.temp_table_name()
+        names = [c.name for c in self.columns]
+        ncols = len(names)
+        codec = warehouse.row_codec(self.columns)
+        table = warehouse.create_dataset_rows_table(table_name, columns=self.columns)
+        temp_tables.append(table_name)
+        rng = random.Random(self._id)  # noqa: S311
+
+        def _encode_rows() -> Iterator[tuple]:
+            for row in self.rows_fn():
+                if len(row) != ncols:
+                    raise UdfError(
+                        f"Expected {ncols} values for columns {names}, got {len(row)}"
+                    )
+                yield (*codec.encode(row), rng.getrandbits(63))
+
+        try:
+            warehouse.insert_stored_rows(table, [*names, "sys__rand"], _encode_rows())
+        except RowEncodeError as exc:
+            raise output_value_error(exc, names, self.signal_schema) from exc.__cause__
+
+        def _select(*cols):
+            q = sa.select(*cols).select_from(table)
+            if self.chunk is not None:
+                index, total = self.chunk
+                q = q.where(table.c.sys__id % total == index)
+            return q
+
+        return step_result(_select, table.columns)
+
+    def hash_inputs(self) -> str:
+        return f"{self._id}:{self.chunk}" if self.chunk is not None else self._id
 
 
 def read_values(
@@ -90,31 +155,42 @@ def read_values(
         chain.to_values("row.fib")  # [1, 2, 3]
         ```
     """
-    tuple_type, output, tuples = values_to_tuples(output, **fr_map)
-    if column:
-        rows = tuples if len(fr_map) > 1 else [(v,) for v in tuples]
-        # The UDF stores tuples as they are, so rows are flattened here.
-        tuples = [_flat_row(r, output) for r in rows]  # type: ignore[arg-type]
-        output = {column: dict_to_data_model(column, output)}  # type: ignore[arg-type]
+    from .datachain import DataChain
 
-    def _func_fr() -> Iterator[tuple_type]:  # type: ignore[valid-type]
-        yield from tuples
-
-    _func_fr.__name__ = "read_values"
-
-    # Seed for .gen() iteration. content_hash=None because hash_callable
-    # doesn't capture _func_fr's closure (which holds `tuples`) — auto-hashing
-    # the seed would collide every read_values() call saved under the same
-    # name. Drop this once hash_callable becomes closure-aware.
-    chain = create_records_dataset(
-        [{"seed": 0}],
-        schema={"seed": int},
-        content_hash=None,
-        session=session,
-        settings=settings,
-        in_memory=in_memory,
+    _, flat_schema, tuples = values_to_tuples(output, **fr_map)
+    flat_schema = {k: _resolve_compat_annotation(v) for k, v in flat_schema.items()}
+    needs_flatten = bool(column) or any(
+        union_layout(t) is not None or classify_field(t).is_model
+        for t in flat_schema.values()
     )
-    return chain.gen(_func_fr, output=output)
+    multi = len(fr_map) > 1
+
+    def _iter_rows() -> Iterable[tuple]:
+        raw = tuples if multi else ((v,) for v in tuples)
+        if needs_flatten:
+            return (_flat_row(r, flat_schema) for r in raw)
+        return raw
+
+    _validate_schema(flat_schema)
+    schema = (
+        {column: dict_to_data_model(column, flat_schema)} if column else flat_schema
+    )
+
+    session = Session.get(session, in_memory=in_memory)
+    signal_schema = SignalSchema(schema)
+    assert_unique_export_columns(
+        [c.split(DEFAULT_DELIMITER) for c in signal_schema.db_signals()],
+        DEFAULT_DELIMITER,
+    )
+    columns = tuple(
+        sa.Column(c.name, c.type)  # type: ignore[union-attr]
+        for c in signal_schema.db_signals(as_columns=True)
+    )
+    step = _ValuesStep(session.catalog, _iter_rows, signal_schema, columns)
+    query = DatasetQuery(steps=[step], session=session, in_memory=in_memory)
+    _settings = Settings(**settings) if settings else Settings()
+    telemetry.send_event_once("class", "datachain_init", source="temp")
+    return DataChain(query, _settings, SignalSchema({"sys": Sys}) | signal_schema)
 
 
 def _flat_row(values: tuple, output: dict[str, "DataType"]) -> tuple:

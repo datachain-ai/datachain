@@ -120,49 +120,52 @@ def _preflight_to_storage(
     check_collision = effective_placement in ("filepath", "fullpath")
     if check_filename_collision or has_inherited_deleted or check_collision:
         warehouse = chain._query.catalog.warehouse
-        subq = chain._query.apply_steps().select().subquery()
+        try:
+            subq = chain._query.apply_steps().select().subquery()
 
-        if check_filename_collision:
-            filename_path_col = path_col or schema.to_db_col(f"{signal}.path")
-            _check_filename_collisions(
-                warehouse, subq, subq.c[filename_path_col], output
-            )
+            if check_filename_collision:
+                filename_path_col = path_col or schema.to_db_col(f"{signal}.path")
+                _check_filename_collisions(
+                    warehouse, subq, subq.c[filename_path_col], output
+                )
 
-        if has_inherited_deleted and deleted_col and deleted_col in subq.c:
-            src_expr = (
-                subq.c[source_col]
-                if source_col and source_col in subq.c
-                else sqlalchemy.literal("")
-            )
-            pth_expr = (
-                subq.c[path_col]
-                if path_col and path_col in subq.c
-                else sqlalchemy.literal("")
-            )
-            stmt = (
-                sqlalchemy.select(src_expr, pth_expr)
-                .where(subq.c[deleted_col] == sqlalchemy.true())
-                .limit(1)
-            )
-            with safe_closing(warehouse.execute(stmt)) as rows:
-                if (deleted_row := next(iter(rows), None)) is not None:
-                    raise FileError(
-                        "object was deleted",
-                        deleted_row[0] or "",
-                        deleted_row[1] or "",
-                    )
+            if has_inherited_deleted and deleted_col and deleted_col in subq.c:
+                src_expr = (
+                    subq.c[source_col]
+                    if source_col and source_col in subq.c
+                    else sqlalchemy.literal("")
+                )
+                pth_expr = (
+                    subq.c[path_col]
+                    if path_col and path_col in subq.c
+                    else sqlalchemy.literal("")
+                )
+                stmt = (
+                    sqlalchemy.select(src_expr, pth_expr)
+                    .where(subq.c[deleted_col] == sqlalchemy.true())
+                    .limit(1)
+                )
+                with safe_closing(warehouse.execute(stmt)) as rows:
+                    if (deleted_row := next(iter(rows), None)) is not None:
+                        raise FileError(
+                            "object was deleted",
+                            deleted_row[0] or "",
+                            deleted_row[1] or "",
+                        )
 
-        if check_collision:
-            _check_to_storage_collisions(
-                warehouse,
-                subq,
-                schema,
-                signal,
-                output,
-                effective_placement,
-                source_col,
-                path_col,
-            )
+            if check_collision:
+                _check_to_storage_collisions(
+                    warehouse,
+                    subq,
+                    schema,
+                    signal,
+                    output,
+                    effective_placement,
+                    source_col,
+                    path_col,
+                )
+        finally:
+            chain._query.cleanup()
 
 
 def _resolve_local_output(

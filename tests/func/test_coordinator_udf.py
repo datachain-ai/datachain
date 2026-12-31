@@ -770,6 +770,8 @@ def slow(x: int) -> int:
         if worker_pid_file.exists():
             with contextlib.suppress(OSError):
                 os.kill(int(worker_pid_file.read_text()), signal.SIGKILL)
+        with test_session_tmpfile.catalog.warehouse.clone() as wh:
+            wh.cleanup_tables(wh.get_temp_table_names())
 
 
 def test_coordinator_udf_can_read_dataset_readonly(
@@ -793,7 +795,7 @@ def test_coordinator_udf_blocks_metastore_writes(
     test_session_tmpfile, coordinator_mode
 ):
     def try_write(x: int) -> int:
-        dc.read_values(v=[x]).save(f"illegal_write_{x}")
+        dc.read_records([{"v": x}], schema={"v": int}).save(f"illegal_write_{x}")
         return x
 
     with pytest.raises(

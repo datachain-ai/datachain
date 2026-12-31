@@ -934,6 +934,10 @@ def test_insert_block_arrow_roundtrip_all_types_and_fallback(tmp_path, mocker):
         encoded_rows = [codec.encode(r) for r in raw_rows]
         ledger = [(i, 0, i, i) for i in range(1, 25)]
 
+        from datachain.data_storage.warehouse import duckdb as ddb_mod
+
+        mocker.patch.object(ddb_mod, "_APPENDER_MAX_ROWS", 16)
+        mocker.patch.object(ddb_mod, "_APPENDER_COLD_MAX_ROWS", 16)
         reg_spy = mocker.spy(w.db, "_insert_registered")
         w.insert_block(tbl, col_names, encoded_rows, parts=parts, ledger=ledger)
         assert reg_spy.call_count == 2  # both bulk rows and bulk ledger used Arrow
@@ -1242,10 +1246,12 @@ def test_memory_limit_env_override_applies_to_duckdb_engine(tmp_path, monkeypatc
         (mem_setting,) = w1.db.conn.execute(
             "SELECT current_setting('memory_limit')"
         ).fetchone()
+        assert "MiB" in mem_setting and mem_setting.startswith("488.")
+        assert w1.db._root._root_temp_dir is None
+        w1.db._root.ensure_spill_dir()
         (tmp_setting,) = w1.db.conn.execute(
             "SELECT current_setting('temp_directory')"
         ).fetchone()
-        assert "MiB" in mem_setting and mem_setting.startswith("488.")
         assert tmp_setting and os.path.isdir(tmp_setting)
         assert tmp_setting.startswith(str(tmp_path / "tmp1"))
     finally:
@@ -1713,6 +1719,7 @@ def test_dead_pid_orphan_cleanup_on_open_and_gc_preserves_live_pid(tmp_path):
     cat = Catalog(ms, wh)
     try:
         wh.db._ensure_open()
+        wh.db._root.ensure_spill_dir()
         assert not dead_pq.exists()
         assert not dead_spill.exists()
         assert live_pq.exists()
@@ -2344,3 +2351,394 @@ def test_get_temp_table_names_does_not_create_checkpoint_db(tmp_path, monkeypatc
         assert not cp_dir.exists()
     finally:
         w.close_on_exit()
+
+
+def _local_duckdb_subprocess_env(tmp_path) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("DATACHAIN_")}
+    env["DATACHAIN_ROOT_DIR"] = str(tmp_path / "root")
+    env["DATACHAIN_NO_ANALYTICS"] = "1"
+    return env
+
+
+def test_insert_block_small_batch_no_arrow_pandas_import(tmp_path):
+    """Inserting 100 rows with diverse types (Array, Binary, DateTime, JSON, NaN)
+    via DuckDBWarehouse.insert_block must not import pyarrow or pandas."""
+    code = """
+import datetime, math, sys
+import sqlalchemy as sa
+from datachain.data_storage.warehouse.duckdb import DuckDBWarehouse
+from datachain.sql import types as dc_types
+
+wh = DuckDBWarehouse(in_memory=True)
+cols = [
+    sa.Column("i64", dc_types.Int64()),
+    sa.Column("u64", dc_types.UInt64()),
+    sa.Column("f64", dc_types.Float64()),
+    sa.Column("bin", dc_types.Binary()),
+    sa.Column("dt", dc_types.DateTime()),
+    sa.Column("j", dc_types.JSON()),
+    sa.Column("arr", dc_types.Array(dc_types.String())),
+    sa.Column("narr", dc_types.Array(dc_types.Array(dc_types.Int64()))),
+]
+tbl = wh.create_dataset_rows_table("t_small", columns=cols)
+dt_utc = datetime.datetime(2025, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc)
+dt_naive = datetime.datetime(2025, 1, 2, 3, 4, 5)
+rows = []
+for i in range(100):
+    if i == 0:
+        rows.append((
+            1, 0, (1 << 63) + 7, float("nan"), b"\\x00\\xff",
+            dt_utc, '{"k": 1}', ["a", "b"], [[1, 2], [3]],
+        ))
+    elif i == 1:
+        rows.append((2, None, None, float("inf"), None, None, None, None, None))
+    elif i == 2:
+        rows.append((3, -5, 0, float("-inf"), b"", dt_naive, "[]", [], []))
+    else:
+        rows.append((
+            i + 1, i, i, i * 0.5, f"b{i}".encode(),
+            dt_utc, f'{{"i": {i}}}', [f"s{i}"], [[i]],
+        ))
+
+col_names = ["sys__id", "i64", "u64", "f64", "bin", "dt", "j", "arr", "narr"]
+wh.insert_block(tbl, col_names, rows)
+assert "pyarrow" not in sys.modules, "pyarrow imported on small insert_block!"
+assert "pandas" not in sys.modules, "pandas imported on small insert_block!"
+
+fetched = list(wh.db.execute_str(
+    "SELECT sys__id, i64, u64, f64, bin, dt, j, arr, narr "
+    "FROM t_small ORDER BY sys__id"
+))
+assert len(fetched) == 100
+assert fetched[0][2] == (1 << 63) + 7
+assert math.isnan(fetched[0][3])
+assert fetched[0][4] == b"\\x00\\xff"
+assert fetched[0][5].replace(tzinfo=datetime.timezone.utc) == dt_utc
+assert fetched[0][6] == '{"k": 1}'
+assert fetched[0][7] == ["a", "b"]
+assert fetched[0][8] == [[1, 2], [3]]
+assert fetched[1][1] is None and math.isinf(fetched[1][3]) and fetched[1][3] > 0
+assert fetched[2][3] < 0 and math.isinf(fetched[2][3])
+assert fetched[2][4] == b"" and fetched[2][6] == "[]" and fetched[2][7] == []
+wh.close_on_exit()
+"""
+    res = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", code],
+        env=_local_duckdb_subprocess_env(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"stderr:\n{res.stderr}\nstdout:\n{res.stdout}"
+
+
+def test_read_values_small_batch_no_seed_no_arrow_pandas(tmp_path):
+    """read_values with 100 rows inserts directly without creating a seed
+    dataset/UDF or importing pyarrow/pandas, preserving full schema/output parity."""
+    code = """
+import importlib.util, sys
+import datachain as dc
+
+has_saas_plugin = importlib.util.find_spec("datachain_saas") is not None
+
+class Point(dc.DataModel):
+    x: int
+    y: int
+
+# 1. 100 scalar + list rows
+c1 = dc.read_values(
+    id=list(range(100)),
+    name=[f"n{i}" for i in range(100)],
+    tags=[[f"t{i}"] for i in range(100)],
+    opt=[None if i % 10 == 0 else i * 0.5 for i in range(100)],
+).save("vals_100")
+if not has_saas_plugin:
+    assert "pyarrow" not in sys.modules, "pyarrow imported by read_values!"
+assert "pandas" not in sys.modules, "pandas imported by read_values!"
+assert c1.count() == 100
+rows = c1.order_by("id").to_list("id", "name", "tags", "opt")
+assert rows[0] == (0, "n0", ["t0"], None)
+assert rows[99] == (99, "n99", ["t99"], 49.5)
+
+# Verify no seed temp dataset or udf_ tables exist
+tables = c1.session.catalog.warehouse.db.list_tables()
+assert not any(t.startswith("udf_") for t in tables), f"unexpected udf table: {tables}"
+
+# 2. DataModel + column nesting + empty input parity
+c2 = dc.read_values(pt=[Point(x=1, y=2), Point(x=3, y=4)])
+assert c2.to_list("pt.x", "pt.y") == [(1, 2), (3, 4)]
+
+c3 = dc.read_values(a=[1, 2], b=[True, False], column="row")
+assert c3.to_list("row.a", "row.b") == [(1, True), (2, False)]
+
+c4 = dc.read_values(empty=[])
+assert c4.count() == 0
+if not has_saas_plugin:
+    assert "pyarrow" not in sys.modules
+assert "pandas" not in sys.modules
+"""
+    res = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", code],
+        env=_local_duckdb_subprocess_env(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"stderr:\n{res.stderr}\nstdout:\n{res.stdout}"
+
+
+def test_lazy_spill_dir_created_on_write_and_cleaned_on_close(tmp_path):
+    """Spill dir is not created on metadata/read-only open, IS created on
+    COPY/write, and is removed on close_on_exit()."""
+    tmp_dir = tmp_path / "spill_tmp"
+    w = DuckDBWarehouse(
+        datasets_dir=str(tmp_path / "ds"),
+        checkpoints_dir=str(tmp_path / "cp"),
+        temp_dir=str(tmp_dir),
+    )
+    try:
+        # Simple open + metadata queries do NOT create spill dir or default to '.tmp'
+        w.db._ensure_open()
+        (tmp_setting,) = w.db.conn.execute(
+            "SELECT current_setting('temp_directory')"
+        ).fetchone()
+        assert tmp_setting == ""
+        assert w.db.has_table("nonexistent") is False
+        assert w.db.list_tables("ds_%") == []
+        assert w.db._root._root_temp_dir is None
+        assert not tmp_dir.exists()
+
+        # Writing a managed Parquet table (COPY) triggers lazy spill dir creation
+        tbl = w.create_dataset_rows_table("tmp_src", columns=[sa.Column("x", Int64())])
+        w.insert_block(tbl, ["sys__id", "x"], [(1, 10), (2, 20)])
+        w.rename_table(tbl, "ds_v_1")
+        spill = w.db._root._root_temp_dir
+        assert spill is not None and os.path.isdir(spill)
+        assert spill.startswith(str(tmp_dir))
+    finally:
+        w.close_on_exit()
+
+    assert w.db._root._root_temp_dir is None
+    assert not os.path.exists(spill)
+
+
+def test_read_query_spills_to_disk_under_low_memory_limit(tmp_path, monkeypatch):
+    """Read queries (dataset_rows_select / execute) lazily initialize the spill
+    dir so large sorts under a low DATACHAIN_DUCKDB_MEMORY_LIMIT spill to disk
+    instead of raising OutOfMemoryException, and clean up the spill dir on close."""
+    import duckdb
+
+    from datachain.data_storage import duckdb as ddb
+
+    n = 500_000
+    src_pq = tmp_path / "src_spill.parquet"
+    with duckdb.connect(":memory:") as gen:
+        gen.execute(
+            f"COPY ("  # noqa: S608
+            f"  SELECT {n} - i AS k, "
+            f"    i * 2 AS c1, i * 3 AS c2, i * 5 AS c3, i * 7 AS c4, "
+            f"    i * 11 AS c5, i * 13 AS c6, i * 17 AS c7, i * 19 AS c8 "
+            f"  FROM range({n}) t(i)"
+            f") TO '{src_pq}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+        )
+
+    _, _, c1, s1 = _make_duckdb_session(tmp_path)
+    try:
+        dc.read_parquet(str(src_pq), session=s1).save("spill_sort_ds")
+    finally:
+        s1._close()
+        c1.close()
+
+    monkeypatch.setenv(ddb._DUCKDB_MEMORY_LIMIT_ENV, "32MB")
+    cols = ("k", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8")
+
+    # 1. Fresh read session: order_by(...).to_iter(...) via dataset_rows_select()
+    spill_read_dir = tmp_path / "spill_read"
+    w2 = DuckDBWarehouse(
+        datasets_dir=str(tmp_path / "datasets"),
+        checkpoints_dir=str(tmp_path / "checkpoints"),
+        temp_dir=str(spill_read_dir),
+    )
+    c2 = Catalog(SQLiteMetastore(db_file=str(tmp_path / "meta.db")), w2)
+    s2 = Session("DuckSpillRead", catalog=c2)
+    try:
+        # Metadata probes + config must still stay lazy and NOT create spill dir
+        w2.db._ensure_open()
+        w2.db.conn.execute("SET threads = 1")
+        assert not w2.db.has_table("nonexistent") and w2.db.list_tables("ds_%")
+        assert w2.db._root._root_temp_dir is None and not spill_read_dir.exists()
+
+        it = dc.read_dataset("spill_sort_ds", session=s2).order_by("k").to_iter(*cols)
+        first_k = last_k = next(it)[0]
+        count = 1
+        for row in it:
+            last_k = row[0]
+            count += 1
+        assert (count, first_k, last_k) == (n, 1, n)
+
+        spill_read = w2.db._root._root_temp_dir
+        assert spill_read and os.path.isdir(spill_read)
+        assert spill_read.startswith(str(spill_read_dir))
+    finally:
+        s2._close()
+        c2.close()
+    assert w2.db._root._root_temp_dir is None and not os.path.exists(spill_read)
+
+    # 2. Fresh warehouse: direct db.execute() read query also spills and cleans up
+    spill_exec_dir = tmp_path / "spill_exec"
+    w3 = DuckDBWarehouse(
+        datasets_dir=str(tmp_path / "datasets"),
+        checkpoints_dir=str(tmp_path / "checkpoints"),
+        temp_dir=str(spill_exec_dir),
+    )
+    try:
+        w3.db._ensure_open()
+        w3.db.conn.execute("SET threads = 1")
+        ds_tables = w3.db.list_tables("ds_%")
+        assert len(ds_tables) == 1
+        assert w3.db._root._root_temp_dir is None and not spill_exec_dir.exists()
+
+        tbl = w3.get_table(ds_tables[0])
+        sorted_sub = (
+            sa.select(*(tbl.c[col] for col in cols)).order_by(tbl.c.k).subquery()
+        )
+        assert list(
+            w3.db.execute(sa.select(sa.func.count()).select_from(sorted_sub))
+        ) == [(n,)]
+
+        spill_exec = w3.db._root._root_temp_dir
+        assert spill_exec and os.path.isdir(spill_exec)
+        assert spill_exec.startswith(str(spill_exec_dir))
+    finally:
+        w3.close_on_exit()
+    assert w3.db._root._root_temp_dir is None and not os.path.exists(spill_exec)
+
+
+def test_read_values_chunk_hashability_and_validation(tmp_path):
+    from datachain.lib.udf import UdfError
+    from datachain.lib.utils import DataChainParamsError
+
+    class Point(dc.DataModel):
+        x: int
+        y: int
+
+    _, _, c, s = _make_duckdb_session(tmp_path)
+    try:
+        vals = list(range(40))
+        base = dc.read_values(x=vals, session=s)
+        assert isinstance(hash(base._query.steps[0]), int)
+
+        c0 = base.chunk(0, 2).to_values("x")
+        c1 = base.chunk(1, 2).to_values("x")
+        assert c0 and c1
+        assert set(c0).isdisjoint(set(c1))
+        assert sorted([*c0, *c1]) == vals
+
+        with pytest.raises(UdfError):
+            dc.read_values(a=[1], output={"a": Point}, session=s).to_list("a.x")
+
+        with pytest.raises(DataChainParamsError):
+            dc.read_values(a=[object()], output={"a": object}, column="row", session=s)
+    finally:
+        s._close()
+        c.close()
+
+
+def test_insert_block_raw_dict_and_literal_neg_zero_fallback(tmp_path):
+    import json as py_json
+    import math
+
+    from datachain.data_storage.warehouse.duckdb import _format_literal_rows
+    from datachain.sql.types import JSON, Float64
+
+    w = DuckDBWarehouse(in_memory=True)
+    try:
+        tbl_j = w.create_dataset_rows_table("t_json", columns=[sa.Column("j", JSON())])
+        w.insert_block(tbl_j, ["sys__id", "j"], [(1, {"a": 1, "b": "x"})])
+        (raw_json,) = next(w.db.execute_str("SELECT j FROM t_json"))
+        assert py_json.loads(raw_json) == {"a": 1, "b": "x"}
+
+        w.create_dataset_rows_table("t_float", columns=[sa.Column("f", Float64())])
+        lit_rows = _format_literal_rows([(1, -0.0), (2, 0.0)])
+        assert lit_rows is not None
+        w._insert_with_literals(
+            w.db.qualified_table_name("t_float"), ["sys__id", "f"], lit_rows
+        )
+        rows = list(w.db.execute_str("SELECT sys__id, f FROM t_float ORDER BY sys__id"))
+        assert rows[0][1] == 0.0 and math.copysign(1.0, rows[0][1]) < 0
+        assert rows[1][1] == 0.0 and math.copysign(1.0, rows[1][1]) > 0
+
+        # Conversion error in literal insert propagates cleanly
+        import duckdb
+
+        bad_lit = _format_literal_rows([(3, "not_a_float")])
+        assert bad_lit is not None
+        with pytest.raises(duckdb.ConversionException):
+            w._insert_with_literals(
+                w.db.qualified_table_name("t_float"), ["sys__id", "f"], bad_lit
+            )
+    finally:
+        w.close_on_exit()
+
+
+def test_list_tables_attaches_current_group_when_other_group_attached(tmp_path):
+    from types import SimpleNamespace
+
+    from datachain.query.session import Session
+
+    cp_dir = tmp_path / "cp"
+    w1 = DuckDBWarehouse(
+        datasets_dir=str(tmp_path / "ds"),
+        checkpoints_dir=str(cp_dir),
+        temp_dir=str(tmp_path / "tmp"),
+    )
+    prev_job = Session._CURRENT_JOB
+    try:
+        Session._CURRENT_JOB = SimpleNamespace(id="j1", run_group_id="rg_cur")
+        w1.create_udf_table([sa.Column("x", Int64())], name="udf_cur_tbl")
+    finally:
+        Session._CURRENT_JOB = prev_job
+        w1.close_on_exit()
+
+    w2 = DuckDBWarehouse(
+        datasets_dir=str(tmp_path / "ds"),
+        checkpoints_dir=str(cp_dir),
+        temp_dir=str(tmp_path / "tmp"),
+    )
+    try:
+        # Attach another group first, then list_tables under rg_cur
+        w2.db.ensure_checkpoint_db("rg_other", create=True)
+        Session._CURRENT_JOB = SimpleNamespace(id="j2", run_group_id="rg_cur")
+        assert "udf_cur_tbl" in w2.db.list_tables("udf_%")
+    finally:
+        Session._CURRENT_JOB = prev_job
+        w2.close_on_exit()
+
+
+def test_read_values_cleans_up_temp_tables(tmp_path):
+    _, w, c, s = _make_duckdb_session(tmp_path)
+    try:
+        assert dc.read_values(x=[1, 2, 3], session=s).to_values("x") == [1, 2, 3]
+        assert w.get_temp_table_names() == []
+
+        dc.read_values(x=[1, 2, 3], session=s).save("rv_clean")
+        assert w.get_temp_table_names() == []
+
+        # to_storage preflight collision check also cleans up temp tables
+        src_file = tmp_path / "a.txt"
+        src_file.write_text("hi", encoding="utf-8")
+        out_dir = tmp_path / "out_storage"
+        dc.read_values(
+            file=[dc.File(source=tmp_path.as_uri(), path="a.txt")],
+            session=s,
+        ).to_storage(out_dir.as_uri())
+        assert w.get_temp_table_names() == []
+
+        # Direct apply_steps() without cleanup() is still cleaned on session close
+        dc.read_values(x=[1, 2], session=s)._query.apply_steps()
+        assert len(w.get_temp_table_names()) == 1
+        s._close()
+        assert w.get_temp_table_names() == []
+    finally:
+        s._close()
+        c.close()

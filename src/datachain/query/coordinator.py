@@ -227,6 +227,32 @@ class _WorkerMetastore:
                     self._real.close_on_exit()
                 self._real = None
 
+    def get_project(
+        self,
+        name: str,
+        namespace_name: str,
+        *,
+        create: bool = False,
+        **kwargs: Any,
+    ) -> Any:
+        ro = self._open_ro()
+        try:
+            return ro.get_project(name, namespace_name, create=False, **kwargs)
+        except Exception:
+            if create:
+                raise DataChainError(
+                    "Write metastore/dataset operations are not available inside "
+                    "parallel UDF workers"
+                ) from None
+            raise
+
+    @property
+    def default_project(self) -> Any:
+        ro = self._open_ro()
+        return self.get_project(
+            ro.default_project_name, ro.default_namespace_name, create=True
+        )
+
     def __getattr__(self, name: str) -> Any:
         if name.startswith("__") and name.endswith("__"):
             raise AttributeError(name)

@@ -2493,7 +2493,7 @@ class SQLCount(SQLClause):
         return set()
 
     def apply_sql_clause(self, query):
-        return sqlalchemy.select(f.count(1)).select_from(query.subquery())
+        return sqlalchemy.select(f.count()).select_from(query.subquery())
 
 
 @frozen
@@ -3384,44 +3384,48 @@ class DatasetQuery:
         # Stage flags reset at the start of every apply_steps run; they only
         # describe the in-flight query under construction here.
         state = QueryState(self.catalog.warehouse)
-        for i, step in enumerate(query.steps):
-            is_external_reader = step is external_reader
-            step_checkpoints = self.checkpoints_enabled and not is_external_reader
-            hash_input = _hash
-            later_steps = query.steps[i + 1 :]
-            step = narrow_step(step, later_steps, table=self.table)
-            if is_external_reader:
-                assert isinstance(step, RowGenerator)
-                scan_hash: str = cast("Any", step.udf.inner).external_scan_hash()
-                hasher.update(scan_hash.encode("utf-8"))
-            else:
-                hasher.update(step.hash().encode("utf-8"))
-            _hash = hasher.hexdigest()
-            hash_output = _hash
+        try:
+            for i, step in enumerate(query.steps):
+                is_external_reader = step is external_reader
+                step_checkpoints = self.checkpoints_enabled and not is_external_reader
+                hash_input = _hash
+                later_steps = query.steps[i + 1 :]
+                step = narrow_step(step, later_steps, table=self.table)
+                if is_external_reader:
+                    assert isinstance(step, RowGenerator)
+                    scan_hash: str = cast("Any", step.udf.inner).external_scan_hash()
+                    hasher.update(scan_hash.encode("utf-8"))
+                else:
+                    hasher.update(step.hash().encode("utf-8"))
+                _hash = hasher.hexdigest()
+                hash_output = _hash
 
-            native_res = (
-                None
-                if is_external_reader
-                else step.try_native_apply(
-                    result,
-                    later_steps,
-                    query=self,
-                    temp_tables=temp_tables,
-                    sys_observable=uses_sys or resolved,
+                native_res = (
+                    None
+                    if is_external_reader
+                    else step.try_native_apply(
+                        result,
+                        later_steps,
+                        query=self,
+                        temp_tables=temp_tables,
+                        sys_observable=uses_sys or resolved,
+                    )
                 )
-            )
 
-            result = native_res or step.apply(
-                result.query_generator,
-                temp_tables,
-                state,
-                hash_input=hash_input,
-                hash_output=hash_output,
-                checkpoints_enabled=step_checkpoints,
-            )
-            self.dependencies.update(result.dependencies)
-            if native_res is not None or step.resets_query_state_after_apply:
-                state.reset()
+                result = native_res or step.apply(
+                    result.query_generator,
+                    temp_tables,
+                    state,
+                    hash_input=hash_input,
+                    hash_output=hash_output,
+                    checkpoints_enabled=step_checkpoints,
+                )
+                self.dependencies.update(result.dependencies)
+                if native_res is not None or step.resets_query_state_after_apply:
+                    state.reset()
+        finally:
+            if temp_tables:
+                self.session._temp_table_names.update(temp_tables)
 
         return result.query_generator
 
@@ -3470,6 +3474,7 @@ class DatasetQuery:
             metastore.cleanup_tables(self.temp_table_names)
         with self.catalog.warehouse.clone(use_new_connection=True) as warehouse:
             warehouse.cleanup_tables(self.temp_table_names)
+        self.session._temp_table_names.difference_update(self.temp_table_names)
         self.temp_table_names = []
 
     def db_results(self, row_factory=None, **kwargs):
