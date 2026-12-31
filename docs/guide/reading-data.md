@@ -571,6 +571,8 @@ records = [{"name": "Alice", "age": 30}, {"name": "Bob", "age": 25}]
 chain = dc.read_records(records, schema={"name": str, "age": int})
 ```
 
+`read_pandas()` and `read_values()` ingest scalar, `bytes`, and flat `list[scalar]` columns directly via Apache Arrow without launching a UDF worker, falling back to Python for unsupported shapes (such as `DataModel` or nested lists).
+
 ## Merging External Metadata
 
 The most common real-world pattern: files live in storage, metadata lives in a sidecar format. Read both sources as chains and merge on a shared key.

@@ -1444,6 +1444,16 @@ class DuckDBDatabaseEngine(DatabaseEngine):
         ).fetchall()
         return int(rows[0][0]) if rows and rows[0][0] is not None else 0
 
+    @contextmanager
+    def _registered(self, obj: Any) -> Iterator[str]:
+        tmp_view = f"__dc_reg_{uuid4().hex[:12]}"
+        self.conn.register(tmp_view, obj)
+        try:
+            yield tmp_view
+        finally:
+            with suppress(Exception):
+                self.conn.unregister(tmp_view)
+
     def _insert_registered(
         self,
         table_name: str,
@@ -1469,17 +1479,12 @@ class DuckDBDatabaseEngine(DatabaseEngine):
                     insert_cols.append("sys__rand")
             if not insert_cols:
                 return
-            tmp_view = f"__dc_reg_{uuid4().hex[:12]}"
-            self.conn.register(tmp_view, obj)
-            try:
-                cols_sql = ", ".join(quote(c) for c in insert_cols)
+            cols_sql = ", ".join(quote(c) for c in insert_cols)
+            with self._registered(obj) as tmp_view:
                 self.conn.execute(
                     f"INSERT INTO {tbl_ref} ({cols_sql}) "  # noqa: S608
                     f"SELECT {', '.join(select_exprs)} FROM {quote(tmp_view)}"
                 )
-            finally:
-                with suppress(Exception):
-                    self.conn.unregister(tmp_view)
 
     @classmethod
     def compile_to_args(
@@ -1615,6 +1620,23 @@ class DuckDBDatabaseEngine(DatabaseEngine):
         with self._root.lock:
             self._root.ensure_spill_dir()
             self._execute_raw(copy_sql, args[1] if len(args) == 2 else None)
+
+    def copy_arrow_to_parquet(
+        self,
+        dst_pq: str,
+        arrow_table: "pa.Table",
+        projections_sql: str,
+    ) -> None:
+        with self._root.lock:
+            self._ensure_open()
+            with self._registered(arrow_table) as tmp_view:
+                with parquet_publish_target(dst_pq) as tmp_pq:
+                    self.conn.execute(
+                        f"COPY (SELECT {projections_sql} "  # noqa: S608
+                        f"FROM {quote(tmp_view)} AS __dc_src) "
+                        f"TO {sql_str_literal(tmp_pq)} "
+                        "(FORMAT PARQUET, COMPRESSION ZSTD)"
+                    )
 
     def claim_writer_no(self, parts_table_name: str) -> int:
         with self._root.lock:
@@ -2019,6 +2041,7 @@ class DuckDBWarehouse(AbstractWarehouse):
     supports_local_native_export: bool = True
     supports_single_pass_native_copy: bool = True
     supports_arrow_export: bool = True
+    supports_arrow_ingestion: bool = True
 
     def can_single_pass_copy(self, *, save: bool = False) -> bool:
         return bool(self.supports_single_pass_native_copy) and (
@@ -2607,6 +2630,66 @@ class DuckDBWarehouse(AbstractWarehouse):
         with self.clone(use_new_connection=True) as wh:
             return wh.db.execute_arrow(query)
 
+    def _build_parquet_projections(
+        self,
+        columns: Sequence[sa.Column],
+        source_names: set[str],
+        *,
+        preserve_sys_ids: bool = False,
+    ) -> str:
+        target_cols = self.schema.dataset_row_cls.new_table(
+            "__dc_stage", columns=columns
+        ).columns
+        self._check_case_insensitive_columns(list(target_cols))
+        type_compiler = self.db.dialect.type_compiler_instance
+        projections: list[str] = []
+        for col in target_cols:
+            ddl_type = type_compiler.process(col.type)
+            q_col = quote(col.name)
+            if col.name == "sys__id" and not (
+                preserve_sys_ids and "sys__id" in source_names
+            ):
+                expr = f"CAST(row_number() OVER () AS {ddl_type})"
+            elif col.name == "sys__rand" and "sys__rand" not in source_names:
+                expr = f"CAST({RAND_INT_SQL} AS {ddl_type})"
+            elif col.name in source_names:
+                expr = f"CAST(__dc_src.{q_col} AS {ddl_type})"
+            else:
+                expr = f"CAST(NULL AS {ddl_type})"
+            projections.append(f"{expr} AS {q_col}")
+        return ", ".join(projections)
+
+    def create_dataset_from_arrow(
+        self,
+        table_name: str,
+        columns: Sequence[sa.Column],
+        arrow_table: "pa.Table",
+    ) -> None:
+        dst_pq = self.db.parquet_path_for_table(table_name)
+        if dst_pq is not None:
+            projections_sql = self._build_parquet_projections(
+                columns, set(arrow_table.column_names)
+            )
+            self.db.copy_arrow_to_parquet(dst_pq, arrow_table, projections_sql)
+            return
+
+        staging_table = self.create_dataset_rows_table(
+            self.temp_table_name(), columns=columns
+        )
+        try:
+            if arrow_table.num_rows:
+                self.db._insert_registered(
+                    staging_table.name,
+                    arrow_table,
+                    arrow_table.column_names,
+                    add_sys_cols=True,
+                )
+            self.rename_table(staging_table, table_name)
+        except BaseException:
+            with suppress(Exception):
+                self.drop_table(staging_table, if_exists=True)
+            raise
+
     def dataset_rows_select(
         self, query: "Select", **kwargs
     ) -> Generator[Sequence[Any], None, None]:
@@ -2704,27 +2787,11 @@ class DuckDBWarehouse(AbstractWarehouse):
             return super().stage_dataset_from_query(
                 query, columns, preserve_sys_ids=preserve_sys_ids
             )
-        target_cols = self.schema.dataset_row_cls.new_table(
-            "__dc_stage", columns=columns
-        ).columns
-        self._check_case_insensitive_columns(list(target_cols))
-        selected_names = {c.name for c in query.selected_columns}
-        type_compiler = self.db.dialect.type_compiler_instance
-        projections: list[str] = []
-        for col in target_cols:
-            ddl_type = type_compiler.process(col.type)
-            q_col = quote(col.name)
-            if col.name == "sys__id" and not (
-                preserve_sys_ids and "sys__id" in selected_names
-            ):
-                expr = f"CAST(row_number() OVER () AS {ddl_type})"
-            elif col.name == "sys__rand" and "sys__rand" not in selected_names:
-                expr = f"CAST({RAND_INT_SQL} AS {ddl_type})"
-            elif col.name in selected_names:
-                expr = f"CAST(__dc_src.{q_col} AS {ddl_type})"
-            else:
-                expr = f"CAST(NULL AS {ddl_type})"
-            projections.append(f"{expr} AS {q_col}")
+        projections_sql = self._build_parquet_projections(
+            columns,
+            {c.name for c in query.selected_columns},
+            preserve_sys_ids=preserve_sys_ids,
+        )
         os.makedirs(datasets_dir, exist_ok=True)
         self.db._root.ensure_spill_dir()
         tmp_pq = _tmp_parquet_path(datasets_dir)
@@ -2733,7 +2800,7 @@ class DuckDBWarehouse(AbstractWarehouse):
 
         def _do_copy() -> None:
             self.db.copy_query_to_file(
-                query, ", ".join(projections), tmp_pq, "PARQUET", "COMPRESSION ZSTD"
+                query, projections_sql, tmp_pq, "PARQUET", "COMPRESSION ZSTD"
             )
 
         try:

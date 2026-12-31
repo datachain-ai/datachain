@@ -38,7 +38,7 @@ Never use: `from datachain import File, C, func`
 - `dc.read_dataset("name", version="1.0.0")` -- an explicit saved version
 - `dc.register_dataset("logs", "s3://bucket/logs/*.parquet")` or `datachain dataset register logs "s3://bucket/logs/*.parquet"` -- existing files as a dataset version, without copying
 - `datachain dataset describe NAME --json` -- recorded schema, versions, lineage and code; metadata only
-- `dc.read_pandas(df)`, `dc.read_hf("dataset")` -- in-memory sources
+- `dc.read_pandas(df)`, `dc.read_values(...)`, `dc.read_hf("dataset")` -- in-memory sources
 
 ### Transform data
 - `.filter(dc.C("col") > value)` -- filter saved rows in the database
