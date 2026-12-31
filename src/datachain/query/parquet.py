@@ -25,7 +25,7 @@ from fsspec.implementations.local import LocalFileSystem
 from sqlalchemy.sql.selectable import Select
 
 from datachain.data_storage.codec import to_json_text
-from datachain.error import DataChainError
+from datachain.error import NativeScanDeclined
 from datachain.lib.arrow_native import (
     FileScanColumn,
     FileScanPlan,
@@ -319,19 +319,6 @@ def _check_csv_headers(files: Sequence["FileScanFile"], plan: FileScanPlan) -> N
     for pf in probe_files:
         if not pf.is_remote:
             check(pf)
-
-
-class NativeScanDeclined(DataChainError):  # noqa: N818
-    """Raised when ``native_scan='require'`` and a file scan cannot run natively."""
-
-    def __init__(
-        self, reasons: Sequence[str], *, runtime_failure: bool = False
-    ) -> None:
-        self.reasons = tuple(reasons) or ("not eligible for native file scan",)
-        self.runtime_failure = runtime_failure
-        super().__init__(
-            "Native scan required but declined: " + "; ".join(self.reasons)
-        )
 
 
 _SUPPRESS_REMOTE_SCAN_WARNING: contextvars.ContextVar[bool] = contextvars.ContextVar(

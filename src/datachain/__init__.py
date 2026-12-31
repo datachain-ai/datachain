@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     from datachain.error import (
         DataChainError,
         DataChainSkipException,
+        NativeScanDeclined,
         SchemaDriftError,
     )
     from datachain.lib.data_model import DataModel, DataType, is_chain_type
@@ -126,6 +127,7 @@ _LAZY = {
     "McapMessage": "datachain.lib.mcap:McapMessage",
     "McapSlice": "datachain.lib.mcap:McapSlice",
     "ModelStore": "datachain.lib.model_store:ModelStore",
+    "NativeScanDeclined": "datachain.error:NativeScanDeclined",
     "RldsEpisode": "datachain.lib.rlds:RldsEpisode",
     "SchemaDriftError": "datachain.error:SchemaDriftError",
     "Session": "datachain.query.session:Session",
@@ -215,6 +217,7 @@ __all__ = [
     "McapMessage",
     "McapSlice",
     "ModelStore",
+    "NativeScanDeclined",
     "RldsEpisode",
     "SchemaDriftError",
     "Session",

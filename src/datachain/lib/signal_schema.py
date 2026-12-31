@@ -1472,33 +1472,57 @@ class SignalSchema:
         Returns DB columns as strings or Column objects with proper types
         Optionally, it can filter results by specific object, returning only his signals
         """
-
-        signals = [
-            DEFAULT_DELIMITER.join(path)
-            if not as_columns
-            else Column(
-                DEFAULT_DELIMITER.join(path), self._db_leaf_sql_type(path, _type)
-            )
-            for path, _type, has_subtree, _ in self.get_flat_tree(
-                include_hidden=include_hidden, include_sentinels=include_sentinels
-            )
-            if not has_subtree
-        ]
-
+        pairs = self.db_signal_types(
+            include_hidden=include_hidden,
+            include_sentinels=include_sentinels,
+            strict=as_columns,
+        )
         if name:
-            name = self.to_db_col(name)
-
-            def _raw(s: "str | Column") -> str:
-                # Column.name, not str(Column) — the latter quotes mixed-case names
-                return s.name if isinstance(s, Column) else s
-
-            signals = [
-                s
-                for s in signals
-                if _raw(s) == name or _raw(s).startswith(f"{name}{DEFAULT_DELIMITER}")
+            prefix = self.to_db_col(name)
+            pairs = [
+                (n, t)
+                for n, t in pairs
+                if n == prefix or n.startswith(f"{prefix}{DEFAULT_DELIMITER}")
             ]
+        return [Column(n, t) for n, t in pairs] if as_columns else [n for n, _ in pairs]
 
-        return signals  # type: ignore[return-value]
+    def db_signal_types(
+        self,
+        *,
+        parent_schema: "SignalSchema | None" = None,
+        include_hidden: bool = True,
+        include_sentinels: bool = False,
+        strict: bool = False,
+    ) -> list[tuple[str, Any]]:
+        """Return ``(db_col_name, sql_type_instance_or_None)`` for every leaf."""
+        from datachain.sql import types as dc_types
+
+        null_schema = parent_schema or self
+        result: list[tuple[str, Any]] = []
+        for path, typ, has_subtree, _ in self.get_flat_tree(
+            include_hidden=include_hidden, include_sentinels=include_sentinels
+        ):
+            if has_subtree:
+                continue
+            name = DEFAULT_DELIMITER.join(path)
+            try:
+                sql_t = self._db_leaf_sql_type(path, typ)
+            except TypeError:
+                if strict:
+                    raise
+                sql_t = None
+            if sql_t is str:
+                sql_t = dc_types.String()
+            elif isinstance(sql_t, type):
+                sql_t = sql_t()
+            if (
+                isinstance(sql_t, dc_types.SQLType)
+                and not sql_t.dc_nullable
+                and null_schema.is_nullable_column(name, typ)
+            ):
+                sql_t = dc_types.SQLType.as_nullable(sql_t)
+            result.append((name, sql_t))
+        return result
 
     def user_signals(
         self,
