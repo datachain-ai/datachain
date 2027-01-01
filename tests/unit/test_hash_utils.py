@@ -181,6 +181,19 @@ def test_lambda_same_hash(func):
     assert h1 == h2  # same object produces same hash
 
 
+@pytest.mark.parametrize("include_body", [True, False])
+def test_lambda_hash_includes_constants(include_body):
+    first = hash_callable(lambda x: x + 1, include_body=include_body)
+    assert first == hash_callable(lambda x: x + 1, include_body=include_body)
+    assert first != hash_callable(lambda x: x + 2, include_body=include_body)
+
+
+def test_lambda_hash_includes_nested_constants():
+    first = hash_callable(lambda xs: any(x in {"a", "b"} for x in xs))
+    assert first == hash_callable(lambda xs: any(x in {"a", "b"} for x in xs))
+    assert first != hash_callable(lambda xs: any(x in {"a", "c"} for x in xs))
+
+
 def test_lambda_different_hashes():
     h1 = hash_callable(lambda1)
     h2 = hash_callable(lambda2)

@@ -277,6 +277,32 @@ def test_different_function_name_no_partial_continuation(test_session):
     assert len(processed) == 6
 
 
+def test_lambda_literal_change_invalidates_completed_map(nums_dataset):
+    first = nums_dataset.map(result=lambda num: num + 1, output=int).save("plus_one")
+    second = nums_dataset.map(result=lambda num: num + 2, output=int).save("plus_two")
+
+    assert sorted(first.to_values("result")) == [2, 3, 4, 5, 6, 7]
+    assert sorted(second.to_values("result")) == [3, 4, 5, 6, 7, 8]
+
+
+def test_lambda_literal_change_invalidates_partial_map(nums_dataset):
+    chain = nums_dataset.settings(batch_size=1)
+    processed = []
+
+    def process(num):
+        processed.append(num)
+        if len(processed) == 4:
+            raise RuntimeError("Simulated failure")
+        return num
+
+    with pytest.raises(RuntimeError, match="Simulated failure"):
+        chain.map(result=lambda num: process(num) + 1, output=int).save("results")
+
+    reset_session_job_state()
+    result = chain.map(result=lambda num: process(num) + 2, output=int).save("results")
+    assert sorted(result.to_values("result")) == [3, 4, 5, 6, 7, 8]
+
+
 def test_lambda_change_no_partial_continuation(test_session):
     processed = []
 

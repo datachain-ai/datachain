@@ -3,6 +3,7 @@ import inspect
 import logging
 import textwrap
 from collections.abc import Sequence
+from types import CodeType
 from typing import TypeAlias, TypeVar
 from uuid import uuid4
 
@@ -87,6 +88,17 @@ def hash_column_elements(columns: ColumnLike | Sequence[ColumnLike]) -> str:
     return hashlib.sha256(json_str.encode("utf-8")).hexdigest()
 
 
+def _lambda_constant_key(value: object) -> object:
+    # Nested code objects include an address and source location in their repr.
+    if isinstance(value, CodeType):
+        return {"code": value.co_code, "consts": _lambda_constant_key(value.co_consts)}
+    if isinstance(value, tuple):
+        return tuple(map(_lambda_constant_key, value))
+    if isinstance(value, frozenset):
+        return sorted(map(_lambda_constant_key, value), key=repr)
+    return value
+
+
 def hash_callable(func, include_body: bool = True):
     """
     Calculate a deterministic hash from a callable.
@@ -95,15 +107,15 @@ def hash_callable(func, include_body: bool = True):
     - **include_body=True** (default):
         - **Named functions** (def): Uses source code via inspect.getsourcelines()
           → Produces stable hashes across Python versions and sessions
-        - **Lambdas**: Uses bytecode (func.__code__.co_code)
+        - **Lambdas**: Uses bytecode and constants
           → Stable within same Python runtime, may differ across Python versions
         - **Callable objects** (with __call__): Extracts and hashes the __call__ method
     - **include_body=False**:
         - **Named functions**: Uses __module__ + __qualname__ (identity, body
           ignored). Module is included to distinguish functions with the same
           qualname defined in different modules.
-        - **Lambdas**: Still hashed by bytecode — they share the name "<lambda>"
-          and have no meaningful identity without their body.
+        - **Lambdas**: Still hashed by bytecode and constants since they
+          share the name "<lambda>".
 
     __name__ and __defaults__ are always included.
 
@@ -133,7 +145,7 @@ def hash_callable(func, include_body: bool = True):
         func: A callable object (function, lambda, method, or object with __call__)
         include_body: If False, hash the function identity (__module__ +
             __qualname__) instead of its body. Lambdas always hash their
-            bytecode regardless.
+            bytecode and constants regardless.
 
     Returns:
         str: SHA256 hexdigest of the callable's code and metadata. For unhashable
@@ -151,7 +163,7 @@ def hash_callable(func, include_body: bool = True):
         >>> hash_callable(my_func, include_body=False)  # Uses __module__ + __qualname__
         'xyz789...'
 
-        >>> hash_callable(lambda x: x * 2)  # Uses bytecode
+        >>> hash_callable(lambda x: x * 2)  # Uses bytecode and constants
         'def456...'
 
         >>> class MyCallable:
@@ -176,9 +188,8 @@ def hash_callable(func, include_body: bool = True):
         is_lambda = False
 
     if is_lambda:
-        # Lambdas: always use bytecode — no meaningful name-based identity.
         try:
-            payload = func.__code__.co_code
+            payload = repr(_lambda_constant_key(func.__code__))
         except AttributeError:
             # Unlikely for lambdas, but handle it just in case
             logger.warning("Cannot hash lambda %r. Returning random hash.", func)
