@@ -12,8 +12,8 @@ from datachain.query.parquet import NativeScanDeclined
 
 @pytest.fixture(autouse=True)
 def _require_native_jsonl(test_session):
-    if "jsonl" not in test_session.catalog.warehouse.supported_native_formats:
-        pytest.skip("Warehouse does not support native JSONL ingestion")
+    if not test_session.catalog.warehouse.supports_local_native_scan:
+        pytest.skip("Warehouse does not support local native JSONL ingestion")
 
 
 class _Event(dc.DataModel):
