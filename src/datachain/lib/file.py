@@ -759,6 +759,7 @@ class File(DataModel):
         """Open the file and return a file-like object.
 
         Supports both read ("rb", "r") and write modes (e.g. "wb", "w", "ab").
+        Text mode defaults to UTF-8. Pass ``encoding`` to select another encoding.
         When opened in a write mode, metadata is refreshed after closing.
 
         Reads always consult the cache (hit → local, miss → remote stream);
@@ -878,6 +879,7 @@ class File(DataModel):
             for k, v in (open_kwargs or {}).items()
             if k in self._TEXT_WRAPPER_ALLOWED
         }
+        text_kwargs.setdefault("encoding", "utf-8")
         wrapper = io.TextIOWrapper(f, **text_kwargs)
         try:
             yield wrapper
@@ -939,7 +941,10 @@ class File(DataModel):
         options = open_kwargs.keys() - set(self._TEXT_WRAPPER_ALLOWED)
         if self._catalog is None or not own or options:
             return None
-        io.TextIOWrapper(io.BytesIO(), **open_kwargs)  # its errors before a download
+        if open_kwargs:
+            # Validate text options before downloading any data.
+            with self._wrap_text(io.BytesIO(), "r", open_kwargs=open_kwargs):
+                pass
         with (
             self._open_checked_read() as f,
             self._wrap_text(f, "r", open_kwargs=open_kwargs) as stream,
@@ -952,7 +957,7 @@ class File(DataModel):
             return stream.read(length)
 
     def read_text(self, **open_kwargs):
-        """Return file contents decoded as text.
+        """Return file contents decoded as text (UTF-8 by default).
 
         **open_kwargs : Any
             Extra keyword arguments forwarded to ``open(mode="r", ...)``
@@ -1744,7 +1749,7 @@ _FILE_ROW_FIELDS_SET = frozenset(FileRow._fields)
 
 
 class TextFile(File):
-    """`DataModel` for reading text files."""
+    """`DataModel` for text files. Reads and writes default to UTF-8."""
 
     @contextmanager
     def open(
