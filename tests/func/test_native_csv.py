@@ -1219,3 +1219,40 @@ def test_read_csv_wide_projection_count_matches_to_list(tmp_path, test_session):
     ).filter(dc.C("c1") == "v0_1")
     assert chain_off.count() == 0
     assert len(chain_off.to_list()) == 0
+
+
+@pytest.mark.parametrize("mode", ["auto", "off"])
+def test_native_csv_schema_drift_and_deferred_conflicts(tmp_path, test_session, mode):
+    from datachain.lib.dc.utils import DatasetPrepareError
+
+    d = tmp_path / "csv_conflict"
+    d.mkdir()
+    (d / "1.csv").write_text("good,bad\n1,10\n", encoding="utf-8")
+    (d / "2.csv").write_text("good,bad\n2,hello\n", encoding="utf-8")
+
+    chain = dc.read_csv(
+        d.as_uri(), source=False, session=test_session, settings={"native_scan": mode}
+    )
+    assert chain.count() == 2
+    assert chain.select("good").order_by("good").to_list("good") == [(1,), (2,)]
+    with pytest.raises(DatasetPrepareError, match="bad"):
+        chain.to_list()
+
+    # Single CSV where column b is inferred as int64 from the first block, then
+    # has a non-int value in a later block: count() picks one clean column and
+    # must not fail converting b.
+    bad_later = tmp_path / "bad_later.csv"
+    n_valid = 270_000
+    bad_later.write_text(
+        "a,b\n" + "1,2\n" * n_valid + "3,oops\n",
+        encoding="utf-8",
+    )
+    assert (
+        dc.read_csv(
+            bad_later.as_uri(),
+            source=False,
+            session=test_session,
+            settings={"native_scan": "off"},
+        ).count()
+        == n_valid + 1
+    )

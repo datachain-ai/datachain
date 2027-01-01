@@ -94,6 +94,8 @@ code = gen_datamodel_code("s3://bucket/data.json", jmespath="images")
 
 Parquet and Lance read only the columns your chain needs. Use `.select()` (or `.select_except()`) to pick columns lazily; DataChain pushes the projection down to the reader. CSV and JSON still read the whole file, but DataChain writes only the needed columns to its database.
 
+Across multiple Parquet, Lance, or CSV files, compatible numeric types (such as `int32` and `int64`, or `float32` and `float64`) are widened automatically. Columns with conflicting types (such as `int64` and `string`) only fail if your query actually reads them—projecting them out with `.select()` or `.select_except()` succeeds.
+
 All columns are read when:
 
 - you pass `output` or `column` to a CSV, Parquet or Lance read;

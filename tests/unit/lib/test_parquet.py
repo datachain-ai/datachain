@@ -72,7 +72,7 @@ def test_read_parquet_select_reads_only_selected_columns(
     assert spy.call_count == 1
     assert prefetch.call_count == 0
     assert chain.count() == 2
-    assert arrow_reads == [["length", "stats/x/max"], ["stats/x/max"]]
+    assert arrow_reads == [["length", "stats/x/max"], []]
 
     full = dc.read_parquet(
         path.as_uri(),
@@ -124,7 +124,7 @@ def test_read_parquet_select_keeps_source_only_when_selected(
         (1, "rows.parquet"),
     ]
     assert chain.to_values("source.index") == [0, 1, 2, 3]
-    assert arrow_reads == [["a"]]
+    assert arrow_reads == [["a"], []]
     full = dc.read_parquet(
         rows_parquet,
         output={"a": int, "b": int, "c": int},

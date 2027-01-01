@@ -885,3 +885,85 @@ def test_database_between_in_pushes_range(tmp_dir, test_session):
         k in where
         for k in ("id BETWEEN", "NOT BETWEEN", "NOT IN", "id IN (", "IS NOT NULL")
     )
+
+
+def test_parquet_deferred_schema_conflict_pushdown_and_hash(
+    tmp_dir, catalog, monkeypatch
+):
+    import pyarrow.csv as pa_csv
+    import pyarrow.dataset as pa_ds
+
+    from datachain.lib import arrow as arrow_mod
+    from datachain.lib.dc.utils import DatasetPrepareError
+    from datachain.query.pushdown import ReadRequest
+
+    pq.write_table(
+        pa.table(
+            {"id": pa.array([1, 2], pa.int32()), "bad": pa.array([10, 20], pa.int64())}
+        ),
+        tmp_dir / "1.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {"id": pa.array([2**40], pa.int64()), "bad": pa.array(["x"], pa.string())}
+        ),
+        tmp_dir / "2.parquet",
+    )
+
+    scans: list[tuple[str, list[str], list[str]]] = []
+    orig_read, orig_filter = arrow_mod.read_batches, arrow_mod.filter_batches
+
+    def _spy_read(ds, nrows=None, **kw):
+        scans.append(
+            ("read", list(kw.get("columns", ds.schema.names)), ds.schema.names)
+        )
+        return orig_read(ds, nrows, **kw)
+
+    def _spy_filter(ds, expr, keys, nested=None, **kw):
+        scans.append(
+            ("filter", list(kw.get("columns", ds.schema.names)), ds.schema.names)
+        )
+        return orig_filter(ds, expr, keys, nested, **kw)
+
+    monkeypatch.setattr(arrow_mod, "read_batches", _spy_read)
+    monkeypatch.setattr(arrow_mod, "filter_batches", _spy_filter)
+
+    def _read(s):
+        return dc.read_parquet(
+            tmp_dir.as_uri(),
+            session=s,
+            settings={"ephemeral": True, "native_scan": "off"},
+        )
+
+    with Session("sc1", catalog=catalog) as s:
+        assert _read(s).filter(C("id") >= 2**40).select("id").to_values("id") == [2**40]
+    assert scans and all(
+        m == "filter" and c == ["id"] and "bad" not in sc for m, c, sc in scans
+    )
+
+    scans.clear()
+    with Session("sc2", catalog=catalog) as s:
+        assert _read(s).count() == 3
+    assert scans and all(c == [] and "bad" not in sc for _, c, sc in scans)
+
+    with Session("sc3", catalog=catalog) as s, unnarrowed():
+        with pytest.raises(DatasetPrepareError, match="Unable to merge"):
+            _read(s).select("id").to_list()
+
+    csv_path = tmp_dir / "mixed_delim.csv"
+    csv_path.write_text("a,id,x;b;id;y\n0,10,2;3;20;5\n")
+    with Session("csvcp", catalog=catalog) as s:
+        files = dc.read_storage(csv_path.as_uri(), session=s)
+        gens = []
+        for delim in (",", ";"):
+            fmt = pa_ds.CsvFileFormat(
+                parse_options=pa_csv.ParseOptions(delimiter=delim)
+            )
+            narrowed = (
+                files.parse_tabular(format=fmt)
+                ._query.steps[-1]
+                .udf.inner.narrow(ReadRequest(columns=frozenset({"id"})))
+            )
+            assert narrowed is not None
+            gens.append(narrowed.source)
+        assert gens[0].hash() != gens[1].hash()

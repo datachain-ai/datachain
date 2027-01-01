@@ -884,3 +884,72 @@ def test_native_parquet_multifile_row_offset_parity_and_no_sort(
     )
     assert '"WINDOW"' not in plan_text
     assert '"ORDER_BY"' not in plan_text
+
+
+@pytest.mark.parametrize("mode", ["auto", "off"])
+def test_native_parquet_schema_drift_and_deferred_conflicts(
+    tmp_path, test_session, mode
+):
+    from decimal import Decimal
+
+    from datachain.lib.dc.utils import DatasetPrepareError
+
+    d_mixed = tmp_path / "mixed"
+    d_mixed.mkdir()
+    t1 = {
+        "id": pa.array([1, 2], pa.int32()),
+        "score": pa.array([1.5, 2.5], pa.float32()),
+        "bad": pa.array([10, 20], pa.int64()),
+    }
+    t2 = {
+        "id": pa.array([3, 4], pa.int64()),
+        "score": pa.array([3.25, 4.75], pa.float64()),
+        "bad": pa.array(["x", "y"], pa.string()),
+    }
+    pq.write_table(pa.table(t1), d_mixed / "1.parquet")
+    pq.write_table(pa.table(t2), d_mixed / "2.parquet")
+    chain = dc.read_parquet(
+        d_mixed.as_uri(),
+        source=False,
+        session=test_session,
+        settings={"native_scan": mode},
+    )
+    assert chain.count() == 4
+    if mode == "auto":
+        assert (
+            dc.read_parquet(
+                d_mixed.as_uri(),
+                source=False,
+                session=test_session,
+                settings={"native_scan": "require"},
+            ).count()
+            == 4
+        )
+    assert chain.select("id", "score").order_by("id").to_list("id", "score") == [
+        (1, 1.5),
+        (2, 2.5),
+        (3, 3.25),
+        (4, 4.75),
+    ]
+    for fn in (chain.to_list, lambda: chain.select("bad").to_list()):
+        with pytest.raises(DatasetPrepareError, match="bad"):
+            fn()
+
+    d_dec = tmp_path / "dec"
+    d_dec.mkdir()
+    dec = pa.array([Decimal("1.25"), Decimal("2.50")], pa.decimal256(40, 2))
+    pq.write_table(
+        pa.table({"id": pa.array([1, 2], pa.int64()), "bad": dec}), d_dec / "1.parquet"
+    )
+    dec_mode = "require" if mode == "auto" else "off"
+    dec_chain = dc.read_parquet(
+        d_dec.as_uri(),
+        source=False,
+        session=test_session,
+        settings={"native_scan": dec_mode},
+    )
+    assert dec_chain.count() == 2
+    assert dec_chain.select("id").order_by("id").to_list("id") == [(1,), (2,)]
+    with pytest.raises(DatasetPrepareError, match="bad") as exc:
+        dec_chain.to_list()
+    assert "Unable to merge fields across files" not in str(exc.value)
