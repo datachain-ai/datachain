@@ -243,8 +243,8 @@ def test_union_hash(test_session, numbers_dataset):
     chain1 = dc.read_dataset("dev.num.numbers").filter(C("num") > 50).limit(10)
     chain2 = dc.read_dataset("dev.num.numbers").filter(C("num") < 50).limit(20)
 
-    h = SQLUnion(chain1._query, chain2._query).hash()
-    assert h == SQLUnion(chain1._query, chain2._query).hash()
+    h = SQLUnion((chain1._query, chain2._query)).hash()
+    assert h == SQLUnion((chain1._query, chain2._query)).hash()
 
 
 def test_join_hash(test_session, numbers_dataset):

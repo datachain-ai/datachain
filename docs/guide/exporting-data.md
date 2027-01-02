@@ -13,7 +13,9 @@ import datachain as dc
 
 chain = dc.read_storage("s3://bucket/data/").filter(dc.C("file.size") > 0)
 
-# To pandas DataFrame
+# To PyArrow Table or pandas DataFrame
+table = chain.to_arrow()
+table = chain.to_arrow("file.path", "file.size")
 df = chain.to_pandas()
 
 # To Parquet or Lance -- columnar formats, efficient for large datasets
@@ -78,6 +80,18 @@ parts = chain.to_parquet("s3://bucket/events", partition_cols=["year", "month"])
 - `to_parquet()` stores a `DataModel` signal as one column per field, named by its path, such as `file.path` or `p.x`. Older DataChain versions read this layout too, except values stored as JSON text: a non-null `dict` signal or `DataModel` field, and a `list[Model]` whose model has a `dict` field. Those need a current version; older ones raise an error.
 - `to_lance()` stores `DataModel` signals as Arrow `struct` columns.
 - Both store `list[Model]` as `list<struct>` and `dict` as JSON text.
+
+!!! note "Portable Parquet exports vs. internal warehouse Parquet"
+    `to_parquet()` (and `save(..., to=...)`) writes **portable Parquet** with DataChain's schema embedded in the Parquet footer (`KV_METADATA` / `ARROW:schema`), so `dc.read_parquet()` restores exact signals and `DataModel` types without type-guessing.
+    Files in `.datachain/datasets/*.parquet` are **internal warehouse Parquet**: their schema lives in the `.datachain/db` SQLite metastore and they use internal warehouse column layout without DataChain footer metadata. Copying them into `dc.read_parquet()` will not restore DataChain models or schema — use `chain.to_parquet()` (or `save(..., to=...)`) for portable Parquet files.
+
+### Native exports
+
+Single-file `to_parquet()`, `to_csv()`, `to_jsonl()`, and single-file Parquet `save(..., to=...)` stream directly via warehouse-native export (falling back to Python for unsupported options or shapes such as sharded/partitioned Parquet, custom CSV quoting, or union/optional `DataModel` columns). Control with `.settings(native_scan="auto" | "off" | "require")` or `DATACHAIN_NATIVE_SCAN`.
+
+### Arrow and pandas exports
+
+`to_arrow(*cols, include_hidden=True)` returns a `pyarrow.Table` with dotted leaf column names (e.g., `file.path`, `file.size`). `to_arrow()` and `to_pandas()` (with default `as_object=False`) fetch columns directly via Apache Arrow without row-by-row Python materialization (complex `JSON`/`Array` columns still convert to Python objects in `to_pandas()`).
 
 ### CSV formatting
 
@@ -203,6 +217,8 @@ scores = chain.to_values("score")  # -> [0.9, 0.7, 0.3]
 # Multiple columns as tuples
 rows = chain.to_list("file", "label")  # -> [(File, "cat"), (File, "dog")]
 ```
+
+`to_values()` and `to_list()` also use Arrow extraction for plain non-model columns (scalars, lists, and dicts) when `pyarrow` is already loaded.
 
 For processing chain results, prefer `map()`/`flat_map()` over extracting and looping; they preserve parallelism and lineage.
 

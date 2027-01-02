@@ -4,7 +4,6 @@ import logging
 import os
 import secrets
 import string
-import subprocess
 import sys
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -94,7 +93,6 @@ from datachain.query.merge_validate import MergeValidation
 from datachain.query.pushdown import _SYS, _names_sys, narrow_step
 from datachain.query.schema import DEFAULT_DELIMITER, C, ColumnExpr
 from datachain.query.session import Session
-from datachain.query.udf import UdfInfo
 from datachain.sql.functions.random import rand
 from datachain.sql.types import JSON, Array, SQLType, String
 from datachain.utils import (
@@ -103,13 +101,13 @@ from datachain.utils import (
     ensure_sequence,
     env2bool,
     filtered_cloudpickle_dumps,
-    get_datachain_executable,
     safe_closing,
 )
 
 if TYPE_CHECKING:
     from typing import Concatenate, Self
 
+    import pyarrow as pa
     from sqlalchemy.sql.schema import Table
     from typing_extensions import ParamSpec
 
@@ -206,18 +204,24 @@ def step_result(
 
 def _bind_shared_names(cols: Iterable[Any], query: Select) -> tuple[Any, ...]:
     """Bind bare names that several of the query's sources have, like both
-    sides of a join, to the columns the query selects under those names."""
+    sides of a join, to the columns the query selects under those names, and
+    attach column types from the query to untyped bare ``C(...)`` references."""
     seen: set[str] = set()
     shared: set[str] = set()
     for source in query.columns_clause_froms:
         shared |= seen & set(source.c.keys())
         seen |= set(source.c.keys())
-    names = {
+    selected = {
         name: c.element if isinstance(c, Label) else c
         for name, c in query.selected_columns.items()
-        if name in shared
     }
-    if not names:
+    names = {name: c for name, c in selected.items() if name in shared}
+    types = {
+        name: c.type
+        for name, c in selected.items()
+        if name not in names and not isinstance(c.type, sa.types.NullType)
+    }
+    if not names and not types:
         return tuple(cols)
 
     def bind(element, **_kwargs):
@@ -226,7 +230,13 @@ def _bind_shared_names(cols: Iterable[Any], query: Select) -> tuple[Any, ...]:
         if isinstance(element, SelectBase):
             return element
         if isinstance(element, C) and element.table is None:
-            return names.get(element.name)
+            if (bound := names.get(element.name)) is not None:
+                return bound
+            if (
+                isinstance(element.type, sa.types.NullType)
+                and (col_type := types.get(element.name)) is not None
+            ):
+                return sqlalchemy.type_coerce(element, col_type)
         return None
 
     return tuple(
@@ -294,6 +304,18 @@ class Step(ABC):
 
     def used_columns(self) -> set[str] | None:
         """Names of the input columns this step reads, or None if unknown."""
+        return None
+
+    def try_native_apply(
+        self,
+        result: "StepResult",
+        later_steps: Sequence["Step"],
+        *,
+        query: "DatasetQuery",
+        temp_tables: list[str],
+        sys_observable: bool = False,
+    ) -> "StepResult | None":
+        """Optional polymorphic fast-path for warehouse-native step execution."""
         return None
 
     @abstractmethod
@@ -741,6 +763,55 @@ def get_generated_callback(is_generator: bool = False) -> Callback:
     return DEFAULT_CALLBACK
 
 
+@contextlib.contextmanager
+def udf_callbacks(
+    is_generator: bool = False,
+) -> Iterator[tuple[CombinedDownloadCallback, Callback, Callback]]:
+    download_cb = get_download_callback()
+    processed_cb = get_processed_callback()
+    generated_cb = get_generated_callback(is_generator)
+    try:
+        yield download_cb, processed_cb, generated_cb
+    finally:
+        download_cb.close()
+        processed_cb.close()
+        generated_cb.close()
+
+
+def run_local_udf(
+    catalog: "Catalog",
+    udf: "UDFAdapter",
+    table: "Table",
+    query: Select,
+    udf_fields: Sequence[str],
+    batching: Any,
+    *,
+    cache: bool = False,
+    batch_size: int | None = None,
+    parts: "Table | None" = None,
+    download_cb: Callback = DEFAULT_CALLBACK,
+    processed_cb: Callback = DEFAULT_CALLBACK,
+    generated_cb: Callback = DEFAULT_CALLBACK,
+) -> None:
+    warehouse = catalog.warehouse
+    with contextlib.closing(
+        batching(warehouse.dataset_select_paginated, query)
+    ) as udf_inputs:
+        udf_results = udf.run(
+            udf_fields, udf_inputs, catalog, cache, download_cb, processed_cb
+        )
+        with safe_closing(udf_results):
+            process_udf_outputs(
+                warehouse,
+                table,
+                udf_results,
+                udf,
+                cb=generated_cb,
+                batch_size=batch_size,
+                parts=parts,
+            )
+
+
 @frozen
 class UDFStep(Step, ABC):
     udf: "UDFAdapter"
@@ -791,74 +862,49 @@ class UDFStep(Step, ABC):
 
     def get_input_query(
         self,
-        input_table_name: str,
+        input_table: "Table",
         original_query: Select,
         *,
         apply_mask: bool = False,
     ) -> Select:
-        """Get a select query for UDF input."""
-        # Table was created from original_query by create_pre_udf_table,
-        # so they should have the same columns. However, get_table() reflects
-        # the table with database-specific types (e.g ClickHouse types) instead of
-        # SQLTypes.
-        # To preserve SQLTypes for proper type conversion while keeping columns bound
-        # to the table (to avoid ambiguous column names), we use type_coerce.
-        table = self.warehouse.db.get_table(input_table_name)
-
-        # Create a mapping of column names to SQLTypes from original query
+        """Get a select query for UDF input preserving SQLTypes via type_coerce."""
         orig_col_types = {col.name: col.type for col in original_query.selected_columns}
-
-        # Sys columns are added by create_udf_table and may not be in original query
-        sys_col_types = {
+        col_types = {
             col.name: col.type for col in self.warehouse.dataset_row_cls.sys_columns()
         }
+        col_types.update(orig_col_types)
 
-        # Build select using bound columns from table, with type coercion for SQLTypes
         select_columns = []
-        for table_col in table.c:
-            if table_col.name in orig_col_types:
-                # Use type_coerce to preserve SQLType while keeping column bound
-                # to table. Use label() to preserve the column name
-                select_columns.append(
-                    sqlalchemy.type_coerce(
-                        table_col, orig_col_types[table_col.name]
-                    ).label(table_col.name)
-                )
-            elif table_col.name in sys_col_types:
-                # Sys column added by create_udf_table - use known type
-                select_columns.append(
-                    sqlalchemy.type_coerce(
-                        table_col, sys_col_types[table_col.name]
-                    ).label(table_col.name)
-                )
-            else:
+        for table_col in input_table.c:
+            if table_col.name not in col_types:
                 raise RuntimeError(
                     f"Unexpected column '{table_col.name}' in input table"
                 )
+            select_columns.append(
+                sqlalchemy.type_coerce(table_col, col_types[table_col.name]).label(
+                    table_col.name
+                )
+            )
 
-        if self.input_schema is not None and any(
-            name not in table.c for name in orig_col_types
-        ):
-            added = [
+        added = (
+            [
                 col
-                for col in _added_file_columns(table, self.input_schema)
+                for col in _added_file_columns(input_table, self.input_schema)
                 if col.name in orig_col_types
             ]
-            if added:
-                inner = sa.select(*select_columns, *added).select_from(table)
-                if apply_mask and self.mask_col is not None:
-                    inner = inner.where(table.c[self.mask_col] == True)  # noqa: E712
-                projected = inner.subquery()
-                return sqlalchemy.select(*projected.c)
-        res = sqlalchemy.select(*select_columns).select_from(table)
+            if self.input_schema is not None
+            and any(name not in input_table.c for name in orig_col_types)
+            else []
+        )
+        res = sa.select(*select_columns, *added).select_from(input_table)
         if apply_mask and self.mask_col is not None:
-            res = res.where(table.c[self.mask_col] == True)  # noqa: E712
-        return res
+            res = res.where(input_table.c[self.mask_col] == True)  # noqa: E712
+        return sqlalchemy.select(*res.subquery().c) if added else res
 
     def _count_input_rows(self, input_table: "Table", query: Select) -> int:
         if self.mask_col is not None:
             return self.warehouse.query_count(
-                self.get_input_query(input_table.name, query, apply_mask=True)
+                self.get_input_query(input_table, query, apply_mask=True)
             )
         return self.warehouse.table_rows_count(input_table)
 
@@ -882,7 +928,7 @@ class UDFStep(Step, ABC):
             processes = processes if self.parallel is not None else False
         return workers, processes
 
-    def populate_udf_output_table(  # noqa: PLR0915
+    def populate_udf_output_table(
         self,
         udf_table: "Table",
         query: Select,
@@ -974,104 +1020,49 @@ class UDFStep(Step, ABC):
                         f"{DISTRIBUTED_IMPORT_PATH} import path is required "
                         "for distributed UDF processing."
                     )
-                if processes:
-                    # Parallel processing (faster for more CPU-heavy UDFs)
-                    if catalog.in_memory:
-                        raise RuntimeError(
-                            "In-memory databases cannot be used "
-                            "with parallel processing."
-                        )
+                with udf_callbacks(self.is_generator) as (
+                    download_cb,
+                    processed_cb,
+                    generated_cb,
+                ):
+                    run_kwargs: dict[str, Any] = {
+                        "cache": self.cache,
+                        "batch_size": self.batch_size,
+                        "parts": parts,
+                        "download_cb": download_cb,
+                        "processed_cb": processed_cb,
+                        "generated_cb": generated_cb,
+                    }
+                    if processes:
+                        from datachain.query.dispatch import run_coordinator_udf
 
-                    udf_info = UdfInfo(
-                        udf_data=filtered_cloudpickle_dumps(self.udf),
-                        catalog_init=catalog.get_init_params(),
-                        metastore_clone_params=catalog.metastore.clone_params(),
-                        warehouse_clone_params=catalog.warehouse.clone_params(),
-                        table=udf_table,
-                        query=query,
-                        udf_fields=udf_fields,
-                        batching=batching,
-                        processes=processes,
-                        is_generator=self.is_generator,
-                        cache=self.cache,
-                        rows_total=rows_to_process,
-                        batch_size=self.batch_size,
-                        parts=parts,
-                        read_granule_size=catalog.warehouse.READ_GRANULE_SIZE,
-                        min_task_size=self.min_task_size or 1,
-                    )
-
-                    # Run the UDFDispatcher in another process to avoid needing
-                    # if __name__ == '__main__': in user scripts
-                    exec_cmd = get_datachain_executable()
-                    cmd = [*exec_cmd, "internal-run-udf"]
-                    envs = dict(os.environ)
-                    if "PYTHONSAFEPATH" not in envs:
-                        envs["PYTHONSAFEPATH"] = "1"
-                        envs["_DATACHAIN_UDF_SAFE_PATH"] = "1"
-                    paths = [
-                        sys.path[0] or os.getcwd(),
-                        *os.environ.get("PYTHONPATH", "").split(os.pathsep),
-                        os.getcwd(),
-                    ]
-                    envs["PYTHONPATH"] = os.pathsep.join(
-                        dict.fromkeys(path or os.getcwd() for path in paths)
-                    )
-                    process_data = filtered_cloudpickle_dumps(udf_info)
-
-                    with subprocess.Popen(  # noqa: S603
-                        cmd, env=envs, stdin=subprocess.PIPE
-                    ) as process:
                         try:
-                            process.communicate(process_data)
+                            run_coordinator_udf(
+                                catalog,
+                                self.udf,
+                                udf_table,
+                                query,
+                                udf_fields,
+                                batching,
+                                processes,
+                                rows_total=rows_to_process,
+                                min_task_size=self.min_task_size,
+                                **run_kwargs,
+                            )
                         except KeyboardInterrupt:
                             raise QueryScriptCancelError(
                                 "UDF execution was canceled by the user."
                             ) from None
-                        if retval := process.poll():
-                            if retval == QUERY_SCRIPT_CANCELED_EXIT_CODE:
-                                raise QueryScriptCancelError(
-                                    "UDF execution was canceled by the user."
-                                )
-                            if retval == QUERY_SCRIPT_ABORTED_EXIT_CODE:
-                                raise QueryScriptAbortError(
-                                    "UDF execution aborted: job already terminated."
-                                )
-                            raise RuntimeError(
-                                f"UDF Execution Failed! Exit code: {retval}"
-                            )
-                else:
-                    # Otherwise process single-threaded (faster for smaller UDFs)
-                    warehouse = catalog.warehouse
-
-                    udf_inputs = batching(warehouse.dataset_select_paginated, query)
-                    download_cb = get_download_callback()
-                    processed_cb = get_processed_callback()
-                    generated_cb = get_generated_callback(self.is_generator)
-
-                    try:
-                        udf_results = self.udf.run(
-                            udf_fields,
-                            udf_inputs,
+                    else:
+                        run_local_udf(
                             catalog,
-                            self.cache,
-                            download_cb,
-                            processed_cb,
+                            self.udf,
+                            udf_table,
+                            query,
+                            udf_fields,
+                            batching,
+                            **run_kwargs,
                         )
-                        with safe_closing(udf_results):
-                            process_udf_outputs(
-                                warehouse,
-                                udf_table,
-                                udf_results,
-                                self.udf,
-                                cb=generated_cb,
-                                batch_size=self.batch_size,
-                                parts=parts,
-                            )
-                    finally:
-                        download_cb.close()
-                        processed_cb.close()
-                        generated_cb.close()
 
             except QueryScriptAbortError:
                 catalog.warehouse.close()
@@ -1112,9 +1103,7 @@ class UDFStep(Step, ABC):
 
         # Drop stale partition table from earlier chain with same hash in this job
         if table_name:
-            catalog.warehouse.db.drop_table(
-                sa.Table(table_name, sa.MetaData()), if_exists=True
-            )
+            catalog.warehouse.drop_table(table_name, if_exists=True)
 
         # create table with partitions
         tbl = catalog.warehouse.create_udf_table(partition_columns(), name=table_name)
@@ -1124,7 +1113,7 @@ class UDFStep(Step, ABC):
             id_col,
             f.dense_rank().over(order_by=partition_by).label(PARTITION_COLUMN_ID),
         ]
-        catalog.warehouse.db.execute(
+        catalog.warehouse.execute(
             tbl.insert().from_select(
                 cols,
                 query.offset(None).limit(None).with_only_columns(*cols),
@@ -1256,7 +1245,7 @@ class UDFStep(Step, ABC):
         input_table_name = Checkpoint.input_table_name(group_id, _hash)
 
         # Check if input table already exists (created by ancestor job)
-        if self.warehouse.db.has_table(input_table_name):
+        if self.warehouse.has_table(input_table_name):
             return self.warehouse.get_table(input_table_name)
 
         if temp_tables is not None and input_table_name not in temp_tables:
@@ -1308,7 +1297,7 @@ class UDFStep(Step, ABC):
         input_table = self.get_or_create_input_table(query, hash_input, job)
         if not job:
             temp_tables.append(input_table.name)
-        query = self.get_input_query(input_table.name, query)
+        query = self.get_input_query(input_table, query)
 
         if _continue:
             assert ch_partial
@@ -1441,6 +1430,14 @@ class UDFStep(Step, ABC):
                         self._run_group_id_short(job),
                         ch,
                     )
+                    if self.partition_by is not None:
+                        query, _ = self._prepare_partition_query(
+                            query,
+                            hash_input,
+                            temp_tables,
+                            job=job,
+                            _continue=False,
+                        )
                     output_table, input_table = self._run_from_scratch(
                         partial_hash, ch.hash, hash_input, query, job
                     )
@@ -1455,7 +1452,7 @@ class UDFStep(Step, ABC):
                 )
 
         # Create result query from output table
-        input_query = self.get_input_query(input_table.name, query)
+        input_query = self.get_input_query(input_table, query)
         q, cols = self.create_result_query(output_table, input_query)
         return step_result(q, cols)
 
@@ -1538,12 +1535,10 @@ class UDFStep(Step, ABC):
         if parts is not None:
             self.warehouse.trim_to_ledger(partial_table, parts)
         # Same hash may already have a final table from earlier in this job
-        self.warehouse.db.drop_table(
-            sa.Table(final_name, sa.MetaData()), if_exists=True
-        )
+        self.warehouse.drop_table(final_name, if_exists=True)
         output_table = self.warehouse.rename_table(partial_table, final_name)
         if parts is not None:
-            self.warehouse.db.drop_table(parts, if_exists=True)
+            self.warehouse.drop_table(parts, if_exists=True)
         return output_table
 
     def _run_from_scratch(
@@ -1593,7 +1588,7 @@ class UDFStep(Step, ABC):
         parts_name = parts_table_name(partial_table_name)
         # Drop stale partial tables from earlier chain with same hash in this job
         for name in (partial_table_name, parts_name):
-            self.warehouse.db.drop_table(sa.Table(name, sa.MetaData()), if_exists=True)
+            self.warehouse.drop_table(name, if_exists=True)
         partial_output_table = self.create_output_table(partial_table_name)
         parts = None
         if partial_checkpoint and self._resumable_in_parts():
@@ -1602,7 +1597,7 @@ class UDFStep(Step, ABC):
         if self.partition_by is not None:
             input_query = query
         else:
-            input_query = self.get_input_query(input_table.name, query, apply_mask=True)
+            input_query = self.get_input_query(input_table, query, apply_mask=True)
 
         self.populate_udf_output_table(partial_output_table, input_query, parts=parts)
 
@@ -1710,10 +1705,10 @@ class UDFStep(Step, ABC):
             )
         except Exception:
             if parts is not None:
-                self.warehouse.db.drop_table(parts, if_exists=True)
-            if self.warehouse.db.has_table(source_name) and (
+                self.warehouse.drop_table(parts, if_exists=True)
+            if self.warehouse.has_table(source_name) and (
                 not self.is_generator
-                or self.warehouse.db.has_table(parts_table_name(source_name))
+                or self.warehouse.has_table(parts_table_name(source_name))
             ):
                 raise
             if ch := self._find_udf_checkpoint(job, hash_output):
@@ -1737,7 +1732,7 @@ class UDFStep(Step, ABC):
             # Drop any ledger commit whose rows were removed by source duplicate
             # arbitration between the ledger copy and the data copy.
             ids = sa.select(partial_table.c.sys__id)
-            self.warehouse.db.execute(
+            self.warehouse.execute(
                 parts.delete().where(
                     parts.c.part_key.is_not(None),
                     parts.c.lo <= parts.c.hi,
@@ -1749,7 +1744,7 @@ class UDFStep(Step, ABC):
         else:
             processed = sa.select(partial_table.c.sys__id)
 
-        input_query = self.get_input_query(input_table.name, query, apply_mask=True)
+        input_query = self.get_input_query(input_table, query, apply_mask=True)
 
         # For aggregators with partition_by, use `query` which already has
         # partition columns joined (from _prepare_partition_query).
@@ -1784,17 +1779,17 @@ class UDFStep(Step, ABC):
                 )
         except BaseException:
             if is_same_job:
-                self.warehouse.db.drop_table(source_table, if_exists=True)
+                self.warehouse.drop_table(source_table, if_exists=True)
                 self.warehouse.rename_table(partial_table, source_name)
                 if parts is not None and source_parts is not None:
-                    self.warehouse.db.drop_table(source_parts, if_exists=True)
+                    self.warehouse.drop_table(source_parts, if_exists=True)
                     self.warehouse.rename_table(parts, parts_table_name(source_name))
             raise
 
         if is_same_job:
-            self.warehouse.db.drop_table(source_table, if_exists=True)
+            self.warehouse.drop_table(source_table, if_exists=True)
             if source_parts is not None:
-                self.warehouse.db.drop_table(source_parts, if_exists=True)
+                self.warehouse.drop_table(source_parts, if_exists=True)
 
         output_table = self._promote_partial(
             partial_table, parts, Checkpoint.output_table_name(job.id, hash_output)
@@ -1863,7 +1858,7 @@ class UDFStep(Step, ABC):
         try:
             yield snapshot
         finally:
-            self.warehouse.db.drop_table(snapshot, if_exists=True)
+            self.warehouse.drop_table(snapshot, if_exists=True)
 
     def calculate_unprocessed_rows(
         self, input_query: Select, processed_ids: "Table"
@@ -2057,7 +2052,7 @@ class UDFSignal(UDFStep):
     ) -> tuple[QueryGeneratorFunc, list["sqlalchemy.Column"]]:
         assert self.mask_col is not None
         mask_cond = subq.c[self.mask_col] == True  # noqa: E712
-        dialect = self.warehouse.db.dialect
+        dialect = self.warehouse.dialect
         col_exprs: dict[str, Any] = {}
         result_cols: list[Any] = []
 
@@ -2165,6 +2160,36 @@ class RowGenerator(UDFStep):
     def _step_type(self) -> CheckpointStepType:
         return CheckpointStepType.UDF_GEN
 
+    def try_native_apply(
+        self,
+        result: "StepResult",
+        later_steps: Sequence["Step"],
+        *,
+        query: "DatasetQuery",
+        temp_tables: list[str],
+        sys_observable: bool = False,
+    ) -> "StepResult | None":
+        if getattr(self.udf.inner, "native_scan_spec", None) is not None:
+            from datachain.query.parquet import try_native_file_scan_apply
+
+            return try_native_file_scan_apply(
+                self.udf.inner,
+                self,
+                result,
+                later_steps,
+                query=query,
+                temp_tables=temp_tables,
+                sys_observable=sys_observable,
+            )
+        return self.udf.inner.try_native_apply(
+            self,
+            result,
+            later_steps,
+            query=query,
+            temp_tables=temp_tables,
+            sys_observable=sys_observable,
+        )
+
     def create_output_table(self, name: str) -> "Table":
         columns: list[Column] = [
             Column(name, typ) for name, typ in self.udf.output.items()
@@ -2192,6 +2217,19 @@ class RowGenerator(UDFStep):
         return q, list(udf_table_query.columns)
 
 
+def _keep_or_select_result(new_query: Any) -> StepResult:
+    selected = tuple(new_query.selected_columns)
+
+    def q(*columns):
+        if len(columns) == len(selected) and all(
+            a is b for a, b in zip(columns, selected, strict=True)
+        ):
+            return new_query
+        return new_query.with_only_columns(*columns)
+
+    return step_result(q, selected)
+
+
 @frozen
 class SQLClause(Step, ABC):
     resets_query_state_after_apply: ClassVar[bool] = False
@@ -2211,10 +2249,7 @@ class SQLClause(Step, ABC):
         new_query = state.warehouse.normalize_limit_offset(new_query)
         self.update_query_state(state)
 
-        def q(*columns):
-            return new_query.with_only_columns(*columns)
-
-        return step_result(q, new_query.selected_columns)
+        return _keep_or_select_result(new_query)
 
     def parse_cols(
         self,
@@ -2260,10 +2295,7 @@ class RegenerateSystemColumns(Step):
         if new_query is not query:
             state.reset()
 
-        def q(*columns):
-            return new_query.with_only_columns(*columns)
-
-        return step_result(q, new_query.selected_columns)
+        return _keep_or_select_result(new_query)
 
 
 @frozen
@@ -2416,8 +2448,9 @@ class SQLOrderBy(SQLClause):
         return query.order_by(*_bind_shared_names(args, query))
 
     def requires_boundary(self, state: "QueryState") -> bool:
-        # Re-ordering after LIMIT/OFFSET would change which rows are kept.
-        return state.limited or state.offset_applied
+        # Re-ordering after LIMIT/OFFSET/DISTINCT would change which rows are
+        # kept (in DuckDB, ORDER BY inside SELECT DISTINCT ON picks the row).
+        return state.limited or state.offset_applied or state.distinct
 
     def update_query_state(self, state: "QueryState") -> None:
         # order_by does not finalize the output; state flags carry over unless
@@ -2480,7 +2513,7 @@ class SQLCount(SQLClause):
         return set()
 
     def apply_sql_clause(self, query):
-        return sqlalchemy.select(f.count(1)).select_from(query.subquery())
+        return sqlalchemy.select(f.count()).select_from(query.subquery())
 
 
 @frozen
@@ -2496,10 +2529,20 @@ class SQLDistinct(SQLClause):
 
     def apply_sql_clause(self, query):
         args = _bind_shared_names(self.args, query)
-        if self.dialect == "sqlite":
-            return query.group_by(*args)
-
-        return query.distinct(*args)
+        if self.dialect == "clickhouse":
+            return query.distinct(*args)
+        if self.dialect == "duckdb":
+            if not args:
+                return query.distinct()
+            cloned = query._clone()
+            cloned._distinct_on = (
+                *cloned._distinct_on,
+                *(sqlalchemy.column(a) if isinstance(a, str) else a for a in args),
+            )
+            return cloned
+        raise NotImplementedError(
+            f"distinct() is not implemented for dialect {self.dialect!r}"
+        )
 
     def requires_boundary(self, state: "QueryState") -> bool:
         # DISTINCT after GROUP BY / LIMIT / OFFSET should de-duplicate the
@@ -2513,23 +2556,30 @@ class SQLDistinct(SQLClause):
 
 @frozen
 class SQLUnion(Step):
-    query1: "DatasetQuery"
-    query2: "DatasetQuery"
+    queries: tuple["DatasetQuery", ...]
     from_storage: bool = False
+
+    @property
+    def query1(self) -> "DatasetQuery":
+        return self.queries[0]
+
+    @property
+    def query2(self) -> "DatasetQuery":
+        return self.queries[1]
 
     def hash_inputs(self) -> str:
         return hashlib.sha256(
-            bytes.fromhex(self.query1.hash()) + bytes.fromhex(self.query2.hash())
+            b"".join(bytes.fromhex(q.hash()) for q in self.queries)
         ).hexdigest()
 
     def collect_delta_sources(
         self,
     ) -> list["DatasetQuery"]:
-        return [*self.query1.delta_sources(), *self.query2.delta_sources()]
+        return [src for q in self.queries for src in q.delta_sources()]
 
     @property
     def sub_queries(self) -> list["DatasetQuery"]:
-        return [self.query1, self.query2]
+        return list(self.queries)
 
     def replace_sources(
         self,
@@ -2537,8 +2587,7 @@ class SQLUnion(Step):
     ) -> "Step":
         return attrs.evolve(
             self,
-            query1=self.query1.replace_sources(replacements),
-            query2=self.query2.replace_sources(replacements),
+            queries=tuple(q.replace_sources(replacements) for q in self.queries),
         )
 
     def apply(
@@ -2548,27 +2597,52 @@ class SQLUnion(Step):
         state: "QueryState",
         **kwargs,
     ) -> StepResult:
-        q1 = _apply_child_query(self.query1, temp_tables).subquery()
-        q2 = _apply_child_query(self.query2, temp_tables).subquery()
-
-        columns1 = _drop_system_columns(q1.columns)
-        columns2 = _drop_system_columns(q2.columns)
-        columns1, columns2 = _order_columns(columns1, columns2)
+        subqueries = [
+            _apply_child_query(dq, temp_tables).subquery() for dq in self.queries
+        ]
+        col_lists = [_drop_system_columns(sq.columns) for sq in subqueries]
+        base_cols = col_lists[0]
+        aligned = [base_cols]
+        for branch_cols in col_lists[1:]:
+            base_cols, ordered_branch = _order_columns(base_cols, branch_cols)
+            aligned.append(ordered_branch)
+        aligned[0] = base_cols
 
         def q(*columns):
             selected_names = [c.name for c in columns]
-            col1 = [c for c in columns1 if c.name in selected_names]
-            col2 = [c for c in columns2 if c.name in selected_names]
-            union_query = sqlalchemy.select(*col1).union_all(sqlalchemy.select(*col2))
+            selected_set = set(selected_names)
+            branch_selects = [
+                sqlalchemy.select(*(c for c in cols if c.name in selected_set))
+                for cols in aligned
+            ]
+            # Chunk large unions into groups of <= 250 branches so SQLite's
+            # SQLITE_MAX_COMPOUND_SELECT (500) is never exceeded at O(1) depth.
+            max_terms = 250
+            if len(branch_selects) <= max_terms:
+                union_query = sqlalchemy.union_all(*branch_selects)
+            else:
+                chunks = [
+                    sqlalchemy.union_all(*branch_selects[i : i + max_terms]).cte()
+                    for i in range(0, len(branch_selects), max_terms)
+                ]
+                union_query = sqlalchemy.union_all(
+                    *(
+                        sqlalchemy.select(*(cte.c[name] for name in selected_names))
+                        for cte in chunks
+                    )
+                )
 
             union_cte = union_query.cte()
             select_cols = [union_cte.c[name] for name in selected_names]
             return sqlalchemy.select(*select_cols)
 
+        deps: set[DatasetDependencyType] = set()
+        for dq in self.queries:
+            deps.update(dq.dependencies)
         return step_result(
             q,
-            columns1,
-            dependencies=self.query1.dependencies | self.query2.dependencies,
+            aligned[0],
+            dependencies=deps,
         )
 
 
@@ -3075,7 +3149,7 @@ class DatasetQuery:
         self.list_ds_name: str | None = None
         self.listing_ds: dict[str, DatasetRecord] = {}  # by name, shared with clones
         self.listing_keep: RowFilter | None = None  # of the filtered listing read
-        self.dialect = self.catalog.warehouse.db.dialect
+        self.dialect = self.catalog.warehouse.dialect
 
         if name is None:
             if dataset is not None:
@@ -3361,35 +3435,48 @@ class DatasetQuery:
         # Stage flags reset at the start of every apply_steps run; they only
         # describe the in-flight query under construction here.
         state = QueryState(self.catalog.warehouse)
-        for i, step in enumerate(query.steps):
-            is_external_reader = step is external_reader
-            step_checkpoints = self.checkpoints_enabled and not is_external_reader
-            hash_input = _hash
-            step = narrow_step(step, query.steps[i + 1 :], table=self.table)
-            if is_external_reader:
-                assert isinstance(step, RowGenerator)
-                scan_hash: str = cast("Any", step.udf.inner).external_scan_hash()
-                hasher.update(scan_hash.encode("utf-8"))
+        try:
+            for i, step in enumerate(query.steps):
+                is_external_reader = step is external_reader
+                step_checkpoints = self.checkpoints_enabled and not is_external_reader
+                hash_input = _hash
+                later_steps = query.steps[i + 1 :]
+                step = narrow_step(step, later_steps, table=self.table)
+                if is_external_reader:
+                    assert isinstance(step, RowGenerator)
+                    scan_hash: str = cast("Any", step.udf.inner).external_scan_hash()
+                    hasher.update(scan_hash.encode("utf-8"))
+                else:
+                    hasher.update(step.hash().encode("utf-8"))
                 _hash = hasher.hexdigest()
-            else:
-                hasher.update(step.hash().encode("utf-8"))
-                _hash = hasher.hexdigest()
-            hash_output = _hash
+                hash_output = _hash
 
-            result = step.apply(
-                result.query_generator,
-                temp_tables,
-                state,
-                hash_input=hash_input,
-                hash_output=hash_output,
-                checkpoints_enabled=step_checkpoints,
-            )  # a chain of steps linked by results
-            self.dependencies.update(result.dependencies)
-            # Most non-SQLClause steps materialize a fresh relation, so any
-            # prior query-state flags no longer apply. Steps that preserve the
-            # in-flight selectable, or manage flags themselves, opt out.
-            if step.resets_query_state_after_apply:
-                state.reset()
+                native_res = (
+                    None
+                    if is_external_reader
+                    else step.try_native_apply(
+                        result,
+                        later_steps,
+                        query=self,
+                        temp_tables=temp_tables,
+                        sys_observable=uses_sys or resolved,
+                    )
+                )
+
+                result = native_res or step.apply(
+                    result.query_generator,
+                    temp_tables,
+                    state,
+                    hash_input=hash_input,
+                    hash_output=hash_output,
+                    checkpoints_enabled=step_checkpoints,
+                )
+                self.dependencies.update(result.dependencies)
+                if native_res is not None or step.resets_query_state_after_apply:
+                    state.reset()
+        finally:
+            if temp_tables:
+                self.session._temp_table_names.update(temp_tables)
 
         return result.query_generator
 
@@ -3438,6 +3525,7 @@ class DatasetQuery:
             metastore.cleanup_tables(self.temp_table_names)
         with self.catalog.warehouse.clone(use_new_connection=True) as warehouse:
             warehouse.cleanup_tables(self.temp_table_names)
+        self.session._temp_table_names.difference_update(self.temp_table_names)
         self.temp_table_names = []
 
     def db_results(self, row_factory=None, **kwargs):
@@ -3466,6 +3554,31 @@ class DatasetQuery:
             if result is not None:
                 result.close()
             self.cleanup()
+
+    def _exec_single_pass(
+        self, reader: Callable[[Select], Any], *, uses_sys: bool = False
+    ) -> Any:
+        from datachain.query.parquet import run_with_single_pass
+
+        def _exec(qg: QueryGenerator, run_copy: Any) -> Any:
+            query = qg.select()
+            return (
+                run_copy(lambda: reader(query))
+                if run_copy is not None
+                else reader(query)
+            )
+
+        try:
+            return run_with_single_pass(self, _exec, save=False, uses_sys=uses_sys)
+        finally:
+            self.cleanup()
+
+    def as_arrow_table(self, *, uses_sys: bool = False) -> "pa.Table | None":
+        if not self.catalog.warehouse.supports_arrow_export:
+            return None
+        return self._exec_single_pass(
+            self.catalog.warehouse.dataset_rows_arrow, uses_sys=uses_sys
+        )
 
     def sample(self, n) -> "Self":
         """
@@ -3695,14 +3808,18 @@ class DatasetQuery:
     def distinct(self, *args) -> "Self":
         query = self.clone()
         query.steps.append(
-            SQLDistinct(args, dialect=self.catalog.warehouse.db.dialect.name)
+            SQLDistinct(args, dialect=self.catalog.warehouse.dialect.name)
         )
         return query
 
     def as_scalar(self) -> Any:
-        with self.as_iterable() as rows:
-            row = next(iter(rows))
-        return row[0]
+        def _read(query: Select) -> Any:
+            with safe_closing(
+                self.catalog.warehouse.dataset_rows_select(query)
+            ) as rows:
+                return next(iter(rows))[0]
+
+        return self._exec_single_pass(_read)
 
     def count(self) -> int:
         if (
@@ -3880,9 +3997,21 @@ class DatasetQuery:
         self._check_same_database(dataset_query)
         left = self.clone()
         right = dataset_query.clone()
+        branches: list[DatasetQuery] = []
+        for side in (left, right):
+            if (
+                side.starting_step is None
+                and len(side.steps) == 1
+                and isinstance(side.steps[0], SQLUnion)
+                and not side.steps[0].from_storage
+                and side.delta_spec is None
+            ):
+                branches.extend(side.steps[0].queries)
+            else:
+                branches.append(side)
         return DatasetQuery(
             session=self._session_reading(dataset_query),
-            steps=[SQLUnion(left, right)],
+            steps=[SQLUnion(tuple(branches))],
             checkpoints_enabled=self.checkpoints_enabled,
         )
 
@@ -4080,6 +4209,70 @@ class DatasetQuery:
             query.cleanup()
         return query
 
+    def _try_stage_unmodified_parquet(self) -> tuple[Any, list[Column]] | None:
+        """Fast-path `.save()` on an unmodified managed Parquet dataset via hardlink."""
+        warehouse = self.catalog.warehouse
+        if (
+            self.steps
+            or self.starting_step is None
+            or self.starting_step.is_external
+            or self.delta_spec is not None
+            or self._is_chunked()
+        ):
+            return None
+        ds = self.starting_step.dataset
+        ver = self.starting_step.dataset_version
+        dv = ds.get_version(ver)
+        if dv.is_external or dv.status != DatasetStatus.COMPLETE:
+            return None
+        tbl_name = warehouse.dataset_table_name(ds, ver)
+        src_pq = warehouse.dataset_parquet_path(tbl_name)
+        if not src_pq or not os.path.isfile(src_pq):
+            return None
+        dr = warehouse.dataset_rows(ds, ver)
+        cols = [
+            c if isinstance(c, Column) else Column(c.name, c.type)
+            for c in dr.table.columns
+        ]
+        if (
+            self.starting_step._added_file_columns(dr.table)
+            or all(c.name == "sys__id" for c in cols)
+            or (staged := warehouse.stage_dataset_from_parquet(src_pq)) is None
+        ):
+            return None
+        self.starting_step._record_access()
+        self.dependencies = {(ds, ver)}
+        return staged, cols
+
+    def _stage_for_save(self) -> tuple[Any, list[Column]]:
+        if (staged := self._try_stage_unmodified_parquet()) is not None:
+            return staged
+        warehouse = self.catalog.warehouse
+
+        def _stage_query(
+            query_gen: QueryGenerator,
+            run_copy: Callable[[Callable[[], Any], str | None], Any] | None = None,
+        ) -> tuple[Any, list[Column]]:
+            cols = [
+                c if isinstance(c, Column) else Column(c.name, c.type)
+                for c in query_gen.columns
+            ]
+            if all(c.name == "sys__id" for c in cols):
+                raise RuntimeError(
+                    "No columns to save in the query. "
+                    "Ensure at least one column (other than 'id') is selected."
+                )
+            kw: dict[str, Any] = {"_copy_runner": run_copy} if run_copy else {}
+            return warehouse.stage_dataset_from_query(
+                query_gen.select(), cols, **kw
+            ), cols
+
+        if warehouse.can_single_pass_copy(save=True):
+            from datachain.query.parquet import run_with_single_pass
+
+            return run_with_single_pass(self, _stage_query, save=True)
+        return _stage_query(self.apply_steps())
+
     def save(
         self,
         name: str | None = None,
@@ -4116,57 +4309,44 @@ class DatasetQuery:
             name = self.session.generate_temp_dataset_name()
 
         try:
-            query = self.apply_steps()
-            columns = [
-                c if isinstance(c, Column) else Column(c.name, c.type)
-                for c in query.columns
-            ]
-            if not [c for c in columns if c.name != "sys__id"]:
-                raise RuntimeError(
-                    "No columns to save in the query. "
-                    "Ensure at least one column (other than 'id') is selected."
-                )
-
             warehouse = self.catalog.warehouse
-            temp_table_name = warehouse.temp_table_name()
-            self.temp_table_names.append(temp_table_name)
-            temp_table = warehouse.create_dataset_rows_table(
-                temp_table_name, columns=columns
-            )
-            warehouse.insert_into(temp_table, query.select())
-
-            dataset = self.catalog.create_dataset(
-                name,
-                project,
-                version=version,
-                feature_schema=feature_schema,
-                columns=columns,
-                description=description,
-                attrs=attrs,
-                update_version=update_version,
-                job_id=job_id,
-                query_script=query_script,
-                **kwargs,
-            )
-            version = dataset.versions[0].version
+            staged, columns = self._stage_for_save()
+            published = False
             try:
-                warehouse.rename_table(
-                    temp_table, warehouse.dataset_table_name(dataset, version)
+                dataset = self.catalog.create_dataset(
+                    name,
+                    project,
+                    version=version,
+                    feature_schema=feature_schema,
+                    columns=columns,
+                    description=description,
+                    attrs=attrs,
+                    update_version=update_version,
+                    job_id=job_id,
+                    query_script=query_script,
+                    **kwargs,
                 )
-                self.temp_table_names.remove(temp_table_name)
-                completed = self.catalog.complete_dataset_version(
-                    dataset,
-                    version,
-                    expected_job_id=job_id,
-                    dependencies=self._dependency_records(dependencies),
-                )
-            except BaseException:
-                # Give back the reservation, as if it was never made. It is
-                # removed only while still CREATED and ours: an interrupt right
-                # after completion must not remove a published version.
-                with contextlib.suppress(Exception):
-                    self.catalog.release_reservation(dataset, version, job_id)
-                raise
+                version = dataset.versions[0].version
+                try:
+                    warehouse.publish_staged_dataset(staged, dataset, version)
+                    published = True
+                    completed = self.catalog.complete_dataset_version(
+                        dataset,
+                        version,
+                        expected_job_id=job_id,
+                        dependencies=self._dependency_records(dependencies),
+                    )
+                except BaseException:
+                    # Give back the reservation, as if it was never made. It is
+                    # removed only while still CREATED and ours: an interrupt right
+                    # after completion must not remove a published version.
+                    with contextlib.suppress(Exception):
+                        self.catalog.release_reservation(dataset, version, job_id)
+                    raise
+            finally:
+                if not published:
+                    with contextlib.suppress(Exception):
+                        warehouse.cleanup_staged_dataset(staged)
         finally:
             self.cleanup()
         return self.__class__(
@@ -4201,6 +4381,14 @@ class DatasetQuery:
             )
         raise DatasetInvalidVersionError(
             f"Dataset {name} already has version {version}"
+        )
+
+    def _is_chunked(self) -> bool:
+        return (
+            self._chunk_index is not None
+            or self._chunk_total is not None
+            or os.getenv("DATACHAIN_QUERY_CHUNK_INDEX") is not None
+            or os.getenv("DATACHAIN_QUERY_CHUNK_TOTAL") is not None
         )
 
     @property

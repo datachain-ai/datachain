@@ -3,9 +3,7 @@ import json
 import os
 import sqlite3
 from contextlib import ExitStack
-from datetime import UTC, datetime
 
-import pandas as pd
 import pytest
 import sqlalchemy as sa
 from sqlalchemy import Column, Integer, Table
@@ -244,40 +242,6 @@ def test_reflect_table_includes_generated_columns_and_skips_hidden_columns(sqlit
     assert list(sqlite_db.reflect_table("vt_rel").c.keys()) == ["body"]
 
 
-def test_insert_dataframe_preserves_sqlite_datetime_adapter(sqlite_db, monkeypatch):
-    from datachain.sql.sqlite.base import adapt_datetime
-
-    class _CustomType:
-        pass
-
-    def _adapt_custom(val):
-        return "custom"
-
-    monkeypatch.setitem(
-        sqlite3.adapters, (datetime, sqlite3.PrepareProtocol), adapt_datetime
-    )
-
-    df = pd.DataFrame({"id": [1], "ts": pd.to_datetime(["2025-01-01 12:00:00Z"])})
-    orig_to_sql = pd.DataFrame.to_sql
-
-    def _to_sql_with_concurrent_adapter(self, *args, **kwargs):
-        sqlite3.register_adapter(_CustomType, _adapt_custom)
-        return orig_to_sql(self, *args, **kwargs)
-
-    monkeypatch.setattr(pd.DataFrame, "to_sql", _to_sql_with_concurrent_adapter)
-    sqlite_db.execute_str("CREATE TABLE df_adapter_test (id INTEGER, ts DATETIME)")
-    try:
-        sqlite_db.insert_dataframe("df_adapter_test", df)
-
-        assert (
-            sqlite3.adapters.get((datetime, sqlite3.PrepareProtocol)) is adapt_datetime
-        )
-        assert (
-            sqlite3.adapters.get((_CustomType, sqlite3.PrepareProtocol))
-            is _adapt_custom
-        )
-        assert sqlite_db.execute(
-            sa.select(sa.literal(datetime(2025, 1, 1, 12, tzinfo=UTC)))
-        ).fetchone() == ("2025-01-01 12:00:00",)
-    finally:
-        sqlite3.adapters.pop((_CustomType, sqlite3.PrepareProtocol), None)
+def test_insert_dataframe_not_implemented_for_sqlite(sqlite_db):
+    with pytest.raises(NotImplementedError):
+        sqlite_db.insert_dataframe("df_adapter_test", None)

@@ -387,12 +387,13 @@ def open_lance_dataset(file: File, table: dict[str, Any]) -> Any:
 
 
 _LANCE_TAIL_BYTES = 64 * 1024
+_SUPPORTS_SPARSE_METADATA_COPY = os.name != "nt"
 
 
 def _lance_metadata_copy(file: File, client: "Client", tmp: list[Cache]) -> str | None:
     """A sparse copy holding only what a Lance v2 reader needs for the schema: the
     schema buffer and everything from the column metadata to the end."""
-    if os.name == "nt":
+    if not _SUPPORTS_SPARSE_METADATA_COPY:
         return None
     try:
         with client.open_object(

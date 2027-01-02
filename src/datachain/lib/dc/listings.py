@@ -29,9 +29,6 @@ class ReadOnlyQueryStep(QueryStep):
     def apply(self) -> "StepResult":
         """Build a read-only ``StepResult`` over the listing columns."""
         self._record_access()
-        table_name = self.catalog.warehouse.dataset_table_name(
-            self.dataset, self.dataset_version
-        )
         dataset_row_cls = self.catalog.warehouse.schema.dataset_row_cls
         stored = self.dataset.get_schema(self.dataset_version)
         listing_cols = [
@@ -39,11 +36,12 @@ class ReadOnlyQueryStep(QueryStep):
             for c in dataset_row_cls.listing_columns()
             if not stored or c.name in stored
         ]
-        table = dataset_row_cls.new_table(
-            table_name,
-            columns=[*dataset_row_cls.sys_columns(), *listing_cols],
+        table = self.catalog.warehouse.dataset_table_selectable(
+            self.dataset,
+            self.dataset_version,
+            [*dataset_row_cls.sys_columns(), *listing_cols],
         )
-        return self._step_result(table)
+        return self._step_result(table)  # type: ignore[arg-type]
 
 
 def listings(

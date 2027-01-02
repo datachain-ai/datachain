@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from .commands.du import du  # noqa: F401
     from .commands.index import index  # noqa: F401
     from .commands.ls import ls  # noqa: F401
+    from .commands.migrate import migrate  # noqa: F401
     from .commands.misc import clear_cache, completion, garbage_collect  # noqa: F401
     from .commands.show import show  # noqa: F401
     from .commands.skill import (  # noqa: F401
@@ -49,6 +50,7 @@ _LAZY = {
     "list_datasets": "datachain.cli.commands.datasets:list_datasets",
     "list_skills": "datachain.cli.commands.skill:list_skills",
     "ls": "datachain.cli.commands.ls:ls",
+    "migrate": "datachain.cli.commands.migrate:migrate",
     "process_auth_cli_args": "datachain.studio:process_auth_cli_args",
     "process_jobs_args": "datachain.studio:process_jobs_args",
     "process_pipeline_args": "datachain.studio:process_pipeline_args",
@@ -64,7 +66,7 @@ _cli = sys.modules[__name__]
 logger = logging.getLogger("datachain")
 
 COMMANDS_WITHOUT_CATALOG = frozenset(
-    {"auth", "bucket", "completion", "job", "ls", "skill"}
+    {"auth", "bucket", "completion", "job", "ls", "migrate", "skill"}
 )
 
 
@@ -75,8 +77,6 @@ def main(argv: list[str] | None = None) -> int:
     parser = get_parser()
     args = parser.parse_args(argv)
 
-    if args.command == "internal-run-udf":
-        return handle_udf()
     if args.command == "internal-run-udf-worker":
         return handle_udf_runner()
 
@@ -145,6 +145,7 @@ def handle_command(args, catalog, client_config) -> int:
         "completion": lambda: handle_completion_command(args),
         "clear-cache": lambda: _cli.clear_cache(catalog),
         "gc": lambda: _cli.garbage_collect(catalog, checkpoint_ttl=args.checkpoint_ttl),
+        "migrate": lambda: _cli.migrate(prune=args.prune),
         "auth": lambda: _cli.process_auth_cli_args(args),
         "job": lambda: _cli.process_jobs_args(args),
         "pipeline": lambda: _cli.process_pipeline_args(args, catalog),
@@ -380,12 +381,6 @@ def handle_general_exception(exc, args, logging_level):
 
         pdb.post_mortem()
     return error, 1
-
-
-def handle_udf() -> int:
-    from datachain.query.dispatch import udf_entrypoint
-
-    return udf_entrypoint()
 
 
 def handle_udf_runner() -> int:

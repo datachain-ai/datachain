@@ -656,7 +656,7 @@ class _UnionSchemaWidener:
         if (
             isinstance(col_type, SQLType)
             and not getattr(col_type, "dc_nullable", False)
-            and self.dialect.name != "sqlite"
+            and self.dialect.name == "clickhouse"
         ):
             return sqlalchemy.literal(
                 col_type.default_value(self.dialect), type_=col_type
@@ -941,7 +941,7 @@ def union_chains(
 ) -> "T":
     """Align schemas and union two chains (forward-only for delta updates)."""
     aligned_left, aligned_right = _UnionSchemaWidener(
-        left.session.catalog.warehouse.db.dialect
+        left.session.catalog.warehouse.dialect
     ).align(left, right, widen=widen, forward_only=forward_only)
     return aligned_left._evolve(
         query=aligned_left._query.union(aligned_right._query),

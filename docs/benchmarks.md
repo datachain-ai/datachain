@@ -84,10 +84,10 @@ Tools that failed on particular object keys are omitted.
 These measurements compare saved `read_storage` snapshots with the lightweight `list_storage` iterator.
 
 Each fresh process lists once, then answers totals, grouping, top 100 and modification-time questions.
-`read_storage(update=True)` saves the snapshot and queries SQLite; the lightweight path collects rows once
-and computes the answers in Python. Modal containers have 8 CPUs and 16 GB RAM, in the
-bucket's region. There are two rounds in opposite orders; the reported values are medians, with matching
-answers in every run.
+`read_storage(update=True)` saves the snapshot and queries it in the local warehouse;
+the lightweight path collects rows once and computes the answers in Python. Modal
+containers have 8 CPUs and 16 GB RAM, in the bucket's region. There are two rounds in
+opposite orders; the reported values are medians, with matching answers in every run.
 
 | Workload | Saved `read_storage` path | Lightweight listing path |
 |---|---:|---:|
@@ -95,7 +95,7 @@ answers in every run.
 | List 6.5M GCS objects | 2.3 min | 45.5 s |
 | List and group 6.5M GCS objects | 4.5 min | 50.6 s |
 
-These timings show the cost of snapshot persistence and the particular SQLite/Python grouping expressions.
+These timings show the cost of snapshot persistence and the particular warehouse/Python grouping expressions.
 They are not an additional multiplier to apply to the external-tool table or the agent speedups.
 `list_storage` itself is iterable; the benchmark's `.to_list()` materializes all rows, while a one-pass
 inventory can aggregate as it iterates.

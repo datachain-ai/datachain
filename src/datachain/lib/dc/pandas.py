@@ -1,13 +1,16 @@
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
+from datachain.data_storage.codec import encode_utc_timestamp_column
 from datachain.lib.convert.values_to_tuples import infer_type_from_sequence
+from datachain.lib.dc.records import maybe_create_arrow_dataset
 from datachain.query import Session
 
 from .values import read_values
 
 if TYPE_CHECKING:
     import pandas as pd
+    import pyarrow as pa
     from typing_extensions import ParamSpec
 
     from datachain.lib.data_model import DataType
@@ -15,6 +18,98 @@ if TYPE_CHECKING:
     from .datachain import DataChain
 
     P = ParamSpec("P")
+
+
+def _opt_type(base: type, nullable: bool) -> "DataType":
+    return cast("DataType", base | None if nullable else base)
+
+
+def _normalize_arrow_series(arr: "pa.Array") -> "tuple[pa.Array, DataType] | None":
+    import pyarrow as pa
+
+    t = arr.type
+    if pa.types.is_timestamp(t):
+        norm = encode_utc_timestamp_column(arr, floor_ns=True)
+        return (
+            None if norm is None else (norm, _opt_type(datetime, bool(norm.null_count)))
+        )
+    for check, target, py_t in (
+        (pa.types.is_floating, pa.float64(), float),
+        (pa.types.is_boolean, pa.bool_(), bool),
+        (pa.types.is_integer, pa.int64(), int),
+        (
+            lambda x: pa.types.is_string(x) or pa.types.is_large_string(x),
+            pa.large_string(),
+            str,
+        ),
+    ):
+        if check(t):
+            if t != target:
+                arr = arr.cast(target)
+            return arr, _opt_type(py_t, bool(arr.null_count))
+    return None
+
+
+def _series_to_arrow(series: "pd.Series") -> "tuple[pa.Array, DataType] | None":
+    import numpy as np
+    import pandas as pd
+    import pyarrow as pa
+
+    dtype = series.dtype
+    try:
+        if isinstance(dtype, np.dtype):
+            kind = dtype.kind
+            if kind in ("f", "i", "u", "b"):
+                np_arr = series.to_numpy(
+                    dtype=np.float64 if kind == "f" else None, copy=False
+                )
+                arrow_t, py_t = (
+                    (pa.float64(), float)
+                    if kind == "f"
+                    else (pa.bool_(), bool)
+                    if kind == "b"
+                    else (pa.int64(), int)
+                )
+                arr = pa.array(
+                    np_arr,
+                    type=None if kind in ("i", "u") else arrow_t,
+                    from_pandas=False,
+                )
+                return (arr if arr.type == arrow_t else arr.cast(arrow_t)), py_t
+            if kind == "O":
+                inferred = pd.api.types.infer_dtype(series, skipna=True)
+                if inferred in ("empty", "string"):
+                    arr = (
+                        pa.nulls(len(series), type=pa.string())
+                        if inferred == "empty"
+                        else pa.array(series, type=pa.large_string(), from_pandas=True)
+                    )
+                    return arr, _opt_type(str, bool(arr.null_count))
+                if inferred != "datetime":
+                    return None
+        if isinstance(dtype, pd.CategoricalDtype) and len(dtype.categories) == 0:
+            return pa.nulls(len(series), type=pa.string()), _opt_type(str, True)
+        arr = pa.array(series, from_pandas=True)
+        if pa.types.is_dictionary(arr.type):
+            arr = arr.dictionary_decode()
+        return _normalize_arrow_series(arr)
+    except (pa.ArrowException, TypeError, ValueError, OverflowError):
+        return None
+
+
+def _dataframe_to_arrow(
+    columns: dict[str, "pd.Series"],
+) -> "tuple[pa.Table, dict[str, DataType]] | None":
+    import pyarrow as pa
+
+    arrays: list[Any] = []
+    output: dict[str, DataType] = {}
+    for col_name, series in columns.items():
+        if (conv := _series_to_arrow(series)) is None:
+            return None
+        arrays.append(conv[0])
+        output[col_name] = conv[1]
+    return pa.Table.from_arrays(arrays, names=list(output)), output
 
 
 def read_pandas(  # type: ignore[override]
@@ -36,6 +131,8 @@ def read_pandas(  # type: ignore[override]
         dc.read_pandas(df)
         ```
     """
+    import pandas as pd
+
     from .utils import DatasetPrepareError
 
     def get_col_name(col):
@@ -53,6 +150,23 @@ def read_pandas(  # type: ignore[override]
                 "",
                 f"import from pandas error - '{c}' cannot be a column name",
             )
+
+    if (
+        len(df) > 0
+        and columns
+        and all(isinstance(s, pd.Series) for s in columns.values())
+        and (
+            chain := maybe_create_arrow_dataset(
+                lambda: _dataframe_to_arrow(columns),
+                column=column,
+                session=session,
+                settings=settings,
+                in_memory=in_memory,
+            )
+        )
+        is not None
+    ):
+        return chain
 
     fr_map = {c: _column_values(s) for c, s in columns.items()}
     output = {c: _column_type(s, fr_map[c], c) for c, s in columns.items()}

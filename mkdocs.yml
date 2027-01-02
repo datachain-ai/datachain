@@ -161,6 +161,7 @@ nav:
           - Overview: commands/index.md
           - Commands:
               - gc: commands/gc.md
+              - migrate: commands/migrate.md
               - dataset:
                   - describe: commands/dataset/describe.md
                   - register: commands/dataset/register.md

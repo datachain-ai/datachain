@@ -279,6 +279,46 @@ class _PartialReadHandler(FSSpecHandler):
             raise
 
 
+class _ZstAliasHandler(FSSpecHandler):
+    """Alias ``.zst`` to ``.zstd`` so PyArrow's CsvFileFormat detects zstd."""
+
+    def __init__(self, fs: Any, real_path: str, alias_path: str):
+        super().__init__(fs)
+        self._real, self._alias = real_path, alias_path
+
+    def _map(self, path: str) -> str:
+        return self._real if path == self._alias else path
+
+    def get_file_info(self, paths):
+        return [
+            FileInfo(p, FileType.File)
+            if p == self._alias
+            else super().get_file_info([p])[0]
+            for p in paths
+        ]
+
+    def open_input_stream(self, path):
+        return super().open_input_stream(self._map(path))
+
+    def open_input_file(self, path):
+        return super().open_input_file(self._map(path))
+
+
+def _resolve_csv_zst(fs_path: str, fs: Any, fmt: Any) -> tuple[str, Any]:
+    if (isinstance(fmt, CsvFileFormat) or fmt == "csv") and fs_path.lower().endswith(
+        ".zst"
+    ):
+        alias = f"{fs_path[:-4]}.zstd"
+        # pyarrow_fs() only wraps remote/versioned files in _PartialReadHandler,
+        # which ignores the path argument and always reads its bound File.
+        return alias, (
+            fs
+            if isinstance(fs, PyFileSystem)
+            else PyFileSystem(_ZstAliasHandler(fs, fs_path, alias))
+        )
+    return fs_path, fs
+
+
 def pyarrow_fs(
     file: File,
     format,
@@ -591,6 +631,9 @@ class ArrowGenerator(Generator):
     _table_fragments: dict[str, int] | None = None
     _global_limit: int | None = None
     _global_remaining: int | None = None
+    native_plan: Any = None
+    native_decline_reasons: tuple[str, ...] = ()
+    _native_plan_ctx: tuple[pa.Schema | None, dict[str, Any]] | None = None
 
     def __init__(
         self,
@@ -720,6 +763,27 @@ class ArrowGenerator(Generator):
         )
         return hashlib.sha256((super().hash(include_body) + read).encode()).hexdigest()
 
+    def native_scan_spec(self) -> Any:
+        from datachain.lib.arrow_native import NativeScanSpec, _is_csv_format
+
+        fmt = self.kwargs.get("format")
+        if fmt == "parquet":
+            fmt_name = "parquet"
+        elif _is_csv_format(fmt):
+            fmt_name = "csv"
+        else:
+            return None
+        return NativeScanSpec(
+            format=fmt_name,
+            plan=self.native_plan,
+            decline_reasons=self.native_decline_reasons,
+            has_pushed_filter=self.filter is not None,
+            delta_key=self.delta_key,
+            delta_key_presence=self.delta_key_presence,
+            source_kwargs=self._source_kwargs(),
+            projectable=self.projectable,
+        )
+
     def narrow(self, request: ReadRequest) -> Narrowed["ArrowGenerator"] | None:
         """Return a narrowed copy of this read and the filter terms it pushed,
         or None if it reads the same."""
@@ -801,6 +865,17 @@ class ArrowGenerator(Generator):
             projected._global_remaining = eff_limit
         if is_parquet(fmt):
             projected.prefetch_max_size = PARTIAL_READ_PREFETCH_MAX_SIZE
+        if (
+            projected.native_plan is None
+            and self._native_plan_ctx is not None
+            and len(kept) < len(self.output.values)
+        ):
+            from datachain.lib.arrow_native import plan_native_files
+
+            full_schema, plan_kwargs = self._native_plan_ctx
+            projected.native_plan, projected.native_decline_reasons = plan_native_files(
+                projected, projected.output.values, full_schema, **plan_kwargs
+            )
         return Narrowed(projected, pushed_terms)
 
     def _field_reads(self, schema: pa.Schema) -> dict[str, tuple[str, list[str]]]:
@@ -1849,7 +1924,8 @@ def file_dataset(
                     list(ds.get_fragments()), schema, ds.format, ds.filesystem
                 )
             return ds
-        ds = dataset(fs_path, schema=schema, filesystem=fs, **kw)
+        ds_path, fs = _resolve_csv_zst(fs_path, fs, kw.get("format"))
+        ds = dataset(ds_path, schema=schema, filesystem=fs, **kw)
         check_format_version(file.path, format_version(ds.schema))
         return ds
     except BaseException:
@@ -1870,6 +1946,7 @@ def tabular_generator(
     schemas: list[pa.Schema] | None = None,
     name: str | None = None,
     schemas_null_free: set[str] | None = None,
+    uniform_schema: bool = False,
     **kwargs: Any,
 ) -> tuple[ArrowGenerator, dict[str, Any]]:
     kwargs.setdefault("format", "lance")
@@ -1877,11 +1954,17 @@ def tabular_generator(
     col_names = output if isinstance(output, Sequence) else None
     infer = bool(col_names) or not output
     from_types = infer
+    ordered = schemas
+    null_free: set[str] = schemas_null_free or set()
+    first_phys: list[pa.Schema | None] = [None]
     try:
-        ordered = schemas
-        null_free: set[str] = schemas_null_free or set()
         if infer and ordered is None:
-            ordered, null_free = file_schemas(chain, **kwargs)  # type: ignore[arg-type]
+            ordered, null_free = file_schemas(
+                chain,  # type: ignore[arg-type]
+                sample_one=uniform_schema,
+                _first_phys_out=first_phys,
+                **kwargs,
+            )
         if infer:
             assert ordered is not None
             schema, output, read = infer_output(
@@ -1895,13 +1978,14 @@ def tabular_generator(
         else:
             model = output
         if not infer:
-            read, schema, file_schema = read_columns(
+            read, schema, file_schema, first_phys_val = read_columns(
                 chain,  # type: ignore[arg-type]
                 model,
                 source and not column,
                 schema=ordered[0] if ordered else None,
                 **kwargs,
             )
+            first_phys[0] = first_phys_val
             written_by_datachain = schema is not None
     except (ValueError, pa.ArrowTypeError) as e:
         raise DatasetPrepareError(
@@ -1916,25 +2000,50 @@ def tabular_generator(
     )
     if source:
         out = {unique_name("source", out): ArrowRow} | out
-    return (
-        ArrowGenerator(
-            schema,
-            model,
-            source,
-            nrows,
-            columns=read,
-            written_by_datachain=written_by_datachain,
-            output_from_types=from_types,
-            prefetch_max_size=PARTIAL_READ_PREFETCH_MAX_SIZE if nrows else None,
-            projectable=infer and not col_names and not column,
-            filterable=(infer or isinstance(output, dict))
-            and not col_names
-            and not column,
-            file_schema=file_schema,
-            **kwargs,
-        ),
-        out,
+    gen = ArrowGenerator(
+        schema,
+        model,
+        source,
+        nrows,
+        columns=read,
+        written_by_datachain=written_by_datachain,
+        output_from_types=from_types,
+        prefetch_max_size=PARTIAL_READ_PREFETCH_MAX_SIZE if nrows else None,
+        projectable=infer and not col_names and not column,
+        filterable=(infer or isinstance(output, dict)) and not col_names and not column,
+        file_schema=file_schema,
+        **kwargs,
     )
+    from datachain.lib.arrow_native import plan_native_files
+
+    full_schema = schema or file_schema or (ordered[0] if ordered else None)
+    schemas_checked = ordered is not None or uniform_schema
+    is_delta = bool(chain is not None and chain.delta)
+    all_schemas_verified = ordered is not None and not uniform_schema and not is_delta
+    uniform = ordered is None or all(s.equals(ordered[0]) for s in ordered[1:])
+    if is_delta and not schemas_checked:
+        gen.native_plan, gen.native_decline_reasons = (
+            None,
+            ("delta with explicit output requires uniform_schema=True",),
+        )
+    else:
+        plan_kwargs: dict[str, Any] = {
+            "first_physical_schema": first_phys[0],
+            "is_dc": bool(written_by_datachain)
+            or (full_schema is not None and is_written_by_datachain(full_schema)),
+            "uniform": uniform,
+            "schemas_checked": schemas_checked,
+            "all_schemas_verified": all_schemas_verified,
+            "null_free": set(null_free) if null_free else None,
+            "positional_output": bool(col_names),
+            "column": column,
+        }
+        gen.native_plan, gen.native_decline_reasons = plan_native_files(
+            gen, out, full_schema, **plan_kwargs
+        )
+        if gen.projectable:
+            gen._native_plan_ctx = (full_schema, plan_kwargs)
+    return gen, out
 
 
 _EXT_CHANGED_HINT = "Restore the original file or register/save a new dataset version."
@@ -2175,14 +2284,39 @@ def _file_datasets(chain: "DataChain", **kwargs) -> Iterator[Dataset | LanceData
         yield file_dataset(file, kwargs, metadata_only=True)  # type: ignore[arg-type]
 
 
-def file_schemas(chain: "DataChain", **kwargs) -> tuple[list[pa.Schema], set[str]]:
+def _extract_first_physical_schema(ds: Any) -> pa.Schema | None:
+    if isinstance(ds, Dataset):
+        frag = next(iter(ds.get_fragments()), None)
+        return frag.physical_schema if frag is not None else None
+    return None
+
+
+def file_schemas(
+    chain: "DataChain",
+    *,
+    sample_one: bool = False,
+    _first_phys_out: list[pa.Schema | None] | None = None,
+    **kwargs,
+) -> tuple[list[pa.Schema], set[str]]:
     """Return the schema of each file in the chain, by path, so the first file
     gives the saved DataChain schema, as in `read_columns`, and the signals and
-    columns no file written by DataChain holds a null in."""
-    files: list[File] = chain.order_by("file.path").to_values("file")  # type: ignore[assignment]
-    schemas, null_free, _ = schemas_from_files(files, **kwargs)
+    columns no file written by DataChain holds a null in.
+
+    When ``sample_one=True``, only the first file (by path) is inspected for O(1)
+    footer discovery; ``null_free`` is cleared since unsampled files may contain
+    nulls.
+    """
+    q = chain.order_by("file.path")
+    if sample_one:
+        q = q.limit(1)
+    files: list[File] = q.to_values("file")  # type: ignore[assignment]
+    schemas, null_free, _ = schemas_from_files(
+        files, _first_phys_out=_first_phys_out, **kwargs
+    )
     for file, schema in zip(files, schemas, strict=True):
         check_file_schema(file, schema)
+    if sample_one:
+        null_free = set()
     return schemas, null_free
 
 
@@ -2190,18 +2324,26 @@ def schemas_from_files(
     files: Sequence[File],
     *,
     count_rows: bool = False,
+    _first_phys_out: list[pa.Schema | None] | None = None,
     **kwargs: Any,
 ) -> tuple[list[pa.Schema], set[str], int | None]:
     kwargs = _dataset_kwargs(kwargs)
     fmt = kwargs.get("format")
 
-    def file_schema(file: File) -> tuple[pa.Schema, set[str], int | None]:
+    def file_schema(
+        file: File,
+    ) -> tuple[pa.Schema, set[str], int | None, pa.Schema | None]:
         file._raise_if_deleted()
         use_cache = not isinstance(file.get_fs(), LocalFileSystem)
         with safe_closing(
             file_dataset(file, kwargs, use_cache=use_cache, metadata_only=True)
         ) as ds:
             schema, null_free, rows = ds.schema, null_free_columns(ds), None
+            phys = (
+                _extract_first_physical_schema(ds)
+                if _first_phys_out is not None
+                else None
+            )
             if count_rows and isinstance(ds, LanceDataset):
                 rows = ds.num_rows
             elif (
@@ -2210,7 +2352,7 @@ def schemas_from_files(
                 and isinstance(ds, (Dataset, _StructParquetDataset))
             ):
                 rows = sum(f.metadata.num_rows for f in ds.get_fragments())
-        return schema, null_free, rows
+        return schema, null_free, rows, phys
 
     with ThreadPoolExecutor(max(1, min(SCHEMA_READ_THREADS, len(files)))) as pool:
         found = list(pool.map(file_schema, files))
@@ -2218,12 +2360,18 @@ def schemas_from_files(
         raise ValueError(
             "Cannot infer schema (no files to process or can't access them)"
         )
+    if _first_phys_out is not None:
+        _first_phys_out[0] = found[0][3]
     total = (
-        sum(r for _, _, r in found if r is not None)
-        if count_rows and all(r is not None for _, _, r in found)
+        sum(r for _, _, r, _ in found if r is not None)
+        if count_rows and all(r is not None for _, _, r, _ in found)
         else None
     )
-    return [s for s, _, _ in found], set.intersection(*(n for _, n, _ in found)), total
+    return (
+        [s for s, _, _, _ in found],
+        set.intersection(*(n for _, n, _, _ in found)),
+        total,
+    )
 
 
 def _user_names(schema: pa.Schema) -> list[str]:
@@ -2719,21 +2867,18 @@ def read_columns(
     replace_source: bool,
     schema: pa.Schema | None = None,
     **kwargs,
-) -> tuple[list[str], pa.Schema | None, pa.Schema | None]:
+) -> tuple[list[str], pa.Schema | None, pa.Schema | None, pa.Schema | None]:
     """Return the columns the output fields read, in order, and for files written
     by DataChain, the schema to read them with (None for other files), plus the
-    first file's schema for other files (None for DataChain files).
-
-    Like pyarrow, they come from the first file (by path). Each file is read by
-    these names with its own types. Partition and pandas index columns at the end
-    are left out when output has no fields for them.
-    """
+    first file's schema (for other files) and its physical Parquet schema."""
     fragments = None
+    first_phys: pa.Schema | None = None
     if schema is None:
         with safe_closing(
             next(_file_datasets(chain.order_by("file.path").limit(1), **kwargs))
         ) as ds:
             schema = ds.schema
+            first_phys = _extract_first_physical_schema(ds)
             fragments = ds.get_fragments() if isinstance(ds, Dataset) else None
     fields = len(model.model_fields)
     if signal_schema := get_datachain_schema(schema):
@@ -2743,17 +2888,22 @@ def read_columns(
             model.model_fields.items(), signals.items(), strict=True
         ):
             _check_output_shape(field, info.annotation, path, stored)
-        return list(signals), decode_struct_schema(schema, dc_read=True), None
+        return (
+            list(signals),
+            decode_struct_schema(schema, dc_read=True),
+            None,
+            first_phys,
+        )
 
     if len(schema) > fields and fragments is not None:
-        physical = next(fragments).physical_schema
+        physical = first_phys or next(fragments).physical_schema
         extra = set(schema.names) - set(physical.names)
         index = (schema.pandas_metadata or {}).get("index_columns", [])
         extra |= {c for c in index if isinstance(c, str)}
         if set(schema.names[fields:]) <= extra:
             schema = pa.schema(list(schema)[:fields])
     _check_fields_fit(fields, len(schema))
-    return schema.names, None, schema
+    return schema.names, None, schema, first_phys
 
 
 def _check_fields_fit(fields: int, read: int) -> None:
@@ -2962,6 +3112,9 @@ _MUTATING_MODEL_CONFIG = (
     "str_to_upper",
     "str_min_length",
     "str_max_length",
+    "strict",
+    "coerce_numbers_to_str",
+    "alias_generator",
 )
 
 
@@ -2971,6 +3124,8 @@ def _is_value_preserving_model(
     if model in visited:
         return True
     dec, cfg = model.__pydantic_decorators__, model.model_config
+    if dec.validators or dec.root_validators:
+        return False
     if issubclass(model, File):
         if (
             not dec.field_validators.keys() <= _FILE_VALIDATORS[0]
@@ -2979,11 +3134,17 @@ def _is_value_preserving_model(
             return False
     elif dec.field_validators or dec.model_validators:
         return False
-    if any(cfg.get(k) not in (None, False) for k in _MUTATING_MODEL_CONFIG):
+    if cfg.get("allow_inf_nan") is False or any(
+        (v := cfg.get(k)) is not None and v is not False for k in _MUTATING_MODEL_CONFIG
+    ):
         return False
     visited.add(model)
+    is_dc_model = hasattr(model, "_model_fields_by_aliases")
     return all(
-        not info.metadata and _is_value_preserving_anno(info.annotation, visited)
+        not info.metadata
+        and info.alias is None
+        and (is_dc_model or info.validation_alias is None)
+        and _is_value_preserving_anno(info.annotation, visited)
         for info in model.model_fields.values()
     )
 

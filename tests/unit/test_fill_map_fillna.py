@@ -1218,7 +1218,7 @@ def test_fill_map_rejects_flattened_column_and_root_conflicts(test_session):
 
 
 @skip_if_not_sqlite
-def test_fillna_chained_float_evaluates_sqlite_expression_once_per_row(test_session):
+def test_fillna_chained_float_evaluates_expression_once_per_row(test_session):
     from datachain.sql.types import Float
 
     calls = 0
@@ -1228,7 +1228,11 @@ def test_fillna_chained_float_evaluates_sqlite_expression_once_per_row(test_sess
         calls += 1
         return val
 
-    test_session.catalog.warehouse.db.db.create_function("counted", 1, counted)
+    db = test_session.catalog.warehouse.db
+    db._ensure_open()
+    db.conn.create_function(
+        "counted", counted, ["DOUBLE"], "DOUBLE", null_handling="special"
+    )
     chain = dc.read_values(
         id=[1, 2, 3],
         v=[1.0, None, 3.0],
@@ -1246,17 +1250,17 @@ def test_fillna_chained_float_evaluates_sqlite_expression_once_per_row(test_sess
     assert calls == 3
 
 
-def test_fillna_float_compiles_nan_check_on_postgresql():
+def test_fillna_float_compiles_nan_check_on_clickhouse():
     from sqlalchemy.dialects import postgresql
 
     from datachain.func.conditional import _coalesce_literal
+    from tests.utils import clickhouse_dialect
 
-    compiled_pg = str(
-        _coalesce_literal("v", 0.0, float)
-        .get_column()
-        .compile(dialect=postgresql.dialect())
-    )
-    assert "v != v" in compiled_pg
+    col = _coalesce_literal("v", 0.0, float).get_column()
+    compiled_ch = str(col.compile(dialect=clickhouse_dialect()))
+    assert "v != v" in compiled_ch
+    with pytest.raises(NotImplementedError):
+        col.compile(dialect=postgresql.dialect())
 
 
 def test_fill_map_protects_delta_on_source_before_result_key(test_session):

@@ -162,21 +162,21 @@ def _validate_and_normalize_output(
     return output  # type: ignore[return-value]
 
 
-def values_to_tuples(
+def infer_and_validate_values(
     output: DataType | Sequence[str] | dict[str, DataType] | None = None,
     **fr_map: Sequence[DataValue],
-) -> tuple[Any, Any, Any]:
-    output = _validate_and_normalize_output(output, fr_map)
+) -> tuple[dict[str, DataType], int]:
+    norm_output = _validate_and_normalize_output(output, fr_map)
 
-    types_map: dict[str, type] = {}
+    types_map: dict[str, DataType] = {}
     length = -1
     for k, v in fr_map.items():
         if not isinstance(v, Sequence) or isinstance(v, str):  # type: ignore[unreachable]
             raise ValuesToTupleError(f"signal '{k}' is not a sequence")
         len_ = len(v)
 
-        if output:
-            if k not in output:  # type: ignore[operator]
+        if norm_output:
+            if k not in norm_output:
                 raise ValuesToTupleError(
                     f"signal '{k}' is not present in the output",
                 )
@@ -194,24 +194,30 @@ def values_to_tuples(
                 f"signal '{k}' should have length {length} while {len_} is given",
             )
 
-    if not output:
-        output = types_map  # type: ignore[assignment]
-
-    if not output:
+    resolved = norm_output or types_map
+    if not resolved:
         raise ValuesToTupleError(
             "output type must be dict[str, DataType] while empty is given"
             " and no signals are provided",
         )
+    return resolved, max(length, 0)
 
-    output_types: list[type] = list(output.values())  # type: ignore[union-attr,call-arg,arg-type]
-    if len(output) > 1:  # type: ignore[arg-type]
+
+def values_to_tuples(
+    output: DataType | Sequence[str] | dict[str, DataType] | None = None,
+    **fr_map: Sequence[DataValue],
+) -> tuple[Any, Any, Any]:
+    resolved, _ = infer_and_validate_values(output, **fr_map)
+
+    output_types: list[type] = list(resolved.values())  # type: ignore[arg-type]
+    if len(resolved) > 1:
         tuple_type = tuple(output_types)
         res_type = tuple[tuple_type]  # type: ignore[valid-type]
         res_values: Sequence[Any] = list(
-            zip(*(fr_map[name] for name in output), strict=False)
+            zip(*(fr_map[name] for name in resolved), strict=False)
         )
     else:
         res_type = output_types[0]  # type: ignore[misc]
         res_values = next(iter(fr_map.values()))
 
-    return res_type, output, res_values
+    return res_type, resolved, res_values

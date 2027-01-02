@@ -1,3 +1,4 @@
+import contextlib
 import glob
 import itertools
 import logging
@@ -17,7 +18,12 @@ from datachain.client import Client
 from datachain.data_storage.codec import RowCodec, TypeCodec, value_codec
 from datachain.data_storage.schema import PARTITION_COLUMN_ID
 from datachain.data_storage.serializer import Serializable
-from datachain.data_storage.writer import ID_BITS, MAX_ID, Writer, parts_columns
+from datachain.data_storage.warehouse.writer import (
+    ID_BITS,
+    MAX_ID,
+    Writer,
+    parts_columns,
+)
 from datachain.dataset import DatasetRecord, StorageURI
 from datachain.error import TableRenameError
 from datachain.lib.file import File
@@ -31,6 +37,7 @@ from datachain.utils import LIKE_ESCAPE_CHAR, batched, safe_closing, sql_escape_
 
 if TYPE_CHECKING:
     import pyarrow as pa
+    from sqlalchemy.engine.interfaces import Dialect
     from sqlalchemy.sql._typing import (
         _ColumnsClauseArgument,
         _FromClauseArgument,
@@ -38,8 +45,10 @@ if TYPE_CHECKING:
     )
     from sqlalchemy.sql.selectable import FromClause
 
+    from datachain.checkpoint import Checkpoint
     from datachain.data_storage import schema
     from datachain.data_storage.db_engine import DatabaseEngine
+    from datachain.data_storage.metastore import AbstractMetastore
     from datachain.data_storage.schema import DataTable
 
 
@@ -85,6 +94,7 @@ class AbstractWarehouse(ABC, Serializable):
     TMP_TABLE_NAME_PREFIX = "tmp_"
     INSERT_BATCH_SIZE: int = 10_000
     INSERT_FLUSH_INTERVAL: float = 2.0
+    INSERT_MAX_BYTES: int | None = None
     # Bumped when full join results change, so checkpoints of the old ones miss.
     FULL_JOIN_VERSION: int = 0
     # Reading any row reads this many neighboring rows, e.g. a ClickHouse granule.
@@ -98,6 +108,27 @@ class AbstractWarehouse(ABC, Serializable):
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
         """Default behavior is to do nothing, as connections may be shared."""
+
+    @classmethod
+    def normalize_init_args(cls, args: dict[str, Any]) -> dict[str, Any]:
+        """Normalize warehouse init kwargs (e.g. legacy env-var aliases)."""
+        return args
+
+    def initialize_storage(self, metastore: "AbstractMetastore") -> None:
+        """Run any backend-specific one-time local storage initialization."""
+
+    def migrate_legacy_storage(
+        self,
+        metastore: "AbstractMetastore",
+        *,
+        prune: bool = False,
+        on_migrated: Callable[[str, str], None] | None = None,
+    ) -> Any | None:
+        """Migrate backend-specific legacy local storage; None if not applicable."""
+        return None
+
+    def prepare_rename_dataset_tables(self, dataset: DatasetRecord) -> None:
+        """Run any backend-specific work required before a dataset rename commits."""
 
     def normalize_limit_offset(self, query: GenerativeSelect) -> GenerativeSelect:
         """Return query adjusted for warehouse-specific LIMIT/OFFSET semantics."""
@@ -114,7 +145,7 @@ class AbstractWarehouse(ABC, Serializable):
         """The value stored for None, and read back for NULL."""
         if not isinstance(sql_type, SQLType) or sql_type.dc_nullable:
             return None
-        return sql_type.default_value(self.db.dialect)
+        return sql_type.default_value(self.dialect)
 
     def row_codec(self, columns: Iterable[Any]) -> RowCodec:
         """The codec of rows of `columns`, given as columns or SQL types."""
@@ -140,6 +171,27 @@ class AbstractWarehouse(ABC, Serializable):
         differently."""
         self.close()
 
+    @property
+    def dialect(self) -> "Dialect":
+        return self.db.dialect
+
+    def execute(self, query) -> Iterator[tuple[Any, ...]]:
+        return self.db.execute(query)
+
+    def has_table(self, name: str) -> bool:
+        return self.db.has_table(name)
+
+    def list_tables(self, pattern: str = "") -> list[str]:
+        return self.db.list_tables(pattern=pattern)
+
+    def drop_table(self, table: sa.Table | str, if_exists: bool = False) -> None:
+        if isinstance(table, str):
+            cached = self.db.metadata.tables.get(table)
+            table = cached if cached is not None else sa.Table(table, sa.MetaData())
+        self.db.drop_table(table, if_exists=if_exists)
+        if (cached := self.db.metadata.tables.get(table.name)) is not None:
+            self.db.metadata.remove(cached)
+
     #
     # Query Tables
     #
@@ -160,6 +212,18 @@ class AbstractWarehouse(ABC, Serializable):
             column=column,
         )
 
+    def dataset_table_selectable(
+        self,
+        dataset: DatasetRecord,
+        version: str,
+        columns: Sequence["sa.Column"],
+    ) -> "FromClause":
+        """Build a read-only selectable for ``dataset@version`` from known columns."""
+        return self.schema.dataset_row_cls.new_table(
+            self.dataset_table_name(dataset, version),
+            columns=columns,
+        )
+
     @property
     def dataset_row_cls(self) -> type["DataTable"]:
         return self.schema.dataset_row_cls
@@ -170,11 +234,11 @@ class AbstractWarehouse(ABC, Serializable):
 
     def query_count(self, query: sa.Select) -> int:
         """Count the number of rows in a query."""
-        count_query = sa.select(sa.func.count(1)).select_from(query.subquery())
+        count_query = sa.select(sa.func.count()).select_from(query.subquery())
         return next(self.db.execute(count_query))[0]
 
     def table_rows_count(self, table) -> int:
-        count_query = sa.select(sa.func.count(1)).select_from(table)
+        count_query = sa.select(sa.func.count()).select_from(table)
         return next(self.db.execute(count_query))[0]
 
     def dataset_select_paginated(
@@ -291,13 +355,14 @@ class AbstractWarehouse(ABC, Serializable):
             version,
         )
 
+    @classmethod
     def _construct_dataset_table_name(
-        self, namespace: str, project: str, dataset_name: str, version: str
+        cls, namespace: str, project: str, dataset_name: str, version: str
     ) -> str:
-        prefix = self.DATASET_TABLE_PREFIX
+        prefix = cls.DATASET_TABLE_PREFIX
         if Client.is_data_source_uri(dataset_name):
             # for datasets that are created for bucket listing we use different prefix
-            prefix = self.DATASET_SOURCE_TABLE_PREFIX
+            prefix = cls.DATASET_SOURCE_TABLE_PREFIX
         return (
             f"{prefix}{namespace}_{project}_{dataset_name}_{version.replace('.', '_')}"
         )
@@ -341,15 +406,10 @@ class AbstractWarehouse(ABC, Serializable):
     ) -> None:
         """Drops a dataset rows table for the given dataset name."""
         table_name = self.dataset_table_name(dataset, version)
-        names = [table_name]
+        self.drop_table(table_name, if_exists=if_exists)
         if dataset.has_version(version):
-            names.append(f"{table_name}__{dataset.get_version(version).uuid[:8]}")
-        for name in names:
-            table = sa.Table(name, self.db.metadata)
-            self.db.drop_table(table, if_exists=if_exists)
-            # Remove from metadata cache to allow recreation
-            if name in self.db.metadata.tables:
-                self.db.metadata.remove(self.db.metadata.tables[name])
+            staging_name = f"{table_name}__{dataset.get_version(version).uuid[:8]}"
+            self.drop_table(staging_name, if_exists=True)
 
     def dataset_rows_select(
         self,
@@ -442,32 +502,75 @@ class AbstractWarehouse(ABC, Serializable):
         (res,) = self.db.execute(query)
         return res[0]
 
-    def dataset_stats(
-        self, dataset: DatasetRecord, version: str
+    def _dataset_stats_for_table(
+        self, dataset: DatasetRecord, table: "FromClause"
     ) -> tuple[int | None, int | None]:
-        """
-        Returns tuple with dataset stats: total number of rows and total dataset size.
-        """
-        if not (self.db.has_table(self.dataset_table_name(dataset, version))):
-            return None, None
-
         file_signals = list(
             SignalSchema.deserialize(dataset.feature_schema).get_signals(File)
         )
-
-        dr = self.dataset_rows(dataset, version)
-        table = dr.get_table()
         expressions: tuple[_ColumnsClauseArgument[Any], ...] = (
             sa.func.count(table.c.sys__id),
         )
         size_column_names = [ColumnMeta.to_db_name(s) + "__size" for s in file_signals]
-        size_columns = [c for c in table.columns if c.name in size_column_names]
+        size_columns = [c for c in table.c if c.name in size_column_names]
 
         if size_columns:
             expressions = (*expressions, sa.func.sum(sum(size_columns)))
         query = sa.select(*expressions)
         ((nrows, *rest),) = self.db.execute(query)
         return nrows, rest[0] if rest else 0
+
+    def dataset_table_for_version(
+        self, dataset: DatasetRecord, version: str
+    ) -> "FromClause":
+        if schema := dataset.get_schema(version):
+            sys_cols = self.dataset_row_cls.sys_columns()
+            sys_names = {c.name for c in sys_cols}
+            known_cols = [
+                *sys_cols,
+                *(
+                    sa.Column(name, typ() if isinstance(typ, type) else typ)
+                    for name, typ in schema.items()
+                    if name not in sys_names
+                ),
+            ]
+            return self.dataset_table_selectable(dataset, version, known_cols)
+        return self.dataset_rows(dataset, version).get_table()
+
+    def dataset_table_preview(
+        self, table: "FromClause", limit: int
+    ) -> list[dict[str, Any]]:
+        col_keys = list(table.c.keys())
+        return [
+            dict(zip(col_keys, row, strict=True))
+            for row in self.dataset_rows_select(sa.select(table).limit(limit))
+        ]
+
+    def dataset_version_info(
+        self,
+        dataset: DatasetRecord,
+        version: str,
+        *,
+        include_stats: bool,
+        preview_limit: int,
+    ) -> tuple[int | None, int | None, list[dict[str, Any]]]:
+        num_objects = size = None
+        if include_stats:
+            num_objects, size = self.dataset_stats(dataset, version)
+        table = self.dataset_rows(dataset, version).get_table()
+        return num_objects, size, self.dataset_table_preview(table, preview_limit)
+
+    def dataset_stats(
+        self, dataset: DatasetRecord, version: str
+    ) -> tuple[int | None, int | None]:
+        """
+        Returns tuple with dataset stats: total number of rows and total dataset size.
+        """
+        if not self.has_table(self.dataset_table_name(dataset, version)):
+            return None, None
+        return self._dataset_stats_for_table(
+            dataset, self.dataset_table_for_version(dataset, version)
+        )
 
     def insert_stored_rows(
         self,
@@ -597,6 +700,49 @@ class AbstractWarehouse(ABC, Serializable):
             self.db.metadata,
             *[sa.Column(c.name, c.type) for c in old_table.columns],
         )
+
+    def dataset_parquet_path(self, table_name: str) -> str | None:
+        """Return the managed Parquet file path for ``table_name``, or ``None``."""
+        return None
+
+    def stage_dataset_from_parquet(self, src_pq: str) -> Any | None:
+        """Stage an immutable managed Parquet file directly, or return ``None``."""
+        return None
+
+    def stage_dataset_from_query(
+        self,
+        query: sa.Select,
+        columns: Sequence["sa.Column"],
+        *,
+        preserve_sys_ids: bool = False,
+    ) -> Any:
+        """Materialize ``query`` into a backend-owned staged artifact prior to
+        dataset version publication."""
+        temp_table = self.create_dataset_rows_table(
+            self.temp_table_name(), columns=columns
+        )
+        try:
+            self.insert_into(temp_table, query, preserve_sys_ids=preserve_sys_ids)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                with self.clone(use_new_connection=True) as cleanup_wh:
+                    cleanup_wh.drop_table(temp_table, if_exists=True)
+            raise
+        return temp_table
+
+    def publish_staged_dataset(
+        self,
+        staged: Any,
+        dataset: DatasetRecord,
+        version: str,
+    ) -> None:
+        """Atomically publish a staged artifact to the final dataset version."""
+        self.rename_table(staged, self.dataset_table_name(dataset, version))
+
+    def cleanup_staged_dataset(self, staged: Any) -> None:
+        """Best-effort cleanup of an unpublished staged artifact."""
+        if staged is not None:
+            self.drop_table(staged, if_exists=True)
 
     @abstractmethod
     def export_dataset_table(
@@ -1112,15 +1258,15 @@ class AbstractWarehouse(ABC, Serializable):
                 preserve_sys_ids=preserve_sys_ids,
             )
         except BaseException:
-            self.db.drop_table(staging_table, if_exists=True)
+            self.drop_table(staging_table, if_exists=True)
             raise
 
         try:
             return self.rename_table(staging_table, name)
         except TableRenameError:
             # Another process won the race - clean up our staging table
-            self.db.drop_table(staging_table, if_exists=True)
-            if self.db.has_table(name):
+            self.drop_table(staging_table, if_exists=True)
+            if self.has_table(name):
                 return self.get_table(name)
             raise
 
@@ -1168,11 +1314,44 @@ class AbstractWarehouse(ABC, Serializable):
             .subquery(f"__dc_tgt_keys_{suffix}")
         )
 
+        def _key_eq(left_col, right_col):  # noqa: PLR0911
+            from datachain.sql.types import (
+                Binary,
+                DateTime,
+                Float,
+                Float64,
+                Int,
+                String,
+            )
+
+            lt, rt = left_col.type, right_col.type
+            if type(lt) is type(rt):
+                return left_col.is_not_distinct_from(right_col)
+            num_types = (Int, Float, sa.Integer, sa.Float, sa.Numeric)
+            str_types = (String, sa.String)
+            dt_types = (DateTime, sa.DateTime)
+            if isinstance(lt, num_types) and isinstance(rt, num_types):
+                if isinstance(lt, (Float, sa.Float)) and isinstance(
+                    rt, (Float, sa.Float)
+                ):
+                    return sa.cast(left_col, Float64()).is_not_distinct_from(
+                        sa.cast(right_col, Float64())
+                    )
+                return left_col.is_not_distinct_from(right_col)
+            if isinstance(lt, str_types) and isinstance(rt, str_types):
+                return left_col.is_not_distinct_from(right_col)
+            if isinstance(lt, dt_types) and isinstance(rt, dt_types):
+                return left_col.is_not_distinct_from(right_col)
+            if isinstance(lt, (Binary, sa.LargeBinary)) or isinstance(
+                rt, (Binary, sa.LargeBinary)
+            ):
+                return sa.and_(left_col.is_(None), right_col.is_(None))
+            return sa.cast(left_col, sa.String()).is_not_distinct_from(
+                sa.cast(right_col, sa.String())
+            )
+
         on_clause = sa.and_(
-            *[
-                sq.c[left].is_not_distinct_from(target_keys.c[left])
-                for left, _ in key_pairs
-            ]
+            *[_key_eq(sq.c[left], target_keys.c[left]) for left, _ in key_pairs]
         )
 
         return (
@@ -1193,7 +1372,7 @@ class AbstractWarehouse(ABC, Serializable):
     ) -> sa.Select:
         """Explode a SQL array/list column into one row per element."""
         raise NotImplementedError(
-            f"unnest() is not implemented for dialect {self.db.dialect.name!r}"
+            f"unnest() is not implemented for dialect {self.dialect.name!r}"
         )
 
     @abstractmethod
@@ -1208,11 +1387,7 @@ class AbstractWarehouse(ABC, Serializable):
         return name.startswith(self.TMP_TABLE_NAME_PREFIX)
 
     def get_temp_table_names(self) -> list[str]:
-        return [
-            t
-            for t in sa.inspect(self.db.engine).get_table_names()
-            if self.is_temp_table_name(t)
-        ]
+        return [t for t in self.list_tables() if self.is_temp_table_name(t)]
 
     def cleanup_tables(self, names: Iterable[str]) -> None:
         """
@@ -1221,12 +1396,200 @@ class AbstractWarehouse(ABC, Serializable):
         This should be implemented to ensure that the provided tables
         are cleaned up as soon as they are no longer needed.
         """
-        to_drop = set(names)
-        for name in to_drop:
-            self.db.drop_table(sa.Table(name, self.db.metadata), if_exists=True)
+        for name in set(names):
+            self.drop_table(name, if_exists=True)
 
-    def reclaim_space(self) -> None:
-        """Reclaim freed storage pages when supported by the backend."""
+    def cleanup_orphan_files(
+        self,
+        *,
+        known_version_ids: set[int] | Callable[[], set[int] | None] | None = None,
+        staging_dirs: Sequence[str] | None = None,
+        min_age_seconds: float = 3600.0,
+    ) -> int:
+        """Remove dead-process temporary files, spill directories, stale staging
+        directories, and unreferenced dataset files if any.
+
+        Callers should pass a callable (rather than a pre-fetched set) for
+        ``known_version_ids`` whenever ``min_age_seconds`` is small or concurrent
+        writers may exist, so metastore IDs are queried after scanning disk.
+
+        Returns the number of removed files/directories.
+        """
+        return 0
+
+    def has_checkpoint_storage(self, run_group_id: str) -> bool:
+        """Return whether warehouse checkpoint storage exists for ``run_group_id``."""
+        return False
+
+    def cleanup_run_group_checkpoints(
+        self,
+        run_group_id: str,
+        checkpoints: Sequence["Checkpoint"],
+        *,
+        check_active: Callable[[], bool],
+        before_drop: Callable[[list["Checkpoint"]], None] | None = None,
+    ) -> list["Checkpoint"]:
+        """Clean up UDF checkpoint tables for a finished run group under locking."""
+        return []
+
+    def cleanup_checkpoint_tables(
+        self,
+        checkpoints: Sequence["Checkpoint"],
+        inactive_group_ids: Sequence[str],
+        *,
+        job_to_group: dict[str, str] | None = None,
+    ) -> list["Checkpoint"]:
+        """Drop warehouse tables for expired checkpoints and inactive run groups.
+
+        Returns the subset of `checkpoints` whose warehouse state was cleaned up
+        and may be marked DELETED in the metastore.
+        """
+        from datachain.checkpoint import Checkpoint
+        from datachain.data_storage.schema import parts_table_name
+
+        output_tables = [ch.table_name for ch in checkpoints]
+        for ch in checkpoints:
+            if ch.partial:
+                output_tables.append(parts_table_name(ch.table_name))
+                output_tables.extend(self.list_tables(pattern=f"{ch.table_name}_%"))
+        output_tables = list(dict.fromkeys(output_tables))
+        if output_tables:
+            logger.info(
+                "Removing %d UDF output tables: %s", len(output_tables), output_tables
+            )
+            self.cleanup_tables(output_tables)
+
+        expired_job_ids = {ch.job_id for ch in checkpoints}
+        all_partition_tables = self.list_tables(
+            pattern=Checkpoint.partition_table_pattern()
+        )
+        partition_tables = [
+            t
+            for t in all_partition_tables
+            if any(job_id in t for job_id in expired_job_ids)
+        ]
+        if partition_tables:
+            logger.info(
+                "Removing %d partition tables: %s",
+                len(partition_tables),
+                partition_tables,
+            )
+            self.cleanup_tables(partition_tables)
+
+        for group_id in inactive_group_ids:
+            input_tables = self.list_tables(
+                pattern=Checkpoint.input_table_pattern(group_id)
+            )
+            if input_tables:
+                logger.info(
+                    "Removing %d shared input tables: %s",
+                    len(input_tables),
+                    input_tables,
+                )
+                self.cleanup_tables(input_tables)
+
+        return list(checkpoints)
+
+    supports_native_scan: bool = False
+    supports_local_native_scan: bool = False
+    supports_native_file_row_number: bool = False
+    supports_generic_http_native_scan: bool = False
+    supported_native_formats: frozenset[str] = frozenset()
+    supported_native_compressions: frozenset[str] = frozenset({"uncompressed"})
+    remote_native_scan_hint: str = ""
+    supports_local_native_export: bool = False
+    supports_single_pass_native_copy: bool = False
+    supports_arrow_export: bool = False
+    supports_arrow_ingestion: bool = False
+
+    def dataset_rows_arrow(self, query: "sa.Select") -> "pa.Table":
+        """Fetch dataset rows from database as a PyArrow Table."""
+        raise NotImplementedError
+
+    def create_dataset_from_arrow(
+        self,
+        table_name: str,
+        columns: Sequence["sa.Column"],
+        arrow_table: "pa.Table",
+    ) -> None:
+        """Create and populate a dataset table directly from a PyArrow Table."""
+        raise NotImplementedError
+
+    def can_single_pass_copy(self, *, save: bool = False) -> bool:
+        return bool(self.supports_single_pass_native_copy)
+
+    def copy_query_to_file(
+        self,
+        query: "sa.Select",
+        projections_sql: str,
+        path: str,
+        fmt: str,
+        options_sql: str = "",
+    ) -> None:
+        """Export ``query`` directly to a local file via native SQL COPY."""
+        raise NotImplementedError
+
+    def rewrite_parquet_kv_metadata(
+        self,
+        path: str,
+        columns: Sequence[str],
+        options_sql: str,
+    ) -> None:
+        """Rewrite a local Parquet file in-place with updated COPY options."""
+        raise NotImplementedError
+
+    def read_parquet_stats_and_preview(
+        self,
+        path: str,
+        columns: Sequence[str],
+        size_columns: Sequence[str],
+        preview_limit: int,
+    ) -> tuple[int, list[tuple[Any, ...]]]:
+        """Return ``(total_size, raw_preview_rows)`` from a local Parquet file."""
+        raise NotImplementedError
+
+    def build_native_scan_select(
+        self,
+        plan: Any,
+        batch: Any,
+        *,
+        first_id: int = 1,
+        validate_stored_rand: bool = False,
+        skip_null_guards: bool = False,
+        row_offsets: Sequence[int] | None = None,
+    ) -> "sa.Select":
+        """Build a SELECT reading one native file batch without materializing."""
+        raise NotImplementedError
+
+    def inspect_parquet_batch_footers(
+        self,
+        batch: Any,
+        plan: Any,
+        *,
+        check_null_free: bool = False,
+        compute_row_offsets: bool = False,
+    ) -> tuple[bool, list[int] | None]:
+        """Inspect Parquet footers for null-free stats and/or row offsets."""
+        return (not check_null_free), None
+
+    def native_scan_context(self, batch: Any, *, plan: Any = None) -> Any:
+        """Context manager wrapping native scan execution (HTTP headers, errors)."""
+        raise NotImplementedError
+
+    def supports_remote_native_scan(self) -> bool:
+        """Return True if this warehouse can read HTTPS scan URLs right now."""
+        return False
+
+    def insert_native_files(
+        self,
+        table: "sa.Table",
+        plan: Any,
+        batch: Any,
+        *,
+        first_id: int = 1,
+    ) -> int:
+        """Insert one bounded native file batch into ``table`` and return row count."""
+        raise NotImplementedError
 
 
 def _random_string(length: int) -> str:

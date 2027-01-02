@@ -1,8 +1,10 @@
 from typing import TypeAlias
 
 import sqlalchemy as sa
-from sqlalchemy import Float, Integer, cast
+from sqlalchemy import Float, cast
 from sqlalchemy.sql import func as sa_func
+
+from datachain.sql.types import Int64
 
 DEFAULT_DELIMITER = "__"
 
@@ -42,10 +44,10 @@ class Column(sa.ColumnClause, metaclass=ColumnMeta):
         return sa_func.divide(other, self, type_=Float)
 
     def __floordiv__(self, other):
-        return cast(sa_func.divide(self, other), Integer)
+        return cast(sa_func.divide(self, other), Int64)
 
     def __rfloordiv__(self, other):
-        return cast(sa_func.divide(other, self), Integer)
+        return cast(sa_func.divide(other, self), Int64)
 
     def glob(self, glob_str):
         """Search for matches using glob pattern matching."""

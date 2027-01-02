@@ -38,12 +38,6 @@ class _datetime_diff_seconds(FunctionElement):  # noqa: N801
 compiler_not_implemented(_datetime_diff_seconds)
 
 
-@compiles(_datetime_diff_seconds, "sqlite")
-def _compile_datetime_diff_seconds_sqlite(element, compiler, **kwargs):
-    end, start = element.clauses.clauses
-    return compiler.process(f.dc_datetime_diff(end, start), **kwargs)
-
-
 @compiles(_datetime_diff_seconds, "clickhouse")
 def _compile_datetime_diff_seconds_clickhouse(element, compiler, **kwargs):
     end, start = element.clauses.clauses
@@ -51,6 +45,15 @@ def _compile_datetime_diff_seconds_clickhouse(element, compiler, **kwargs):
     end_sql = compiler.process(end, **kw)
     start_sql = compiler.process(start, **kw)
     return f"(dateDiff('microsecond', {start_sql}, {end_sql}) / 1000000.0)"
+
+
+@compiles(_datetime_diff_seconds, "duckdb")
+def _compile_datetime_diff_seconds_duckdb(element, compiler, **kwargs):
+    end, start = element.clauses.clauses
+    kw = {**kwargs, "within_columns_clause": False}
+    end_sql = compiler.process(end, **kw)
+    start_sql = compiler.process(start, **kw)
+    return f"((epoch_us({end_sql}) - epoch_us({start_sql})) / 1000000.0)"
 
 
 def _bind_to_subquery(expr: ColumnElement, sub: sa.Subquery) -> ColumnElement:

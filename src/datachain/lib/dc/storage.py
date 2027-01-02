@@ -362,19 +362,42 @@ def _read_storage(
         )
         chains.append(file_chain)
 
-    def union(group: Sequence["DataChain"]) -> "DataChain":
-        if len(group) == 1:
-            return group[0]
-        mid = (len(group) + 1) // 2
-        merged = union(group[:mid]).union(union(group[mid:]))
-        # one read's URIs: the filters after the union narrow each listing
-        step = merged._query.steps[-1]
-        assert isinstance(step, SQLUnion)
-        merged._query.steps[-1] = evolve(step, from_storage=True)
-        return merged
-
     assert chains
-    return union(chains)
+    if len(chains) == 1:
+        return chains[0]
+    merged = chains[0].union(chains[1])
+    step = merged._query.steps[-1]
+    assert isinstance(step, SQLUnion)
+    extra: list = []
+    expected_schema = merged.signals_schema.values
+    for chain in chains[2:]:
+        if (
+            chain._query.delta_spec is not None
+            or chain.signals_schema.clone_without_sys_signals().values
+            != expected_schema
+        ):
+            merged._query.steps[-1] = evolve(
+                step,
+                from_storage=True,
+                queries=(*step.queries, *extra),
+            )
+            extra = []
+            merged = merged.union(chain)
+            step = merged._query.steps[-1]
+            assert isinstance(step, SQLUnion)
+            expected_schema = merged.signals_schema.values
+        else:
+            merged._query._check_same_database(chain._query)
+            merged._query.session = merged._query._session_reading(chain._query)
+            merged._query.catalog = merged._query.session.catalog
+            extra.append(chain._query.clone())
+    # one read's URIs: the filters after the union narrow each listing
+    merged._query.steps[-1] = evolve(
+        step,
+        from_storage=True,
+        queries=(*step.queries, *extra),
+    )
+    return merged
 
 
 def list_storage(
@@ -588,11 +611,20 @@ class Listing:
 
                 def stream(source):
                     if isinstance(source, _Scan):
+                        from datachain.client.local import FileClient
+
+                        client = client_for(source.uri)
+                        scan_kw: dict = {"queue_size": 2}
+                        if (
+                            isinstance(client, FileClient)
+                            and client.uses_sync_scandir()
+                        ):
+                            scan_kw["as_rows"] = True
                         return listing_lib.scan_pages(
-                            client_for(source.uri),
+                            client,
                             source.uri,
                             source.scope,
-                            queue_size=2,
+                            **scan_kw,
                         )
                     return object_info(source)
 
@@ -671,12 +703,7 @@ class Listing:
         """
         file_type = get_file_type(type)
         catalog = self._file_catalog()
-        files = []
-        for row in self:
-            file = file_type(**row._asdict())
-            file._set_stream(catalog)
-            files.append(file)
-        return files
+        return [file_type._from_row(row, catalog) for row in self]
 
     def _file_catalog(self) -> "Catalog":
         from datachain.catalog import Catalog

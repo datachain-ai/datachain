@@ -42,10 +42,8 @@ class _SaveRows:
     def chunks(
         self, rows: "ResultIter", schema: SignalSchema, chunk_size: int
     ) -> Iterator[list[list[Any]]]:
-        import pyarrow as pa
-
         from datachain.lib.arrow import derive_sys_rand
-        from datachain.lib.arrow_format import parquet_schema
+        from datachain.lib.arrow_format import file_size_columns, parquet_schema
 
         names: list[Any] = schema.db_signals()
         pos = {col: i for i, col in enumerate(rows.columns)}
@@ -54,9 +52,7 @@ class _SaveRows:
         arrow_schema = parquet_schema(schema)
         size_cols = [
             pos[schema.to_db_col(col)]
-            for signal in schema.get_signals(File)
-            if (col := f"{signal}.size") in arrow_schema.names
-            and pa.types.is_integer(arrow_schema.field(col).type)
+            for col in file_size_columns(schema, arrow_schema)
         ]
         for batch in _column_chunks(iter(rows), chunk_size):
             ids = list(range(self.count + 1, self.count + len(batch[0]) + 1))
@@ -531,12 +527,12 @@ def _check_destination_available(
     project: Project,
     version: str | None,
     update_version: str | None,
-) -> None:
+) -> File:
     """Fail fast before running upstream UDFs when the destination already exists."""
     target, kind = destination.file, destination.kind
     if kind == "table":
         _check_lance_available(catalog, destination, name, project)
-        return
+        return target
     client = catalog.get_client(target.source)
     check_target = target
     if kind == "directory":
@@ -567,19 +563,20 @@ def _check_destination_available(
                     f"Directory already exists ({hint})",
                     client.get_uri(check_target.path),
                 )
-            return
+            return check_target
     fs_path = check_target.get_fs_path()
     client.fs.invalidate_cache(fs_path)
     try:
         exists = client.fs.exists(fs_path)
     except Exception:  # noqa: BLE001
-        return
+        return check_target
     if exists:
         raise FileExistsError(
             errno.EEXIST,
             f"File already exists ({destination.exists_hint(bound=False)})",
             client.get_uri(check_target.path),
         )
+    return check_target
 
 
 def _encode_saved_storage(
@@ -611,6 +608,73 @@ def _encode_saved_storage(
     return storage
 
 
+def _write_external_rows(
+    warehouse: Any,
+    select_query: Any,
+    selected_columns: list[str],
+    destination: _SaveTarget,
+    dst: File,
+    export_schema: SignalSchema,
+    chunk_size: int,
+    delim: str,
+    save: Any,
+    stats: _SaveRows,
+    *,
+    head: dict[str, Any] | None,
+    owner_id: str,
+    history_fn: Callable[[], dict[str, int]],
+) -> list[File]:
+    from datachain.lib.arrow_write import (
+        write_lance,
+        write_parquet_directory,
+        write_single_file,
+    )
+    from datachain.lib.csv_io import CSV_DELIMITERS, write_csv
+
+    with closing(
+        ResultIter(warehouse.dataset_rows_select(select_query), selected_columns)
+    ) as rows:
+        chunks = stats.chunks(rows, export_schema, chunk_size)
+        if destination.kind == "table":
+            write_lance(
+                dst,
+                export_schema,
+                chunks,
+                mode="overwrite" if head else "create",
+                save=save,
+                expected_head=head,
+                owner=owner_id,
+                history=history_fn,
+            )
+            return []
+        if destination.format in CSV_DELIMITERS:
+            return [
+                write_csv(
+                    dst,
+                    export_schema,
+                    chunks,
+                    mode="create",
+                    save=save,
+                    delimiter=delim,
+                )
+            ]
+        if destination.multi_file:
+            return write_parquet_directory(
+                dst,
+                export_schema,
+                chunks,
+                partition_cols=destination.partition_cols,
+                max_rows_per_file=destination.max_rows_per_file,
+                max_shard_bytes=destination.max_shard_bytes,
+                save=save,
+            )
+        written = write_single_file(
+            dst, export_schema, chunks, mode="create", save=save
+        )
+        assert written is not None
+        return [written]
+
+
 def _save_to_file(
     owner: "DataChain",
     destination: _SaveTarget,
@@ -628,15 +692,19 @@ def _save_to_file(
     dependencies: list[DatasetDependency] | None = None,
     **kwargs,
 ) -> "DataChain":
-    from datachain.lib.arrow_write import (
-        write_lance,
-        write_parquet_directory,
-        write_single_file,
-    )
-    from datachain.lib.csv_io import CSV_DELIMITERS, write_csv
     from datachain.lib.external import (
         complete_external_dataset,
         external_dataset_write,
+    )
+    from datachain.lib.native_export import (
+        plan_native_save_parquet,
+        write_native_save_parquet,
+    )
+    from datachain.query.parquet import (
+        NativeScanDeclined,
+        _SinglePassFallbackError,
+        resolve_native_scan_mode,
+        run_with_single_pass,
     )
 
     from .register import create_external_version, stored_uri
@@ -649,88 +717,81 @@ def _save_to_file(
     if all(c.name == "sys__id" for c in all_cols):
         raise RuntimeError("No columns to save in the query.")
     user_schema = chain.signals_schema.clone_without_sys_signals()
-    target, fmt, kind = destination.file, destination.format, destination.kind
-    client = catalog.get_client(target.source)
+    export_schema = SignalSchema({"sys": Sys}) | user_schema
+    fmt, kind = destination.format, destination.kind
     exec_query = chain._query.clone(new_table=False)
-
     init_storage: dict[str, Any] = (
         {"format": fmt, "table": {}}
         if kind == "table"
         else {"format": fmt, "files": []}
     )
-    try:
-        _check_destination_available(
-            catalog, destination, name, project, version, update_version
-        )
-        # Materialize upstream steps/UDFs before claiming CREATED so UDF crashes/OOMs
-        # never leave stuck CREATED versions and Lance history is snapshotted fresh.
-        select_query = exec_query.apply_steps().select()
+
+    def _claim_and_complete(
+        select_query: Any,
+        copy_runner: Callable[[Callable[[], Any], str | None], Any] | None = None,
+    ) -> tuple[str, SignalSchema]:
+        client = catalog.get_client(destination.file.source)
         selected_columns = [c.name for c in select_query.selected_columns]
-        dataset, claimed_version, job_id = create_external_version(
+        use_native = native_plan is not None and all(
+            c in selected_columns for c in native_plan.db_signals[2:]
+        )
+        if native_plan is not None and not use_native:
+            if resolve_native_scan_mode(exec_query.ext_settings) == "require":
+                raise NativeScanDeclined(
+                    ("missing projected column for native external save",)
+                )
+            if copy_runner is not None:
+                raise _SinglePassFallbackError
+        dataset, ver, job_id = create_external_version(
             owner.session, name, project, user_schema, init_storage,
             version=version, update_version=update_version, **kwargs,
         )  # fmt: skip
         head = None
         stats = _SaveRows()
         files: list[File] = []
-        with external_dataset_write(catalog, dataset, claimed_version, job_id) as save:
-            target = destination.for_version(claimed_version)
-            target_uri = client.get_uri(target.path)
-            stored = stored_uri(catalog, target)
-            owner_id = dataset.get_version(claimed_version).uuid
+        with external_dataset_write(catalog, dataset, ver, job_id) as save:
+            dst = destination.for_version(ver)
+            dst_uri = client.get_uri(dst.path)
+            stored = stored_uri(catalog, dst)
+            owner_id = dataset.get_version(ver).uuid
             if kind == "table":
                 head, _ = _load_lance_history(catalog, name, project, stored, owner_id)
             try:
-                with closing(
-                    ResultIter(
-                        exec_query.catalog.warehouse.dataset_rows_select(select_query),
-                        selected_columns,
+                if use_native and native_plan is not None:
+                    res = write_native_save_parquet(
+                        exec_query.catalog.warehouse,
+                        native_plan,
+                        select_query,
+                        dst,
+                        save,
+                        copy_runner=copy_runner,
                     )
-                ) as rows:
-                    export_schema = SignalSchema({"sys": Sys}) | user_schema
-                    chunks = stats.chunks(rows, export_schema, chunk_size)
-                    if kind == "table":
-                        write_lance(
-                            target,
-                            export_schema,
-                            chunks,
-                            mode="overwrite" if head else "create",
-                            save=save,
-                            expected_head=head,
-                            owner=owner_id,
-                            history=lambda: _load_lance_history(
-                                catalog, name, project, stored, owner_id
-                            )[1],
-                        )
-                    elif fmt in CSV_DELIMITERS:
-                        files = [
-                            write_csv(
-                                target,
-                                export_schema,
-                                chunks,
-                                mode="create",
-                                save=save,
-                                delimiter=delim,
-                            )
-                        ]
-                    elif destination.multi_file:
-                        files = write_parquet_directory(
-                            target,
-                            export_schema,
-                            chunks,
-                            partition_cols=destination.partition_cols,
-                            max_rows_per_file=destination.max_rows_per_file,
-                            max_shard_bytes=destination.max_shard_bytes,
-                            save=save,
-                        )
-                    else:
-                        written = write_single_file(
-                            target, export_schema, chunks, mode="create", save=save
-                        )
-                        assert written is not None
-                        files = [written]
+                    files = [res.file]
+                    stats.count, stats.size, stats.preview = (
+                        res.num_objects,
+                        res.size,
+                        res.preview,
+                    )
+                else:
+                    files = _write_external_rows(
+                        exec_query.catalog.warehouse,
+                        select_query,
+                        selected_columns,
+                        destination,
+                        dst,
+                        export_schema,
+                        chunk_size,
+                        delim,
+                        save,
+                        stats,
+                        head=head,
+                        owner_id=owner_id,
+                        history_fn=lambda: _load_lance_history(
+                            catalog, name, project, stored, owner_id
+                        )[1],
+                    )
             except FileExistsError as exc:
-                if exc.filename != target_uri:
+                if exc.filename != dst_uri:
                     raise
                 is_owner_mismatch = (
                     exc.strerror == "Lance table is not owned by this dataset"
@@ -739,11 +800,11 @@ def _save_to_file(
                     bound=head is not None and not is_owner_mismatch
                 )
                 raise FileExistsError(
-                    errno.EEXIST, f"{exc.strerror} ({hint})", target_uri
+                    errno.EEXIST, f"{exc.strerror} ({hint})", dst_uri
                 ) from exc
 
             assert save.signal_schema is not None
-            final_user = save.signal_schema.clone_without_sys_signals()
+            final_u = save.signal_schema.clone_without_sys_signals()
             storage = _encode_saved_storage(
                 catalog,
                 destination,
@@ -753,7 +814,7 @@ def _save_to_file(
                 files,
                 stats.count,
             )
-            final_cols: list[Any] = final_user.db_signals(as_columns=True)
+            final_cols: list[Any] = final_u.db_signals(as_columns=True)
             schema = {
                 c.name: c.type.to_dict()
                 for c in final_cols
@@ -762,18 +823,44 @@ def _save_to_file(
             complete_external_dataset(
                 catalog,
                 dataset,
-                claimed_version,
+                ver,
                 expected_job_id=job_id,
                 dependencies=exec_query._dependency_records(dependencies),
                 description=description,
                 attrs=attrs,
-                feature_schema=final_user.serialize(),
+                feature_schema=final_u.serialize(),
                 **({"schema": schema} if schema else {}),
                 num_objects=stats.count,
                 size=stats.size,
                 preview=stats.preview,
                 storage=storage,
             )
+        return ver, final_u
+
+    try:
+        check_target = _check_destination_available(
+            catalog, destination, name, project, version, update_version
+        )
+        native_plan = (
+            plan_native_save_parquet(
+                chain,
+                export_schema,
+                check_target,
+                multi_file=destination.multi_file,
+                chunk_size=chunk_size,
+            )
+            if fmt == "parquet"
+            else None
+        )
+        # When single-pass copy applies (pure native scan with no UDFs), the
+        # fused COPY runs inside _claim_and_complete; otherwise upstream
+        # steps/UDFs are materialized before claiming CREATED so UDF
+        # crashes/OOMs never leave stuck CREATED versions and Lance history is fresh.
+        claimed_version, final_user = run_with_single_pass(
+            exec_query,
+            lambda qg, rc: _claim_and_complete(qg.select(), rc),
+            enabled=native_plan is not None,
+        )
     finally:
         exec_query.cleanup()
     final_schema = (
