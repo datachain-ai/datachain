@@ -84,6 +84,22 @@ def test_bootstrap_in_chain(test_session):
     assert res == [base + val for val in prime]
 
 
+def test_map_reuses_local_client_without_serializing(test_session):
+    class Client:
+        def __getstate__(self):
+            pytest.fail("local setup values should not be serialized")
+
+    existing = Client()
+    result = (
+        dc.read_values(val=[1, 2], session=test_session)
+        .setup(client=existing)
+        .map(same_client=lambda client: client is existing, output=bool)
+        .to_values("same_client")
+    )
+
+    assert result == [True, True]
+
+
 def test_vars_duplication_error(test_session):
     with pytest.raises(DatasetPrepareError):
         (

@@ -140,7 +140,7 @@ chain.map(ext=lambda path: path.rsplit(".", 1)[-1], params=["file.path"])
 
 ## Setup for Expensive Resources
 
-When a Python function needs an expensive resource (model, tokenizer, API client), `.setup()` initializes it once per process (in Studio, once per task in each process):
+When a Python function needs an expensive resource (model, tokenizer, API client), pass a factory to `.setup()` to initialize it once per process (in Studio, once per task in each process):
 
 ```python
 from transformers import Pipeline, pipeline
@@ -165,9 +165,11 @@ chain = (
 )
 ```
 
-The keyword argument name in `.setup()` must match the parameter name in the function. The lambda runs once per process at startup, and in Studio again for every task.
+The keyword argument name in `.setup()` must match the parameter name in the function. The lambda runs on first use in each process, and in Studio again for every task.
 
-Works the same for custom HTTP or SDK clients:
+For local execution, you can pass an existing client directly with `.setup(client=client)` or mix values and factories with `.setup(client=client, model=load_model)`. DataChain treats any callable as a zero-argument factory. To pass a callable object itself, use `.setup(model=lambda: model)`.
+
+Parallel execution sends a copy of each direct value to each worker. For large models or clients that cannot be serialized, create them on the worker with a factory:
 
 ```python
 import httpx
