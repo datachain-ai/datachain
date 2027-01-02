@@ -557,3 +557,31 @@ def test_grouped_id_fetch_preserves_aggregation_partitions(
     assert [sorted(group) for group in groups] == [
         [key, key + 12, key + 24] for key in range(12)
     ]
+
+
+def test_batch_map_split_image_dimensions(test_session):
+    import numpy as np
+
+    def dimensions(size):
+        return np.array([[n, n // 2] for n in size])
+
+    images = dc.read_values(size=[128, 256, 512], session=test_session)
+    scaled = images.batch_map(dimensions, batch=2, output={"width": int, "height": int})
+    assert scaled.order_by("size").to_list("width", "height") == [
+        (128, 64),
+        (256, 128),
+        (512, 256),
+    ]
+
+
+def test_batch_map_split_stereo_samples(test_session):
+    import numpy as np
+
+    def channels(samples):
+        return np.array(samples).transpose(0, 2, 1)
+
+    audio = dc.read_values(samples=[[[1, 2], [3, 4]]], session=test_session)
+    result = audio.batch_map(
+        channels, batch=2, output={"left": list[int], "right": list[int]}
+    )
+    assert result.to_list("left", "right") == [([1, 3], [2, 4])]

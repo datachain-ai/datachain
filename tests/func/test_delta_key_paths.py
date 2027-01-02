@@ -387,3 +387,40 @@ def test_mutate_after_dropping_nested_delta_key_rejected(test_session):
     chain = dc.read_dataset("boxes", delta=True, delta_on="box.x", session=test_session)
     with pytest.raises(DataChainParamsError, match="delta key"):
         chain.select("id").mutate(box__x=C("id") + 1)
+
+
+def test_parallel_delta_keeps_document_keys(test_session_tmpfile):
+    def extract(key):
+        yield key, key["page"]
+
+    keys = [{"page": 1}, {"page": 2}]
+    dc.read_values(key=keys, session=test_session_tmpfile).save("documents")
+    documents = dc.read_dataset(
+        "documents", delta=True, delta_on="key", session=test_session_tmpfile
+    )
+    pages = documents.settings(parallel=2).gen(
+        extract, output={"key": dict, "page": int}
+    )
+    saved = pages.save("pages")
+    assert saved.order_by("page").to_list("key", "page") == [(keys[0], 1), (keys[1], 2)]
+
+
+def test_delta_rename_parent_and_child_ids(test_session):
+    def links(parent_id, id):
+        yield parent_id, id
+
+    for children in ([2, 3], [3, 4]):
+        dc.read_values(parent_id=[1, 1], id=children, session=test_session).save(
+            "nodes"
+        )
+        nodes = dc.read_dataset(
+            "nodes",
+            delta=True,
+            delta_on=["parent_id", "id"],
+            delta_result_on=["id", "child_id"],
+            session=test_session,
+        )
+        edges = nodes.gen(links, output={"parent_id": int, "id": int})
+        edges.select(child_id=C.id, id=C.parent_id).save("edges")
+        saved = dc.read_dataset("edges", session=test_session)
+        assert sorted(saved.to_list("id", "child_id")) == [(1, c) for c in children]
