@@ -4574,6 +4574,23 @@ def test_sys_feature(test_session, monkeypatch):
     assert "sys" not in test_session.catalog.get_dataset("ds_no_sys").feature_schema
 
 
+def test_nested_optional_file_export_hides_metadata(test_session):
+    class Sample(DataModel):
+        image: File | None
+
+    image = File(path="a.jpg", size=12, source="s3://bucket")
+    chain = dc.read_values(sample=[Sample(image=image)], session=test_session)
+
+    assert chain.to_records(include_hidden=False) == [
+        {"sample__image__path": "a.jpg", "sample__image__size": 12}
+    ]
+    df = chain.to_pandas(flatten=True, include_hidden=False)
+    assert df.to_dict("records") == [
+        {"sample.image.path": "a.jpg", "sample.image.size": 12}
+    ]
+    assert chain.to_records()[0]["sample__image__source"] == "s3://bucket"
+
+
 def test_to_pandas_multi_level(test_session):
     df = dc.read_values(t1=features, session=test_session).to_pandas()
 

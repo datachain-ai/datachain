@@ -2626,12 +2626,29 @@ class DataChain:
         )
         return [row_factory(names, row) for row in rows]
 
-    def to_records(self) -> list[dict[str, Any]]:
-        """Convert every row to a dictionary."""
-        headers, _ = self._effective_signals_schema.get_headers_with_length()
+    def to_records(
+        self, *, include_hidden: bool = True, include_type_tag: bool = False
+    ) -> list[dict[str, Any]]:
+        """Convert each row to a dictionary, joining nested field names with `__`.
+
+        Parameters:
+            include_hidden: Include hidden model fields. Omitting them drops
+                metadata needed to reopen a `File`.
+            include_type_tag: Include `_type_tag` columns for unions and optional
+                models so `read_records()` can distinguish a missing model from
+                a present model whose fields are all `None`.
+        """
+        headers, _ = self._effective_signals_schema.get_headers_with_length(
+            include_hidden=include_hidden, include_sentinels=include_type_tag
+        )
+        if not headers:
+            return [{} for _ in range(self.count())]
         assert_unique_export_columns(headers, DEFAULT_DELIMITER)
         column_names = [DEFAULT_DELIMITER.join(filter(None, h)) for h in headers]
-        return [dict(zip(column_names, row, strict=False)) for row in self.results()]
+        rows = self._leaf_values(
+            include_hidden=include_hidden, include_sentinels=include_type_tag
+        )
+        return [dict(zip(column_names, row, strict=True)) for row in rows]
 
     def to_iter(
         self, *cols: str | Column

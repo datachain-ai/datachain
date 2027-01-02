@@ -2344,13 +2344,14 @@ class SignalSchema:
                 continue
             if not include_sentinels and name == TYPE_TAG_FIELD:
                 continue
-            hidden_fields = getattr(type_, "_hidden_fields", None)
-            if hidden_fields and substree and not include_hidden:
-                substree = {
-                    field: info
-                    for field, info in substree.items()
-                    if field not in hidden_fields
-                }
+            if substree and not include_hidden:
+                inner, _ = unwrap_optional(type_)
+                if hidden_fields := getattr(inner, "_hidden_fields", None):
+                    substree = {
+                        field: info
+                        for field, info in substree.items()
+                        if field not in hidden_fields
+                    }
 
             has_subtree = substree is not None
             yield new_prefix, type_, has_subtree, depth

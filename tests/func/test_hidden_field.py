@@ -1,5 +1,7 @@
 from typing import ClassVar
 
+import pytest
+
 import datachain as dc
 from datachain.lib.signal_schema import SignalSchema
 
@@ -70,3 +72,49 @@ def test_datachain_save(test_session):
 
     hidden_fields = SignalSchema.get_flatten_hidden_fields(feature_schema)
     assert hidden_fields == ["outer__hide_outer", "outer__inner_object__hide_inner"]
+
+
+@pytest.mark.parametrize("file_type", [dc.File, dc.File | None])
+@pytest.mark.parametrize("include_hidden", [False, True])
+@pytest.mark.parametrize("include_type_tag", [False, True])
+def test_to_records_hidden_fields_and_type_tags(
+    test_session, file_type, include_hidden, include_type_tag
+):
+    file = dc.File(path="image.jpg", size=42, source="s3://bucket", etag="abc")
+    chain = dc.read_values(
+        file=[file],
+        value=["cat"],
+        id=[7],
+        output={"file": file_type, "value": int | str, "id": int},
+        session=test_session,
+    ).persist()
+
+    [record] = chain.to_records(
+        include_hidden=include_hidden, include_type_tag=include_type_tag
+    )
+    assert record["file__path"] == "image.jpg"
+    assert record["file__size"] == 42
+    assert record["value__str"] == "cat"
+    assert record["id"] == 7
+    if include_hidden:
+        assert record["file__source"] == "s3://bucket"
+        assert record["file__etag"] == "abc"
+    else:
+        assert all(f"file__{field}" not in record for field in dc.File._hidden_fields)
+    if include_type_tag:
+        assert record["value___type_tag"] == "str"
+        if file_type != dc.File:
+            assert record["file___type_tag"] == "File"
+    else:
+        assert not any(key.endswith("___type_tag") for key in record)
+
+
+def test_to_records_all_fields_hidden(test_session):
+    class Hidden(dc.DataModel):
+        value: int
+        _hidden_fields: ClassVar[list[str]] = ["value"]
+
+    chain = dc.read_values(
+        item=[Hidden(value=1), Hidden(value=2)], session=test_session
+    )
+    assert chain.to_records(include_hidden=False) == [{}, {}]
