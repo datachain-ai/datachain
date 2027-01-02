@@ -30,6 +30,7 @@ MAX_SEQ = (1 << ID_BITS) - 1
 MAX_WRITER_NO = (1 << 23) - 2
 MAX_ID = (1 << 63) - 1
 LEDGER_COLUMNS = ("part_key", "writer_no", "lo", "hi")
+_ARROW_MAX_BYTES = 32 * 1024 * 1024
 
 
 def parts_columns() -> list[sa.Column]:
@@ -62,6 +63,9 @@ class Writer:
         self.rows: list[tuple] = []
         self.ledger: list[tuple] = []
         self._buf_bytes = 0
+        self._arrow_batches: list[pa.RecordBatch] = []
+        self._arrow_rows = 0
+        self._arrow_bytes = 0
         self.next_id = (writer_no << ID_BITS) + 1  # id of self.rows[0]
         self.part_lo = self.next_id
         self.flush_at = time.monotonic() + self.flush_interval
@@ -90,6 +94,8 @@ class Writer:
             if type(row) is not tuple:
                 self.append_arrow(row)
                 continue
+            if self._arrow_batches:
+                self._flush_arrow()
             buf.append(row)
             if max_bytes is not None:
                 self._buf_bytes += estimate_row_bytes(row)
@@ -100,27 +106,94 @@ class Writer:
             ):
                 self.flush()
 
-    def append_arrow(self, batch: "pa.RecordBatch") -> None:
-        """Append stored Arrow columns, assigning ids without Python row objects.
-        Source constants, when present, are already columns in the batch."""
+    def _insert_arrow_batch(self, batch: "pa.RecordBatch") -> None:
         import numpy as np
         import pyarrow as pa
 
-        if self.rows:
-            self.flush()
-        if not batch.num_rows:
-            return
         hi = self._reserve_ids(batch.num_rows)
         columns = list(batch.columns)
         if self.assign_ids:
             columns.append(pa.array(np.arange(self.next_id, hi, dtype=np.int64)))
-        batch = pa.RecordBatch.from_arrays(columns, names=self.columns)
-        self.warehouse.insert_arrow(self.table, batch)
+        out = pa.RecordBatch.from_arrays(columns, names=self.columns)
+        self.warehouse.insert_arrow(self.table, out)
         self.next_id = hi
+
+    def _flush_arrow(self) -> None:
+        if not self._arrow_batches:
+            return
+        import pyarrow as pa
+
+        batches = self._arrow_batches
+        self._arrow_batches = []
+        self._arrow_rows = 0
+        self._arrow_bytes = 0
+        try:
+            if len(batches) == 1:
+                to_insert = batches
+            else:
+                try:
+                    combined = (
+                        pa.Table.from_batches(batches).combine_chunks().to_batches()
+                    )
+                    to_insert = combined if len(combined) == 1 else batches
+                except (pa.ArrowCapacityError, pa.ArrowInvalid):
+                    to_insert = batches
+            for b in to_insert:
+                self._insert_arrow_batch(b)
+        except BaseException:
+            # Persist ledger entries for already-inserted prefix parts and drop
+            # entries whose rows were in the failed batch so committed rows are
+            # never orphaned without a ledger entry and failed rows are never
+            # marked committed.
+            if self.ledger:
+                committed = [r for r in self.ledger if r[3] < self.next_id]
+                self.ledger = []
+                if committed and self.parts is not None:
+                    try:
+                        self.warehouse.insert_block(
+                            self.table, self.columns, [], self.parts, committed
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Could not persist committed ledger rows into %s",
+                            self.parts,
+                        )
+            self.part_lo = self.next_id
+            raise
+        self.flush_at = time.monotonic() + self.flush_interval
+
+    def append_arrow(self, batch: "pa.RecordBatch") -> None:
+        """Append stored Arrow columns, assigning ids without Python row objects.
+        Source constants, when present, are already columns in the batch.
+
+        Small batches with matching schemas are coalesced up to ``batch_size``
+        rows or ``max_bytes`` to amortize per-insert warehouse overhead.
+        """
+        if self.rows:
+            self.flush()
+        if not batch.num_rows:
+            return
+        if self._arrow_batches and batch.schema != self._arrow_batches[0].schema:
+            self._flush_arrow()
+        self._reserve_ids(self._arrow_rows + batch.num_rows)
+        self._arrow_batches.append(batch)
+        self._arrow_rows += batch.num_rows
+        self._arrow_bytes += batch.nbytes
+        arrow_max_bytes = (
+            min(self.max_bytes, _ARROW_MAX_BYTES)
+            if self.max_bytes is not None
+            else _ARROW_MAX_BYTES
+        )
+        if (
+            self._arrow_rows >= self.batch_size
+            or self._arrow_bytes >= arrow_max_bytes
+            or time.monotonic() >= self.flush_at
+        ):
+            self._flush_arrow()
 
     def commit(self, part_key: Any) -> None:
         """The part's input is exhausted: its rows, possibly none, are final."""
-        hi = self.next_id + len(self.rows) - 1
+        hi = self.next_id + len(self.rows) + self._arrow_rows - 1
         if self.parts is not None:
             self.ledger.append((part_key, self.writer_no, self.part_lo, hi))
         self.part_lo = hi + 1
@@ -128,6 +201,7 @@ class Writer:
             self.flush()
 
     def flush(self) -> None:
+        self._flush_arrow()
         rows = self.rows
         block: list[tuple] = rows
         if rows and self.assign_ids:

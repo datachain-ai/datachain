@@ -459,6 +459,41 @@ class File(DataModel):
         res["last_modified"] = str(res["last_modified"])
         return res
 
+    @classmethod
+    def _from_row(cls, row: "FileRow", catalog: "Catalog") -> "Self":
+        """Construct a File directly from a validated FileRow without Pydantic."""
+        path = row.path
+        if (
+            os.name == "nt"
+            and "\\" in path
+            and (not row.source or row.source.startswith("file://"))
+        ):
+            path = path.replace("\\", "/")
+        if (
+            cls in (File, TextFile, ImageFile, VideoFile, AudioFile)
+            and not isinstance(row.location, str)
+            and (not row.source or _SOURCE_SCHEME_RE.match(row.source))
+        ):
+            obj = cls.model_construct(
+                _fields_set=set(_FILE_ROW_FIELDS_SET),
+                source=row.source,
+                path=path,
+                size=row.size,
+                version=row.version,
+                etag=row.etag,
+                is_latest=row.is_latest,
+                last_modified=row.last_modified,
+                location=row.location,
+                md5=row.md5,
+                is_deleted=row.is_deleted,
+            )
+            obj.__dict__.update(_FILE_STATE)
+            obj.__dict__["_catalog"] = catalog
+            return obj
+        file = cls(**row._asdict())
+        file._set_stream(catalog)
+        return file
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         # Annotations only: in the class body the pydantic mypy plugin would take
@@ -1705,6 +1740,7 @@ class FileRow(NamedTuple):
 
 
 as_file_row = partial(tuple.__new__, FileRow)  # skips FileRow's argument handling
+_FILE_ROW_FIELDS_SET = frozenset(FileRow._fields)
 
 
 class TextFile(File):

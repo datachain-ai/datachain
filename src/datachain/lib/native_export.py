@@ -7,7 +7,7 @@ import math
 import os
 import shutil
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -40,7 +40,11 @@ from datachain.lib.data_model import TYPE_TAG_FIELD, unwrap_optional
 from datachain.lib.file import File
 from datachain.lib.model_store import ModelStore
 from datachain.lib.signal_schema import SignalSchema
-from datachain.query.parquet import NativeScanDeclined, resolve_native_scan_mode
+from datachain.query.parquet import (
+    NativeScanDeclined,
+    resolve_native_scan_mode,
+    run_with_single_pass,
+)
 from datachain.sql import types as dc_types
 from datachain.sql.duckdb.base import (
     DeriveSysRand,
@@ -174,17 +178,6 @@ def _check_target_fs(
         )
 
 
-@contextmanager
-def _export_select_query(
-    chain: "DataChain", db_signals: Sequence[Any]
-) -> Iterator["Select"]:
-    dq = chain._query.ordered_select(*db_signals)
-    try:
-        yield dq.apply_steps(uses_sys=False).select()
-    finally:
-        dq.cleanup()
-
-
 def _flat_plan(
     signal_schema: SignalSchema,
     scalars: dict[pa.DataType, str],
@@ -312,6 +305,25 @@ def _resolve_native_plan(
     return result
 
 
+def _copy_to_file(
+    warehouse: Any,
+    query: "Select",
+    projections: str,
+    path: str,
+    fmt: str,
+    opts: str = "",
+    *,
+    copy_runner: Callable[[Callable[[], Any], str | None], Any] | None = None,
+) -> None:
+    def _do() -> Any:
+        return warehouse.copy_query_to_file(query, projections, path, fmt, opts)
+
+    if copy_runner is not None:
+        copy_runner(_do, path)
+    else:
+        _do()
+
+
 def _run_native(
     chain: "DataChain",
     target: File | BinaryIO,
@@ -320,7 +332,10 @@ def _run_native(
     fs_kwargs: dict[str, Any] | None,
     mode: str,
     plan_fn: Callable[[], tuple[Sequence[Any], Any]],
-    write_fn: Callable[[Any, "Select", str], None],
+    write_fn: Callable[
+        [Any, "Select", str, Callable[[Callable[[], Any], str | None], Any] | None],
+        None,
+    ],
 ) -> File | None:
     resolved = _resolve_native_plan(chain, target, fs_kwargs, plan_fn, fmt=fmt)
     if resolved is None:
@@ -328,13 +343,21 @@ def _run_native(
     assert isinstance(target, File)
     db_signals, plan = resolved
 
+    dq = chain._query.ordered_select(*db_signals)
     committed: list[File] = []
-    with (
-        staged_file(target, fs_kwargs, mode=mode, committed=committed) as staged,
-        _export_select_query(chain, db_signals) as query,
-    ):
-        write_fn(plan, query, staged)
-    return committed[0]
+
+    def _write_staged(
+        query: "Select",
+        run_copy: Callable[[Callable[[], Any], str | None], Any] | None = None,
+    ) -> File:
+        with staged_file(target, fs_kwargs, mode=mode, committed=committed) as staged:
+            write_fn(plan, query, staged, run_copy)
+        return committed[0]
+
+    try:
+        return run_with_single_pass(dq, lambda qg, rc: _write_staged(qg.select(), rc))
+    finally:
+        dq.cleanup()
 
 
 def _parquet_kv_options_sql(pa_schema: pa.Schema, marked: SignalSchema) -> str:
@@ -387,6 +410,7 @@ def _write_parquet_staged(
     projections: str,
     staged: str,
     *,
+    copy_runner: Callable[[Callable[[], Any], str | None], Any] | None = None,
     target_for_required_check: File | None = None,
 ) -> tuple[SignalSchema, int]:
     """Run Parquet COPY TO ``staged``, validate required nested leaves, and
@@ -410,12 +434,9 @@ def _write_parquet_staged(
     )
     check_names = downgradeable | {leaf.column for leaf in required_leaves}
 
-    warehouse.copy_query_to_file(
-        query,
-        projections,
-        staged,
-        "PARQUET",
-        _parquet_kv_options_sql(plan.pa_schema, optimistic_marked),
+    opts = _parquet_kv_options_sql(plan.pa_schema, optimistic_marked)
+    _copy_to_file(
+        warehouse, query, projections, staged, "PARQUET", opts, copy_runner=copy_runner
     )
     with pq.ParquetFile(staged) as pf:
         num_rows = pf.metadata.num_rows
@@ -503,6 +524,8 @@ def write_native_save_parquet(
     select_query: "Select",
     target: File,
     save: "ExternalDatasetWrite",
+    *,
+    copy_runner: Callable[[Callable[[], Any], str | None], Any] | None = None,
 ) -> NativeSaveResult:
     """Write a single external Parquet dataset version natively via DuckDB COPY."""
     col_by_name = {c.name: c for c in select_query.selected_columns}
@@ -517,6 +540,7 @@ def write_native_save_parquet(
             select_query,
             projections,
             staged,
+            copy_runner=copy_runner,
             target_for_required_check=target,
         )
         save.signal_schema = marked
@@ -564,7 +588,12 @@ def try_native_export_parquet(
         p = _parquet_plan(chain._effective_signals_schema, chunk_size)
         return p.db_signals, p
 
-    def _write(plan: _FlatPlan, query: "Select", staged: str) -> None:
+    def _write(
+        plan: _FlatPlan,
+        query: "Select",
+        staged: str,
+        copy_runner: Callable[[Callable[[], Any], str | None], Any] | None,
+    ) -> None:
         warehouse = chain.session.catalog.warehouse
         _write_parquet_staged(
             warehouse,
@@ -572,6 +601,7 @@ def try_native_export_parquet(
             query,
             _flat_projections(warehouse, query, plan),
             staged,
+            copy_runner=copy_runner,
         )
 
     return _run_native(
@@ -632,7 +662,12 @@ def try_native_export_csv(
                 raise NativeScanDeclined([str(exc)]) from None
         return p.db_signals, p
 
-    def _write(plan: _FlatPlan, query: "Select", staged: str) -> None:
+    def _write(
+        plan: _FlatPlan,
+        query: "Select",
+        staged: str,
+        copy_runner: Callable[[Callable[[], Any], str | None], Any] | None,
+    ) -> None:
         warehouse = chain.session.catalog.warehouse
         projections = _flat_projections(warehouse, query, plan, for_csv=True)
         quoted_cols = [
@@ -643,7 +678,15 @@ def try_native_export_csv(
         delim_sql = sql_str_literal(delim)
         if len(quoted_cols) == len(plan.pa_schema):
             opts = f"HEADER true, DELIMITER {delim_sql}, FORCE_QUOTE *"
-            warehouse.copy_query_to_file(query, projections, staged, "CSV", opts)
+            _copy_to_file(
+                warehouse,
+                query,
+                projections,
+                staged,
+                "CSV",
+                opts,
+                copy_runner=copy_runner,
+            )
             return
 
         fq = (
@@ -654,7 +697,15 @@ def try_native_export_csv(
         opts = f"HEADER false, DELIMITER {delim_sql}{fq}"
         body_path = staged + ".body"
         try:
-            warehouse.copy_query_to_file(query, projections, body_path, "CSV", opts)
+            _copy_to_file(
+                warehouse,
+                query,
+                projections,
+                body_path,
+                "CSV",
+                opts,
+                copy_runner=copy_runner,
+            )
             header_line = (
                 delim.join(quote_ident(f.name) for f in plan.pa_schema) + "\n"
             ).encode("utf-8")
@@ -802,7 +853,12 @@ def try_native_export_jsonl(
                 )
         return db_signals, signal_schema
 
-    def _write(signal_schema: SignalSchema, query: "Select", staged: str) -> None:
+    def _write(
+        signal_schema: SignalSchema,
+        query: "Select",
+        staged: str,
+        copy_runner: Callable[[Callable[[], Any], str | None], Any] | None,
+    ) -> None:
         warehouse = chain.session.catalog.warehouse
         col_iter = iter(query.selected_columns)
         exprs = [
@@ -811,7 +867,9 @@ def try_native_export_jsonl(
         ]
         if next(col_iter, None) is not None:
             raise RuntimeError("Unexpected trailing column in native JSONL export")
-        warehouse.copy_query_to_file(query, ", ".join(exprs), staged, "JSON")
+        _copy_to_file(
+            warehouse, query, ", ".join(exprs), staged, "JSON", copy_runner=copy_runner
+        )
 
         # Match Python _write_json_stream (no trailing newline on non-empty output).
         size = os.path.getsize(staged)

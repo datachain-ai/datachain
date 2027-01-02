@@ -107,6 +107,7 @@ from datachain.utils import (
 if TYPE_CHECKING:
     from typing import Concatenate, Self
 
+    import pyarrow as pa
     from sqlalchemy.sql.schema import Table
     from typing_extensions import ParamSpec
 
@@ -2216,6 +2217,19 @@ class RowGenerator(UDFStep):
         return q, list(udf_table_query.columns)
 
 
+def _keep_or_select_result(new_query: Any) -> StepResult:
+    selected = tuple(new_query.selected_columns)
+
+    def q(*columns):
+        if len(columns) == len(selected) and all(
+            a is b for a, b in zip(columns, selected, strict=True)
+        ):
+            return new_query
+        return new_query.with_only_columns(*columns)
+
+    return step_result(q, selected)
+
+
 @frozen
 class SQLClause(Step, ABC):
     resets_query_state_after_apply: ClassVar[bool] = False
@@ -2235,10 +2249,7 @@ class SQLClause(Step, ABC):
         new_query = state.warehouse.normalize_limit_offset(new_query)
         self.update_query_state(state)
 
-        def q(*columns):
-            return new_query.with_only_columns(*columns)
-
-        return step_result(q, new_query.selected_columns)
+        return _keep_or_select_result(new_query)
 
     def parse_cols(
         self,
@@ -2284,10 +2295,7 @@ class RegenerateSystemColumns(Step):
         if new_query is not query:
             state.reset()
 
-        def q(*columns):
-            return new_query.with_only_columns(*columns)
-
-        return step_result(q, new_query.selected_columns)
+        return _keep_or_select_result(new_query)
 
 
 @frozen
@@ -2548,23 +2556,30 @@ class SQLDistinct(SQLClause):
 
 @frozen
 class SQLUnion(Step):
-    query1: "DatasetQuery"
-    query2: "DatasetQuery"
+    queries: tuple["DatasetQuery", ...]
     from_storage: bool = False
+
+    @property
+    def query1(self) -> "DatasetQuery":
+        return self.queries[0]
+
+    @property
+    def query2(self) -> "DatasetQuery":
+        return self.queries[1]
 
     def hash_inputs(self) -> str:
         return hashlib.sha256(
-            bytes.fromhex(self.query1.hash()) + bytes.fromhex(self.query2.hash())
+            b"".join(bytes.fromhex(q.hash()) for q in self.queries)
         ).hexdigest()
 
     def collect_delta_sources(
         self,
     ) -> list["DatasetQuery"]:
-        return [*self.query1.delta_sources(), *self.query2.delta_sources()]
+        return [src for q in self.queries for src in q.delta_sources()]
 
     @property
     def sub_queries(self) -> list["DatasetQuery"]:
-        return [self.query1, self.query2]
+        return list(self.queries)
 
     def replace_sources(
         self,
@@ -2572,8 +2587,7 @@ class SQLUnion(Step):
     ) -> "Step":
         return attrs.evolve(
             self,
-            query1=self.query1.replace_sources(replacements),
-            query2=self.query2.replace_sources(replacements),
+            queries=tuple(q.replace_sources(replacements) for q in self.queries),
         )
 
     def apply(
@@ -2583,27 +2597,52 @@ class SQLUnion(Step):
         state: "QueryState",
         **kwargs,
     ) -> StepResult:
-        q1 = _apply_child_query(self.query1, temp_tables).subquery()
-        q2 = _apply_child_query(self.query2, temp_tables).subquery()
-
-        columns1 = _drop_system_columns(q1.columns)
-        columns2 = _drop_system_columns(q2.columns)
-        columns1, columns2 = _order_columns(columns1, columns2)
+        subqueries = [
+            _apply_child_query(dq, temp_tables).subquery() for dq in self.queries
+        ]
+        col_lists = [_drop_system_columns(sq.columns) for sq in subqueries]
+        base_cols = col_lists[0]
+        aligned = [base_cols]
+        for branch_cols in col_lists[1:]:
+            base_cols, ordered_branch = _order_columns(base_cols, branch_cols)
+            aligned.append(ordered_branch)
+        aligned[0] = base_cols
 
         def q(*columns):
             selected_names = [c.name for c in columns]
-            col1 = [c for c in columns1 if c.name in selected_names]
-            col2 = [c for c in columns2 if c.name in selected_names]
-            union_query = sqlalchemy.select(*col1).union_all(sqlalchemy.select(*col2))
+            selected_set = set(selected_names)
+            branch_selects = [
+                sqlalchemy.select(*(c for c in cols if c.name in selected_set))
+                for cols in aligned
+            ]
+            # Chunk large unions into groups of <= 250 branches so SQLite's
+            # SQLITE_MAX_COMPOUND_SELECT (500) is never exceeded at O(1) depth.
+            max_terms = 250
+            if len(branch_selects) <= max_terms:
+                union_query = sqlalchemy.union_all(*branch_selects)
+            else:
+                chunks = [
+                    sqlalchemy.union_all(*branch_selects[i : i + max_terms]).cte()
+                    for i in range(0, len(branch_selects), max_terms)
+                ]
+                union_query = sqlalchemy.union_all(
+                    *(
+                        sqlalchemy.select(*(cte.c[name] for name in selected_names))
+                        for cte in chunks
+                    )
+                )
 
             union_cte = union_query.cte()
             select_cols = [union_cte.c[name] for name in selected_names]
             return sqlalchemy.select(*select_cols)
 
+        deps: set[DatasetDependencyType] = set()
+        for dq in self.queries:
+            deps.update(dq.dependencies)
         return step_result(
             q,
-            columns1,
-            dependencies=self.query1.dependencies | self.query2.dependencies,
+            aligned[0],
+            dependencies=deps,
         )
 
 
@@ -3516,6 +3555,31 @@ class DatasetQuery:
                 result.close()
             self.cleanup()
 
+    def _exec_single_pass(
+        self, reader: Callable[[Select], Any], *, uses_sys: bool = False
+    ) -> Any:
+        from datachain.query.parquet import run_with_single_pass
+
+        def _exec(qg: QueryGenerator, run_copy: Any) -> Any:
+            query = qg.select()
+            return (
+                run_copy(lambda: reader(query))
+                if run_copy is not None
+                else reader(query)
+            )
+
+        try:
+            return run_with_single_pass(self, _exec, save=False, uses_sys=uses_sys)
+        finally:
+            self.cleanup()
+
+    def as_arrow_table(self, *, uses_sys: bool = False) -> "pa.Table | None":
+        if not self.catalog.warehouse.supports_arrow_export:
+            return None
+        return self._exec_single_pass(
+            self.catalog.warehouse.dataset_rows_arrow, uses_sys=uses_sys
+        )
+
     def sample(self, n) -> "Self":
         """
         Return a random sample from the dataset.
@@ -3749,9 +3813,13 @@ class DatasetQuery:
         return query
 
     def as_scalar(self) -> Any:
-        with self.as_iterable() as rows:
-            row = next(iter(rows))
-        return row[0]
+        def _read(query: Select) -> Any:
+            with safe_closing(
+                self.catalog.warehouse.dataset_rows_select(query)
+            ) as rows:
+                return next(iter(rows))[0]
+
+        return self._exec_single_pass(_read)
 
     def count(self) -> int:
         if (
@@ -3929,9 +3997,21 @@ class DatasetQuery:
         self._check_same_database(dataset_query)
         left = self.clone()
         right = dataset_query.clone()
+        branches: list[DatasetQuery] = []
+        for side in (left, right):
+            if (
+                side.starting_step is None
+                and len(side.steps) == 1
+                and isinstance(side.steps[0], SQLUnion)
+                and not side.steps[0].from_storage
+                and side.delta_spec is None
+            ):
+                branches.extend(side.steps[0].queries)
+            else:
+                branches.append(side)
         return DatasetQuery(
             session=self._session_reading(dataset_query),
-            steps=[SQLUnion(left, right)],
+            steps=[SQLUnion(tuple(branches))],
             checkpoints_enabled=self.checkpoints_enabled,
         )
 
@@ -4129,6 +4209,70 @@ class DatasetQuery:
             query.cleanup()
         return query
 
+    def _try_stage_unmodified_parquet(self) -> tuple[Any, list[Column]] | None:
+        """Fast-path `.save()` on an unmodified managed Parquet dataset via hardlink."""
+        warehouse = self.catalog.warehouse
+        if (
+            self.steps
+            or self.starting_step is None
+            or self.starting_step.is_external
+            or self.delta_spec is not None
+            or self._is_chunked()
+        ):
+            return None
+        ds = self.starting_step.dataset
+        ver = self.starting_step.dataset_version
+        dv = ds.get_version(ver)
+        if dv.is_external or dv.status != DatasetStatus.COMPLETE:
+            return None
+        tbl_name = warehouse.dataset_table_name(ds, ver)
+        src_pq = warehouse.dataset_parquet_path(tbl_name)
+        if not src_pq or not os.path.isfile(src_pq):
+            return None
+        dr = warehouse.dataset_rows(ds, ver)
+        cols = [
+            c if isinstance(c, Column) else Column(c.name, c.type)
+            for c in dr.table.columns
+        ]
+        if (
+            self.starting_step._added_file_columns(dr.table)
+            or all(c.name == "sys__id" for c in cols)
+            or (staged := warehouse.stage_dataset_from_parquet(src_pq)) is None
+        ):
+            return None
+        self.starting_step._record_access()
+        self.dependencies = {(ds, ver)}
+        return staged, cols
+
+    def _stage_for_save(self) -> tuple[Any, list[Column]]:
+        if (staged := self._try_stage_unmodified_parquet()) is not None:
+            return staged
+        warehouse = self.catalog.warehouse
+
+        def _stage_query(
+            query_gen: QueryGenerator,
+            run_copy: Callable[[Callable[[], Any], str | None], Any] | None = None,
+        ) -> tuple[Any, list[Column]]:
+            cols = [
+                c if isinstance(c, Column) else Column(c.name, c.type)
+                for c in query_gen.columns
+            ]
+            if all(c.name == "sys__id" for c in cols):
+                raise RuntimeError(
+                    "No columns to save in the query. "
+                    "Ensure at least one column (other than 'id') is selected."
+                )
+            kw: dict[str, Any] = {"_copy_runner": run_copy} if run_copy else {}
+            return warehouse.stage_dataset_from_query(
+                query_gen.select(), cols, **kw
+            ), cols
+
+        if warehouse.can_single_pass_copy(save=True):
+            from datachain.query.parquet import run_with_single_pass
+
+            return run_with_single_pass(self, _stage_query, save=True)
+        return _stage_query(self.apply_steps())
+
     def save(
         self,
         name: str | None = None,
@@ -4165,19 +4309,8 @@ class DatasetQuery:
             name = self.session.generate_temp_dataset_name()
 
         try:
-            query = self.apply_steps()
-            columns = [
-                c if isinstance(c, Column) else Column(c.name, c.type)
-                for c in query.columns
-            ]
-            if not [c for c in columns if c.name != "sys__id"]:
-                raise RuntimeError(
-                    "No columns to save in the query. "
-                    "Ensure at least one column (other than 'id') is selected."
-                )
-
             warehouse = self.catalog.warehouse
-            staged = warehouse.stage_dataset_from_query(query.select(), columns)
+            staged, columns = self._stage_for_save()
             published = False
             try:
                 dataset = self.catalog.create_dataset(
@@ -4248,6 +4381,14 @@ class DatasetQuery:
             )
         raise DatasetInvalidVersionError(
             f"Dataset {name} already has version {version}"
+        )
+
+    def _is_chunked(self) -> bool:
+        return (
+            self._chunk_index is not None
+            or self._chunk_total is not None
+            or os.getenv("DATACHAIN_QUERY_CHUNK_INDEX") is not None
+            or os.getenv("DATACHAIN_QUERY_CHUNK_TOTAL") is not None
         )
 
     @property

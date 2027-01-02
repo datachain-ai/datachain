@@ -633,6 +633,7 @@ class ArrowGenerator(Generator):
     _global_remaining: int | None = None
     native_plan: Any = None
     native_decline_reasons: tuple[str, ...] = ()
+    _native_plan_ctx: tuple[pa.Schema | None, dict[str, Any]] | None = None
 
     def __init__(
         self,
@@ -864,6 +865,17 @@ class ArrowGenerator(Generator):
             projected._global_remaining = eff_limit
         if is_parquet(fmt):
             projected.prefetch_max_size = PARTIAL_READ_PREFETCH_MAX_SIZE
+        if (
+            projected.native_plan is None
+            and self._native_plan_ctx is not None
+            and len(kept) < len(self.output.values)
+        ):
+            from datachain.lib.arrow_native import plan_native_files
+
+            full_schema, plan_kwargs = self._native_plan_ctx
+            projected.native_plan, projected.native_decline_reasons = plan_native_files(
+                projected, projected.output.values, full_schema, **plan_kwargs
+            )
         return Narrowed(projected, pushed_terms)
 
     def _field_reads(self, schema: pa.Schema) -> dict[str, tuple[str, list[str]]]:
@@ -2015,20 +2027,22 @@ def tabular_generator(
             ("delta with explicit output requires uniform_schema=True",),
         )
     else:
-        gen.native_plan, gen.native_decline_reasons = plan_native_files(
-            gen,
-            out,
-            full_schema,
-            first_physical_schema=first_phys[0],
-            is_dc=bool(written_by_datachain)
+        plan_kwargs: dict[str, Any] = {
+            "first_physical_schema": first_phys[0],
+            "is_dc": bool(written_by_datachain)
             or (full_schema is not None and is_written_by_datachain(full_schema)),
-            uniform=uniform,
-            schemas_checked=schemas_checked,
-            all_schemas_verified=all_schemas_verified,
-            null_free=null_free,
-            positional_output=bool(col_names),
-            column=column,
+            "uniform": uniform,
+            "schemas_checked": schemas_checked,
+            "all_schemas_verified": all_schemas_verified,
+            "null_free": set(null_free) if null_free else None,
+            "positional_output": bool(col_names),
+            "column": column,
+        }
+        gen.native_plan, gen.native_decline_reasons = plan_native_files(
+            gen, out, full_schema, **plan_kwargs
         )
+        if gen.projectable:
+            gen._native_plan_ctx = (full_schema, plan_kwargs)
     return gen, out
 
 
@@ -3110,6 +3124,8 @@ def _is_value_preserving_model(
     if model in visited:
         return True
     dec, cfg = model.__pydantic_decorators__, model.model_config
+    if dec.validators or dec.root_validators:
+        return False
     if issubclass(model, File):
         if (
             not dec.field_validators.keys() <= _FILE_VALIDATORS[0]

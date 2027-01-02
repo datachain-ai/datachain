@@ -609,11 +609,11 @@ def _encode_saved_storage(
 
 
 def _write_external_rows(
-    exec_query: DatasetQuery,
+    warehouse: Any,
     select_query: Any,
     selected_columns: list[str],
     destination: _SaveTarget,
-    target: File,
+    dst: File,
     export_schema: SignalSchema,
     chunk_size: int,
     delim: str,
@@ -632,15 +632,12 @@ def _write_external_rows(
     from datachain.lib.csv_io import CSV_DELIMITERS, write_csv
 
     with closing(
-        ResultIter(
-            exec_query.catalog.warehouse.dataset_rows_select(select_query),
-            selected_columns,
-        )
+        ResultIter(warehouse.dataset_rows_select(select_query), selected_columns)
     ) as rows:
         chunks = stats.chunks(rows, export_schema, chunk_size)
         if destination.kind == "table":
             write_lance(
-                target,
+                dst,
                 export_schema,
                 chunks,
                 mode="overwrite" if head else "create",
@@ -653,7 +650,7 @@ def _write_external_rows(
         if destination.format in CSV_DELIMITERS:
             return [
                 write_csv(
-                    target,
+                    dst,
                     export_schema,
                     chunks,
                     mode="create",
@@ -663,7 +660,7 @@ def _write_external_rows(
             ]
         if destination.multi_file:
             return write_parquet_directory(
-                target,
+                dst,
                 export_schema,
                 chunks,
                 partition_cols=destination.partition_cols,
@@ -672,7 +669,7 @@ def _write_external_rows(
                 save=save,
             )
         written = write_single_file(
-            target, export_schema, chunks, mode="create", save=save
+            dst, export_schema, chunks, mode="create", save=save
         )
         assert written is not None
         return [written]
@@ -703,7 +700,12 @@ def _save_to_file(
         plan_native_save_parquet,
         write_native_save_parquet,
     )
-    from datachain.query.parquet import NativeScanDeclined, resolve_native_scan_mode
+    from datachain.query.parquet import (
+        NativeScanDeclined,
+        _SinglePassFallbackError,
+        resolve_native_scan_mode,
+        run_with_single_pass,
+    )
 
     from .register import create_external_version, stored_uri
 
@@ -716,15 +718,125 @@ def _save_to_file(
         raise RuntimeError("No columns to save in the query.")
     user_schema = chain.signals_schema.clone_without_sys_signals()
     export_schema = SignalSchema({"sys": Sys}) | user_schema
-    target, fmt, kind = destination.file, destination.format, destination.kind
-    client = catalog.get_client(target.source)
+    fmt, kind = destination.format, destination.kind
     exec_query = chain._query.clone(new_table=False)
-
     init_storage: dict[str, Any] = (
         {"format": fmt, "table": {}}
         if kind == "table"
         else {"format": fmt, "files": []}
     )
+
+    def _claim_and_complete(
+        select_query: Any,
+        copy_runner: Callable[[Callable[[], Any], str | None], Any] | None = None,
+    ) -> tuple[str, SignalSchema]:
+        client = catalog.get_client(destination.file.source)
+        selected_columns = [c.name for c in select_query.selected_columns]
+        use_native = native_plan is not None and all(
+            c in selected_columns for c in native_plan.db_signals[2:]
+        )
+        if native_plan is not None and not use_native:
+            if resolve_native_scan_mode(exec_query.ext_settings) == "require":
+                raise NativeScanDeclined(
+                    ("missing projected column for native external save",)
+                )
+            if copy_runner is not None:
+                raise _SinglePassFallbackError
+        dataset, ver, job_id = create_external_version(
+            owner.session, name, project, user_schema, init_storage,
+            version=version, update_version=update_version, **kwargs,
+        )  # fmt: skip
+        head = None
+        stats = _SaveRows()
+        files: list[File] = []
+        with external_dataset_write(catalog, dataset, ver, job_id) as save:
+            dst = destination.for_version(ver)
+            dst_uri = client.get_uri(dst.path)
+            stored = stored_uri(catalog, dst)
+            owner_id = dataset.get_version(ver).uuid
+            if kind == "table":
+                head, _ = _load_lance_history(catalog, name, project, stored, owner_id)
+            try:
+                if use_native and native_plan is not None:
+                    res = write_native_save_parquet(
+                        exec_query.catalog.warehouse,
+                        native_plan,
+                        select_query,
+                        dst,
+                        save,
+                        copy_runner=copy_runner,
+                    )
+                    files = [res.file]
+                    stats.count, stats.size, stats.preview = (
+                        res.num_objects,
+                        res.size,
+                        res.preview,
+                    )
+                else:
+                    files = _write_external_rows(
+                        exec_query.catalog.warehouse,
+                        select_query,
+                        selected_columns,
+                        destination,
+                        dst,
+                        export_schema,
+                        chunk_size,
+                        delim,
+                        save,
+                        stats,
+                        head=head,
+                        owner_id=owner_id,
+                        history_fn=lambda: _load_lance_history(
+                            catalog, name, project, stored, owner_id
+                        )[1],
+                    )
+            except FileExistsError as exc:
+                if exc.filename != dst_uri:
+                    raise
+                is_owner_mismatch = (
+                    exc.strerror == "Lance table is not owned by this dataset"
+                )
+                hint = destination.exists_hint(
+                    bound=head is not None and not is_owner_mismatch
+                )
+                raise FileExistsError(
+                    errno.EEXIST, f"{exc.strerror} ({hint})", dst_uri
+                ) from exc
+
+            assert save.signal_schema is not None
+            final_u = save.signal_schema.clone_without_sys_signals()
+            storage = _encode_saved_storage(
+                catalog,
+                destination,
+                stored,
+                storage_opts,
+                save.table,
+                files,
+                stats.count,
+            )
+            final_cols: list[Any] = final_u.db_signals(as_columns=True)
+            schema = {
+                c.name: c.type.to_dict()
+                for c in final_cols
+                if isinstance(c.type, SQLType)
+            }
+            complete_external_dataset(
+                catalog,
+                dataset,
+                ver,
+                expected_job_id=job_id,
+                dependencies=exec_query._dependency_records(dependencies),
+                description=description,
+                attrs=attrs,
+                feature_schema=final_u.serialize(),
+                **({"schema": schema} if schema else {}),
+                num_objects=stats.count,
+                size=stats.size,
+                preview=stats.preview,
+                storage=storage,
+            )
+        return ver, final_u
+
     try:
         check_target = _check_destination_available(
             catalog, destination, name, project, version, update_version
@@ -740,112 +852,15 @@ def _save_to_file(
             if fmt == "parquet"
             else None
         )
-        # Materialize upstream steps/UDFs before claiming CREATED so UDF crashes/OOMs
-        # never leave stuck CREATED versions and Lance history is snapshotted fresh.
-        select_query = exec_query.apply_steps().select()
-        selected_columns = [c.name for c in select_query.selected_columns]
-        use_native = native_plan is not None and all(
-            c in selected_columns for c in native_plan.db_signals[2:]
+        # When single-pass copy applies (pure native scan with no UDFs), the
+        # fused COPY runs inside _claim_and_complete; otherwise upstream
+        # steps/UDFs are materialized before claiming CREATED so UDF
+        # crashes/OOMs never leave stuck CREATED versions and Lance history is fresh.
+        claimed_version, final_user = run_with_single_pass(
+            exec_query,
+            lambda qg, rc: _claim_and_complete(qg.select(), rc),
+            enabled=native_plan is not None,
         )
-        if (
-            native_plan is not None
-            and not use_native
-            and resolve_native_scan_mode(exec_query.ext_settings) == "require"
-        ):
-            raise NativeScanDeclined(
-                ("missing projected column for native external save",)
-            )
-        dataset, claimed_version, job_id = create_external_version(
-            owner.session, name, project, user_schema, init_storage,
-            version=version, update_version=update_version, **kwargs,
-        )  # fmt: skip
-        head = None
-        stats = _SaveRows()
-        files: list[File] = []
-        with external_dataset_write(catalog, dataset, claimed_version, job_id) as save:
-            target = destination.for_version(claimed_version)
-            target_uri = client.get_uri(target.path)
-            stored = stored_uri(catalog, target)
-            owner_id = dataset.get_version(claimed_version).uuid
-            if kind == "table":
-                head, _ = _load_lance_history(catalog, name, project, stored, owner_id)
-            try:
-                if use_native:
-                    assert native_plan is not None
-                    native_res = write_native_save_parquet(
-                        exec_query.catalog.warehouse,
-                        native_plan,
-                        select_query,
-                        target,
-                        save,
-                    )
-                    files = [native_res.file]
-                    stats.count = native_res.num_objects
-                    stats.size = native_res.size
-                    stats.preview = native_res.preview
-                else:
-                    files = _write_external_rows(
-                        exec_query,
-                        select_query,
-                        selected_columns,
-                        destination,
-                        target,
-                        export_schema,
-                        chunk_size,
-                        delim,
-                        save,
-                        stats,
-                        head=head,
-                        owner_id=owner_id,
-                        history_fn=lambda: _load_lance_history(
-                            catalog, name, project, stored, owner_id
-                        )[1],
-                    )
-            except FileExistsError as exc:
-                if exc.filename != target_uri:
-                    raise
-                is_owner_mismatch = (
-                    exc.strerror == "Lance table is not owned by this dataset"
-                )
-                hint = destination.exists_hint(
-                    bound=head is not None and not is_owner_mismatch
-                )
-                raise FileExistsError(
-                    errno.EEXIST, f"{exc.strerror} ({hint})", target_uri
-                ) from exc
-
-            assert save.signal_schema is not None
-            final_user = save.signal_schema.clone_without_sys_signals()
-            storage = _encode_saved_storage(
-                catalog,
-                destination,
-                stored,
-                storage_opts,
-                save.table,
-                files,
-                stats.count,
-            )
-            final_cols: list[Any] = final_user.db_signals(as_columns=True)
-            schema = {
-                c.name: c.type.to_dict()
-                for c in final_cols
-                if isinstance(c.type, SQLType)
-            }
-            complete_external_dataset(
-                catalog,
-                dataset,
-                claimed_version,
-                expected_job_id=job_id,
-                dependencies=exec_query._dependency_records(dependencies),
-                description=description,
-                attrs=attrs,
-                feature_schema=final_user.serialize(),
-                **({"schema": schema} if schema else {}),
-                num_objects=stats.count,
-                size=stats.size,
-                preview=stats.preview,
-                storage=storage,
-            )
     finally:
         exec_query.cleanup()
     final_schema = (

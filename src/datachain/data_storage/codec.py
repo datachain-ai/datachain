@@ -105,9 +105,12 @@ class RowCodec:
             value = row[i]
             if type(value) in kept:
                 continue
+            encoded = self._encode_one(i, codec, value)
+            if encoded is value:
+                continue
             if values is None:
                 values = list(row)
-            values[i] = self._encode_one(i, codec, value)
+            values[i] = encoded
         if values is not None:
             return tuple(values)
         return row if type(row) is tuple else tuple(row)
@@ -252,40 +255,59 @@ def normalize_utc_datetime(value: datetime) -> datetime:
     return normalized
 
 
+def encode_utc_datetime(value: Any) -> datetime:
+    if type(value) is datetime and value.tzinfo is UTC:
+        return value
+    return normalize_utc_datetime(check_scalar(datetime, "DateTime", value))
+
+
 _MIN_DATETIME_US = -62_135_596_800_000_000  # 0001-01-01 00:00:00
 _MAX_DATETIME_US = 253_402_300_799_999_999  # 9999-12-31 23:59:59.999999
 
 
-def encode_utc_timestamp_column(column: Any) -> Any:
+def encode_utc_timestamp_column(
+    column: Any,
+    *,
+    tz: str = "UTC",
+    floor_ns: bool = False,
+    allow_date: bool = False,
+) -> Any:
     import pyarrow as pa
     import pyarrow.compute as pc
 
-    if pa.types.is_null(column.type):
-        return column.cast(pa.timestamp("us", tz="UTC"))
-    if not pa.types.is_timestamp(column.type):
+    target = pa.timestamp("us", tz=tz)
+    t = column.type
+    if pa.types.is_null(t):
+        return column.cast(target)
+    is_date = allow_date and pa.types.is_date(t)
+    if not is_date and not pa.types.is_timestamp(t):
         return None
+    if not is_date and floor_ns and t.unit == "ns":
+        column = pc.floor_temporal(column, unit="microsecond").cast(
+            pa.timestamp("us", tz=t.tz)
+        )
+        t = column.type
+    is_tz_aware = not is_date and bool(t.tz)
     try:
-        if column.type.tz is None:
-            usts = column.cast(pa.timestamp("us")).cast(
-                pa.timestamp("us", tz="UTC"), safe=False
-            )
+        if not is_tz_aware:
+            usts = column.cast(pa.timestamp("us")).cast(target, safe=False)
         else:
-            usts = column.cast(pa.timestamp("us", tz="UTC"))
+            usts = column if t == target else column.cast(target)
     except pa.ArrowException:
         return None
-    i64 = usts.view("int64")
+    i64 = usts.cast(pa.int64())
     bounds = pc.min_max(i64).as_py()
     if (bounds["min"] is not None and bounds["min"] < _MIN_DATETIME_US) or (
         bounds["max"] is not None and bounds["max"] > _MAX_DATETIME_US
     ):
-        if not column.type.tz:
+        if not is_tz_aware:
             return None
         i64 = pc.max_element_wise(
             pc.min_element_wise(i64, _MAX_DATETIME_US, skip_nulls=False),
             _MIN_DATETIME_US,
             skip_nulls=False,
         )
-        usts = i64.view(pa.timestamp("us", tz="UTC"))
+        usts = i64.cast(target)
     return usts
 
 

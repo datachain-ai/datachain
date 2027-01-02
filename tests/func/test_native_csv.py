@@ -10,8 +10,8 @@ from datachain.query.parquet import NativeScanDeclined
 
 @pytest.fixture(autouse=True)
 def _require_native_csv(test_session):
-    if "csv" not in test_session.catalog.warehouse.supported_native_formats:
-        pytest.skip("Warehouse does not support native CSV ingestion")
+    if not test_session.catalog.warehouse.supports_local_native_scan:
+        pytest.skip("Warehouse does not support local native CSV ingestion")
 
 
 def _run_both(fn, session):
@@ -113,6 +113,7 @@ def test_native_csv_delta_incremental(tmp_path, test_session, monkeypatch):
         inserted.append([f.uri for f in batch.files])
         return orig_insert(table, plan, batch, first_id=first_id)
 
+    monkeypatch.setattr(wh, "supports_single_pass_native_copy", False)
     monkeypatch.setattr(wh, "insert_native_files", spy)
 
     def _run():
@@ -1195,9 +1196,6 @@ def test_native_csv_compressed_gzip_zstd_mixed_and_fallback(
 def test_read_csv_wide_projection_count_matches_to_list(tmp_path, test_session):
     """Native CSV is used consistently across narrow and wide projections in auto mode,
     so count() and len(to_list()) always agree on the same filtered chain."""
-    if not test_session.catalog.warehouse.supports_local_native_scan:
-        pytest.skip("local native CSV scan required")
-
     cols = [f"c{i}" for i in range(12)]
     header = ",".join(cols)
     row = ", ".join(f'"v0_{i}"' for i in range(12))

@@ -5,6 +5,7 @@ import json
 import zlib
 
 import pytest
+from pydantic import root_validator, validator
 
 import datachain as dc
 from datachain.query.parquet import NativeScanDeclined
@@ -12,8 +13,8 @@ from datachain.query.parquet import NativeScanDeclined
 
 @pytest.fixture(autouse=True)
 def _require_native_jsonl(test_session):
-    if "jsonl" not in test_session.catalog.warehouse.supported_native_formats:
-        pytest.skip("Warehouse does not support native JSONL ingestion")
+    if not test_session.catalog.warehouse.supports_local_native_scan:
+        pytest.skip("Warehouse does not support local native JSONL ingestion")
 
 
 class _Event(dc.DataModel):
@@ -175,6 +176,46 @@ def test_native_jsonl_declines_cleanly_on_jmespath_bad_rows_and_compressed(
             session=test_session,
             settings={"native_scan": "require"},
         ).to_list("jsonl.id")
+
+
+@pytest.mark.filterwarnings("ignore:Pydantic V1 style")
+@pytest.mark.parametrize("style", ["validator", "root_validator"])
+def test_native_jsonl_declines_models_with_v1_style_validators(
+    tmp_path, test_session, style
+):
+    def strip(value):
+        return value.strip()
+
+    if style == "validator":
+
+        class _Stripped(dc.DataModel):
+            name: str
+
+            _strip = validator("name")(strip)
+
+    else:
+
+        class _Stripped(dc.DataModel):  # type: ignore[no-redef]
+            name: str
+
+            @root_validator(skip_on_failure=True)
+            def _strip(cls, values):  # noqa: N805
+                return {"name": strip(values["name"])}
+
+    (tmp_path / "a.jsonl").write_text('{"name": " ok "}\n')
+
+    def read(mode):
+        return dc.read_json(
+            tmp_path.as_uri(),
+            format="jsonl",
+            spec=_Stripped,
+            session=test_session,
+            settings={"native_scan": mode},
+        ).to_values("jsonl.name")
+
+    assert read("auto") == ["ok"]
+    with pytest.raises(NativeScanDeclined):
+        read("require")
 
 
 def test_native_jsonl_qc_regressions_auto_vs_off(tmp_path, test_session):

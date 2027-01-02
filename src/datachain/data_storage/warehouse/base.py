@@ -701,6 +701,14 @@ class AbstractWarehouse(ABC, Serializable):
             *[sa.Column(c.name, c.type) for c in old_table.columns],
         )
 
+    def dataset_parquet_path(self, table_name: str) -> str | None:
+        """Return the managed Parquet file path for ``table_name``, or ``None``."""
+        return None
+
+    def stage_dataset_from_parquet(self, src_pq: str) -> Any | None:
+        """Stage an immutable managed Parquet file directly, or return ``None``."""
+        return None
+
     def stage_dataset_from_query(
         self,
         query: sa.Select,
@@ -1409,6 +1417,21 @@ class AbstractWarehouse(ABC, Serializable):
         """
         return 0
 
+    def has_checkpoint_storage(self, run_group_id: str) -> bool:
+        """Return whether warehouse checkpoint storage exists for ``run_group_id``."""
+        return False
+
+    def cleanup_run_group_checkpoints(
+        self,
+        run_group_id: str,
+        checkpoints: Sequence["Checkpoint"],
+        *,
+        check_active: Callable[[], bool],
+        before_drop: Callable[[list["Checkpoint"]], None] | None = None,
+    ) -> list["Checkpoint"]:
+        """Clean up UDF checkpoint tables for a finished run group under locking."""
+        return []
+
     def cleanup_checkpoint_tables(
         self,
         checkpoints: Sequence["Checkpoint"],
@@ -1475,6 +1498,25 @@ class AbstractWarehouse(ABC, Serializable):
     supported_native_compressions: frozenset[str] = frozenset({"uncompressed"})
     remote_native_scan_hint: str = ""
     supports_local_native_export: bool = False
+    supports_single_pass_native_copy: bool = False
+    supports_arrow_export: bool = False
+    supports_arrow_ingestion: bool = False
+
+    def dataset_rows_arrow(self, query: "sa.Select") -> "pa.Table":
+        """Fetch dataset rows from database as a PyArrow Table."""
+        raise NotImplementedError
+
+    def create_dataset_from_arrow(
+        self,
+        table_name: str,
+        columns: Sequence["sa.Column"],
+        arrow_table: "pa.Table",
+    ) -> None:
+        """Create and populate a dataset table directly from a PyArrow Table."""
+        raise NotImplementedError
+
+    def can_single_pass_copy(self, *, save: bool = False) -> bool:
+        return bool(self.supports_single_pass_native_copy)
 
     def copy_query_to_file(
         self,
@@ -1504,6 +1546,34 @@ class AbstractWarehouse(ABC, Serializable):
         preview_limit: int,
     ) -> tuple[int, list[tuple[Any, ...]]]:
         """Return ``(total_size, raw_preview_rows)`` from a local Parquet file."""
+        raise NotImplementedError
+
+    def build_native_scan_select(
+        self,
+        plan: Any,
+        batch: Any,
+        *,
+        first_id: int = 1,
+        validate_stored_rand: bool = False,
+        skip_null_guards: bool = False,
+        row_offsets: Sequence[int] | None = None,
+    ) -> "sa.Select":
+        """Build a SELECT reading one native file batch without materializing."""
+        raise NotImplementedError
+
+    def inspect_parquet_batch_footers(
+        self,
+        batch: Any,
+        plan: Any,
+        *,
+        check_null_free: bool = False,
+        compute_row_offsets: bool = False,
+    ) -> tuple[bool, list[int] | None]:
+        """Inspect Parquet footers for null-free stats and/or row offsets."""
+        return (not check_null_free), None
+
+    def native_scan_context(self, batch: Any, *, plan: Any = None) -> Any:
+        """Context manager wrapping native scan execution (HTTP headers, errors)."""
         raise NotImplementedError
 
     def supports_remote_native_scan(self) -> bool:

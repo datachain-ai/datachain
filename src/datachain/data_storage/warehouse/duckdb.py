@@ -16,7 +16,7 @@ from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from datetime import datetime
 from functools import lru_cache, partial
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 from uuid import uuid4
 
 import sqlalchemy as sa
@@ -51,7 +51,7 @@ from datachain.sql.duckdb.base import (
     quote_ident,
     sql_str_literal,
 )
-from datachain.utils import DataChainDir, interprocess_file_lock
+from datachain.utils import BoundedLRU, DataChainDir, interprocess_file_lock
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -82,6 +82,7 @@ _APPENDER_COLD_MAX_ROWS = 10_000
 _LITERAL_INSERT_MAX_ROWS = 512
 _LITERAL_INSERT_CHUNK_SIZE = 64
 _LITERAL_MAX_BYTES = 4096
+_PARQUET_SELECTABLE_CACHE_MAX = 256
 _CGROUP_V2_MEMORY_MAX = "/sys/fs/cgroup/memory.max"
 _CGROUP_V1_MEMORY_LIMIT = "/sys/fs/cgroup/memory/memory.limit_in_bytes"
 _PROC_SELF_CGROUP = "/proc/self/cgroup"
@@ -854,6 +855,29 @@ def _resolve_duckdb_threads() -> int | None:
     return threads
 
 
+def _sql_type_cache_key(t: Any) -> Any:
+    if isinstance(t, type):
+        if issubclass(t, dc_types.Array):
+            return (t,)
+        t = t()
+    if isinstance(t, dc_types.Array):
+        return (
+            type(t),
+            getattr(t, "dc_nullable", False),
+            _sql_type_cache_key(t.item_type),
+        )
+    if isinstance(t, dc_types.SQLType):
+        return (type(t), getattr(t, "dc_nullable", False))
+    return (type(t), repr(t))
+
+
+class _ParquetSelectableKey(NamedTuple):
+    path: str
+    name: str
+    col_types_key: tuple[tuple[str, Any], ...]
+    file_sig: tuple[int, int, int]
+
+
 class _DuckDBRoot:
     """Shared root DuckDB `:memory:` instance and catalog state for a process."""
 
@@ -885,6 +909,9 @@ class _DuckDBRoot:
         self._root_temp_lock_path: str | None = None
         self._staged_locks: dict[str, tuple[Any, str]] = {}
         self.conn: Any = None
+        self.parquet_selectables: BoundedLRU[_ParquetSelectableKey, Any] = BoundedLRU(
+            _PARQUET_SELECTABLE_CACHE_MAX, lock=self.lock
+        )
 
     def _open_root(self):
         mem_limit = _resolve_duckdb_memory_limit(in_memory=self.in_memory)
@@ -978,6 +1005,7 @@ class _DuckDBRoot:
             self.attached_cps.clear()
             self.cp_fallback_pins.clear()
             self.cp_fallback_warned.clear()
+            self.parquet_selectables.clear()
             if self._root_temp_dir:
                 shutil.rmtree(self._root_temp_dir, ignore_errors=True)
                 self._root_temp_dir = None
@@ -1118,6 +1146,14 @@ class DuckDBDatabaseEngine(DatabaseEngine):
         for name in names:
             if (cached := self.metadata.tables.get(name)) is not None:
                 self.metadata.remove(cached)
+        if names:
+            drop_names = set(names)
+            drop_paths = {
+                p for n in names if (p := self.parquet_path_for_table(n)) is not None
+            }
+            self._root.parquet_selectables.delete_where(
+                lambda k: k.name in drop_names or k.path in drop_paths
+            )
 
     def _tables_query(
         self, col: str, where: str = "", params: Sequence[str] | None = None
@@ -1233,7 +1269,35 @@ class DuckDBDatabaseEngine(DatabaseEngine):
         column_types: dict[str, Any] | None = None,
         *,
         columns: Sequence[sa.Column] | None = None,
+        _file_sig: tuple[int, int, int] | None = None,
     ) -> "FromClause":
+        cache_key: _ParquetSelectableKey | None = None
+        if (
+            columns is None
+            and self._root.datasets_dir is not None
+            and os.path.dirname(path) == self._root.datasets_dir
+            and _VERSION_PARQUET_RE.match(os.path.basename(path))
+        ):
+            file_sig = _file_sig
+            if file_sig is None:
+                with suppress(OSError):
+                    st = os.stat(path)
+                    file_sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+            if file_sig is not None:
+                col_types_key = (
+                    tuple(
+                        (k, _sql_type_cache_key(v))
+                        for k, v in sorted(column_types.items())
+                    )
+                    if column_types
+                    else ()
+                )
+                cache_key = _ParquetSelectableKey(path, name, col_types_key, file_sig)
+                if (
+                    cached := self._root.parquet_selectables.get(cache_key)
+                ) is not None:
+                    return cached
+
         path_lit = _parquet_path_literal(path)
         if columns is not None:
             cols = [sa.column(c.name, c.type) for c in columns]
@@ -1257,10 +1321,15 @@ class DuckDBDatabaseEngine(DatabaseEngine):
                 )
                 for cn, ct, *_ in desc
             ]
-        return sa.func.read_parquet(
+        sel = sa.func.read_parquet(
             sa.literal_column(path_lit),
             sa.literal_column("hive_partitioning=false"),
         ).table_valued(*cols, name=name)
+        if cache_key is not None:
+            # Materialize the immutable column collection before sharing across queries.
+            _ = sel.columns
+            self._root.parquet_selectables.put(cache_key, sel)
+        return sel
 
     def managed_selectable(
         self,
@@ -1271,9 +1340,19 @@ class DuckDBDatabaseEngine(DatabaseEngine):
     ) -> "FromClause | None":
         if (pq := self.parquet_path_for_table(name)) is None:
             return None
-        if not os.path.isfile(pq):
+        try:
+            st = os.stat(pq)
+        except OSError:
+            raise TableMissingError(f"Table '{name}' not found") from None
+        if not stat.S_ISREG(st.st_mode):
             raise TableMissingError(f"Table '{name}' not found")
-        return self.parquet_selectable(name, pq, column_types, columns=columns)
+        return self.parquet_selectable(
+            name,
+            pq,
+            column_types,
+            columns=columns,
+            _file_sig=(st.st_mtime_ns, st.st_size, st.st_ino),
+        )
 
     def _iter_managed_parquet_names(self) -> Iterator[str]:
         if (d := self._root.datasets_dir) and os.path.isdir(d):
@@ -1390,10 +1469,34 @@ class DuckDBDatabaseEngine(DatabaseEngine):
         with self._root.lock:
             return self._detach_checkpoint_db_locked(run_group_id)
 
+    def _drop_empty_checkpoint_db_locked(self, cp_dir: str, run_group_id: str) -> bool:
+        cp_path = _checkpoint_db_path(cp_dir, run_group_id)
+        alias = self._root.attached_cps.get(run_group_id)
+        if alias is None and os.path.exists(cp_path):
+            alias = self._attach_checkpoint_db_locked(
+                cp_dir, run_group_id, create=False
+            )
+            if alias is None:
+                return False
+        if alias and self._tables_query(
+            "table_name", " AND database_name = ?", [alias]
+        ):
+            return True
+        if not self._detach_checkpoint_db_locked(run_group_id):
+            return False
+        for sfx in ("", ".wal", ".tmp"):
+            if os.path.exists(target := f"{cp_path}{sfx}"):
+                try:
+                    os.unlink(target)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    return False
+        return True
+
     def _drop_empty_checkpoint_db(self, run_group_id: str) -> bool:
         if (cp_dir := self._root.checkpoints_dir) is None or not os.path.isdir(cp_dir):
             return True
-        cp_path = _checkpoint_db_path(cp_dir, run_group_id)
         # Serialize detach + unlink with ensure_checkpoint_db via file lock so
         # another process cannot attach between detach and unlink and lose data.
         # Strict lock hierarchy: self._root.lock FIRST, interprocess_file_lock SECOND.
@@ -1401,28 +1504,7 @@ class DuckDBDatabaseEngine(DatabaseEngine):
             self._root.lock,
             interprocess_file_lock(_checkpoint_lock_path(cp_dir)),
         ):
-            alias = self._root.attached_cps.get(run_group_id)
-            if alias is None and os.path.exists(cp_path):
-                alias = self._attach_checkpoint_db_locked(
-                    cp_dir, run_group_id, create=False
-                )
-                if alias is None:
-                    return False
-            if alias and self._tables_query(
-                "table_name", " AND database_name = ?", [alias]
-            ):
-                return True
-            if not self._detach_checkpoint_db_locked(run_group_id):
-                return False
-            for sfx in ("", ".wal", ".tmp"):
-                if os.path.exists(target := f"{cp_path}{sfx}"):
-                    try:
-                        os.unlink(target)
-                    except FileNotFoundError:
-                        pass
-                    except OSError:
-                        return False
-        return True
+            return self._drop_empty_checkpoint_db_locked(cp_dir, run_group_id)
 
     def _find_table_db(self, name: str) -> str | None:
         self._ensure_open()
@@ -1443,6 +1525,16 @@ class DuckDBDatabaseEngine(DatabaseEngine):
             f"SELECT coalesce(max(sys__id), 0) FROM {tbl_ref}"  # noqa: S608
         ).fetchall()
         return int(rows[0][0]) if rows and rows[0][0] is not None else 0
+
+    @contextmanager
+    def _registered(self, obj: Any) -> Iterator[str]:
+        tmp_view = f"__dc_reg_{uuid4().hex[:12]}"
+        self.conn.register(tmp_view, obj)
+        try:
+            yield tmp_view
+        finally:
+            with suppress(Exception):
+                self.conn.unregister(tmp_view)
 
     def _insert_registered(
         self,
@@ -1469,17 +1561,12 @@ class DuckDBDatabaseEngine(DatabaseEngine):
                     insert_cols.append("sys__rand")
             if not insert_cols:
                 return
-            tmp_view = f"__dc_reg_{uuid4().hex[:12]}"
-            self.conn.register(tmp_view, obj)
-            try:
-                cols_sql = ", ".join(quote(c) for c in insert_cols)
+            cols_sql = ", ".join(quote(c) for c in insert_cols)
+            with self._registered(obj) as tmp_view:
                 self.conn.execute(
                     f"INSERT INTO {tbl_ref} ({cols_sql}) "  # noqa: S608
                     f"SELECT {', '.join(select_exprs)} FROM {quote(tmp_view)}"
                 )
-            finally:
-                with suppress(Exception):
-                    self.conn.unregister(tmp_view)
 
     @classmethod
     def compile_to_args(
@@ -1510,6 +1597,31 @@ class DuckDBDatabaseEngine(DatabaseEngine):
 
     def execute_cursor(self, query: Any) -> Any:
         return self._execute_raw(*self.compile_to_args(query))
+
+    def execute_arrow(self, query: Any) -> "pa.Table":
+        import pyarrow as pa
+
+        args = self.compile_to_args(query)
+        sql, params = args[0], args[1] if len(args) == 2 else None
+        for attempt in range(2):
+            self._ensure_open()
+            try:
+                rel = self.conn.sql(sql, params=params)
+                if rel is None:
+                    return pa.table({})
+                to_arrow = getattr(rel, "to_arrow_table", None) or rel.fetch_arrow_table
+                return to_arrow()
+            except _import_duckdb().CatalogException:
+                if attempt > 0:
+                    raise
+                rg = self._current_job_and_run_group()[1]
+                if not (
+                    rg
+                    and rg not in self._root.attached_cps
+                    and self.ensure_checkpoint_db(rg) is not None
+                ):
+                    raise
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def execute(self, query: Any) -> Iterator[tuple[Any, ...]]:
         cur = self.execute_cursor(query)
@@ -1590,6 +1702,23 @@ class DuckDBDatabaseEngine(DatabaseEngine):
         with self._root.lock:
             self._root.ensure_spill_dir()
             self._execute_raw(copy_sql, args[1] if len(args) == 2 else None)
+
+    def copy_arrow_to_parquet(
+        self,
+        dst_pq: str,
+        arrow_table: "pa.Table",
+        projections_sql: str,
+    ) -> None:
+        with self._root.lock:
+            self._ensure_open()
+            with self._registered(arrow_table) as tmp_view:
+                with parquet_publish_target(dst_pq) as tmp_pq:
+                    self.conn.execute(
+                        f"COPY (SELECT {projections_sql} "  # noqa: S608
+                        f"FROM {quote(tmp_view)} AS __dc_src) "
+                        f"TO {sql_str_literal(tmp_pq)} "
+                        "(FORMAT PARQUET, COMPRESSION ZSTD)"
+                    )
 
     def claim_writer_no(self, parts_table_name: str) -> int:
         with self._root.lock:
@@ -1854,7 +1983,7 @@ class DuckDBDatabaseEngine(DatabaseEngine):
                 raise TableRenameError(
                     f"Failed to rename '{old_name}' to '{new_name}': {e}"
                 ) from e
-        self._drop_cached(old_name, new_name)
+            self._drop_cached(old_name, new_name)
 
 
 class DuckDBDataTable(DataTable):
@@ -1992,6 +2121,14 @@ class DuckDBWarehouse(AbstractWarehouse):
     )
     remote_native_scan_hint: str = " (for DuckDB, set DATACHAIN_DUCKDB_HTTPFS=install)"
     supports_local_native_export: bool = True
+    supports_single_pass_native_copy: bool = True
+    supports_arrow_export: bool = True
+    supports_arrow_ingestion: bool = True
+
+    def can_single_pass_copy(self, *, save: bool = False) -> bool:
+        return bool(self.supports_single_pass_native_copy) and (
+            not save or self.db.datasets_dir is not None
+        )
 
     def copy_query_to_file(
         self,
@@ -2051,24 +2188,47 @@ class DuckDBWarehouse(AbstractWarehouse):
             )
         return total_size, preview
 
-    def supports_remote_native_scan(self) -> bool:
-        from datachain.data_storage.warehouse.duckdb_parquet import ensure_httpfs
+    def build_native_scan_select(
+        self, plan: Any, batch: Any, **kwargs: Any
+    ) -> "Select":
+        from datachain.data_storage.warehouse import duckdb_parquet as _dp
 
-        return ensure_httpfs(self)
+        return _dp.build_native_scan_select(plan, batch, **kwargs)
 
-    def insert_native_files(
+    def inspect_parquet_batch_footers(
         self,
-        table: Table,
-        plan: Any,
         batch: Any,
+        plan: Any,
         *,
-        first_id: int = 1,
-    ) -> int:
-        from datachain.data_storage.warehouse.duckdb_parquet import (
-            insert_native_files as _duckdb_insert_native_files,
+        check_null_free: bool = False,
+        compute_row_offsets: bool = False,
+    ) -> tuple[bool, list[int] | None]:
+        from datachain.data_storage.warehouse import duckdb_parquet as _dp
+
+        return _dp.inspect_parquet_batch_footers(
+            self,
+            batch,
+            plan,
+            check_null_free=check_null_free,
+            compute_row_offsets=compute_row_offsets,
         )
 
-        return _duckdb_insert_native_files(self, table, plan, batch, first_id=first_id)
+    def native_scan_context(self, batch: Any, *, plan: Any = None) -> Any:
+        from datachain.data_storage.warehouse import duckdb_parquet as _dp
+
+        return _dp.native_scan_context(self, batch, plan=plan)
+
+    def supports_remote_native_scan(self) -> bool:
+        from datachain.data_storage.warehouse import duckdb_parquet as _dp
+
+        return _dp.ensure_httpfs(self)
+
+    def insert_native_files(
+        self, table: Table, plan: Any, batch: Any, *, first_id: int = 1
+    ) -> int:
+        from datachain.data_storage.warehouse import duckdb_parquet as _dp
+
+        return _dp.insert_native_files(self, table, plan, batch, first_id=first_id)
 
     @classmethod
     def normalize_init_args(cls, args: dict[str, Any]) -> dict[str, Any]:
@@ -2319,6 +2479,133 @@ class DuckDBWarehouse(AbstractWarehouse):
             min_age_seconds=min_age_seconds,
         )
 
+    def has_checkpoint_storage(self, run_group_id: str) -> bool:
+        cp_dir = self.db.checkpoints_dir
+        if cp_dir is None:
+            return False
+        with self.db._root.lock:
+            if run_group_id in self.db._root.attached_cps:
+                return True
+        return os.path.exists(_checkpoint_db_path(cp_dir, run_group_id))
+
+    @staticmethod
+    def _checkpoint_tables_to_drop(
+        run_group_id: str,
+        checkpoints: Sequence["Checkpoint"],
+        alias_tables: set[str],
+        *,
+        inactive: bool,
+    ) -> tuple[list["Checkpoint"], set[str]]:
+        from datachain.data_storage.schema import parts_table_name
+
+        # Only UDF checkpoints are backed by tables in the checkpoint DB;
+        # dataset-save checkpoints live solely in the metastore.
+        udf_cps = [
+            ch for ch in checkpoints if ch.partial or ch.table_name in alias_tables
+        ]
+        to_drop: set[str] = set()
+        for ch in udf_cps:
+            if ch.table_name in alias_tables:
+                to_drop.add(ch.table_name)
+            if ch.partial:
+                pt = parts_table_name(ch.table_name)
+                if pt in alias_tables:
+                    to_drop.add(pt)
+                prefix = f"{ch.table_name}_"
+                to_drop.update(t for t in alias_tables if t.startswith(prefix))
+        expired_job_ids = {ch.job_id for ch in checkpoints}
+        in_prefix = f"udf_{run_group_id}_"
+        for t in alias_tables:
+            if (
+                (inactive and t.startswith("tmp_"))
+                or (inactive and t.startswith(in_prefix) and t.endswith("_input"))
+                or (
+                    t.startswith("udf_")
+                    and t.endswith("_partition")
+                    and (inactive or any(jid in t for jid in expired_job_ids))
+                )
+            ):
+                to_drop.add(t)
+        return udf_cps, to_drop
+
+    def _cleanup_group_checkpoint_db_locked(
+        self,
+        cp_dir: str,
+        run_group_id: str,
+        checkpoints: Sequence["Checkpoint"],
+        *,
+        inactive: bool,
+        cur_rg: str | None,
+        before_drop: Callable[[list["Checkpoint"]], None] | None = None,
+    ) -> tuple[list["Checkpoint"], bool]:
+        was_attached = run_group_id in self.db._root.attached_cps
+        cp_path = _checkpoint_db_path(cp_dir, run_group_id)
+        alias = self.db._root.attached_cps.get(run_group_id)
+        if alias is None and os.path.exists(cp_path):
+            alias = self.db._attach_checkpoint_db_locked(
+                cp_dir, run_group_id, create=False
+            )
+            if alias is None:
+                return [], False
+        udf_cps: list[Checkpoint] = []
+        dropped = True
+        try:
+            if alias is not None:
+                self.db._ensure_open()
+                alias_tables = {
+                    r[0]
+                    for r in self.db._tables_query(
+                        "table_name", " AND database_name = ?", [alias]
+                    )
+                }
+                udf_cps, to_drop = self._checkpoint_tables_to_drop(
+                    run_group_id, checkpoints, alias_tables, inactive=inactive
+                )
+                if before_drop is not None and udf_cps:
+                    before_drop(udf_cps)
+                for tbl_name in to_drop:
+                    self.db.conn.execute(
+                        f"DROP TABLE IF EXISTS {quote(alias)}.main.{quote(tbl_name)}"
+                    )
+            if inactive:
+                dropped = self.db._drop_empty_checkpoint_db_locked(cp_dir, run_group_id)
+        finally:
+            if run_group_id != cur_rg and not was_attached:
+                self.db._detach_checkpoint_db_locked(run_group_id)
+        return udf_cps, dropped
+
+    def cleanup_run_group_checkpoints(
+        self,
+        run_group_id: str,
+        checkpoints: Sequence["Checkpoint"],
+        *,
+        check_active: Callable[[], bool],
+        before_drop: Callable[[list["Checkpoint"]], None] | None = None,
+    ) -> list["Checkpoint"]:
+        if (cp_dir := self.db.checkpoints_dir) is None:
+            return []
+        cur_rg = self.db._current_job_and_run_group()[1]
+        # Strict lock hierarchy: self.db._root.lock FIRST,
+        # interprocess_file_lock SECOND.
+        with self.db._root.lock:
+            if not os.path.isdir(cp_dir) and run_group_id not in (
+                self.db._root.attached_cps
+            ):
+                return []
+            os.makedirs(cp_dir, exist_ok=True)
+            with interprocess_file_lock(_checkpoint_lock_path(cp_dir)):
+                if check_active():
+                    return []
+                udf_cps, dropped = self._cleanup_group_checkpoint_db_locked(
+                    cp_dir,
+                    run_group_id,
+                    checkpoints,
+                    inactive=True,
+                    cur_rg=cur_rg,
+                    before_drop=before_drop,
+                )
+                return udf_cps if dropped else []
+
     def cleanup_checkpoint_tables(
         self,
         checkpoints: Sequence["Checkpoint"],
@@ -2326,46 +2613,59 @@ class DuckDBWarehouse(AbstractWarehouse):
         *,
         job_to_group: dict[str, str] | None = None,
     ) -> list["Checkpoint"]:
-        if self.db.checkpoints_dir is None:
+        if (cp_dir := self.db.checkpoints_dir) is None:
             return super().cleanup_checkpoint_tables(
                 checkpoints, inactive_group_ids, job_to_group=job_to_group
             )
         j2g = job_to_group or {}
-        groups = [g for g in dict.fromkeys([*j2g.values(), *inactive_group_ids]) if g]
-        with self.db._root.lock:
-            pre_attached = set(self.db._root.attached_cps)
-        ready = {gid for gid in groups if self.db.is_checkpoint_group_ready(gid)}
-        cleanable = [
-            ch for ch in checkpoints if (g := j2g.get(ch.job_id)) is None or g in ready
-        ]
-        failed: set[str] = set()
+        by_group: dict[str, list[Checkpoint]] = {}
+        ungrouped: list[Checkpoint] = []
+        for ch in checkpoints:
+            if (gid := j2g.get(ch.job_id)) is None:
+                ungrouped.append(ch)
+            else:
+                by_group.setdefault(gid, []).append(ch)
+        inactive_set = set(inactive_group_ids)
+        groups = [g for g in dict.fromkeys([*by_group, *inactive_group_ids]) if g]
+        cleaned: list[Checkpoint] = []
         try:
-            if cleanable:
-                ready_inact = [g for g in inactive_group_ids if g in ready]
-                super().cleanup_checkpoint_tables(
-                    cleanable, ready_inact, job_to_group=job_to_group
+            if ungrouped:
+                cleaned.extend(
+                    super().cleanup_checkpoint_tables(
+                        ungrouped, [], job_to_group=job_to_group
+                    )
                 )
-                for g in ready_inact:
-                    with self.db._root.lock:
-                        alias = self.db._root.attached_cps.get(g)
-                    if alias:
-                        for (tmp_name,) in self.db._tables_query(
-                            "table_name",
-                            " AND database_name = ? "
-                            "AND table_name LIKE 'tmp\\_%' ESCAPE '\\'",
-                            [alias],
-                        ):
-                            self.drop_table(tmp_name, if_exists=True)
-                failed = {
-                    g for g in ready_inact if not self.db._drop_empty_checkpoint_db(g)
-                }
-        finally:
             cur_rg = self.db._current_job_and_run_group()[1]
-            for gid in groups:
-                if gid != cur_rg and gid not in pre_attached:
-                    self.db.detach_checkpoint_db(gid)
+            if groups:
+                has_storage = os.path.isdir(cp_dir)
+                if not has_storage:
+                    with self.db._root.lock:
+                        has_storage = any(
+                            g in self.db._root.attached_cps for g in groups
+                        )
+                if has_storage:
+                    os.makedirs(cp_dir, exist_ok=True)
+                    for gid in groups:
+                        group_cps = by_group.get(gid, [])
+                        with (
+                            self.db._root.lock,
+                            interprocess_file_lock(_checkpoint_lock_path(cp_dir)),
+                        ):
+                            _, ok = self._cleanup_group_checkpoint_db_locked(
+                                cp_dir,
+                                gid,
+                                group_cps,
+                                inactive=gid in inactive_set,
+                                cur_rg=cur_rg,
+                            )
+                        if ok:
+                            cleaned.extend(group_cps)
+                else:
+                    for gid in groups:
+                        cleaned.extend(by_group.get(gid, []))
+        finally:
             self.db.cleanup_orphan_files()
-        return [ch for ch in cleanable if j2g.get(ch.job_id) not in failed]
+        return cleaned
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
         if not self.db.owns_root:
@@ -2548,17 +2848,85 @@ class DuckDBWarehouse(AbstractWarehouse):
     def claim_writer_no(self, parts: Table) -> int:
         return self.db.claim_writer_no(parts.name)
 
+    def dataset_rows_arrow(self, query: "Select") -> "pa.Table":
+        with self.clone(use_new_connection=True) as wh:
+            return wh.db.execute_arrow(query)
+
+    def _build_parquet_projections(
+        self,
+        columns: Sequence[sa.Column],
+        source_names: set[str],
+        *,
+        preserve_sys_ids: bool = False,
+    ) -> str:
+        target_cols = self.schema.dataset_row_cls.new_table(
+            "__dc_stage", columns=columns
+        ).columns
+        self._check_case_insensitive_columns(list(target_cols))
+        type_compiler = self.db.dialect.type_compiler_instance
+        projections: list[str] = []
+        for col in target_cols:
+            ddl_type = type_compiler.process(col.type)
+            q_col = quote(col.name)
+            if col.name == "sys__id" and not (
+                preserve_sys_ids and "sys__id" in source_names
+            ):
+                expr = f"CAST(row_number() OVER () AS {ddl_type})"
+            elif col.name == "sys__rand" and "sys__rand" not in source_names:
+                expr = f"CAST({RAND_INT_SQL} AS {ddl_type})"
+            elif col.name in source_names:
+                expr = f"CAST(__dc_src.{q_col} AS {ddl_type})"
+            else:
+                expr = f"CAST(NULL AS {ddl_type})"
+            projections.append(f"{expr} AS {q_col}")
+        return ", ".join(projections)
+
+    def create_dataset_from_arrow(
+        self,
+        table_name: str,
+        columns: Sequence[sa.Column],
+        arrow_table: "pa.Table",
+    ) -> None:
+        dst_pq = self.db.parquet_path_for_table(table_name)
+        if dst_pq is not None:
+            projections_sql = self._build_parquet_projections(
+                columns, set(arrow_table.column_names)
+            )
+            self.db.copy_arrow_to_parquet(dst_pq, arrow_table, projections_sql)
+            return
+
+        staging_table = self.create_dataset_rows_table(
+            self.temp_table_name(), columns=columns
+        )
+        try:
+            if arrow_table.num_rows:
+                self.db._insert_registered(
+                    staging_table.name,
+                    arrow_table,
+                    arrow_table.column_names,
+                    add_sys_cols=True,
+                )
+            self.rename_table(staging_table, table_name)
+        except BaseException:
+            with suppress(Exception):
+                self.drop_table(staging_table, if_exists=True)
+            raise
+
     def dataset_rows_select(
         self, query: "Select", **kwargs
     ) -> Generator[Sequence[Any], None, None]:
         batch_size = kwargs.pop("batch_size", SELECT_BATCH_SIZE)
         codec = self.row_codec(query.selected_columns)
+        needs_decode = bool(codec._decoded)
         with self.clone(use_new_connection=True) as wh:
             cur = wh.db.execute_cursor(query)
             if cur.description is None:
                 return
             while batch := cur.fetchmany(batch_size):
-                yield from codec.decode_rows(batch)
+                if needs_decode:
+                    yield from codec.decode_rows(batch)
+                else:
+                    yield from batch
 
     def dataset_select_paginated(
         self, query: Any, page_size: int | None = None
@@ -2603,9 +2971,7 @@ class DuckDBWarehouse(AbstractWarehouse):
         if isinstance(sql_type, dc_types.DateTime):
             return codec._replace(
                 kept=frozenset(),
-                encode=partial(
-                    dc_codec.compose, dc_codec.normalize_utc_datetime, codec.encode
-                ),
+                encode=dc_codec.encode_utc_datetime,
                 encode_column=dc_codec.encode_utc_timestamp_column,
             )
         if codec.kept and (kept := next(iter(codec.kept))) in (
@@ -2632,48 +2998,65 @@ class DuckDBWarehouse(AbstractWarehouse):
     ) -> None:
         raise NotImplementedError("Exporting dataset table not implemented for DuckDB")
 
+    def dataset_parquet_path(self, table_name: str) -> str | None:
+        return self.db.parquet_path_for_table(table_name)
+
+    def stage_dataset_from_parquet(self, src_pq: str) -> str:
+        """Stage an immutable managed Parquet file via hardlink (copy fallback)."""
+        datasets_dir = self.db.datasets_dir
+        assert datasets_dir is not None
+        os.makedirs(datasets_dir, exist_ok=True)
+        tmp_pq = _tmp_parquet_path(datasets_dir)
+        lock_path = _tmp_lock_path(tmp_pq)
+        lock = _acquire_nonblocking_file_lock(lock_path)
+        try:
+            try:
+                os.link(src_pq, tmp_pq)
+            except OSError:
+                shutil.copyfile(src_pq, tmp_pq)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(tmp_pq)
+            _release_and_unlink_lock(lock, lock_path)
+            raise
+        with self.db._root.lock:
+            self.db._root._staged_locks[tmp_pq] = (lock, lock_path)
+        return tmp_pq
+
     def stage_dataset_from_query(
         self,
         query: "Select",
         columns: Sequence[sa.Column],
         *,
         preserve_sys_ids: bool = False,
+        _copy_runner: Callable[[Callable[[], Any], str], Any] | None = None,
     ) -> Any:
         datasets_dir = self.db.datasets_dir
         if datasets_dir is None:
             return super().stage_dataset_from_query(
                 query, columns, preserve_sys_ids=preserve_sys_ids
             )
-        target_cols = self.schema.dataset_row_cls.new_table(
-            "__dc_stage", columns=columns
-        ).columns
-        self._check_case_insensitive_columns(list(target_cols))
-        selected_names = {c.name for c in query.selected_columns}
-        type_compiler = self.db.dialect.type_compiler_instance
-        projections: list[str] = []
-        for col in target_cols:
-            ddl_type = type_compiler.process(col.type)
-            q_col = quote(col.name)
-            if col.name == "sys__id" and not (
-                preserve_sys_ids and "sys__id" in selected_names
-            ):
-                expr = f"CAST(row_number() OVER () AS {ddl_type})"
-            elif col.name == "sys__rand" and "sys__rand" not in selected_names:
-                expr = f"CAST({RAND_INT_SQL} AS {ddl_type})"
-            elif col.name in selected_names:
-                expr = f"CAST(__dc_src.{q_col} AS {ddl_type})"
-            else:
-                expr = f"CAST(NULL AS {ddl_type})"
-            projections.append(f"{expr} AS {q_col}")
+        projections_sql = self._build_parquet_projections(
+            columns,
+            {c.name for c in query.selected_columns},
+            preserve_sys_ids=preserve_sys_ids,
+        )
         os.makedirs(datasets_dir, exist_ok=True)
         self.db._root.ensure_spill_dir()
         tmp_pq = _tmp_parquet_path(datasets_dir)
         lock_path = _tmp_lock_path(tmp_pq)
         lock = _acquire_nonblocking_file_lock(lock_path)
-        try:
+
+        def _do_copy() -> None:
             self.db.copy_query_to_file(
-                query, ", ".join(projections), tmp_pq, "PARQUET", "COMPRESSION ZSTD"
+                query, projections_sql, tmp_pq, "PARQUET", "COMPRESSION ZSTD"
             )
+
+        try:
+            if _copy_runner is not None:
+                _copy_runner(_do_copy, tmp_pq)
+            else:
+                _do_copy()
         except BaseException:
             with suppress(OSError):
                 os.unlink(tmp_pq)

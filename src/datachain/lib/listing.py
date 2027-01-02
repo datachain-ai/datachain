@@ -14,10 +14,10 @@ from contextlib import ExitStack, aclosing, contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import blake2b
-from typing import TYPE_CHECKING, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from fsspec.asyn import get_loop, sync
-from sqlalchemy import and_, bindparam, case, false, or_, true
+from sqlalchemy import and_, bindparam, case, false, literal, or_, select, true
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql.functions import FunctionElement
 
@@ -30,6 +30,8 @@ from datachain.error import (
     ClientError,
     ConcurrentDatasetModificationError,
     DatasetNotFoundError,
+    DatasetVersionNotFoundError,
+    TableMissingError,
 )
 from datachain.lib.convert.flatten import flatten
 from datachain.lib.file import File, FileRow
@@ -102,8 +104,18 @@ def list_pages(
     with ``encode``, ``StoredPage``s: listing children encode the pages they
     parse, and this process the rest. An ``encode`` that keeps only some rows
     lists only the part of the prefix that can hold them, where a client can."""
+    from datachain.client.local import FileClient
+
     if client is None:
         client = Client.get_client(uri, cache, **(client_config or {}))  # type: ignore[arg-type]
+    if isinstance(client, FileClient) and client.uses_sync_scandir():
+        _, path = Client.parse_url(uri)
+        with safe_closing(
+            client._iter_scandir_entries(path.removesuffix("/"), as_rows=True)
+        ) as pages:
+            for page in pages:
+                yield listing_page(page, encode)
+        return
     with safe_closing(
         iter_over_async(
             scan_pages(client, uri, scope, encode, scan_state=scan_state), get_loop()
@@ -757,6 +769,39 @@ def describe_listing(
     return parse_listing_uri(uri, versions=versions)
 
 
+def _warm_parent_listing_confirms_prefix(
+    catalog: "Catalog", parent_ls: Any, path: str
+) -> bool:
+    """Return True if a warm parent listing has entries under ``path/`` and no
+    exact single-object entry at ``path``."""
+    try:
+        ds = catalog.get_dataset(
+            parent_ls.name,
+            namespace_name=catalog.metastore.system_namespace_name,
+            project_name=catalog.metastore.listing_project_name,
+            versions=[parent_ls.version],
+        )
+        table = catalog.warehouse.dataset_rows(ds, parent_ls.version).get_table()
+        path_col = table.c["file__path"]
+        q_exact = select(literal(1)).where(path_col == path).limit(1)
+        with safe_closing(catalog.warehouse.dataset_rows_select(q_exact)) as rows:
+            if next(rows, None) is not None:
+                return False
+        prefix = f"{path}/"
+        q_child = (
+            select(literal(1)).where(path_col >= prefix, path_col < f"{path}0").limit(1)
+        )
+        with safe_closing(catalog.warehouse.dataset_rows_select(q_child)) as rows:
+            return next(rows, None) is not None
+    except (
+        DatasetNotFoundError,
+        DatasetVersionNotFoundError,
+        TableMissingError,
+        FileNotFoundError,
+    ):
+        return False
+
+
 def get_listing(
     uri: str | os.PathLike[str],
     session: "Session",
@@ -784,16 +829,52 @@ def get_listing(
     if not isinstance(uri, str):
         uri = os.fspath(uri)
 
-    # we don't want to use cached dataset (e.g. for a single file listing)
-    described = describe_listing(client, uri, versions)
+    described: tuple[str, str, str] | None = None
+    all_listings = None
+    if (
+        not update
+        and not isinstance(client, FileClient)
+        and not glob.has_magic(uri)
+        and not uri.endswith("/")
+    ):
+        _, url_path = Client.parse_url(uri)
+        eff_versions = versions or not hasattr(client.fs, "version_aware")
+        cand = parse_listing_uri(uri, versions=eff_versions)
+        all_listings = list(catalog.listings())
+        warm = [
+            ls
+            for ls in all_listings
+            if not ls.is_expired
+            and ls.finished_at is not None
+            and (ls.num_objects or 0) > 0
+        ]
+        if url_path == "":
+            if any(ls.name == cand[0] for ls in warm):
+                described = cand
+        else:
+            parents = [ls for ls in warm if ls.name != cand[0] and ls.contains(cand[0])]
+            if parents:
+                newest_parent = max(
+                    parents, key=lambda ls: ls.finished_at or ls.created_at
+                )
+                if _warm_parent_listing_confirms_prefix(
+                    catalog, newest_parent, url_path
+                ):
+                    described = cand
+
     if described is None:
-        _, path = Client.parse_url(uri)
-        return None, uri, path, False
+        # we don't want to use cached dataset (e.g. for a single file listing)
+        described = describe_listing(client, uri, versions)
+        if described is None:
+            _, path = Client.parse_url(uri)
+            return None, uri, path, False
 
     ds_name, list_uri, list_path = described
     listing = None
     listings = [
-        ls for ls in catalog.listings() if not ls.is_expired and ls.contains(ds_name)
+        ls
+        for ls in (all_listings if all_listings is not None else catalog.listings())
+        if not ls.is_expired and ls.contains(ds_name)
     ]
 
     # if no need to update - choosing the most recent one;
