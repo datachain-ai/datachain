@@ -633,18 +633,45 @@ def test_to_storage_rejects_duplicate_destination_paths_before_writing(
     }
 
 
-def test_to_storage_filepath_rejects_cross_bucket_collision(test_session, tmp_path):
+@pytest.mark.parametrize(
+    ("placement", "source", "path"),
+    [
+        ("fullpath", "gs://bucket", "p.txt"),
+        ("fullpath", "s3://bucket", "//p.txt"),
+        ("fullpath", "file:///src", "bucket/p.txt"),
+        ("filepath", "s3://other", "p.txt"),
+        ("filepath", "s3://other", "/p.txt"),
+    ],
+)
+def test_to_storage_rejects_different_files_with_same_destination(
+    test_session, tmp_path, placement, source, path
+):
     chain = dc.read_values(
         file=[
-            File(source="s3://bucket-a", path="dir/p.txt", etag="e1"),
-            File(source="s3://bucket-b", path="dir/p.txt", etag="e2"),
+            File(source="s3://bucket", path="p.txt", etag="e1"),
+            File(source=source, path=path, etag="e2"),
         ],
         session=test_session,
     )
-    out = tmp_path / "out_cross"
-    with pytest.raises(ValueError, match=r"same destination path.*dir/p\.txt"):
-        chain.to_storage(out, placement="filepath")
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match=r"same destination path.*p\.txt"):
+        chain.to_storage(out, placement=placement)
     assert not out.exists()
+
+
+def test_to_storage_fullpath_keeps_same_path_from_two_buckets(test_session, tmp_path):
+    files = [
+        File(source=f"s3://{bucket}", path="p.txt", etag=bucket, size=1)
+        for bucket in ("a", "b")
+    ]
+    for file in files:
+        test_session.catalog.cache.store_data(file, file.etag.encode())
+
+    out = tmp_path / "out"
+    chain = dc.read_values(file=files, session=test_session).settings(cache=True)
+    chain.to_storage(out, placement="fullpath")
+    assert (out / "a" / "p.txt").read_bytes() == b"a"
+    assert (out / "b" / "p.txt").read_bytes() == b"b"
 
 
 @pytest.mark.parametrize("placement", ["fullpath", "filepath"])
