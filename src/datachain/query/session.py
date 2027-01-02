@@ -15,7 +15,7 @@ from datachain.catalog import get_catalog
 from datachain.data_storage import JobQueryType, JobStatus
 from datachain.dataset import SESSION_DATASET_PREFIX
 from datachain.error import DataChainError, JobNotFoundError, TableMissingError
-from datachain.utils import internal
+from datachain.utils import internal, read_source
 
 if TYPE_CHECKING:
     from datachain.catalog import Catalog
@@ -260,8 +260,7 @@ class Session:
             if is_script_run():
                 script = os.path.abspath(sys.argv[0])
                 try:
-                    with open(script) as f:
-                        query = f.read()
+                    query = read_source(script, errors="replace")
                 except OSError:
                     pass
             else:

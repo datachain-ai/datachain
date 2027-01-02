@@ -41,6 +41,28 @@ def test_get_or_create_creates_job(test_session, patch_argv, clean_job_state):
     assert db_job.status == JobStatus.RUNNING
 
 
+@pytest.mark.parametrize(
+    "data,query",
+    [
+        ("print('café 🌍')\n".encode(), "print('café 🌍')\n"),
+        (
+            "# coding: latin-1\nprint('café')\n".encode("latin-1"),
+            "# coding: utf-8\nprint('café')\n",
+        ),
+    ],
+)
+def test_get_or_create_saves_script_in_any_encoding(
+    test_session, monkeypatch, tmp_path, clean_job_state, data, query
+):
+    script = tmp_path / "script.py"
+    script.write_bytes(data)
+    monkeypatch.setattr("sys.argv", [str(script)])
+
+    job = test_session.get_or_create_job()
+
+    assert test_session.catalog.metastore.get_job(job.id).query == query
+
+
 def test_finalize_success(test_session, patch_argv, clean_job_state):
     job = test_session.get_or_create_job()
 

@@ -1,4 +1,7 @@
+import locale
 import os
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,6 +22,7 @@ from datachain.utils import (
     determine_workers,
     interprocess_file_lock,
     nested_dict_path_set,
+    read_source,
     retry_with_backoff,
     row_batcher,
     row_to_nested_dict,
@@ -730,3 +734,41 @@ def test_usable_cpu_count_is_the_affinity_capped_by_quotas(
     monkeypatch.setattr(os, "cpu_count", lambda: host)
     monkeypatch.setattr(utils, "_cpu_quotas", lambda: quotas)
     assert usable_cpu_count() == expected
+
+
+@pytest.mark.parametrize(
+    "encoding,source",
+    [
+        ("utf-8", "print('café 🌍')\n"),
+        ("utf-8-sig", "print('café 🌍')\n"),
+        ("latin-1", "# coding: latin-1\nprint('café')\n"),
+        (
+            "cp1251",
+            "#!/usr/bin/env python\n# -*- coding: cp1251 -*-\nprint('Привет')\n",
+        ),
+        ("shift_jis", "# vim: set fileencoding=shift_jis :\r\nprint('日本語')\r\n"),
+        ("utf-8", "\n\n# coding: latin-1\nprint('café')\n"),
+    ],
+)
+def test_script_read_and_saved_as_utf8_prints_the_same(tmp_path, encoding, source):
+    script = tmp_path / "script.py"
+    script.write_bytes(source.encode(encoding))
+    saved = tmp_path / "saved.py"
+    saved.write_text(read_source(str(script)), encoding="utf-8")
+
+    printed = [
+        subprocess.check_output([sys.executable, "-X", "utf8", path])  # noqa: S603
+        for path in (script, saved)
+    ]
+    assert printed[0] == printed[1]
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16", "cp1252"])
+def test_read_source_without_coding_line_detects_encoding(
+    tmp_path, monkeypatch, encoding
+):
+    monkeypatch.setattr(locale, "getencoding", lambda: "cp1252")
+    env_file = tmp_path / ".env"
+    env_file.write_bytes("NAME=café\n".encode(encoding))
+
+    assert read_source(str(env_file)) == "NAME=café\n"
