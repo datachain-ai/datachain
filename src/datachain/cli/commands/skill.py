@@ -20,6 +20,7 @@ TARGET_LAYOUT: dict[str, dict[bool, str]] = {
     "cursor": {False: ".cursor/skills", True: ".cursor/skills"},
     "copilot": {False: ".copilot/skills", True: ".github/skills"},
     "pi": {False: ".pi/agent/skills", True: ".pi/skills"},
+    "rovo": {False: ".rovo/skills", True: ".agents/skills"},
 }
 
 # Pre-migration skill roots cleaned up safely on upgrade or uninstall.

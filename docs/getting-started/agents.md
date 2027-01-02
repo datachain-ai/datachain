@@ -25,12 +25,16 @@ Install the skill for the current project, then start a new agent session:
 
 ```bash
 datachain skill install --target agents --local
-# Targets: agents (.agents/skills), claude, codex, cursor, copilot, pi
+# Targets: agents (.agents/skills), claude, codex, cursor, copilot, pi, rovo
 ```
 
 Omit `--local` to install for your user account. Targets install directly into each tool's skills directory (`.agents/skills` for `agents` and `codex`, `.claude/skills` for `claude`, `.cursor/skills` for `cursor`, `.github/skills` local or `~/.copilot/skills` global for `copilot`, and `.pi/skills` local or `~/.pi/agent/skills` global for `pi`). The default `datachain` skill
 includes recipes for inventories, media metadata, batched inference, video and recording readers,
 saved-result queries, updates and interrupted runs.
+
+For Rovo CLI, `datachain skill install --target rovo` installs to `~/.rovo/skills/datachain/`.
+With `--local`, Rovo shares the project copy in `.agents/skills/datachain/` with
+`agents` and `codex`. Uninstalling through any of these targets with `--local` removes that shared copy.
 
 For shared team datasets and compute, the skill can also guide agents using
 [Studio MCP](../studio/user-guide/agents/mcp.md). Studio is optional and currently invite-only;
