@@ -2,6 +2,7 @@ import codecs
 import functools
 import hashlib
 import inspect
+import io
 import json
 import math
 import re
@@ -656,6 +657,9 @@ class _TrackedStream:
 
     def readable(self) -> bool:
         return True
+
+    def fileno(self) -> int:
+        raise io.UnsupportedOperation("fileno")
 
 
 class _PrefixStream:
