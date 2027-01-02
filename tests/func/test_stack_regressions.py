@@ -184,3 +184,10 @@ def test_read_pandas_arrow_fast_path_enforces_signal_name_rules(
 
     with pytest.raises(DataChainColumnError):
         dc.read_pandas(pd.DataFrame(data), column=column, session=test_session)
+
+
+@pytest.mark.parametrize("condition", [True, None])
+def test_filter_rejects_boolean_and_none(test_session, condition):
+    chain = dc.read_values(size=[0, 1], session=test_session)
+    with pytest.raises(SignalResolvingTypeError):
+        chain.filter(condition)

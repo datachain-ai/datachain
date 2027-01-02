@@ -1236,3 +1236,10 @@ def test_query_catalog_override_keeps_session_consistent(
         assert saved.catalog is saved.session.catalog is catalog
         assert parent.catalog is other
         assert other.client_config == {"use_symlinks": True}
+
+
+def test_read_dataset_saved_by_query(test_session):
+    dc.read_values(price=[5, 8], session=test_session).save("catalog_prices")
+    DatasetQuery("catalog_prices", session=test_session).save("prices_copy")
+    copy = dc.read_dataset("prices_copy", session=test_session)
+    assert sorted(copy.to_values("price")) == [5, 8]

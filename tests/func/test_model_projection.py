@@ -189,3 +189,50 @@ def test_udf_output_allows_short_tuples_for_trailing_optional_slots(test_session
         ("img.jpg", Point(x=1, y=2), 7),
         ("img.jpg", Point(x=2, y=2), 7),
     ]
+
+
+def test_save_prediction_as_metadata(test_session):
+    images = dc.read_values(score=[85], session=test_session)
+    results = images.map(
+        lambda score: Score(confidence=score), output={"metadata": dict[str, int]}
+    )
+    assert results.to_values("metadata") == [{"confidence": 85}]
+
+
+def test_save_report_as_metadata(test_session):
+    class Report(DataModel):
+        tags: dict
+
+    images = dc.read_values(label=["cat"], session=test_session)
+    reports = images.map(
+        lambda label: Report(tags={"label": label}), output={"metadata": dict}
+    )
+    reports.save("reports")
+    saved = dc.read_dataset("reports", session=test_session)
+    assert saved.to_values("metadata") == [{"tags": {"label": "cat"}}]
+
+
+@pytest.mark.parametrize("operation", ["map", "gen"])
+def test_prediction_keeps_optional_location_and_score(test_session, operation):
+    class Location(Point):
+        altitude: int
+
+    class Prediction(DataModel):
+        point: Point | None
+        score: int
+
+    def predict(score_in):
+        point = Location(x=1, y=2, altitude=30) if score_in > 50 else None
+        return Prediction(point=point, score=score_in)
+
+    labels = dc.read_values(score_in=[20, 99], session=test_session)
+    output = {"point": Location | None, "score": int}
+    if operation == "map":
+        rows = labels.map(predict, output=output)
+    else:
+        rows = labels.gen(lambda score_in: [predict(score_in)], output=output)
+    saved = rows.save("predictions")
+    assert saved.order_by("score").to_list("point", "score") == [
+        (None, 20),
+        (Location(x=1, y=2, altitude=30), 99),
+    ]

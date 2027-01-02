@@ -195,3 +195,151 @@ def test_restore_order_status_after_undo(test_session):
         (False, "closed"),
         (True, "open"),
     ]
+
+
+def test_select_winner_by_score(test_session):
+    scores = dc.read_values(
+        player=["Ana", "Sam", "Ray", "Kim"],
+        score=[15, 24, 12, None],
+        session=test_session,
+    )
+    players = scores.select("player", "score")
+    assert players.order_by(C.score.desc()).to_values("player") == [
+        "Sam",
+        "Ana",
+        "Ray",
+        "Kim",
+    ]
+    assert players.order_by(C.score.desc()).limit(1).to_values("player") == ["Sam"]
+    assert players.order_by(C.score).limit(1).to_values("player") == ["Ray"]
+
+
+def test_reorder_player_directory_by_score(test_session):
+    scores = dc.read_values(
+        player=["Zoe", "Amy", "Nic"], score=[9, 3, 6], session=test_session
+    )
+    for players in (scores, scores.select("player", "score")):
+        directory = players.order_by("player")
+        ranked = directory.order_by("score", descending=True)
+        assert ranked.to_values("player") == ["Zoe", "Nic", "Amy"]
+
+
+def test_order_by_selected_dimensions(test_session):
+    class Size(DataModel):
+        width: int
+        height: int
+
+    images = dc.read_values(
+        size=[Size(width=100, height=400), Size(width=200, height=300)],
+        session=test_session,
+    )
+    heights = images.select("size.height").order_by("size")
+    assert heights.to_values("size.height") == [300, 400]
+
+
+def test_refresh_price_report_keeps_requested_column_order(test_session):
+    prices = dc.read_values(
+        sku=[1], product=["tea"], price=[2], session=test_session
+    ).save("prices")
+    prices.select("product", "sku", cents=C.price * 100).save("report")
+    prices.select("sku", "product", cents=C.price * 100).save("report")
+    report = dc.read_dataset("report", session=test_session)
+    assert report.to_list() == [(1, "tea", 200)]
+
+
+def test_best_remaining_player(test_session):
+    scores = dc.read_values(
+        player=["Ana", "Sam", "Ray"], score=[15, 24, 12], session=test_session
+    )
+    eligible = scores.select("player", "score").filter(C.player != "Sam")
+    assert eligible.order_by(C.score.desc()).limit(1).to_values("player") == ["Ana"]
+
+
+def test_best_offer_by_rank_in_price_report(test_session):
+    offers = dc.read_values(
+        sku=["tea", "soda"], price=[2, 1], rank=[1, 4], session=test_session
+    )
+    report = offers.select("sku", "rank", cents=C.price * 100)
+    best = report.order_by(C.rank.desc()).limit(1)
+    assert best.to_list("sku", "cents") == [("soda", 100)]
+
+
+def test_best_offer_after_discount(test_session):
+    class Offer(DataModel):
+        cents: int
+        rank: int
+
+    offers = dc.read_values(
+        offer=[Offer(cents=250, rank=1), Offer(cents=150, rank=4)],
+        session=test_session,
+    )
+    priced = offers.mutate(offer__cents=C.offer.cents + 10)
+    report = priced.select("offer.cents", "offer.rank", discounted=C.offer.cents - 50)
+    best = report.order_by(C.offer.rank.desc()).limit(1)
+    assert best.to_list("offer.cents", "discounted") == [(160, 110)]
+
+
+def test_save_fractional_quantity_and_remainder(test_session):
+    orders = dc.read_values(
+        id=[1, 2], qty=[1.75, 2.5], pack=[1, 2], session=test_session
+    )
+    orders.mutate(half=C.id / 2, remaining=C.qty % C.pack).save("portions")
+    saved = dc.read_dataset("portions", session=test_session)
+    assert saved.order_by("id").to_list("half", "remaining") == [
+        (0.5, 0.75),
+        (1.0, 0.5),
+    ]
+
+
+def test_read_image_dimensions_as_one_field(test_session):
+    images = dc.read_values(
+        column="image",
+        size=[(640, 480)],
+        output={"size": list[int]},
+        session=test_session,
+    )
+    assert images.to_values("image.size") == [[640, 480]]
+
+
+def test_match_codes_by_format(test_session):
+    left = dc.read_values(code=["US", "CAN"], session=test_session)
+    right = dc.read_values(code=["MX", "FRA"], session=test_session)
+    short = func.string.length("code") == func.literal(2)
+    matches = left.merge(right, on=short, inner=True)
+    assert sorted(matches.to_list("code", "right_code")) == [
+        ("CAN", "FRA"),
+        ("US", "MX"),
+    ]
+
+
+def test_list_affordable_products(test_session):
+    offers = dc.read_values(sku=["tea", "juice"], price=[2, 5], session=test_session)
+    names = offers.select("sku", "price").filter(C.price < 4)
+    assert names.to_values("sku") == ["tea"]
+
+    bundles = offers.select("sku", pair_price=C.price * 2)
+    assert bundles.filter(C.pair_price < 8).to_list() == [("tea", 4)]
+
+
+def test_total_training_hours_by_session_length(test_session):
+    classes = dc.read_values(minutes=[60, 60, 120], session=test_session)
+    hours = C.minutes // 60
+    report = classes.group_by(partition_by=hours, total=func.count() * hours)
+    assert sorted(report.to_list()) == [(1, 2), (2, 2)]
+
+
+def test_total_by_unit_price(test_session):
+    sales = dc.read_values(
+        cost=[8.0, 12.0, 9.0], liters=[2.0, 3.0, 3.0], session=test_session
+    )
+    price = C.cost / C.liters
+    totals = sales.group_by(partition_by=price, revenue=func.sum("liters") * price)
+    assert sorted(totals.to_list()) == [(3.0, 9.0), (4.0, 20.0)]
+
+
+def test_sales_by_region_and_hour(test_session):
+    sales = dc.read_values(region=[1, 2], minute=[61, 5], session=test_session)
+    counts = sales.group_by(
+        partition_by=[C.region, C.minute // 60], orders=func.count(), having=C.gr_0 == 0
+    )
+    assert counts.to_list("region", "gr_0", "orders") == [(2, 0, 1)]

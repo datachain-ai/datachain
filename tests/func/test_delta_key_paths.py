@@ -387,3 +387,19 @@ def test_mutate_after_dropping_nested_delta_key_rejected(test_session):
     chain = dc.read_dataset("boxes", delta=True, delta_on="box.x", session=test_session)
     with pytest.raises(DataChainParamsError, match="delta key"):
         chain.select("id").mutate(box__x=C("id") + 1)
+
+
+def test_parallel_delta_keeps_document_keys(test_session_tmpfile):
+    def extract(key):
+        yield key, key["page"]
+
+    keys = [{"page": 1}, {"page": 2}]
+    dc.read_values(key=keys, session=test_session_tmpfile).save("documents")
+    documents = dc.read_dataset(
+        "documents", delta=True, delta_on="key", session=test_session_tmpfile
+    )
+    pages = documents.settings(parallel=2).gen(
+        extract, output={"key": dict, "page": int}
+    )
+    saved = pages.save("pages")
+    assert saved.order_by("page").to_list("key", "page") == [(keys[0], 1), (keys[1], 2)]

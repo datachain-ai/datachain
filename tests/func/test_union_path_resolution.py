@@ -635,3 +635,15 @@ def test_select_with_public_flattened_union_schema_succeeds(test_session):
         (1, 1, None),
         (2, None, "a"),
     ]
+
+
+def test_count_owners_without_a_dog(test_session):
+    owners = dc.read_values(
+        id=[1, 2, 3],
+        pet=[_Cat(name="Milo"), None, _Dog(name="Rex")],
+        output={"id": int, "pet": _Cat | _Dog | None},
+        session=test_session,
+    )
+    by_dog = func.window(partition_by="pet._Dog")
+    counts = owners.mutate(owners=func.count().over(by_dog))
+    assert counts.order_by("id").to_values("owners") == [2, 2, 1]
