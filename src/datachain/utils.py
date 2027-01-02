@@ -1,5 +1,7 @@
+import codecs
 import glob
 import io
+import locale
 import logging
 import numbers
 import os
@@ -9,6 +11,7 @@ import re
 import sys
 import threading
 import time
+import tokenize
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager, suppress
@@ -816,3 +819,28 @@ class BoundedLRU(Generic[_K, _V]):
     def __iter__(self) -> Iterator[_K]:
         with self._lock:
             return iter(list(self._data))
+
+
+_CODING_LINE = re.compile(
+    r"\A((?:[ \t\f]*(?:#.*)?\n)??[ \t\f]*#.*?coding[:=][ \t]*)[-\w.]+"
+)
+
+
+def read_source(path: str, errors: str = "strict") -> str:
+    """Read a script or a config file in the encoding it was saved in.
+
+    Same order as pip: BOM, `# coding:` line, UTF-8, system encoding. The text
+    is stored and sent as UTF-8, so a `# coding:` line is changed to match.
+    """
+    with open(path, "rb") as f:
+        data = f.read()
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        encoding = "utf-16"
+    else:
+        try:
+            encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
+            data.decode(encoding)
+        except (SyntaxError, UnicodeDecodeError):
+            encoding = locale.getencoding()
+    with io.TextIOWrapper(io.BytesIO(data), encoding, errors) as text:
+        return _CODING_LINE.sub(r"\1utf-8", text.read(), count=1)

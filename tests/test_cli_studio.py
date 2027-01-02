@@ -1905,6 +1905,35 @@ def test_studio_run(capsys, mocker, tmp_dir, studio_token):
     }
 
 
+def test_studio_run_sends_files_saved_in_other_encodings(mocker, tmp_dir, studio_token):
+    mocker.patch(
+        "datachain.remote.studio.websockets.connect", side_effect=mocked_connect
+    )
+    (tmp_dir / "query.py").write_bytes(
+        "# coding: latin-1\nprint('café')\n".encode("latin-1")
+    )
+    (tmp_dir / "env.txt").write_bytes("NAME=café\n".encode("utf-16"))
+    (tmp_dir / "reqs.txt").write_bytes("pyjokes  # café\n".encode("utf-16"))
+
+    with requests_mock.mock() as m:
+        post = m.post(
+            f"{STUDIO_URL}/api/datachain/jobs/",
+            json={"id": "job-id", "url": "https://example.com"},
+        )
+        m.get(f"{STUDIO_URL}/api/datachain/jobs/", json=[{"status": "COMPLETE"}])
+        m.get(
+            f"{STUDIO_URL}/api/datachain/datasets/dataset_job_versions",
+            json={"dataset_versions": []},
+        )
+        args = ["job", "run", "query.py", "--env-file", "env.txt"]
+        assert main([*args, "--req-file", "reqs.txt"]) == 0
+
+    sent = post.last_request.json()
+    assert sent["query"] == "# coding: utf-8\nprint('café')\n"
+    assert sent["environment"].strip() == "NAME=café"
+    assert sent["requirements"].strip() == "pyjokes  # café"
+
+
 def test_studio_run_task(capsys, mocker, tmp_dir, studio_token):
     mocker.patch(
         "datachain.remote.studio.websockets.connect", side_effect=mocked_connect
