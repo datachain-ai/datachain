@@ -549,7 +549,10 @@ class _UnionSchemaWidener(Generic[T]):
                 self._project_missing(side, dst_node)
         query = chain._query
         if add:
-            query = query.mutate(*add.items(), new_schema=target)
+            src_cols = {n.db_name for n in graph.all_leaves}
+            target_cols = {n.db_name for n in target.graph.all_leaves}
+            dropped = frozenset(src_cols - target_cols - add.keys())
+            query = query.mutate(*add.items(), _dropped_cols=dropped)
         elif all(
             name in graph.roots and graph.roots[name].typ is typ
             for name, typ in target.values.items()

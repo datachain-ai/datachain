@@ -670,9 +670,14 @@ def test_merge_validate_zero_copy_on_deterministic_steps_and_snapshot_on_limit(
     assert set(wh.get_temp_table_names()) == before_tmp
 
 
-def test_merge_validate_snapshot_preserves_duplicate_sys_ids(test_session):
+def test_merge_validate_snapshot_preserves_duplicate_sys_ids(
+    test_session, with_duplicate_sys_ids
+):
     left = dc.read_values(k=[1, 2], session=test_session)
-    right = dc.read_values(k=[1, 2], session=test_session).mutate(sys__id=1).sample(2)
+    right = with_duplicate_sys_ids(
+        dc.read_values(k=[1, 2], session=test_session)
+    ).sample(2)
+    assert right.to_values("sys.id") == [1, 1]
     assert left.merge(right, on="k", inner=True, validate="m:1").order_by(
         "k"
     ).to_list() == [(1, 1), (2, 2)]

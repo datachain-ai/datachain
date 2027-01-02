@@ -413,6 +413,25 @@ def local_tree(tmp_dir):
 
 
 @pytest.fixture
+def with_duplicate_sys_ids():
+    """Project a constant ``sys__id`` onto a chain for malformed-input tests.
+
+    Public APIs forbid mutating ``sys``. Reading the IDs back verifies that the
+    duplicates actually reach the operation under test.
+    """
+
+    def _apply(chain, sys_id: int = 1, *, verify: bool = True):
+        dup = chain._evolve(
+            query=chain._query.mutate(("sys__id", sqlalchemy.literal(sys_id)))
+        )
+        if verify:
+            assert dup.to_values("sys.id") == [sys_id] * chain.count()
+        return dup
+
+    return _apply
+
+
+@pytest.fixture
 def metastore_tmpfile(monkeypatch, tmp_path):
     if _is_non_sqlite_metastore_env():
         _metastore = get_metastore()

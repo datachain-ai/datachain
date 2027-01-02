@@ -685,7 +685,9 @@ def test_sample_delta_disabled(test_session):
     assert len(unsafe.sample(2, seed=0).to_values("id")) == 2
 
 
-def test_sample_datetime_literal_nul_bytes_and_dup_sys_id(test_session, monkeypatch):
+def test_sample_datetime_literal_nul_bytes_and_dup_sys_id(
+    test_session, monkeypatch, with_duplicate_sys_ids
+):
     t1, t2 = datetime(2025, 1, 1, 12, tzinfo=UTC), datetime(2025, 1, 2, 12, tzinfo=UTC)
     c_dt = dc.read_values(id=[1, 2, 3, 4], ts=[t1, t1, t2, t2], session=test_session)
     assert len(c_dt.sample({t1: 1, t2: 1}, strata="ts", seed=0).to_values("id")) == 2
@@ -724,13 +726,14 @@ def test_sample_datetime_literal_nul_bytes_and_dup_sys_id(test_session, monkeypa
 
     # Duplicate sys__id with materialize=True must not hit PK IntegrityError
     recs = (
-        dc.read_values(
-            id=[1, 2, 3, 4],
-            g=["g1", "g1", "g2", "g2"],
-            t=["s1"] * 4,
-            session=test_session,
+        with_duplicate_sys_ids(
+            dc.read_values(
+                id=[1, 2, 3, 4],
+                g=["g1", "g1", "g2", "g2"],
+                t=["s1"] * 4,
+                session=test_session,
+            )
         )
-        .mutate(sys__id=1)
         .sample(1, by="g", strata="t", seed=0)
         .to_list("sys.id", "g")
     )

@@ -193,7 +193,7 @@ def test_mutate_hash():
             v.label(k).get_column(schema) if isinstance(v, Func) else v.label(k)
             for k, v in inputs.items()
         )
-        return SQLMutate(cols, new_schema=None).hash()
+        return SQLMutate(cols).hash()
 
     h1 = _mutate({"new_id": func.sum("id")})
     h2 = _mutate({"new_id": C("id") * 10, "old_id": C("id")})
