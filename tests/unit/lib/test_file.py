@@ -4,6 +4,7 @@ import os
 import posixpath
 import tarfile
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -428,12 +429,25 @@ def test_read_binary_data_as_text(tmp_path, catalog: Catalog):
 
     file = TextFile(path=file_name, source=f"file://{tmp_path}")
     file._set_stream(catalog, False)
-    try:
-        x = file.read()
-    except UnicodeDecodeError:  # Unix
-        pass
-    else:  # Windows
-        assert x != data
+    with pytest.raises(UnicodeDecodeError):
+        file.read()
+    assert file.read(encoding="latin-1") == data.decode("latin-1")
+
+
+def test_text_file_defaults_to_utf8(tmp_path, test_session, monkeypatch):
+    path = tmp_path / "city.txt"
+    file = TextFile.at(path, session=test_session)
+    monkeypatch.setattr(
+        io, "TextIOWrapper", partial(io.TextIOWrapper, encoding="cp1252")
+    )
+
+    with file.open("w") as stream:
+        stream.write("Zürich")
+
+    assert path.read_bytes() == "Zürich".encode()
+    assert file.read() == "Zürich"
+    with file.open() as stream:
+        assert stream.read() == "Zürich"
 
 
 def test_read_text_data(tmp_path, catalog: Catalog):
