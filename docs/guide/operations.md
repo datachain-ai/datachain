@@ -256,7 +256,7 @@ chain = chain.fill_map(where=dc.C("limit") < 0, label=lambda count: f"retry:{cou
 
 ### Comparing
 
-- **diff**: compare two chains and surface differences (A/D/M/S status)
+- **diff**: compare two chains and surface differences (A/D/M/S status). When `deleted=True`, `diff()` must be able to reconstruct each deleted row's key signals: keying on a subfield inside an optional model (`Model | None`, e.g. `on="meta.id"` where `meta: Meta | None`) is rejected because the optional model's presence cannot be restored from one subfield alone. Pass `deleted=False`, use `subtract()`, or key on a required column or whole signal instead.
 - **file_diff**: compare file-level changes between chains
 
 ### Configuring

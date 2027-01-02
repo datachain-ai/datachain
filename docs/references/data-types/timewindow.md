@@ -35,6 +35,9 @@ win.to_rerun("ep_001_findings.rrd")
 to_rerun([win], "campaign_findings.rrd")
 ```
 
+!!! note "Diffing `TimeWindow` chains"
+    `file` is optional (`File | None`), so `diff(..., deleted=True)` rejects keying on a subfield like `"win.file.path"`. Key on required fields such as `on=["win.uid", "win.start_s", "win.end_s", "win.reason"]`, or pass `deleted=False` / use `subtract()`. Deleted rows carry only the key fields, so read them by field (`win.uid`): reading `win` itself raises `ValidationError`.
+
 ::: datachain.lib.time_window.TimeWindow
 
 ::: datachain.lib.time_window.to_rerun
