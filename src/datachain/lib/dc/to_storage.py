@@ -518,17 +518,8 @@ def _check_to_storage_collisions(
     ver = sqlalchemy.func.coalesce(subq.c[version_col], "")
     etg = sqlalchemy.func.coalesce(subq.c[etag_col], "")
 
-    where = [pth.isnot(None), pth != ""]
-    if is_local:
-        where.append(~pth.contains("//"))
-
-    diff_obj = (
-        (sqlalchemy.func.min(src) != sqlalchemy.func.max(src))
-        | (sqlalchemy.func.min(ver) != sqlalchemy.func.max(ver))
-        | (sqlalchemy.func.min(etg) != sqlalchemy.func.max(etg))
-    )
+    dest: sqlalchemy.ColumnElement[str] = stringfunc.regexp_replace(pth, "^/+", "")
     if placement == "fullpath":
-        clean_pth = stringfunc.regexp_replace(pth, "^/+", "")
         netloc = sqlalchemy.case(
             (
                 sqlalchemy.and_(
@@ -543,41 +534,32 @@ def _check_to_storage_collisions(
             ),
             else_="",
         )
-        dest_suffix = sqlalchemy.case(
-            (netloc != "", sqlalchemy.func.concat(netloc, "/", clean_pth)),
-            else_=clean_pth,
+        dest = sqlalchemy.case(
+            (netloc != "", sqlalchemy.func.concat(netloc, "/", dest)),
+            else_=dest,
         )
-        sub = (
-            sqlalchemy.select(
-                dest_suffix.label("dest_suffix"),
-                src.label("src"),
-                ver.label("ver"),
-                etg.label("etg"),
+
+    sub = (
+        sqlalchemy.select(
+            dest.label("dest"), src.label("src"), ver.label("ver"), etg.label("etg")
+        )
+        .where(pth.isnot(None), pth != "")
+        .subquery()
+    )
+    stmt = (
+        sqlalchemy.select(sub.c.dest)
+        .group_by(sub.c.dest)
+        .having(
+            sqlalchemy.or_(
+                *(
+                    sqlalchemy.func.min(col) != sqlalchemy.func.max(col)
+                    for col in (sub.c.src, sub.c.ver, sub.c.etg)
+                )
             )
-            .where(*where)
-            .subquery()
         )
-        sub_diff_obj = (
-            (sqlalchemy.func.min(sub.c.src) != sqlalchemy.func.max(sub.c.src))
-            | (sqlalchemy.func.min(sub.c.ver) != sqlalchemy.func.max(sub.c.ver))
-            | (sqlalchemy.func.min(sub.c.etg) != sqlalchemy.func.max(sub.c.etg))
-        )
-        collision_stmt = (
-            sqlalchemy.select(sub.c.dest_suffix)
-            .group_by(sub.c.dest_suffix)
-            .having(sub_diff_obj)
-            .limit(1)
-        )
-        if (row := next(iter(warehouse.execute(collision_stmt)), None)) is not None:
-            raise ValueError(
-                f"Multiple files map to the same destination path: '{row[0]}'"
-            )
-    else:
-        collision_stmt = (
-            sqlalchemy.select(pth).where(*where).group_by(pth).having(diff_obj).limit(1)
-        )
-        if (row := next(iter(warehouse.execute(collision_stmt)), None)) is not None:
-            dest = str(row[0]).lstrip("/")
-            raise ValueError(
-                f"Multiple files map to the same destination path: '{dest}'"
-            )
+        .limit(1)
+    )
+    if is_local:
+        stmt = stmt.where(~sub.c.dest.contains("//"))
+    if (row := next(iter(warehouse.execute(stmt)), None)) is not None:
+        raise ValueError(f"Multiple files map to the same destination path: '{row[0]}'")
