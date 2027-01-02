@@ -23,7 +23,7 @@ from datachain.cli.commands.skill import (
 )
 from datachain.cli.parser import get_parser
 
-ALL_TARGETS = ("agents", "claude", "codex", "cursor", "copilot", "pi")
+ALL_TARGETS = ("agents", "claude", "codex", "cursor", "copilot", "pi", "rovo")
 
 
 def _make_fake_skills_src(tmp_path: Path) -> Path:
@@ -254,6 +254,8 @@ def test_uninstall_error_names_the_retired_skill(project_home):
         ("copilot", True, ".github/skills"),
         ("pi", False, ".pi/agent/skills"),
         ("pi", True, ".pi/skills"),
+        ("rovo", False, ".rovo/skills"),
+        ("rovo", True, ".agents/skills"),
     ],
 )
 def test_default_package_round_trip_and_reference_reachability(

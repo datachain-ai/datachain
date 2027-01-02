@@ -73,7 +73,7 @@ For a coding agent, also install the skill and start a new agent session in that
 
 ```bash
 datachain skill install --target agents --local
-# Targets: agents (.agents/skills), claude, codex, cursor, copilot, pi
+# Targets: agents (.agents/skills), claude, codex, cursor, copilot, pi, rovo
 ```
 
 Ask your agent:
