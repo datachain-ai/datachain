@@ -9,7 +9,7 @@ import sqlalchemy
 from sqlalchemy import Column, Integer, MetaData, String, Table, column, text
 from sqlalchemy.orm import Session
 
-from datachain import C, DataModel, read_database
+from datachain import C, DataChainError, DataModel, read_database
 from datachain.lib.dc import database
 from datachain.lib.signal_schema import SignalSchema
 from datachain.query.pushdown import ReadRequest
@@ -107,6 +107,14 @@ def test_nullable(sqlite3_connection, test_session):
     assert sorted(chain.to_records(), key=lambda r: r["id"]) == [
         {"id": i, "value": None if i < 50 else str(i)} for i in range(1, 1000)
     ]
+
+
+def test_reject_ambiguous_column_names(db_uri, test_session):
+    with pytest.raises(DataChainError) as exc:
+        read_database(
+            'SELECT 1 AS "price", 2 AS "Price"', db_uri, session=test_session
+        ).to_list()
+    assert "price" in str(exc.value) and "Price" in str(exc.value)
 
 
 def test_all_null_values(sqlite3_connection, test_session):

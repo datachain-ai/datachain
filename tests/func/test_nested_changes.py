@@ -2,6 +2,8 @@
 
 from collections import Counter
 
+import pytest
+
 import datachain as dc
 from datachain import C, DataModel, func
 
@@ -167,4 +169,114 @@ def test_required_empty_playlist_differs_from_optional_missing_playlist(test_ses
     assert changes.to_list("change", "playlist") == [
         ("A", Playlist(tracks=[])),
         ("D", None),
+    ]
+
+
+def test_find_stations_without_round_trips(test_session):
+    stations = dc.read_values(station=["A", "B", "C"], session=test_session)
+    trips = dc.read_values(
+        origin=["A", "B", "A"], destination=["A", "C", "B"], session=test_session
+    )
+    missing = stations.diff(
+        trips,
+        on=["station", "station"],
+        right_on=["origin", "destination"],
+        deleted=False,
+    )
+    assert sorted(missing.to_values("station")) == ["B", "C"]
+
+
+def test_subtract_discontinued_images_keeps_camera_metadata(test_session):
+    cat = Capture(image=Image(path="cat.jpg"), camera="A")
+    dog = Capture(image=Image(path="dog.jpg"), camera="B")
+    before = dc.read_values(
+        capture=[cat, dog, None],
+        output={"capture": Capture | None},
+        session=test_session,
+    )
+    after = dc.read_values(
+        capture=[Capture(image=dog.image, camera="C"), None],
+        output={"capture": Capture | None},
+        session=test_session,
+    )
+
+    removed = before.subtract(after, on="capture.image").save("removed")
+    assert removed.to_values("capture") == [cat]
+
+
+def test_diff_rejects_incompatible_product_ids(test_session):
+    products = dc.read_values(product_id=[2, 3], session=test_session)
+    imported = dc.read_values(product_id=[False], session=test_session)
+    with pytest.raises(dc.DataChainError):
+        products.diff(imported, on="product_id").to_list()
+
+
+def test_diff_keeps_fractional_measurements_after_reload(test_session):
+    whole = dc.read_values(reading=[2, 3], session=test_session)
+    precise = dc.read_values(reading=[3.0, 4.5], session=test_session)
+    for current, prior, name in [
+        (whole, precise, "today"),
+        (precise, whole, "yesterday"),
+    ]:
+        current.diff(prior, on="reading", same=True).save(name)
+        saved = dc.read_dataset(name, session=test_session)
+        assert saved.order_by("reading").to_values("reading") == [2.0, 3.0, 4.5]
+
+
+def test_diff_matches_timestamps_before_widening_numeric_keys(test_session):
+    previous = dc.read_values(time_ns=[1.7e18], session=test_session)
+    timestamp = 1_700_000_000_000_000_001
+    current = dc.read_values(time_ns=[timestamp], session=test_session)
+    changes = current.diff(previous, on="time_ns", status_col="change")
+    assert sorted(changes.to_values("change")) == ["A", "D"]
+    added = current.diff(previous, on="time_ns", deleted=False)
+    assert added.to_values("time_ns") == [timestamp]
+
+
+def test_deleted_images_keep_missing_and_unknown_paths_distinct(test_session):
+    before = dc.read_values(
+        image=[None, Image(path=None)],
+        output={"image": Image | None},
+        session=test_session,
+    )
+    after = dc.read_values(image=[Image(path="cat.jpg")], session=test_session)
+    after.diff(before, on="image", added=False, modified=False).save("removed")
+    removed = dc.read_dataset("removed", session=test_session)
+    images = removed.to_values("image")
+    assert len(images) == 2
+    assert None in images and Image(path=None) in images
+
+
+def test_diff_cannot_restore_missing_and_unset_product_ids_as_one_number(test_session):
+    class ProductId(DataModel):
+        value: int | None
+
+    before = dc.read_values(
+        key=[None, ProductId(value=None)],
+        output={"key": ProductId | None},
+        session=test_session,
+    )
+    after = dc.read_values(key=[1], session=test_session)
+    with pytest.raises(dc.DataChainError, match="key"):
+        after.diff(before, on="key").to_list()
+
+
+def test_diff_rejects_lost_optional_id_when_restoring_deleted_products(test_session):
+    class ProductId(DataModel):
+        value: int
+
+    class LegacyKey(DataModel):
+        id: ProductId | None
+        region: str
+
+    class Key(DataModel):
+        id: int
+        region: str
+
+    before = dc.read_values(key=[LegacyKey(id=None, region="EU")], session=test_session)
+    after = dc.read_values(key=[Key(id=1, region="US")], session=test_session)
+    with pytest.raises(dc.DataChainError, match=r"key\.id"):
+        after.diff(before, on="key")
+    assert after.diff(before, on="key", deleted=False).to_values("key") == [
+        Key(id=1, region="US")
     ]

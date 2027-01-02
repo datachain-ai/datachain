@@ -277,3 +277,37 @@ def test_evals_pass_k_zero_keeps_aggregate_cardinality(test_session):
         ph0=evals.pass_hat_k(func.count(), func.sum("passed"), 0),
     ).to_list("p0", "ph0")
     assert rows == [(None, None)]
+
+
+def test_compare_models_by_nested_task_id(test_session):
+    class Example(dc.DataModel):
+        task: str
+
+    results = dc.read_values(
+        model=["v1", "v2"],
+        example=[Example(task="translation")] * 2,
+        score=[0.5, 1.0],
+        session=test_session,
+    )
+    changes = evals.diff(
+        results,
+        by="model",
+        baseline="v1",
+        candidate="v2",
+        metric="score",
+        on="example.task",
+    )
+    assert changes.to_list("example_task", "change") == [("translation", "improved")]
+
+
+@pytest.mark.parametrize(
+    ("margin", "expected"), [(0.5, [("yes", "no", 0.5)]), (0.6, [])]
+)
+def test_pair_by_fractional_score_margin(test_session, margin, expected):
+    answers = dc.read_values(
+        task=["a", "a"], answer=["yes", "no"], points=[1, 3], session=test_session
+    )
+    pairs = evals.pair_by(
+        answers, "task", score=dc.C.points % 2.5, value="answer", min_margin=margin
+    )
+    assert pairs.to_list("high", "low", "margin") == expected

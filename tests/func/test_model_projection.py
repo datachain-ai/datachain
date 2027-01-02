@@ -189,3 +189,112 @@ def test_udf_output_allows_short_tuples_for_trailing_optional_slots(test_session
         ("img.jpg", Point(x=1, y=2), 7),
         ("img.jpg", Point(x=2, y=2), 7),
     ]
+
+
+@pytest.mark.parametrize("optional", [False, True])
+def test_store_address_without_apartment_number(test_session, optional):
+    class Address(DataModel):
+        unit: str | None
+        city: str
+
+    people = dc.read_values(city=["Boston"], session=test_session)
+    people.map(
+        lambda city: (None, city),
+        output={"address": Address | None if optional else Address},
+    ).save("addresses")
+    saved = dc.read_dataset("addresses", session=test_session)
+    assert saved.to_values("address") == [Address(unit=None, city="Boston")]
+
+
+def test_save_prediction_as_metadata(test_session):
+    images = dc.read_values(score=[85], session=test_session)
+    results = images.map(
+        lambda score: Score(confidence=score), output={"metadata": dict[str, int]}
+    )
+    assert results.to_values("metadata") == [{"confidence": 85}]
+
+
+def test_save_report_as_metadata(test_session):
+    class Report(DataModel):
+        tags: dict
+
+    images = dc.read_values(label=["cat"], session=test_session)
+    reports = images.map(
+        lambda label: Report(tags={"label": label}), output={"metadata": dict}
+    )
+    reports.save("reports")
+    saved = dc.read_dataset("reports", session=test_session)
+    assert saved.to_values("metadata") == [{"tags": {"label": "cat"}}]
+
+
+def test_prediction_metadata_with_optional_score(test_session):
+    class Prediction(DataModel):
+        label: str
+
+    def predict(name):
+        if name == "blank.jpg":
+            return (Prediction(label="unknown"),)
+        return Prediction(label="cat"), 85
+
+    images = dc.read_values(name=["blank.jpg", "cat.jpg"], session=test_session)
+    result = images.map(predict, output={"metadata": dict, "score": int | None})
+    assert result.order_by("name").to_list("metadata", "score") == [
+        ({"label": "unknown"}, None),
+        ({"label": "cat"}, 85),
+    ]
+
+
+@pytest.mark.parametrize("confidence", [C.result.confidence, C("result__confidence")])
+def test_flag_confident_predictions_after_rename(test_session, confidence):
+    scores = dc.read_values(
+        prediction=[Score(confidence=90), None], session=test_session
+    )
+    for project in (scores.select, scores.mutate):
+        results = project(result=C.prediction, confident=confidence > 85)
+        assert set(results.to_list("result.confidence", "confident")) == {
+            (90, True),
+            (None, None),
+        }
+
+
+@pytest.mark.parametrize("operation", ["map", "gen"])
+def test_prediction_keeps_optional_location_and_score(test_session, operation):
+    class Location(Point):
+        altitude: int
+
+    class Prediction(DataModel):
+        point: Point | None
+        score: int
+
+    def predict(score_in):
+        point = Location(x=1, y=2, altitude=30) if score_in > 50 else None
+        return Prediction(point=point, score=score_in)
+
+    labels = dc.read_values(score_in=[20, 99], session=test_session)
+    output = {"point": Location | None, "score": int}
+    if operation == "map":
+        rows = labels.map(predict, output=output)
+    else:
+        rows = labels.gen(lambda score_in: [predict(score_in)], output=output)
+    saved = rows.save("predictions")
+    assert saved.order_by("score").to_list("point", "score") == [
+        (None, 20),
+        (Location(x=1, y=2, altitude=30), 99),
+    ]
+
+
+def test_unpack_prediction_into_renamed_location(test_session):
+    class Prediction(DataModel):
+        point: ScoredPoint
+
+    def predict(x):
+        return Prediction(point=ScoredPoint(x=x, y=2, score=99))
+
+    rows = dc.read_values(x=[3], session=test_session)
+    locations = rows.map(predict, output={"location": Point})
+    assert locations.to_values("location") == [Point(x=3, y=2)]
+
+    result = rows.map(
+        lambda x: (x * 10, predict(x)), output={"score": int, "location": Point}
+    )
+    assert result.to_list("score", "location") == [(30, Point(x=3, y=2))]

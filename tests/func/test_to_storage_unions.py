@@ -514,3 +514,49 @@ def test_to_storage_rejects_two_etags_of_one_path(test_session, tmp_path, placem
     with pytest.raises(ValueError, match="same destination path"):
         chain.to_storage(tmp_path / "out", placement=placement)
     assert not (tmp_path / "out").exists()
+
+
+def test_empty_export_still_requires_tree_files_for_relpath(test_session, tmp_path):
+    files = dc.read_values(file=[File(path="photo.jpg")], session=test_session)
+    with pytest.raises(ValueError, match="requires TreeFile"):
+        files.filter(C.file.size > 0).to_storage(tmp_path / "out", placement="relpath")
+
+
+def test_export_optional_report_attachments(test_session, tmp_path):
+    class Report(DataModel):
+        attachment: File | None
+        body: bytes
+
+    (tmp_path / "notes.txt").write_text("notes")
+    notes = File(source=tmp_path.as_uri(), path="notes.txt")
+    reports = dc.read_values(
+        report=[
+            Report(attachment=notes, body=b"first"),
+            Report(attachment=None, body=b"second"),
+        ],
+        session=test_session,
+    )
+    reports.save("reports")
+    saved = dc.read_dataset("reports", session=test_session)
+    for target, chain in [
+        ("saved", saved),
+        ("filtered", saved.filter(C.report.body != b"")),
+    ]:
+        out = tmp_path / target
+        chain.to_storage(out, signal="report.attachment", placement="filename")
+        assert [p.read_text() for p in out.iterdir()] == ["notes"]
+
+
+def test_export_http_file_before_and_after_checksum(
+    test_session, http_server, tmp_path
+):
+    (tmp_path / "report.txt").write_bytes(b"test")
+    (remote,) = dc.read_storage(
+        f"{http_server}/report.txt", session=test_session
+    ).to_values("file")
+    checked = remote.model_copy(update={"md5": "098f6bcd4621d373cade4e832627b4f6"})
+    files = dc.read_values(file=[remote, checked], session=test_session)
+
+    output = tmp_path / "out"
+    files.to_storage(output, placement="etag")
+    assert (output / f"{remote.etag}.txt").read_bytes() == b"test"

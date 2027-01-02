@@ -10,6 +10,7 @@ import datachain as dc
 from datachain import C, DataModel, func
 from datachain.evals import pair_by
 from datachain.lib.utils import DataChainParamsError
+from tests.utils import skip_if_not_sqlite
 
 
 class _Doc(DataModel):
@@ -690,16 +691,15 @@ def test_mixed_numeric_conditionals_match_before_and_after_persist(test_session)
         ) == mut_persisted.mutate(s=func.cast("k", str)).order_by("x").to_values("s")
 
 
-def test_collate_and_lag_default_under_optional_model(test_session):
+def test_lag_default_under_optional_model(test_session):
     class _OptM(DataModel):
         a: int
         b: int | None = None
 
     chain = dc.read_values(
         i=[1, 2, 3],
-        s=["A", "b", "a"],
         opt_m=[_OptM(a=10), None, _OptM(a=30)],
-        output={"i": int, "s": str, "opt_m": _OptM | None},
+        output={"i": int, "opt_m": _OptM | None},
         session=test_session,
     )
     out = chain.mutate(
@@ -710,10 +710,13 @@ def test_collate_and_lag_default_under_optional_model(test_session):
         None,
         _OptM(a=30, b=2),
     ]
-    if test_session.catalog.warehouse.dialect.name != "duckdb":
-        pytest.skip("the NOCASE collation is DuckDB-only")
-    ci = chain.mutate(ci=C("s").collate("NOCASE") == "a")
-    assert ci.order_by("i").to_values("ci") == [True, False, True]
+
+
+@skip_if_not_sqlite
+def test_duckdb_nocase_filter_and_merge(test_session):
+    chain = dc.read_values(i=[1, 2, 3], s=["A", "b", "a"], session=test_session)
+    out = chain.mutate(ci=C("s").collate("NOCASE") == "a")
+    assert out.order_by("i").to_values("ci") == [True, False, True]
     assert sorted(chain.filter(C("s").collate("NOCASE") == "a").to_values("i")) == [
         1,
         3,
@@ -891,3 +894,22 @@ def test_pair_by_keeps_exact_score_margin(test_session, score, margin):
     assert pair_by(
         entries, "batch", score=score, value="name", min_margin=margin + 0.25
     ).empty
+
+
+def test_save_whole_degrees_from_optional_temperatures(test_session):
+    readings = dc.read_values(
+        hour=[1, 2, 3], temperature=[1.8, -1.8, None], session=test_session
+    )
+    readings.mutate(degrees=func.cast("temperature", int)).save("weather")
+    weather = dc.read_dataset("weather", session=test_session)
+    assert weather.order_by("hour").to_values("degrees") == [1, -1, None]
+
+
+def test_save_fractional_rates_after_missing_month(test_session):
+    rates = [None, 1, 2.75]
+    plans = dc.read_values(plan=["standard"], session=test_session)
+    plans.mutate(
+        current=func.array.get_element(rates, -1), history=func.array.slice(rates, 0)
+    ).save("rates")
+    saved = dc.read_dataset("rates", session=test_session)
+    assert saved.to_list("current", "history") == [(2.75, [None, 1.0, 2.75])]
