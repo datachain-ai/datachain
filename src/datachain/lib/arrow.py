@@ -3124,6 +3124,8 @@ def _is_value_preserving_model(
     if model in visited:
         return True
     dec, cfg = model.__pydantic_decorators__, model.model_config
+    if dec.validators or dec.root_validators:
+        return False
     if issubclass(model, File):
         if (
             not dec.field_validators.keys() <= _FILE_VALIDATORS[0]
