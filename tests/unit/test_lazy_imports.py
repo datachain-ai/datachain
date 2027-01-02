@@ -438,3 +438,23 @@ def test_native_scan_declined_export_is_lightweight_and_consistent():
         "from datachain.query.parquet import NativeScanDeclined as pq_cls\n"
         "assert cls is err_cls is pq_cls\n"
     )
+
+
+def test_concurrent_mapper_and_func_import_does_not_deadlock():
+    _check(
+        "import concurrent.futures, threading\n"
+        "barrier = threading.Barrier(2)\n"
+        "def load_mapper():\n"
+        "    barrier.wait()\n"
+        "    from datachain import Mapper\n"
+        "    return Mapper\n"
+        "def load_func():\n"
+        "    barrier.wait()\n"
+        "    from datachain import func\n"
+        "    return func\n"
+        "with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:\n"
+        "    f1 = pool.submit(load_mapper)\n"
+        "    f2 = pool.submit(load_func)\n"
+        "    assert f1.result(timeout=15) is not None\n"
+        "    assert f2.result(timeout=15) is not None\n"
+    )

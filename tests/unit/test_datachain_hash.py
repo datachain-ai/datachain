@@ -411,3 +411,49 @@ def test_sample_hash_stability(test_session):
         chain.sample(3, seed=42)._query.hash() != chain.sample(3, seed=99)._query.hash()
     )
     assert chain.sample(frac=0.5)._query.hash() != chain.sample(frac=0.5)._query.hash()
+
+
+def _total(x):
+    return [sum(x)]
+
+
+@pytest.mark.parametrize(
+    "step, expected",
+    [
+        pytest.param(lambda c: c.mutate(y=C("x")), "c7ba9ed6f8fc", id="mutate_rename"),
+        pytest.param(lambda c: c.order_by("x"), "3bcaa5eb22f3", id="order_by"),
+        pytest.param(
+            lambda c: c.order_by("x", descending=True), "4acdeadbf45f", id="order_desc"
+        ),
+        pytest.param(lambda c: c.shuffle(), "1e94bdddf843", id="shuffle"),
+        pytest.param(
+            lambda c: c.select("x").merge(c.select("x", "p"), on="x"),
+            "8ab2bcbd2f6a",
+            id="merge_model",
+        ),
+        pytest.param(
+            lambda c: c.agg(n=_total, partition_by=C("x"), output=int),
+            "66ba2098e260",
+            id="agg",
+        ),
+        pytest.param(
+            lambda c: c.filter(func.isnone("o")), "82086337b3a8", id="isnone_model"
+        ),
+    ],
+)
+def test_step_hash_is_the_same_as_in_earlier_releases(test_session, step, expected):
+    test_session.catalog.metastore.create_project("dev", "hashes")
+    dc.read_values(
+        x=[1],
+        p=[persons[0]],
+        o=[persons[0]],
+        output={"x": int, "p": Person, "o": Person | None},
+        session=test_session,
+    ).save("dev.hashes.base")
+    _set_stable_uuid(
+        test_session, "dev.hashes.base", "b0b0b0b0-c1c1-4d2d-8e3e-f4f4f4f4f4f4"
+    )
+
+    chain = step(dc.read_dataset("dev.hashes.base", session=test_session))
+
+    assert chain._query.hash()[:12] == expected

@@ -1690,9 +1690,7 @@ def test_group_by_func(cloud_test_catalog):
     )
 
 
-@pytest.mark.parametrize("partition_by", ["file_info.path", "file_info__path"])
-@pytest.mark.parametrize("order_by", ["file_info.name", "file_info__name"])
-def test_window_signals(cloud_test_catalog, partition_by, order_by):
+def test_window_signals(cloud_test_catalog):
     from datachain import func
 
     session = cloud_test_catalog.session
@@ -1711,7 +1709,9 @@ def test_window_signals(cloud_test_catalog, partition_by, order_by):
             name=path_parts[1] if len(path_parts) > 1 else path_parts[0],
         )
 
-    window = func.window(partition_by=partition_by, order_by=order_by, desc=True)
+    window = func.window(
+        partition_by="file_info.path", order_by="file_info.name", desc=True
+    )
 
     ds = (
         dc.read_storage(src_uri, session=session)

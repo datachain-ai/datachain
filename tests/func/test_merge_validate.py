@@ -1,4 +1,5 @@
 from collections import Counter
+from datetime import datetime
 from unittest.mock import patch
 
 import pytest
@@ -882,3 +883,71 @@ def test_merge_validate_pattern_read_storage_and_volatile_functions(
             assert spy_vol.call_count == 1
         assert ts_rows == [(1, 1), (2, 2)]
         assert set(wh.get_temp_table_names()) == before_tmp
+
+
+def test_merge_validate_rejects_func_wrapping_opposite_side_column(test_session):
+    left = dc.read_values(k=[1, 2], li=[1, 2], session=test_session)
+    right = dc.read_values(k=[1, 2], ri=[1, 2], session=test_session)
+    cross = left.c("k") + right.c("k")
+
+    for expr in (
+        func.cast(cross, int),
+        func.greatest(cross, 0),
+        func.cast(right.c("k"), int),
+    ):
+        with pytest.raises(DatasetMergeError, match="opposite dataset"):
+            left.merge(
+                right, on=expr, right_on="k", inner=True, validate="1:1"
+            ).to_list("li", "ri")
+
+    assert left.merge(
+        left, on=func.cast(left.c("k"), int), inner=True, validate="1:1"
+    ).order_by("li").to_list("li", "right_li") == [(1, 1), (2, 2)]
+
+    class _Box(DataModel):
+        v: int
+
+    left_dt = dc.read_values(
+        k=[datetime(2025, 1, 1)],
+        b=[_Box(v=1)],
+        output={"k": datetime, "b": _Box | None},
+        session=test_session,
+    )
+    right_opt = dc.read_values(
+        k=[42],
+        b=[7],
+        only_right=[9],
+        session=test_session,
+    )
+    with pytest.raises(DatasetMergeError, match="opposite dataset"):
+        left_dt.merge(
+            right_opt,
+            on=func.cast(right_opt.c("k"), str),
+            right_on=func.cast("k", str),
+            inner=True,
+            validate="1:1",
+        ).to_list()
+    for col_name in ("b", "only_right"):
+        with pytest.raises(DatasetMergeError, match="opposite dataset"):
+            left_dt.merge(
+                right_opt,
+                on=func.isnone(right_opt.c(col_name)),
+                right_on=func.isnone("b"),
+                inner=True,
+                validate="1:1",
+            ).to_list()
+
+
+def test_merge_validate_snapshot_preserves_sampled_union(test_session):
+    left = dc.read_values(k=[1, 2], session=test_session)
+    right = (
+        dc.read_values(k=[1], session=test_session)
+        .union(dc.read_values(k=[2], session=test_session))
+        .sample(2)
+    )
+    assert left.merge(right, on="k", inner=True, validate="m:1").order_by(
+        "k"
+    ).to_list() == [(1, 1), (2, 2)]
+    repeated = left.union(left).sample(4)
+    with pytest.raises(DatasetMergeError, match="duplicate key"):
+        left.merge(repeated, on="k", validate="m:1").to_list()
