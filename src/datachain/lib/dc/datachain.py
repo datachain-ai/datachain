@@ -2468,7 +2468,7 @@ class DataChain:
                 " on every participating delta source to allow this operation."
             )
 
-    def _mutate(self, method: str, **kwargs) -> "Self":
+    def _mutate(self, method: str, /, **kwargs) -> "Self":
         from sqlalchemy.sql.sqltypes import NullType
 
         self._check_delta_key_mutation(method, kwargs)
