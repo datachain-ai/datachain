@@ -138,8 +138,13 @@ def compute_model_fingerprint(
                 "default": None if required else repr(finfo.default),
             }
 
-            inner_type, _ = unwrap_optional(field_type)
+            inner_type, optional = unwrap_optional(field_type)
             child_model = ModelStore.to_pydantic(inner_type)
+            # A further projection can start from an ordered partial model.
+            if child_model is not None and (
+                fp := vars(child_model).get("_partial_fingerprint")
+            ):
+                entry["type"] = {"partial": fp, "optional": optional}
             layout = union_layout(field_type)
             atomic_union = layout is not None and layout.use_slots
             if sub_sel is not None and not atomic_union:
@@ -156,7 +161,7 @@ def compute_model_fingerprint(
         return tree
 
     payload = {
-        "model": ModelStore.get_name(model),
+        "model": vars(model).get("_partial_fingerprint") or ModelStore.get_name(model),
         "selection": _fingerprint_tree(model, selection),
     }
     json_str = json.dumps(payload, sort_keys=True, separators=(",", ":"))

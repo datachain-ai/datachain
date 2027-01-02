@@ -276,6 +276,49 @@ def test_select_nested_creates_partial_model(test_session):
     assert file_obj.path == "a.txt"
 
 
+@pytest.mark.parametrize("fields", [("label", "score"), ("score", "label")])
+def test_select_preserves_nested_field_order_across_cached_partials(
+    test_session, empty_model_store, fields
+):
+    class Prediction(BaseModel):
+        label: str
+        score: float
+        rank: int
+
+    class Sample(BaseModel):
+        prediction: Prediction
+        text: str
+
+    prediction = Prediction(label="cat", score=0.75, rank=1)
+    chain = dc.read_values(
+        sample=[Sample(prediction=prediction, text="meow")], session=test_session
+    )
+    columns = [f"sample.prediction.{field}" for field in fields]
+    first = chain.select(*reversed(columns))
+    selected = chain.select(*columns)
+    assert chain.select(*columns).schema["sample"] is selected.schema["sample"]
+
+    selected.save("predictions")
+    ModelStore.store = {}
+    restored = dc.read_dataset("predictions", session=test_session)
+    for result, order in [
+        (first, fields[::-1]),
+        (selected, fields),
+        (restored, fields),
+    ]:
+        (sample,) = result.to_list()[0]
+        assert list(sample.prediction.model_dump().items()) == [
+            (field, getattr(prediction, field)) for field in order
+        ]
+
+    label = "sample.prediction.label"
+    for widen in (False, True):
+        combined = first.union(restored, widen=widen)
+        assert combined.to_list(label, "sample.prediction.score") == [("cat", 0.75)] * 2
+        labels = first.select(label).union(restored.select(label), widen=widen)
+        assert labels.to_values(label) == ["cat", "cat"]
+
+
 def test_select_preserves_sys_columns(test_session):
     chain = dc.read_values(name=["a"], session=test_session)
 
