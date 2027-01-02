@@ -5,6 +5,7 @@ import sqlalchemy as sa
 from sqlalchemy.sql import func as f
 from sqlalchemy.sql.expression import false, null, true
 
+from datachain.lib.data_model import DEFAULT_DELIMITER
 from datachain.sql.functions import path as pathfunc
 from datachain.sql.types import (
     JSON,
@@ -23,9 +24,6 @@ if TYPE_CHECKING:
     )
 
     from datachain.data_storage.db_engine import DatabaseEngine
-
-
-DEFAULT_DELIMITER = "__"
 
 
 def col_name(name: str, column: str = "file") -> str:

@@ -273,6 +273,8 @@ chain.map(res=split)  # res_0: str, res_1: float
 chain.map(split, output={"label": str, "score": float})  # label, score
 ```
 
+When `output=` declares multiple signals, each returned tuple must match the declared outputs 1-to-1; returning fewer values raises `UdfError` unless every omitted trailing output is optional (`T | None`), in which case the missing trailing outputs default to `None`.
+
 ## Complete Examples
 
 ### Image Captioning

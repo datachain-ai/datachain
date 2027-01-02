@@ -232,4 +232,6 @@ def read_lance(
         settings=settings,
         in_memory=in_memory,
     )
-    return tbl_chain.gen(gen, params=["file", "lance_fragment"], output=out)  # type: ignore[arg-type]
+    return tbl_chain._gen(  # type: ignore[arg-type]
+        gen, params=["file", "lance_fragment"], output=out, allow_sys=True
+    )

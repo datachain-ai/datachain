@@ -8,7 +8,11 @@ from pathlib import PurePosixPath
 from typing import Annotated, Any, Final, Literal, Union, get_args, get_origin
 from typing import Literal as LiteralEx
 
-from datachain.error import DataChainError
+from datachain.error import (
+    DataChainColumnError,  # noqa: F401
+    DataChainError,  # noqa: F401
+    DataChainParamsError,  # noqa: F401
+)
 from datachain.lib.model_store import ModelStore
 
 
@@ -24,30 +28,6 @@ class AbstractUDF(ABC):
     @abstractmethod
     def teardown(self):
         pass
-
-
-class DataChainParamsError(DataChainError):
-    pass
-
-
-class DataChainColumnError(DataChainParamsError):
-    def __init__(self, col_name: str, msg: str):
-        super().__init__(f"Error for column {col_name}: {msg}")
-
-
-def assert_unique_export_columns(paths: "Sequence[Sequence[str]]", delimiter: str):
-    seen: dict[str, str] = {}
-    for path in paths:
-        parts = [p for p in path if p]
-        dotted = ".".join(parts)
-        flat = delimiter.join(parts)
-        if flat in seen:
-            raise DataChainColumnError(
-                dotted,
-                f"maps to the same export column as '{seen[flat]}'; "
-                "rename one of the columns",
-            )
-        seen[flat] = dotted
 
 
 def callable_name(obj: object) -> str:
@@ -193,7 +173,6 @@ def type_to_str(  # noqa: C901, PLR0911, PLR0912
     subtypes: list | None = None,
     *,
     warn_with: Callable[[str], None] | None = None,
-    register_pydantic: bool = False,
 ) -> str:
     """Convert a type to a string representation shared across schema code."""
 
@@ -208,22 +187,9 @@ def type_to_str(  # noqa: C901, PLR0911, PLR0912
         args = get_args(type_)
         if len(args) == 2 and type(None) in args:
             non_none_type = args[0] if args[1] is type(None) else args[1]
-            type_str = type_to_str(
-                non_none_type,
-                subtypes,
-                warn_with=warn_with,
-                register_pydantic=register_pydantic,
-            )
-            return f"Optional[{type_str}]"
-        arm_names = [
-            type_to_str(
-                arg,
-                subtypes,
-                warn_with=warn_with,
-                register_pydantic=register_pydantic,
-            )
-            for arg in args
-        ]
+            inner = type_to_str(non_none_type, subtypes, warn_with=warn_with)
+            return f"Optional[{inner}]"
+        arm_names = [type_to_str(arg, subtypes, warn_with=warn_with) for arg in args]
         # order-independent arms: one type, one serialization, one schema hash
         arm_names.sort(key=lambda name: (name == "NoneType", name))
         return f"Union[{', '.join(arm_names)}]"
@@ -231,62 +197,28 @@ def type_to_str(  # noqa: C901, PLR0911, PLR0912
         args = get_args(type_)
         if len(args) == 0:
             return "list"
-        type_str = type_to_str(
-            args[0],
-            subtypes,
-            warn_with=warn_with,
-            register_pydantic=register_pydantic,
-        )
-        return f"list[{type_str}]"
+        return f"list[{type_to_str(args[0], subtypes, warn_with=warn_with)}]"
     if origin is dict:
         args = get_args(type_)
         if len(args) == 0:
             return "dict"
-        key_type = type_to_str(
-            args[0],
-            subtypes,
-            warn_with=warn_with,
-            register_pydantic=register_pydantic,
-        )
+        key_type = type_to_str(args[0], subtypes, warn_with=warn_with)
         if len(args) == 1:
             return f"dict[{key_type}, Any]"
-        val_type = type_to_str(
-            args[1],
-            subtypes,
-            warn_with=warn_with,
-            register_pydantic=register_pydantic,
-        )
+        val_type = type_to_str(args[1], subtypes, warn_with=warn_with)
         return f"dict[{key_type}, {val_type}]"
     if origin is tuple:
         args = get_args(type_)
         if len(args) == 0:
             return "tuple"
         if len(args) == 2 and args[1] is Ellipsis:
-            inner = type_to_str(
-                args[0],
-                subtypes,
-                warn_with=warn_with,
-                register_pydantic=register_pydantic,
-            )
-            return f"tuple[{inner}, ...]"
+            return f"tuple[{type_to_str(args[0], subtypes, warn_with=warn_with)}, ...]"
         formatted_types = ", ".join(
-            type_to_str(
-                arg,
-                subtypes,
-                warn_with=warn_with,
-                register_pydantic=register_pydantic,
-            )
-            for arg in args
+            type_to_str(arg, subtypes, warn_with=warn_with) for arg in args
         )
         return f"tuple[{formatted_types}]"
     if origin is Annotated:
-        args = get_args(type_)
-        return type_to_str(
-            args[0],
-            subtypes,
-            warn_with=warn_with,
-            register_pydantic=register_pydantic,
-        )
+        return type_to_str(get_args(type_)[0], subtypes, warn_with=warn_with)
     if origin in (Literal, LiteralEx) or type_ in (Literal, LiteralEx):
         return "Literal"
     if Any in (origin, type_):
@@ -303,7 +235,5 @@ def type_to_str(  # noqa: C901, PLR0911, PLR0912
             warnings.warn(msg, RuntimeWarning, stacklevel=2)
         return "Any"
     if ModelStore.is_pydantic(type_):
-        if register_pydantic:
-            ModelStore.register(type_)
         return ModelStore.get_name(type_)
     return type_.__name__

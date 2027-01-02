@@ -36,7 +36,7 @@ from datachain.lib.arrow_native import (
     unwrap_jsonl_type,
 )
 from datachain.lib.arrow_write import _required_nested_leaves
-from datachain.lib.data_model import TYPE_TAG_FIELD, unwrap_optional
+from datachain.lib.data_model import unwrap_optional
 from datachain.lib.file import File
 from datachain.lib.model_store import ModelStore
 from datachain.lib.signal_schema import SignalSchema
@@ -45,6 +45,7 @@ from datachain.query.parquet import (
     resolve_native_scan_mode,
     run_with_single_pass,
 )
+from datachain.query.schema_sql import schema_udf_spec
 from datachain.sql import types as dc_types
 from datachain.sql.duckdb.base import (
     DeriveSysRand,
@@ -147,10 +148,7 @@ def _arrow_to_duckdb_type(
 
 
 def _has_sentinel_columns(signal_schema: SignalSchema) -> bool:
-    return any(
-        TYPE_TAG_FIELD in path
-        for path, _, _, _ in signal_schema.get_flat_tree(include_sentinels=True)
-    )
+    return bool(signal_schema.graph.tagged_roots)
 
 
 def _check_target_fs(
@@ -198,7 +196,7 @@ def _flat_plan(
             ["case-insensitive column collision requires Python writer"]
         )
     udf_spec = (
-        signal_schema.to_udf_spec()
+        schema_udf_spec(signal_schema)
         if allow_json and any(isinstance(f.type, pa.JsonType) for f in pa_schema)
         else {}
     )

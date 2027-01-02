@@ -1,4 +1,3 @@
-import copy
 import math
 import types
 from collections.abc import Callable, Mapping, Sequence
@@ -9,7 +8,6 @@ from typing import (
     Any,
     TypeVar,
     Union,
-    cast,
     get_args,
     get_origin,
 )
@@ -28,23 +26,34 @@ from datachain.func.func import Func
 from datachain.func.window import _is_sql_window
 from datachain.lib.convert.sql_to_python import sql_to_python
 from datachain.lib.data_model import (
-    TYPE_TAG_FIELD,
     DataType,
-    arm_selector,
     is_mapping_annotation,
     is_sequence_annotation,
     unwrap_optional,
 )
 from datachain.lib.model_store import ModelStore
+from datachain.lib.schema.graph import (
+    extract_col_ref,
+    multiarm_root_error,
+    resolve_node,
+    validate_signal_names,
+)
 from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
 from datachain.lib.utils import DataChainColumnError, DataChainParamsError
 from datachain.query.pair_by import SQLPairBy
-from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
+from datachain.query.schema import (
+    DEFAULT_DELIMITER,
+    Column,
+    ColumnExpr,
+)
+from datachain.query.schema_expr import bind_expr
+from datachain.query.schema_sql import node_column
 from datachain.sql import types as sql_types
 from datachain.sql.types import SQLType
 
 if TYPE_CHECKING:
     from datachain.lib.dc.datachain import DataChain
+    from datachain.lib.schema.graph import PromotedTag
 
 Function = base.Function
 D = TypeVar("D", bound="DataChain")
@@ -157,15 +166,11 @@ def _validate_pair_scalar_node(node: Any, param_name: str) -> None:
             _validate_pair_scalar_node(item, param_name)
 
 
-def _get_scalar_col(signals_schema: SignalSchema, name: str) -> Column:
-    db_col = signals_schema.to_db_col(name)
-    cols = cast("list[Column]", signals_schema.db_signals(name=name, as_columns=True))
-    return next(c for c in cols if c.name == db_col)
-
-
 def _is_nullable_branch(expr: Any) -> bool:
-    return SignalSchema._expr_references_nullable(expr) or any(
-        isinstance(n, sa_el.Case) and n.else_ is None for n in iterate(expr)
+    return any(
+        (isinstance(n, Column) and getattr(n.type, "dc_nullable", False))
+        or (isinstance(n, sa_el.Case) and n.else_ is None)
+        for n in iterate(expr)
     )
 
 
@@ -307,7 +312,7 @@ def _enrich_pair_expr(
         or (isinstance(el, BindParameter) and isinstance(el.value, Function))
         for el in iterate(node)
     ):
-        enriched = signals_schema.enrich_expr_types(node)
+        enriched = bind_expr(node, signals_schema.graph).sa_expr
         return _promote_fractional_type(
             enriched, nullable=_is_nullable_branch(enriched)
         )
@@ -353,7 +358,9 @@ def _enrich_pair_expr(
                 return _enrich(element)
             return None
 
-        out = signals_schema.enrich_expr_types(replacement_traverse(node, {}, _replace))
+        out = bind_expr(
+            replacement_traverse(node, {}, _replace), signals_schema.graph
+        ).sa_expr
     return _promote_fractional_type(out, nullable=_is_nullable_branch(out))
 
 
@@ -361,32 +368,31 @@ def _resolve_pair_expr(
     signals_schema: SignalSchema, expr: ColumnExpr, param_name: str
 ) -> tuple[sa_el.ColumnElement, bool]:
     _validate_pair_scalar_node(expr, param_name)
-    enriched = _enrich_pair_expr(signals_schema, expr)
-    typed_cols = {
-        c.name
-        for c in signals_schema.db_signals(as_columns=True)
-        if isinstance(c, Column)
-    }
-    for el in iterate(enriched):
+    graph = signals_schema.graph
+    for el in iterate(expr):
         if (
             isinstance(el, sa_el.ColumnClause)
+            and not el.is_literal
+            and not (isinstance(el, Column) and extract_col_ref(el)[1])
             and el.table is None
-            and signals_schema.to_db_col(el.name) not in typed_cols
         ):
-            if (err := signals_schema.multiarm_root_error(el.name)) is not None:
-                if param_name == "score":
-                    sub_type = signals_schema.get_column_type(
-                        el.name, with_subtree=True
-                    )
-                    col_display = el.name.replace(DEFAULT_DELIMITER, ".")
-                    if (
-                        hint := _score_or_check_error(col_display, sub_type)
-                    ) is not None:
-                        raise hint
-                raise err
-            sub_type = signals_schema.get_column_type(el.name, with_subtree=True)
-            col_display = el.name.replace(DEFAULT_DELIMITER, ".")
-            raise _complex_column_error(col_display, sub_type, param_name)
+            node = resolve_node(
+                graph,
+                el if isinstance(el, Column) else el.name,
+                allow_dunder=True,
+                allow_subtree=True,
+            )
+            if not node.is_leaf:
+                if (
+                    param_name == "score"
+                    and (hint := _score_or_check_error(node.dotted, node.typ))
+                    is not None
+                ):
+                    raise hint
+                if (err := multiarm_root_error(node.dotted, node)) is not None:
+                    raise err
+                raise _complex_column_error(node.dotted, node.typ, param_name)
+    enriched = _enrich_pair_expr(signals_schema, expr)
     if isinstance(enriched, sa_el.Label):
         enriched = enriched.element
     is_bare = isinstance(enriched, sa_el.ColumnClause) and enriched.table is None
@@ -399,19 +405,16 @@ def _resolve_pair_score(
     if isinstance(score, str):
         if not score.strip():
             raise ValueError("score must be a non-empty column name")
-        try:
-            py_type = signals_schema.get_column_type(score)
-        except (SignalResolvingError, DataChainColumnError) as err:
-            sub_type = signals_schema.get_column_type(score, with_subtree=True)
-            if (hint := _score_or_check_error(score, sub_type)) is not None:
-                raise hint from None
-            if isinstance(err, DataChainColumnError):
-                raise
-            raise _complex_column_error(score, sub_type, "score") from None
-        col: sa_el.ColumnElement = _get_scalar_col(signals_schema, score)
-        nullable = unwrap_optional(py_type)[1] or (
-            signals_schema.enclosing_type_tag(col.name) is not None
-        )
+        node = resolve_node(signals_schema.graph, score, allow_subtree=True)
+        if not node.is_leaf:
+            if (hint := _score_or_check_error(score, node.typ)) is not None:
+                raise hint
+            if (err := multiarm_root_error(score, node)) is not None:
+                raise err
+            raise _complex_column_error(score, node.typ, "score")
+        py_type = node.typ
+        col: sa_el.ColumnElement = node_column(node)
+        nullable = node.can_be_null()
     elif isinstance(score, Func):
         _validate_pair_scalar_node(score, "score")
         col = _resolve_func_col(signals_schema, score)
@@ -455,13 +458,16 @@ def _resolve_pair_tie_break(
         if isinstance(item, str):
             if not item.strip():
                 raise ValueError("tie_break entries must be non-empty column names")
-            try:
-                col_type = signals_schema.get_column_type(item)
-            except SignalResolvingError:
-                sub_type = signals_schema.get_column_type(item, with_subtree=True)
-                raise _complex_column_error(item, sub_type, "tie_break") from None
-            _validate_pair_key_type(item, col_type)
-            resolved.append((_get_scalar_col(signals_schema, item), False, False))
+            node = resolve_node(
+                signals_schema.graph,
+                item,
+                allow_subtree=True,
+                allow_tagged_root=False,
+            )
+            if not node.is_leaf:
+                raise _complex_column_error(item, node.typ, "tie_break")
+            _validate_pair_key_type(item, node.typ)
+            resolved.append((node_column(node), False, False))
         elif isinstance(item, Func):
             _validate_pair_scalar_node(item, "tie_break")
             _validate_pair_key_type("tie_break", item.get_result_type(signals_schema))
@@ -500,7 +506,7 @@ def _resolve_pair_by_and_value(
     tuple[str, ...],
     DataType,
     tuple[tuple[str, str], ...],
-    tuple[str, str, str | None] | None,
+    "PromotedTag | None",
 ]:
     if isinstance(by, (bytes, bytearray)) or not isinstance(by, (str, Sequence)):
         raise TypeError(
@@ -516,58 +522,46 @@ def _resolve_pair_by_and_value(
             raise TypeError(f"by entries must be str, got {type(raw_col).__name__}")
         if not raw_col.strip():
             raise ValueError("by entries must be non-empty column names")
-        signals_schema.get_column_type(raw_col, with_subtree=True)
-        raw_db_col = signals_schema.to_db_col(raw_col)
-        union_root = signals_schema.multiarm_union_root(raw_col)
-        if (
-            union_root is not None
-            and signals_schema.to_db_col(union_root) != raw_db_col
-        ):
+        raw_node = resolve_node(signals_schema.graph, raw_col, allow_subtree=True)
+        union_root = signals_schema.graph.multiarm_root_for(raw_node)
+        if union_root is not None and union_root.db_name != raw_node.db_name:
             hint = (
                 f"Project it first with .mutate(key=C('{raw_col}')) and pass "
-                f"by='key', or pass by='{union_root}' to group by the whole union."
-                if signals_schema.db_signals(name=raw_col) == [raw_db_col]
-                else f"Pass by='{union_root}' to group by the whole union."
+                f"by='key', or pass by='{union_root.dotted}' to group by the "
+                "whole union."
+                if raw_node.is_leaf
+                else f"Pass by='{union_root.dotted}' to group by the whole union."
             )
             raise DataChainColumnError(
                 raw_col,
                 f"pair_by() cannot group by union field '{raw_col}' directly "
-                f"(union '{union_root}' is atomic). {hint}",
+                f"(union '{union_root.dotted}' is atomic). {hint}",
             )
-        col = union_root or raw_col
+        target_node = union_root or raw_node
+        col = target_node.dotted
         if col in seen_names:
             raise ValueError(f"Duplicate column {col!r} in 'by'")
         seen_names.add(col)
-        _validate_pair_key_type(
-            col, signals_schema.get_column_type(col, with_subtree=True)
-        )
+        _validate_pair_key_type(col, target_node.typ)
         by_cols.append(col)
-    base_schema = SignalSchema(copy.deepcopy(signals_schema.values)).to_partial(
-        *by_cols
-    )
-    by_db_cols = tuple(cast("list[str]", base_schema.db_signals()))
+    base_schema = signals_schema.to_partial(*by_cols)
+    by_db_cols = tuple(base_schema.db_signals())
 
     if not isinstance(value, str):
         raise TypeError(f"value must be a str column name, got {type(value).__name__}")
     if not value.strip():
         raise ValueError("value must be a non-empty column name")
-    value_type = signals_schema.get_column_type(value, with_subtree=True)
-    val_db_col = signals_schema.to_db_col(value)
-    leaves = cast("list[str]", signals_schema.db_signals(name=value))
+    val_node = resolve_node(signals_schema.graph, value, allow_subtree=True)
+    value_type = val_node.typ
+    val_db_col = val_node.db_name
+    leaves = [leaf.db_name for leaf in val_node.iter_leaves()]
     if not leaves:
         raise SignalResolvingError([value], "is not found")
     value_cols = tuple(
         (leaf, "" if leaf == val_db_col else leaf[len(val_db_col) :]) for leaf in leaves
     )
-    tp = signals_schema.tagged_parent(val_db_col)
-    value_tag_expr: tuple[str, str, str | None] | None = None
-    if tp is not None and not unwrap_optional(value_type)[1]:
-        if ModelStore.is_pydantic(value_type):
-            enclosing_tag = (
-                f"{ColumnMeta.to_db_name(tp[0])}{DEFAULT_DELIMITER}{TYPE_TAG_FIELD}"
-            )
-            match_arm = arm_selector(tp[2]) if tp[1].use_slots else None
-            value_tag_expr = (enclosing_tag, arm_selector(value_type), match_arm)
+    value_tag_expr = val_node.promoted_tag()
+    if val_node.enclosing_guards and not unwrap_optional(value_type)[1]:
         value_type = value_type | None  # type: ignore[assignment]
     return base_schema, by_db_cols, value_type, value_cols, value_tag_expr
 
@@ -589,6 +583,7 @@ def _validate_pair_output_name(name: Any, param_name: str) -> str:
             f"pair_by() {param_name} column name {name!r} cannot contain "
             f"'.' or {DEFAULT_DELIMITER!r}"
         )
+    validate_signal_names((name,), allow_sys=False)
     return name
 
 
@@ -679,7 +674,7 @@ def _parse_pair_by_args(
     }
     out_names = {n.casefold(): n for n in pair_fields}
     sufs = [
-        *([f"{DEFAULT_DELIMITER}{TYPE_TAG_FIELD}"] if value_tag_expr else []),
+        *([value_tag_expr.col_suffix] if value_tag_expr else []),
         *(s for _, s in value_cols),
     ]
     for p in pair_names:
@@ -699,7 +694,9 @@ def _parse_pair_by_args(
 
     score_expr, score_nullable = _resolve_pair_score(signals_schema, score)
     tie_break_exprs = _resolve_pair_tie_break(signals_schema, tie_break)
-    return SignalSchema(base_schema.values | pair_fields), SQLPairBy(
+    out_schema = SignalSchema(base_schema.values | pair_fields)
+    out_schema.graph.validate_collisions(with_sys=True)
+    return out_schema, SQLPairBy(
         by_cols=by_db_cols,
         value_cols=value_cols,
         score_expr=score_expr,

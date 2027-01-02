@@ -622,11 +622,10 @@ def dataset_summary_from_chain(chain: "DataChain") -> "SummarySnapshot":
 
     schema = extract_schema(chain)
     flat_schema = {
-        ".".join(path): typ
-        for path, typ, has_subtree, _ in chain.signals_schema.get_flat_tree(
+        leaf.dotted: leaf.typ
+        for leaf in chain.signals_schema.graph.leaves(
             include_hidden=False, include_sys=False, include_sentinels=False
         )
-        if not has_subtree
     }
     columns_info = _classify_columns(flat_schema, chain.schema)
 

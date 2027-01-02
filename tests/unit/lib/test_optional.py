@@ -24,6 +24,7 @@ from datachain.lib.data_model import (
     unwrap_optional,
 )
 from datachain.lib.signal_schema import SignalSchema
+from datachain.query.schema_sql import schema_udf_spec
 
 pytestmark = pytest.mark.usefixtures("empty_model_store")
 
@@ -43,15 +44,16 @@ class _Sample(BaseModel):
     ],
 )
 def test_is_nullable_column_scalar(anno, expected):
-    assert SignalSchema({"x": anno}).is_nullable_column("x", anno) is expected
+    col_type = schema_udf_spec(SignalSchema({"x": anno}))["x"]
+    assert bool(getattr(col_type, "dc_nullable", False)) is expected
 
 
 def test_is_nullable_column_float_leaf_under_optional_model():
     class M(DataModel):
         x: float = 0.0
 
-    schema = SignalSchema({"m": Optional[M]})
-    assert schema.is_nullable_column("m__x", float) is True
+    col_type = schema_udf_spec(SignalSchema({"m": Optional[M]}))["m__x"]
+    assert bool(getattr(col_type, "dc_nullable", False)) is True
 
 
 @pytest.mark.parametrize(
@@ -161,6 +163,21 @@ def test_default_none_promotes_only_the_none_field():
     assert count_opt is True and name_opt is False
 
 
+def test_create_feature_model_does_not_promote_non_optional_fields():
+    from datachain.lib.schema.serialization import create_feature_model
+
+    class _Addr(DataModel):
+        city: str = ""
+
+    model = create_feature_model("ProbeNonPromoted", {"id": int, "addr": _Addr})
+    for fname, expected in (("id", int), ("addr", _Addr)):
+        inner, is_opt = unwrap_optional(model.model_fields[fname].annotation)
+        assert inner is expected and is_opt is False
+    assert not any(
+        s.endswith("_type_tag") for s in SignalSchema({"probe": model}).db_signals()
+    )
+
+
 def test_is_null_field_name_allowed():
     # `is_null` is a normal user field now; the discriminator uses the internal
     # `_type_tag` name, which pydantic forbids users from declaring.
@@ -176,11 +193,7 @@ def test_optional_datamodel_sentinel_does_not_collide_with_is_null_field():
         is_null: bool = False  # same spelling as the old reserved word
         value: int = 0
 
-    leaves = [
-        "__".join(p)
-        for p, _, has_subtree, _ in SignalSchema({"m": Optional[M]}).get_flat_tree()
-        if not has_subtree
-    ]
+    leaves = SignalSchema({"m": Optional[M]}).db_signals()
     assert "m__is_null" in leaves  # the user's field
     assert "m___type_tag" in leaves  # the internal discriminator, no collision
 
@@ -233,22 +246,14 @@ def test_unflatten_ignores_leaf_garbage_when_sentinel_absent():
 
 def test_signal_schema_emits_sentinel_column_for_optional_datamodel():
     schema = SignalSchema({"out": _Outer})
-    leaves = [
-        ".".join(p)
-        for p, _, has_subtree, _ in schema.get_flat_tree()
-        if not has_subtree
-    ]
+    leaves = schema.user_signals(include_sentinels=True)
     assert "out.name" in leaves
     assert "out.addr._type_tag" in leaves
     assert "out.addr.city" in leaves
     assert "out.addr.zip" in leaves
 
     # The sentinel is an internal column: hidden from user-facing views.
-    visible = [
-        ".".join(p)
-        for p, _, has_subtree, _ in schema.get_flat_tree(include_sentinels=False)
-        if not has_subtree
-    ]
+    visible = schema.user_signals()
     assert "out.addr._type_tag" not in visible
     assert "out.addr.city" in visible
 
@@ -274,7 +279,7 @@ def test_get_signals_recognizes_optional_file():
 
 
 def test_to_udf_spec_includes_sentinel_for_optional_datamodel():
-    spec = SignalSchema({"out": _Outer}).to_udf_spec()
+    spec = schema_udf_spec(SignalSchema({"out": _Outer}))
     assert "out__addr___type_tag" in spec
     assert "out__addr__city" in spec
 
@@ -308,18 +313,6 @@ def test_compare_signals_ignores_optional_sentinel():
     assert all(not s.endswith("_type_tag") for s in added | removed)
 
 
-def test_create_model_does_not_promote_non_optional_fields():
-    """Replayed schemas keep `default=None` fields non-Optional (no promotion, no
-    _type_tag added)."""
-    schema = SignalSchema({"id": int, "addr": _Addr, "name": str})
-    model = schema.create_model("Probe")
-    annotations = {f: fi.annotation for f, fi in model.model_fields.items()}
-    assert annotations == {"id": int, "addr": _Addr, "name": str}
-    # the rebuilt schema must not have gained an Optional[DataModel] sentinel.
-    leaves = SignalSchema({"probe": model}).user_signals()
-    assert not any(s.endswith("_type_tag") for s in leaves), leaves
-
-
 def test_infer_optional_datamodel_from_nones():
     seq = [_Addr(city="a"), None, _Addr(city="c")]
     inner, is_optional = unwrap_optional(infer_type_from_sequence(seq, "item"))
@@ -347,16 +340,14 @@ def test_infer_non_optional_when_no_none():
 
 def test_optional_datamodel_roundtrip_at_top_level():
     schema = SignalSchema({"item": Optional[_Addr]})
-    flat = [
-        ".".join(p)
-        for p, _, has_subtree, _ in schema.get_flat_tree()
-        if not has_subtree
-    ]
+    flat = schema.user_signals(include_sentinels=True)
     assert "item._type_tag" in flat
     assert "item.city" in flat
     # NULL tag (None arm) returns None for top-level Optional[Model].
-    assert schema.row_reader(list(schema.to_udf_spec()))((None, None, None)) == [None]
-    assert schema.row_reader(list(schema.to_udf_spec()))(
+    assert schema.row_reader(list(schema_udf_spec(schema)))((None, None, None)) == [
+        None
+    ]
+    assert schema.row_reader(list(schema_udf_spec(schema)))(
         (arm_selector(_Addr), "Paris", "75001")
     ) == [_Addr(city="Paris", zip="75001")]
 

@@ -9,15 +9,14 @@ from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql import func as f
 from sqlalchemy.sql.elements import ColumnClause, ColumnElement
 from sqlalchemy.sql.functions import FunctionElement
-from sqlalchemy.sql.selectable import SelectBase
-from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
 from datachain.hash_utils import hash_column_elements
-from datachain.lib.data_model import TYPE_TAG_FIELD
+from datachain.lib.schema.graph import PromotedTag
 from datachain.query.dataset import Step, _expr_columns, step_result
-from datachain.query.schema import DEFAULT_DELIMITER
+from datachain.query.schema import bind_to_subquery, referenced_columns
+from datachain.query.schema_sql import promoted_tag_expr
 from datachain.sql import types as sql_types
-from datachain.sql.types import Boolean, Int64, SQLType, String
+from datachain.sql.types import Boolean, Int64, SQLType
 
 if TYPE_CHECKING:
     from datachain.query.dataset import QueryGenerator, QueryState, StepResult
@@ -31,23 +30,6 @@ def _unique_label(prefix: str, existing_names: set[str]) -> str:
         candidate = f"{prefix}_{idx}"
     existing_names.add(candidate)
     return candidate
-
-
-def _bind_to_subquery(expr: ColumnElement, sub: sa.Subquery) -> ColumnElement:
-    """Bind unbound ColumnClause references inside ``expr`` to ``sub.c``."""
-
-    def bind(element, **_kwargs):
-        if isinstance(element, SelectBase):
-            return element
-        if (
-            isinstance(element, ColumnClause)
-            and element.table is None
-            and element.name in sub.c
-        ):
-            return sub.c[element.name]
-        return None
-
-    return replacement_traverse(expr, {}, bind)
 
 
 class _IsFinite(FunctionElement):
@@ -153,7 +135,7 @@ class SQLPairBy(Step):
     k: int | None = 1
     min_margin: float = 0.0
     tie_break: tuple[tuple[ColumnElement, bool, bool], ...] = ()
-    value_tag_expr: tuple[str, str, str | None] | None = None
+    value_tag_expr: PromotedTag | None = None
     names: tuple[str, str] = ("high", "low")
     index: str | None = None
 
@@ -169,7 +151,13 @@ class SQLPairBy(Step):
                 [hash_column_elements((e,)), d, nf] for e, d, nf in self.tie_break
             ],
             "value_tag_expr": (
-                list(self.value_tag_expr) if self.value_tag_expr is not None else None
+                [
+                    self.value_tag_expr.source_col,
+                    self.value_tag_expr.arm_tag,
+                    self.value_tag_expr.match_arm,
+                ]
+                if self.value_tag_expr is not None
+                else None
             ),
             "names": list(self.names),
             "index": self.index,
@@ -184,8 +172,26 @@ class SQLPairBy(Step):
             return None
         cols = set(self.by_cols) | {c for c, _ in self.value_cols} | expr_cols
         if self.value_tag_expr is not None:
-            cols.add(self.value_tag_expr[0])
+            cols.add(self.value_tag_expr.source_col)
         return cols
+
+    def _infer_sql_types(self, cols: dict[str, SQLType]) -> dict[str, SQLType]:
+        out: dict[str, SQLType] = {c: cols[c] for c in self.by_cols if c in cols}
+        high_name, low_name = self.names
+        for side in (high_name, low_name):
+            if self.value_tag_expr is not None:
+                out[f"{side}{self.value_tag_expr.col_suffix}"] = SQLType.as_nullable(
+                    sql_types.String()
+                )
+            for src_col, suf in self.value_cols:
+                if src_col in cols:
+                    out[f"{side}{suf}"] = cols[src_col]
+        out[f"{high_name}_score"] = sql_types.Float()
+        out[f"{low_name}_score"] = sql_types.Float()
+        out["margin"] = sql_types.Float()
+        if self.index is not None:
+            out[self.index] = Int64()
+        return out
 
     def _project_inputs(
         self, query_generator: "QueryGenerator"
@@ -203,12 +209,11 @@ class SQLPairBy(Step):
             dict.fromkeys([*self.by_cols, *(c for c, _ in self.value_cols)])
         )
         expr_cols = [
-            el.name
+            name
             for expr in (self.score_expr, *(e for e, _, _ in self.tie_break))
-            for el in iterate(expr)
-            if isinstance(el, ColumnClause) and el.table is None and el.name
+            for name in referenced_columns(expr, unbound_only=True)
         ]
-        tag_src = [self.value_tag_expr[0]] if self.value_tag_expr else []
+        tag_src = [self.value_tag_expr.source_col] if self.value_tag_expr else []
         sys_src = ["sys__id"] if has_sys_id else []
         src = query_generator.select(
             list(dict.fromkeys([*win_cols, *tag_src, *expr_cols, *sys_src]))
@@ -222,19 +227,13 @@ class SQLPairBy(Step):
 
         vtag_label: str | None = None
         if self.value_tag_expr is not None:
-            enc_tag, arm_name, match_arm = self.value_tag_expr
             vtag_label = _unique_label("__dc_pair_vtag", used)
-            cond = (
-                src.c[enc_tag].is_not(None)
-                if match_arm is None
-                else src.c[enc_tag] == match_arm
+            proj_cols.append(
+                promoted_tag_expr(self.value_tag_expr, src.c).label(vtag_label)
             )
-            vtag_expr = sa.case((cond, sa.literal(arm_name)), else_=sa.null())
-            vtag_expr.type = SQLType.as_nullable(String())
-            proj_cols.append(vtag_expr.label(vtag_label))
 
         s_label = _unique_label("__dc_pair_s", used)
-        bound_score = _bind_to_subquery(self.score_expr, src)
+        bound_score = bind_to_subquery(self.score_expr, src)
         is_int = _is_integer_score_type(bound_score.type)
         if not is_int and not (
             isinstance(bound_score.type, sql_types.Float)
@@ -258,7 +257,7 @@ class SQLPairBy(Step):
                 tb_name = raw_tb.name
             else:
                 tb_name = _unique_label(f"__dc_pair_tb_{idx}", used)
-                proj_cols.append(_bind_to_subquery(raw_tb, src).label(tb_name))
+                proj_cols.append(bind_to_subquery(raw_tb, src).label(tb_name))
             tb_specs.append((tb_name, is_desc, nulls_first))
 
         proj = sa.select(*proj_cols).select_from(src).subquery()
@@ -358,7 +357,9 @@ class SQLPairBy(Step):
             (low_name, (2 * rn_w) > (n_w + 1)),
         )
         side_cols = (
-            [(vtag_label, f"{DEFAULT_DELIMITER}{TYPE_TAG_FIELD}")] if vtag_label else []
+            [(vtag_label, self.value_tag_expr.col_suffix)]
+            if vtag_label and self.value_tag_expr
+            else []
         ) + [(v_label, suf) for v_label, _, suf in val_specs]
 
         by_w = [win.c[c] for c in self.by_cols]

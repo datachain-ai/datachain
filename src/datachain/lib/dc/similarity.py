@@ -11,7 +11,8 @@ from datachain.func.array import length as array_length
 from datachain.func.conditional import and_, case, ifelse
 from datachain.func.func import Func
 from datachain.lib.data_model import unwrap_optional
-from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
+from datachain.lib.schema.graph import lookup_node, resolve_node
+from datachain.lib.signal_schema import SignalSchema
 from datachain.query.schema import C
 
 if TYPE_CHECKING:
@@ -35,8 +36,7 @@ def _validate_column(column: Any, signals_schema: SignalSchema) -> None:
         raise TypeError("column must be a column name string")
     if not column.strip():
         raise ValueError("column must be a non-empty string")
-    resolved = signals_schema.resolve(column)
-    col_type = next(iter(resolved.values.values()))
+    col_type = resolve_node(signals_schema.graph, column).typ
     unwrapped, _ = unwrap_optional(col_type)
     if unwrapped is Any:
         return
@@ -109,12 +109,11 @@ def _resolve_tie_break(
     exclude_cols: set[str],
 ) -> list[str]:
     if tie_break is None:
-        try:
-            signals_schema.resolve("sys.id")
-        except SignalResolvingError:
-            raw: list[str] = []
-        else:
-            raw = ["sys.id"]
+        raw: list[str] = (
+            ["sys.id"]
+            if lookup_node(signals_schema.graph, "sys.id") is not None
+            else []
+        )
     elif isinstance(tie_break, str):
         if not tie_break:
             raise ValueError("tie_break column name must be non-empty")

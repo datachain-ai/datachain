@@ -489,3 +489,46 @@ def unnarrowed():
     with pytest.MonkeyPatch.context() as m:
         m.setattr(pushdown, "build_request", lambda *_, **__: None)
         yield
+
+
+def compute_model_fingerprint(
+    model: type, selection: dict[str, "dict[str, object] | None"]
+) -> str:
+    """Compute the deterministic fingerprint for a model selection subtree (tests)."""
+    from datachain.lib.data_model import (
+        fingerprint_field_entry,
+        hash_model_fingerprint,
+        union_layout,
+        unwrap_optional,
+    )
+    from datachain.lib.model_store import ModelStore
+
+    def _fingerprint_tree(
+        model_type: type, sel: dict[str, "dict[str, object] | None"]
+    ) -> dict[str, object]:
+        tree: dict[str, object] = {}
+        for field_name, sub_sel in sorted(sel.items()):
+            if field_name not in model_type.model_fields:  # type: ignore[attr-defined]
+                raise ValueError(
+                    f"Field {field_name} not found in {model_type.__name__}"
+                )
+            finfo = model_type.model_fields[field_name]  # type: ignore[attr-defined]
+            field_type = finfo.annotation
+            inner_type, _ = unwrap_optional(field_type)
+            child_model = ModelStore.to_pydantic(inner_type)
+            layout = union_layout(field_type)
+            atomic_union = layout is not None and layout.use_slots
+            children: dict[str, object] | None = None
+            if sub_sel is not None and not atomic_union:
+                if child_model is None:
+                    raise ValueError(
+                        f"Field {field_name} in {model_type.__name__} is not a model"
+                    )
+                children = _fingerprint_tree(
+                    child_model,
+                    sub_sel,  # type: ignore[arg-type]
+                )
+            tree[field_name] = fingerprint_field_entry(finfo, children)
+        return tree
+
+    return hash_model_fingerprint(model, _fingerprint_tree(model, selection))  # type: ignore[arg-type]

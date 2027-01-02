@@ -682,9 +682,9 @@ def test_dialect_dispatch_is_explicit():
     from sqlalchemy.engine.default import DefaultDialect
 
     from datachain.func.conditional import _NanToNull
-    from datachain.lib.dc.schema_widening import _UnionSchemaWidener
     from datachain.lib.listing import _PatternMatch
     from datachain.query.dataset import SQLDistinct
+    from datachain.query.schema_sql import typed_null_expr
     from datachain.sql.duckdb import duckdb_dialect
     from tests.utils import clickhouse_dialect
 
@@ -727,14 +727,13 @@ def test_dialect_dispatch_is_explicit():
     with pytest.raises(NotImplementedError):
         pm_expr.compile(dialect=unknown_dialect)
 
-    # _UnionSchemaWidener._typed_null_expr: only ClickHouse uses literal default
-    non_null_col = sa.Column("x", Int())
+    # typed_null_expr: only ClickHouse uses literal default for non-nullable types
     assert isinstance(
-        _UnionSchemaWidener(ch_dialect)._typed_null_expr(non_null_col),
+        typed_null_expr(Int(), ch_dialect),
         sa.sql.elements.BindParameter,
     )
     assert isinstance(
-        _UnionSchemaWidener(duckdb_dialect)._typed_null_expr(non_null_col),
+        typed_null_expr(Int(), duckdb_dialect),
         sa.sql.elements.Cast,
     )
 

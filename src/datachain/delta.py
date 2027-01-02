@@ -15,8 +15,9 @@ from datachain.error import (
     DatasetNotFoundError,
     DatasetVersionNotFoundError,
     SchemaDriftError,
+    UnionSchemaMismatchError,
 )
-from datachain.query.dataset import UnionSchemaMismatchError
+from datachain.lib.schema.graph import lookup_node
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
     from typing_extensions import ParamSpec
 
     from datachain.lib.dc import DataChain
+    from datachain.lib.schema.graph import SchemaGraph
     from datachain.lib.signal_schema import SignalSchema
     from datachain.query.dataset import DatasetQuery, DeltaSpec
 
@@ -145,10 +147,11 @@ def _read_source(
 ) -> "DataChain":
     from datachain.lib.dc import C
     from datachain.lib.dc.datasets import read_dataset_record
+    from datachain.lib.file import get_file_signal
 
     chain = read_dataset_record(source, version, session)
     if current_only:
-        column = chain.signals_schema.get_file_signal()
+        column = get_file_signal(chain.signals_schema)
         assert column is not None
         chain = chain.filter(C(f"{column}.is_latest"))
     return chain
@@ -256,9 +259,10 @@ def _get_shared_result_key(
 
 
 def _validate_result_keys(dc: "DataChain", sources: Sequence["DatasetQuery"]) -> None:
-    from datachain.lib.dc.datachain import _paired_key_columns
-    from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
+    from datachain.lib.schema.graph import SignalResolvingError, pair_keys
+    from datachain.lib.signal_schema import SignalSchema
     from datachain.lib.utils import DataChainParamsError
+    from datachain.query.schema_sql import schema_from_column_types
 
     for source in sources:
         spec = source.delta_spec
@@ -267,13 +271,13 @@ def _validate_result_keys(dc: "DataChain", sources: Sequence["DatasetQuery"]) ->
         source_schema = (
             SignalSchema.deserialize(source.feature_schema)
             if source.feature_schema
-            else SignalSchema.from_column_types(source.column_types or {})
+            else schema_from_column_types(source.column_types or {})
         )
         try:
-            _paired_key_columns(
-                source_schema,
+            pair_keys(
+                source_schema.graph,
                 [on] if isinstance(on, str) else on,
-                dc.signals_schema,
+                dc.signals_schema.graph,
                 [right_on] if isinstance(right_on, str) else right_on,
             )
         except SignalResolvingError as exc:
@@ -282,6 +286,14 @@ def _validate_result_keys(dc: "DataChain", sources: Sequence["DatasetQuery"]) ->
                 f"result (delta_result_on={right_on!r}). Pass delta_on=... with a "
                 "unique key column and keep it in the result."
             ) from exc
+
+
+def _has_optional_key(graph: "SchemaGraph", keys: str | Sequence[str]) -> bool:
+    return any(
+        (n := lookup_node(graph, k)) is not None
+        and (bool(n.guards) or any(s.kind == "optional_tag" for s in n.iter_subtree()))
+        for k in ((keys,) if isinstance(keys, str) else keys)
+    )
 
 
 def _build_source_replay_input(
@@ -314,26 +326,47 @@ def _build_source_replay_input(
     current_only = source_query.listing_fn is not None
     source = _read_source(source_ds, target_version, current_only, source_query.session)
     changes = replay = None
+    changed: list[DataChain] = []
     if version != target_version:
         previous = _read_source(source_ds, version, current_only, source_query.session)
-        status_col = "dc_delta_status"
-        names = {name.casefold() for name in source.signals_schema.values}
-        while status_col.casefold() in names:
-            status_col = "_" + status_col
         md5 = ("file.md5", "file.md5") if spec.compare_md5 else None
-        changes = _compare(
-            source,
-            previous,
-            on=spec.on,
-            compare=spec.compare,
-            same=False,
-            status_col=status_col,
-            md5=md5,
-        )._persist(preserve_hash=True)
-        replay = changes.filter(C(status_col) != CompareStatus.DELETED).select_except(
-            status_col
-        )
-    changed = [changes] if changes is not None and not _persisted_empty(changes) else []
+        if _has_optional_key(source.signals_schema.graph, spec.on) or (
+            _has_optional_key(previous.signals_schema.graph, spec.on)
+        ):
+            replay = _compare(
+                source,
+                previous,
+                on=spec.on,
+                compare=spec.compare,
+                deleted=False,
+                same=False,
+                md5=md5,
+            )._persist(preserve_hash=True)
+            if not _persisted_empty(replay):
+                changed.append(replay)
+            deleted = previous.subtract(source, on=spec.on)._persist(preserve_hash=True)
+            if not _persisted_empty(deleted):
+                changed.append(deleted)
+            changes = replay
+        else:
+            status_col = "dc_delta_status"
+            names = {name.casefold() for name in source.signals_schema.values}
+            while status_col.casefold() in names:
+                status_col = "_" + status_col
+            changes = _compare(
+                source,
+                previous,
+                on=spec.on,
+                compare=spec.compare,
+                same=False,
+                status_col=status_col,
+                md5=md5,
+            )._persist(preserve_hash=True)
+            if not _persisted_empty(changes):
+                changed.append(changes)
+            replay = changes.filter(
+                C(status_col) != CompareStatus.DELETED
+            ).select_except(status_col)
     retry = _build_source_retry_chain(result_dataset, source, spec, changes)
     if retry is not None:
         retry = retry._persist(preserve_hash=True, hash_salt=retry_salt)

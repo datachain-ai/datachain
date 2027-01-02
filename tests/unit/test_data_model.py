@@ -5,9 +5,9 @@ import pytest
 
 from datachain.lib.data_model import (
     DataModel,
-    compute_model_fingerprint,
     is_chain_type,
 )
+from tests.utils import compute_model_fingerprint
 
 pytestmark = pytest.mark.usefixtures("empty_model_store")
 

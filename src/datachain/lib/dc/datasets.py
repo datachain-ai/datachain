@@ -1,4 +1,5 @@
 from collections.abc import Mapping, Sequence
+from inspect import isclass
 from typing import TYPE_CHECKING, Any, get_origin, get_type_hints
 
 from datachain.catalog.catalog import is_namespace_local
@@ -25,6 +26,8 @@ from datachain.lib.settings import Settings
 from datachain.lib.signal_schema import SignalSchema
 from datachain.query import Session
 from datachain.query.dataset import DatasetQuery, DeltaSpec
+from datachain.query.schema_sql import schema_from_column_types
+from datachain.sql.types import String
 
 from .register import register_dataset  # noqa: F401
 from .utils import Sys, is_studio
@@ -44,7 +47,13 @@ def _reject_legacy_tags(
     """Queries read the discriminator as an arm name, so a dataset holding the
     numeric one answers isnone()/count() wrongly instead of failing.
     """
-    legacy = schema.legacy_tag_columns(column_types)
+    legacy = [
+        node.db_name
+        for root in schema.graph.tagged_roots
+        if (node := root.tag_node) is not None
+        and (stored := column_types.get(node.db_name)) is not None
+        and not issubclass(stored if isclass(stored) else type(stored), String)
+    ]
     if legacy:
         raise OutdatedDatasetFormatError(
             f"dataset {name!r} stores a numeric Optional[DataModel] discriminator "
@@ -59,13 +68,14 @@ def _read_query(
     from .datachain import DataChain
 
     assert query.name is not None
-    signals_schema = SignalSchema({"sys": Sys})
-    if query.feature_schema:
-        signals_schema |= SignalSchema.deserialize(query.feature_schema)
-    elif query.column_types:
-        signals_schema |= SignalSchema.from_column_types(query.column_types)
-
-    if delta:
+    signals_schema = (
+        SignalSchema.deserialize(query.feature_schema)
+        if query.feature_schema
+        else schema_from_column_types(query.column_types or {})
+    )
+    if not delta:
+        signals_schema = SignalSchema({"sys": Sys}) | signals_schema
+    else:
         signals_schema = signals_schema.clone_without_sys_signals()
 
     _reject_legacy_tags(query.name, signals_schema, query.column_types or {})

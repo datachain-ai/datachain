@@ -218,6 +218,16 @@ models whose field names are the same or a subset of one another, `datetime | st
 and a union as a dict key. Give such models a `kind: Literal["..."]` field to tell
 them apart. A collection as one of the types (`str | list[str]`) is not supported.
 
+## Signal and Column Names
+
+DataChain validates signal and field names upfront so schemas stay unambiguous and portable across DuckDB and ClickHouse:
+
+- **Reserved names**: `sys` and `_custom_types` are reserved for internal metadata and cannot be used as user-defined signal names.
+- **Reserved suffix**: names ending in `___type_tag` are reserved for union and optional model discriminators.
+- **No dots in top-level names**: `.` separates nested path segments (`file.path`, `sighting.pet.Cat.name`), so top-level signal names cannot contain `.`.
+- **No case-only leaf collisions**: two leaf columns in the same schema or model cannot differ only by ASCII letter case (for example, `id` and `ID`). This is enforced on both DuckDB and ClickHouse so datasets move cleanly between backends.
+- **Exact spelling**: `C("X")` does not find a column `x`, on either backend.
+
 ## Core Classes
 
 - **DataChain**: the core class for composing queries with 60+ methods

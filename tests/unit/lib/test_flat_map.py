@@ -790,13 +790,13 @@ def test_flat_map_checkpoint_resume(test_session_tmpfile, monkeypatch, keep_empt
     ("pos", "kw", "exc", "match"),
     [
         (False, {"File": _split}, CE, "conflicts with existing"),
-        (True, {"output": {"file.sub": str}}, CE, "conflicts with existing"),
+        (True, {"output": {"file.sub": str}}, CE, "dotted signal names"),
         (True, {"output": {"obj__X": str}}, CE, "conflicts with existing"),
         (False, {"sys__parent_id": _split}, CE, "reserved for system"),
-        (True, {"output": {"dup": str, "DUP": str}}, CE, "conflicts with"),
-        (True, {"output": {"dup__x": str, "dup__X": str}}, CE, "conflicts with"),
-        (True, {"output": {"box": Box, "box__A": str}}, CE, "conflicts with"),
-        (True, {"output": {"": str}}, CE, "Invalid output"),
+        (True, {"output": {"dup": str, "DUP": str}}, CE, "same export column"),
+        (True, {"output": {"dup__x": str, "dup__X": str}}, CE, "same export column"),
+        (True, {"output": {"box": Box, "box__A": str}}, CE, "same export column"),
+        (True, {"output": {"": str}}, CE, "cannot be empty"),
         (True, {"output": {" w": str}}, CE, "Invalid output"),
         (False, {"word": _split, "index": "ID"}, CE, "already exists"),
         (False, {"word": _split, "index": "WORD"}, CE, "conflicts with output"),
@@ -833,14 +833,13 @@ def test_flat_map_validation_errors(test_session, pos, kw, exc, match):
 def test_flat_map_type_tag_promotion_and_empty_chain(test_session):
     base = dc.read_values(n=[1], session=test_session)
     fn = lambda n: [(Box(a="a", b=n), "u")]  # noqa: E731
-    ok = base.flat_map(fn, output={"box": Box, "box___type_tag": str}, keep_empty=False)
-    assert ok.to_list() == [(1, Box(a="a", b=1), "u")]
     for out in (
         {"box": Box, "box___type_tag": str},
         {"box___TYPE_TAG": str, "box": Box},
     ):
-        with pytest.raises(CE, match="conflicts with"):
-            base.flat_map(fn, output=out, keep_empty=True)
+        for ke in (False, True):
+            with pytest.raises(CE, match="reserved '___type_tag'"):
+                base.flat_map(fn, output=out, keep_empty=ke)
 
     empty = dc.read_values(id=[], output={"id": int}, session=test_session)
     for ke in (False, True):

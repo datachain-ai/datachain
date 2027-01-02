@@ -32,10 +32,10 @@ from datachain.lib.arrow_native import (
     NativeScanSpec,
     hive_type_spec,
 )
+from datachain.lib.data_model import resolve_added_columns_origin
 from datachain.lib.file import File, FileChangedError
 from datachain.lib.parquet_urls import redact_url_secrets, resolve_http_access
 from datachain.lib.settings import NATIVE_SCAN_MODES, NativeScanMode, SettingsError
-from datachain.lib.signal_schema_compat import resolve_file_origin
 from datachain.query.pushdown import (
     _names_sys,
     build_request,
@@ -1093,7 +1093,7 @@ def _prepare_native_scan(
     )
     params = getattr(step.udf.inner, "params", None)
     file_type = params.values.get("file") if params is not None else None
-    file_origin = resolve_file_origin(file_type)
+    file_origin = resolve_added_columns_origin(file_type)
     read_md5 = file_origin is None or file_origin._inherits_added_field("md5")
     read_is_deleted = file_origin is None or file_origin._inherits_added_field(
         "is_deleted"

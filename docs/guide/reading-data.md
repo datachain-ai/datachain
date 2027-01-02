@@ -140,6 +140,8 @@ data = dc.read_csv(
 ).select("c", "a")
 ```
 
+If an input file contains a reserved top-level `sys` column, wrap the table under a model with `column="data"` or rename columns on read. If CSV, Parquet, or Lance columns differ only by ASCII case (such as `id` and `ID`), the reader keeps `id` and names the other one `c0_id`; pass positional `output=` for other names. For JSON keys like that, select the needed ones with `jmespath=` or a Pydantic `spec=` model.
+
 #### Parquet and Lance written by DataChain
 
 A Parquet or Lance file written by `to_parquet()` or `to_lance()` keeps its DataChain schema, so it reads back with the same signals and models. Values are read as stored: model validators, such as `File`'s, don't run on them. Use `.select()` to read only the signals you need:
@@ -473,7 +475,7 @@ def mean_signal_norm(group: dc.Hdf5Group) -> float:
 
 
 valid = groups.filter(
-    (dc.C("hdf5.num_steps") >= 100) & (dc.func.array.length("hdf5.issues") == 0)
+    dc.C("hdf5.num_steps") >= 100, dc.func.array.length("hdf5.issues") == 0
 )
 scored = valid.settings(parallel=8).map(norm=mean_signal_norm, params=["hdf5"])
 ```

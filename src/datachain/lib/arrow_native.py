@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Annotated, Any, get_args, get_origin
 from datachain.lib.data_model import is_chain_type
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.utils import normalize_col_names
+from datachain.query.schema_sql import schema_udf_spec
 from datachain.sql import types as dc_types
 
 if TYPE_CHECKING:
@@ -400,7 +401,7 @@ def _build_columns_and_hive(  # noqa: PLR0911
 
     from datachain.lib.arrow import _user_names, unwrap_optional
 
-    db_cols = SignalSchema(dict(data_out)).to_udf_spec()
+    db_cols = schema_udf_spec(SignalSchema(dict(data_out)))
     phys_names = set(phys.names)
     hive_names = set(full_schema.names) - phys_names
     user_names = _user_names(full_schema)
@@ -646,7 +647,7 @@ def plan_native_jsonl(  # noqa: PLR0911
     if reason := _jsonl_model_decline_reason(model):
         return None, (reason,)
 
-    db_cols = SignalSchema({col_name: model}).to_udf_spec()
+    db_cols = schema_udf_spec(SignalSchema({col_name: model}))
     columns: list[FileScanColumn] = []
     for fname, finfo in model.model_fields.items():
         if finfo.alias or finfo.validation_alias:

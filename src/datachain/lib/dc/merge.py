@@ -4,12 +4,18 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import sqlalchemy
 from sqlalchemy.sql.elements import ColumnClause
-from sqlalchemy.sql.visitors import replacement_traverse
+from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
+from datachain.error import DatasetMergeError, format_merge_col
 from datachain.func import base
-from datachain.lib.utils import DataChainParamsError
+from datachain.lib.schema.graph import (
+    SignalResolvingError,
+    extract_col_ref,
+    resolve_node,
+)
 from datachain.query.merge_validate import MergeValidation, flatten_keys
-from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr
+from datachain.query.schema import Column, ColumnExpr
+from datachain.query.schema_sql import node_column
 
 if TYPE_CHECKING:
     from .datachain import DataChain
@@ -164,45 +170,6 @@ def _validate_validated_keys(
             )
 
 
-def _get_merge_error_str(col: MergeColType) -> str:
-    if isinstance(col, str):
-        return col
-    if isinstance(col, Function):
-        return f"{col.name}()"
-    if isinstance(col, sqlalchemy.Column):
-        return col.name.replace(DEFAULT_DELIMITER, ".")
-    if isinstance(col, ColumnExpr) and hasattr(col, "name"):
-        return f"{col.name} expression"
-    return str(col)
-
-
-class DatasetMergeError(DataChainParamsError):
-    """Raised when merging two chains fails."""
-
-    def __init__(
-        self,
-        on: MergeColType | Sequence[MergeColType],
-        right_on: MergeColType | Sequence[MergeColType] | None,
-        msg: str,
-    ):
-        """Build the error from the merge keys and the failure reason."""
-
-        def _get_str(
-            on: MergeColType | Sequence[MergeColType],
-        ) -> str:
-            if isinstance(on, (str, Function, ColumnExpr)) or not isinstance(
-                on, Sequence
-            ):
-                return _get_merge_error_str(on)
-            return ", ".join([_get_merge_error_str(col) for col in on])
-
-        on_str = _get_str(on)
-        right_on_str = (
-            ", right_on='" + _get_str(right_on) + "'" if right_on is not None else ""
-        )
-        super().__init__(f"Merge error on='{on_str}'{right_on_str}: {msg}")
-
-
 def _rebind_merge_keys(
     keys: Sequence[MergeColType],
     old_table: Any,
@@ -214,10 +181,12 @@ def _rebind_merge_keys(
     def rebind(element, **_kwargs):
         if isinstance(element, ColumnClause) and element.table is old_table:
             try:
-                return new_ds.c(element.name)
+                return new_ds.c(
+                    element if isinstance(element, Column) else Column(element.name)
+                )
             except ValueError:
                 if errors is not None:
-                    errors.append(f"{_get_merge_error_str(element)} in right")
+                    errors.append(f"{format_merge_col(element)} in right")
                 column = sqlalchemy.column(element.name, element.type)
                 column.table = new_table
                 return column
@@ -265,9 +234,16 @@ def _prepare_merge_keys(
             right_keys = _rebind_merge_keys(right_keys, right_table, right_ds, errors)
     else:
         right_keys = _validate_merge_on(orig_on, right_ds, "on", orig_on, right_on)
-        right_keys = _rebind_merge_keys(
-            right_keys, left_ds._query.table, right_ds, errors
-        )
+        left_table = left_ds._query.table
+        right_keys = _rebind_merge_keys(right_keys, left_table, right_ds, errors)
+        # A key written only with right columns names the same key on the left.
+        on_keys = [
+            key
+            if not isinstance(key, ColumnExpr)
+            or any(getattr(n, "table", None) is left_table for n in iterate(key))
+            else _rebind_merge_keys([key], right_table, left_ds)[0]
+            for key in on_keys
+        ]
 
     def _resolve(
         ds: "DataChain",
@@ -275,11 +251,19 @@ def _prepare_merge_keys(
         side: str,
     ):
         try:
-            if isinstance(col, Function):
-                return ds.c(col.get_column())
-            return ds.c(col) if isinstance(col, (str, Column)) else col
-        except ValueError:
-            errors.append(f"{_get_merge_error_str(col)} in {side}")
+            if isinstance(col, (str, Column)):
+                raw = extract_col_ref(col)[0]
+                node = resolve_node(
+                    ds.signals_schema.graph, col, allow_tagged_root=False
+                )
+                if not node.is_leaf:
+                    raise DatasetMergeError(
+                        on_keys, right_on, f"Cannot merge on complex object '{raw}'"
+                    )
+                return node_column(node, table=ds._query.table)
+            return col
+        except SignalResolvingError as err:
+            errors.append(f"{format_merge_col(col)} in {side} ({err})")
             return None
 
     left_resolved = [_resolve(left_ds, left, "left") for left in on_keys]

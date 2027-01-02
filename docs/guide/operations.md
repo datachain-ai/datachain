@@ -160,6 +160,8 @@ chain.order_by("score", descending=True)
 
 Derived expressions in `group_by()` and `group_runs()` run in dependency order after aggregation (independent of keyword order), avoiding follow-up `.mutate()` stages and self-joins. Use `dc.func.safe_divide()` for portable float ratios. `having=` (on `group_by()` only) requires boolean predicates over output or partition columns with no direct aggregate calls; see [Conditional Aggregates and Rules](functions.md#conditional-aggregates-where) for the full list of supported `where=` aggregates and constraints.
 
+`partition_by` columns keep their signal structure and name: `"category"`, `dc.C("category")`, and `dc.C.category` all emit `category`, and nested paths like `"meta.category"` emit a partial `meta` model containing `category`. Computed `partition_by` expressions (such as `dc.func.path.file_ext("file.path")`) get generated names (`gr_0`, `gr_1`, ...) unless labeled with `.label("ext")` or created in `.mutate()` first.
+
 **Unnesting sequence columns (`unnest`)**: expand an existing list column without leaving the Query Engine. Pass `output=` to name the unnested column (required for nested fields like `"doc.tags"`), `index=` for a 0-based element index, and `keep_empty=True` to retain rows with empty or `None` sequences:
 
 ```python

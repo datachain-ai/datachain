@@ -1470,8 +1470,8 @@ def test_case_collision_save_raises_and_unnest_unicode_json_key(tmp_path):
 
     _, w, c, s = _make_duckdb_session(tmp_path)
     try:
-        # Case-insensitive column collision in stage_dataset_from_query raises
-        with pytest.raises(DataChainError, match="Duplicate column name"):
+        # Case-insensitive column collision raises DataChainError (rejected on mutate)
+        with pytest.raises(DataChainError, match="same export column"):
             dc.read_values(a=[1, 2], session=s).mutate(A=C("a") * 10).save(
                 "case_collision_ds"
             )
