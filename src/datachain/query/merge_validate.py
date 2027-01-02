@@ -7,7 +7,7 @@ from sqlalchemy.sql.elements import ColumnClause, ColumnElement
 from sqlalchemy.sql.selectable import TableClause
 
 from datachain.error import DatasetMergeError
-from datachain.func.conditional import _NanToNull
+from datachain.sql.functions.conditional import NanToNull as _NanToNull
 from datachain.sql.types import Float as DCFloat
 from datachain.utils import safe_closing
 

@@ -17,7 +17,8 @@ class datetime_to_string(GenericFunction):  # noqa: N801
 @compiles(datetime_to_string)
 def compile_datetime_to_string(element, compiler, **kwargs):
     (value,) = element.clauses.clauses
-    casted = sa_cast(value, String())
+    target = element.type if isinstance(element.type, String) else String()
+    casted = sa_cast(value, target)
     has_zero_fraction = (
         sa_func.substr(casted, sa_func.length(casted) - 6, 7) == ".000000"
     )

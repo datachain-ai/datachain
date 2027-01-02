@@ -6,6 +6,7 @@ from sqlalchemy.dialects import postgresql
 
 import datachain as dc
 from datachain import C, func
+from datachain.func.binder import ExprBinder
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.utils import DataChainParamsError
 from datachain.sql.duckdb import duckdb_dialect
@@ -325,11 +326,7 @@ def test_lag_lead_clickhouse_and_postgres_sql_compilation():
     fltc, fltsql = comp(func.lag("vf", 1, 0).over(w), lit=True)
     assert fltc.type.dc_nullable is False and "lagInFrame(vf, 1, 0.0)" in fltsql
     optc, optsql = comp(func.lag("opt", 1, C("v")).over(w))
-    assert (
-        optc.type.dc_nullable is True
-        and "lagInFrame(CAST(opt AS" in optsql
-        and ", 1, CAST(v AS" in optsql
-    )
+    assert optc.type.dc_nullable is True and "lagInFrame(opt, 1, CAST(v AS" in optsql
     _, bsql = comp(func.lead("raw", 1, b"end").over(w), lit=True)
     assert "leadInFrame(raw, 1, unhex('656e64'))" in bsql
     assert "CASE WHEN" in comp(func.sum("v").over(wp), d=_CH)[1].upper()
@@ -556,15 +553,15 @@ def test_window_ranking_no_frame_nulls_first_and_rejects_filter(test_session):
         }
     )
     assert (
-        func.lag("v", 0, sa.cast(sa.null(), sa.Integer))
-        .over(w)
-        .is_nullable_result(schema_extra)
+        ExprBinder(schema_extra).func_is_nullable(
+            func.lag("v", 0, sa.cast(sa.null(), sa.Integer)).over(w)
+        )
         is False
     )
     assert (
-        func.lag("v", 1, sa.cast(sa.null(), sa.Integer))
-        .over(w)
-        .is_nullable_result(schema_extra)
+        ExprBinder(schema_extra).func_is_nullable(
+            func.lag("v", 1, sa.cast(sa.null(), sa.Integer)).over(w)
+        )
         is True
     )
     assert func.lag("u", 1, ["hi", 4]).over(w).get_column(schema_extra) is not None

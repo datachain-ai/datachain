@@ -2,18 +2,15 @@ import pytest
 import sqlalchemy as sa
 
 from datachain import C, func
-from datachain.lib.dc.group_by import (
-    contains_aggregate,
-    extract_referenced_columns,
-    topo_layers,
-)
+from datachain.func.window import inspect_expr
+from datachain.lib.dc.group_by import topo_layers
 from datachain.lib.utils import DataChainParamsError
 
 
 def test_contains_aggregate():
     w = func.window(partition_by="task", order_by="score")
     assert all(
-        contains_aggregate(e)
+        inspect_expr(e)[0]
         for e in (
             func.count(),
             func.sum("x"),
@@ -26,7 +23,7 @@ def test_contains_aggregate():
         )
     )
     assert not any(
-        contains_aggregate(e)
+        inspect_expr(e)[0]
         for e in (
             C("a") - C("b"),
             C("a") / C("b"),
@@ -39,19 +36,17 @@ def test_contains_aggregate():
 
 
 def test_extract_referenced_columns():
-    assert extract_referenced_columns(C("v2") - C("v1")) == {"v1", "v2"}
+    assert inspect_expr(C("v2") - C("v1"))[2] == {"v1", "v2"}
     expr = func.case(
         (C("a") > 0, func.string.replace("meta.task", "_", "-")), else_=C("b")
     )
-    assert extract_referenced_columns(expr) == {"a", "meta__task", "b"}
-    assert extract_referenced_columns(func.literal("x")) == set()
-    assert extract_referenced_columns(sa.func.sum(C("x")).over()) == set()
-    assert extract_referenced_columns(
-        func.sum("score") + C("sib"), outside_aggregate_only=True
-    ) == {"sib"}
+    assert inspect_expr(expr)[2] == {"a", "meta__task", "b"}
+    assert inspect_expr(func.literal("x"))[2] == set()
+    assert inspect_expr(sa.func.sum(C("x")).over())[2] == set()
+    assert inspect_expr(func.sum("score") + C("sib"))[1] == {"sib"}
     cond = func.count(where=(C("v1") > 0) & (C("status") == "ok"))
-    assert extract_referenced_columns(cond) == {"v1", "status"}
-    assert extract_referenced_columns(cond, outside_aggregate_only=True) == set()
+    assert inspect_expr(cond)[2] == {"v1", "status"}
+    assert inspect_expr(cond)[1] == set()
 
 
 def test_topo_layers():

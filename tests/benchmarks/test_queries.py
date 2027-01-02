@@ -372,3 +372,15 @@ def test_diff_on_one_field_of_a_wide_model(benchmark, test_session):
         return new.diff(old, on="w.id", modified=False).count()
 
     assert benchmark(run) == 20
+
+
+def test_flat_multi_operand_mutate_schema_plan(benchmark, test_session):
+    chain = dc.read_values(x=[1, 2], session=test_session)
+    expr = C("x")
+    for _ in range(4095):
+        expr = expr + C("x")
+
+    def run():
+        return chain.mutate(total=expr).schema["total"]
+
+    assert benchmark(run) is int

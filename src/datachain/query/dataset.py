@@ -28,10 +28,8 @@ from sqlalchemy.sql.functions import count as sa_count
 from sqlalchemy.sql.selectable import (
     GenerativeSelect,
     Select,
-    SelectBase,
     TableClause,
 )
-from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
 # Resolve parent packages before their children to keep import-lock ordering consistent.
 from datachain import json
@@ -87,7 +85,14 @@ from datachain.progress import (
 from datachain.project import Project
 from datachain.query.merge_validate import MergeValidation
 from datachain.query.pushdown import _SYS, _names_sys, narrow_step
-from datachain.query.schema import DEFAULT_DELIMITER, C, ColumnExpr, bind_to_subquery
+from datachain.query.schema import (
+    DEFAULT_DELIMITER,
+    C,
+    ColumnExpr,
+    bind_to_subquery,
+    iter_expr_nodes,
+    map_sa_expr,
+)
 from datachain.query.schema_sql import added_field_expr, presence_predicate
 from datachain.query.session import Session
 from datachain.sql.functions.random import rand
@@ -106,6 +111,7 @@ if TYPE_CHECKING:
 
     import pyarrow as pa
     from sqlalchemy.sql.schema import Table
+    from sqlalchemy.sql.selectable import SelectBase
     from typing_extensions import ParamSpec
 
     from datachain.catalog import Catalog
@@ -221,11 +227,7 @@ def _bind_shared_names(cols: Iterable[Any], query: Select) -> tuple[Any, ...]:
     if not names and not types:
         return tuple(cols)
 
-    def bind(element, **_kwargs):
-        # A nested SELECT resolves names against its own FROM. Artificial for
-        # now: only hand-written SQLAlchemy puts one in these clauses.
-        if isinstance(element, SelectBase):
-            return element
+    def bind(element):
         if isinstance(element, C) and element.table is None:
             if (bound := names.get(element.name)) is not None:
                 return bound
@@ -237,9 +239,7 @@ def _bind_shared_names(cols: Iterable[Any], query: Select) -> tuple[Any, ...]:
         return None
 
     return tuple(
-        names.get(C(c).name, c)
-        if isinstance(c, str)
-        else replacement_traverse(c, {}, bind)
+        names.get(C(c).name, c) if isinstance(c, str) else map_sa_expr(c, bind)
         for c in cols
     )
 
@@ -2641,7 +2641,7 @@ class SQLUnion(Step):
 
 
 def _has_nondeterministic_query(query: Select) -> bool:
-    for elem in iterate(query):
+    for elem in iter_expr_nodes(query):
         if isinstance(elem, Select) and (
             elem._limit_clause is not None or elem._offset_clause is not None
         ):
@@ -2827,7 +2827,7 @@ class SQLJoin(Step):
         left_name = self.query1.table.name
         right_name = self.query2.table.name
 
-        def replace(element, **_kwargs):
+        def replace(element):
             if not isinstance(element, ColumnClause):
                 return None
 
@@ -2860,7 +2860,7 @@ class SQLJoin(Step):
                 f"Column {element.name} was not found in left or right part of the join"
             )
 
-        bound = replacement_traverse(exp, {}, replace)
+        bound = map_sa_expr(exp, replace)
         assert isinstance(bound, ColumnElement)
         return bound
 
@@ -3078,7 +3078,7 @@ def _expr_columns(exprs: Iterable[Any]) -> set[str] | None:
         if isinstance(expr, Function):
             expr = expr.get_column()
         count_star: set[int] = set()
-        for elem in iterate(expr):
+        for elem in iter_expr_nodes(expr):
             if isinstance(elem, sa_count):
                 # count(*) names no column.
                 count_star.update(

@@ -10,7 +10,7 @@ All functions are accessed through `dc.func` after `import datachain as dc`.
 
 ## Column Names and Values
 
-A string passed to a function is a column name: `dc.func.sum("price")`. In a comparison, strings and numbers are values; to compare with a column, use `dc.C("name")`:
+A string passed to a function is a dotted column path: `dc.func.sum("price")`, `dc.func.path.file_ext("file.path")`, or `dc.func.isnone("sighting.pet.Cat.name")`. To pass a literal string where a function expects column paths (such as `coalesce`), wrap it with `dc.func.literal("...")`. In a comparison, strings and numbers are values; to compare with a column, use `dc.C("name")`:
 
 ```python
 ext = dc.func.path.file_ext("file.path")
@@ -122,7 +122,7 @@ chain.mutate(
 - `rank()`: rank with gaps for ties
 - `dense_rank()`: rank without gaps
 - `row_number()`: sequential row number within partition
-- `first(col)`: first value in the window frame
+- `first(col)`: first value in the window frame (can return `None` when the first row's value is `None`; does not skip `None` values)
 - `lag(col, offset=1, default=None)`: value from `offset` rows before the current row in the partition
 - `lead(col, offset=1, default=None)`: value from `offset` rows after the current row in the partition
 - Standard aggregates (`count`, `sum`, `avg`, `min`, `max`) also support `.over(w)` for running and rolling totals
@@ -218,7 +218,11 @@ chain.mutate(
 
 ## Numeric / Bit Functions
 
+- `greatest(*args)`, `least(*args)`: row-wise maximum / minimum across columns or literals (mixing `int` and `float` widens the result to `float`)
 - `safe_divide(num, denom, default=None)`: returns a floating-point ratio, or `default` (default `None`) when `denom == 0` or either operand is missing
+- `%` with a column as the divisor returns `int | None`, because modulo by zero yields `None` (wrap with `dc.func.ifnone(..., 0)` if you want a non-nullable `int`)
+- `//` with a column as the divisor is also typed `int | None`; division by zero yields `None` locally (DuckDB) but fails on ClickHouse — guard portably with `dc.func.ifelse(dc.C("b") != 0, dc.C("a") // dc.C("b"), 0)`, and wrap that in `dc.func.ifnone(..., 0)` if you need a non-nullable `int`
+- Unlike in Python, `//` and `%` round toward zero: `-7 // 2` is `-3` and `-7 % 2` is `-1`
 - `bit_and(col_a, col_b)`, `bit_or`, `bit_xor`: bitwise operations
 - `bit_hamming_distance(col_a, col_b)`: Hamming distance between bit vectors
 

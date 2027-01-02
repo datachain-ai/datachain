@@ -4,7 +4,7 @@ from typing import Any
 from datachain.query.schema import Column
 from datachain.sql.functions import array
 
-from .func import Func
+from .func import Func, _split_func_args
 
 
 def cosine_distance(*args: str | Column | Func | Sequence) -> Func:
@@ -41,12 +41,7 @@ def cosine_distance(*args: str | Column | Func | Sequence) -> Func:
         - Ensure both vectors have the same number of elements.
         - The result column will always be of type float.
     """
-    cols, func_args = [], []
-    for arg in args:
-        if isinstance(arg, (str, Column, Func)):
-            cols.append(arg)
-        else:
-            func_args.append(list(arg))
+    cols, func_args = _split_func_args(*args, literal_fn=list)
 
     if len(cols) + len(func_args) != 2:
         raise ValueError("cosine_distance() requires exactly two arguments")
@@ -94,12 +89,7 @@ def euclidean_distance(*args: str | Column | Func | Sequence) -> Func:
         - Ensure both vectors have the same number of elements.
         - The result column will always be of type float.
     """
-    cols, func_args = [], []
-    for arg in args:
-        if isinstance(arg, (str, Column, Func)):
-            cols.append(arg)
-        else:
-            func_args.append(list(arg))
+    cols, func_args = _split_func_args(*args, literal_fn=list)
 
     if len(cols) + len(func_args) != 2:
         raise ValueError("euclidean_distance() requires exactly two arguments")
@@ -141,12 +131,7 @@ def length(arg: str | Column | Func | Sequence) -> Func:
     Notes:
         - The result column will always be of type int.
     """
-    if isinstance(arg, (str, Column, Func)):
-        cols = [arg]
-        args = None
-    else:
-        cols = None
-        args = [arg]
+    cols, args = _split_func_args(arg)
 
     return Func("length", inner=array.length, cols=cols, args=args, result_type=int)
 
@@ -185,12 +170,7 @@ def contains(arr: str | Column | Func | Sequence, elem: Any) -> Func:
         is_json = type(elem) in [list, dict]
         return array.contains(arg, elem, is_json)
 
-    if isinstance(arr, (str, Column, Func)):
-        cols = [arr]
-        args = None
-    else:
-        cols = None
-        args = [arr]
+    cols, args = _split_func_args(arr)
 
     return Func("contains", inner=inner, cols=cols, args=args, result_type=int)
 
@@ -253,12 +233,7 @@ def slice(
         # if not an array or array is empty, return list[str] as default type
         return list[str]
 
-    if isinstance(arr, (str, Column, Func)):
-        cols = [arr]
-        args = None
-    else:
-        cols = None
-        args = [arr]
+    cols, args = _split_func_args(arr)
 
     return Func(
         "slice",
@@ -305,12 +280,7 @@ def join(
     def inner(arg):
         return array.join(arg, sep)
 
-    if isinstance(arr, (str, Column, Func)):
-        cols = [arr]
-        args = None
-    else:
-        cols = None
-        args = [arr]
+    cols, args = _split_func_args(arr)
 
     return Func(
         "join",
@@ -328,8 +298,8 @@ def get_element(arg: str | Column | Func | Sequence, index: int) -> Func:
 
     Uses 0-based indexing. Negative indices count from the end of the array
     (e.g., -1 is the last element, -2 is second-to-last). If the index is
-    out of bounds in either direction, returns the column's default value
-    (typically None).
+    out of bounds in either direction, returns ``None`` (so scalar element
+    results are typed as ``Optional[T]``).
 
     Args:
         arg (str | Column | Func | Sequence): Array to get the element from.
@@ -355,10 +325,10 @@ def get_element(arg: str | Column | Func | Sequence, index: int) -> Func:
         ```
 
     Notes:
-        - The result column will always be the same type as the elements of the array.
-        - Out-of-bounds access (e.g., index 10 on a 3-element array, or -4 on a
-          3-element array) returns the column's default value rather than raising
-          an error.
+        - For scalar element types ``T``, the result column is ``T | None`` so
+          out-of-bounds access returns ``None`` consistently across backends
+          rather than raising an error or coercing to a dialect default.
+        - Nested array elements keep their non-optional ``list[...]`` SQL type.
     """
 
     def type_from_args(arr, _):
@@ -369,15 +339,8 @@ def get_element(arg: str | Column | Func | Sequence, index: int) -> Func:
                 return str  # if the array is empty, return str as default type
         return None
 
-    cols: str | Column | Func | Sequence | None
-    args: str | Column | Func | Sequence | int
-
-    if isinstance(arg, (str, Column, Func)):
-        cols = [arg]
-        args = [index]
-    else:
-        cols = None
-        args = [arg, index]
+    cols, args = _split_func_args(arg)
+    args.append(index)
 
     return Func(
         "get_element",
@@ -385,6 +348,7 @@ def get_element(arg: str | Column | Func | Sequence, index: int) -> Func:
         cols=cols,
         args=args,
         from_array=True,
+        nullable=True,
         type_from_args=type_from_args,
     )
 
@@ -416,12 +380,7 @@ def sip_hash_64(arg: str | Column | Func | Sequence) -> Func:
         - This function is only available for the ClickHouse warehouse.
         - The result column will always be of type int.
     """
-    if isinstance(arg, (str, Column, Func)):
-        cols = [arg]
-        args = None
-    else:
-        cols = None
-        args = [arg]
+    cols, args = _split_func_args(arg)
 
     return Func(
         "sip_hash_64", inner=array.sip_hash_64, cols=cols, args=args, result_type=int
