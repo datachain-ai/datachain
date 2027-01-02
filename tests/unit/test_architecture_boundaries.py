@@ -99,7 +99,7 @@ IMPORT_RULES: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = [
     ),
     (
         "L2/L3 schema bridges",
-        ("query/schema_sql.py",),
+        ("query/schema_sql.py", "query/file_export.py"),
         (
             "datachain.func",
             "datachain.query.dataset",
@@ -136,6 +136,11 @@ IMPORT_RULES: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = [
         "group_by L4",
         ("lib/dc/group_by.py",),
         ("sqlalchemy",),
+    ),
+    (
+        "to_storage L4",
+        ("lib/dc/to_storage.py",),
+        ("sqlalchemy", "datachain.sql"),
     ),
 ]
 
@@ -311,6 +316,7 @@ def test_schema_package_has_no_import_cycles() -> None:
         "datachain.func",
         "datachain.sql.sa_compat",
         "datachain.query.merge_validate",
+        "datachain.query.file_export",
         "datachain.data_storage.codec",
     )
     bad_cycles = [c for c in sccs if any(_matches(m, protected) for m in c)]

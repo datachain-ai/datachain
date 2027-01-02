@@ -3762,7 +3762,7 @@ class DataChain:
     def to_storage(
         self,
         output: str | os.PathLike[str],
-        signal: str = "file",
+        signal: str | Column = "file",
         placement: FileExportPlacement | None = None,
         link_type: Literal["copy", "symlink"] = "copy",
         num_threads: int | None = EXPORT_FILES_MAX_THREADS,
