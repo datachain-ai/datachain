@@ -42,7 +42,7 @@ from datachain.checkpoint_event import (
     CheckpointEventType,
     CheckpointStepType,
 )
-from datachain.data_storage import JobQueryType, JobStatus
+from datachain.data_storage.metastore.job import JobQueryType, JobStatus
 from datachain.data_storage.serializer import Serializable
 from datachain.dataset import (
     SESSION_DATASET_PREFIX,
@@ -355,6 +355,11 @@ class AbstractMetastore(ABC, Serializable):
         Deletes one single dataset version.
         If it was last version, it removes dataset completely.
         """
+
+    def get_all_dataset_version_ids(self) -> set[int] | None:
+        """Return all dataset version IDs present in the metastore regardless of status,
+        or ``None`` if the metastore cannot enumerate them."""
+        return None
 
     @abstractmethod
     def get_dataset_versions_to_clean(
@@ -866,6 +871,14 @@ class AbstractMetastore(ABC, Serializable):
     @abstractmethod
     def list_jobs_by_ids(self, ids: list[str]) -> Iterator[Job]:
         """Lists jobs by ids."""
+
+    def has_active_jobs_in_run_group(self, run_group_id: str) -> bool:
+        """Return True if any non-finished job exists in ``run_group_id``."""
+        return True
+
+    def list_job_ids_by_run_group(self, run_group_id: str) -> list[str]:
+        """Return all job IDs belonging to ``run_group_id``."""
+        return []
 
     @abstractmethod
     def create_job(
@@ -1459,7 +1472,10 @@ class AbstractDBMetastore(AbstractMetastore):
         try:
             namespace = self.get_namespace(namespace_name)
         except NamespaceNotFoundError:
-            namespace = self.create_namespace(namespace_name, validate=validate)
+            namespace = self.create_namespace(
+                namespace_name,
+                validate=validate and namespace_name != self.default_namespace_name,
+            )
 
         query = self._projects_insert().values(
             namespace_id=namespace.id,
@@ -1508,6 +1524,11 @@ class AbstractDBMetastore(AbstractMetastore):
         rows = list(self.db.execute(query))
         if not rows:
             if create:
+                if (
+                    namespace_name == self.default_namespace_name
+                    and name != self.default_project_name
+                ):
+                    _ = self.default_project
                 return self.create_project(namespace_name, name, validate=validate)
             raise ProjectNotFoundError(
                 f"Project {name} in namespace {namespace_name} not found."
@@ -2349,6 +2370,12 @@ class AbstractDBMetastore(AbstractMetastore):
                 results.append((dataset, dataset.all_versions[0].version))
         return results
 
+    def get_all_dataset_version_ids(self) -> set[int] | None:
+        if not self.db.has_table(self._datasets_versions.name):
+            return None
+        query = self._datasets_versions_select(self._datasets_versions.c.id)
+        return {int(row[0]) for row in self.db.execute(query)}
+
     def get_dataset_versions_to_clean(
         self, job_id: str | None = None
     ) -> list[tuple[DatasetRecord, str]]:
@@ -2933,6 +2960,23 @@ class AbstractDBMetastore(AbstractMetastore):
         query = self._jobs_query().where(self._jobs.c.id.in_(ids))
         yield from self._parse_jobs(self.db.execute(query))
 
+    def has_active_jobs_in_run_group(self, run_group_id: str) -> bool:
+        """Return True if any non-finished job exists in ``run_group_id``."""
+        query = (
+            self._jobs_select(f.count(self._jobs.c.id))
+            .where(self._jobs.c.run_group_id == run_group_id)
+            .where(~self._jobs.c.status.in_(JobStatus.finished()))
+        )
+        rows = list(self.db.execute(query))
+        return bool(rows and rows[0][0] > 0)
+
+    def list_job_ids_by_run_group(self, run_group_id: str) -> list[str]:
+        """Return all job IDs belonging to ``run_group_id``."""
+        query = self._jobs_select(self._jobs.c.id).where(
+            self._jobs.c.run_group_id == run_group_id
+        )
+        return [str(r[0]) for r in self.db.execute(query)]
+
     def get_last_job_by_name(
         self, name: str, is_remote_execution: bool = False
     ) -> "Job | None":
@@ -3025,7 +3069,7 @@ class AbstractDBMetastore(AbstractMetastore):
             .where(
                 and_(
                     self._jobs.c.run_group_id == run_group_id,
-                    self._checkpoints.c.status != CheckpointStatus.DELETED,
+                    self._checkpoints.c.status == CheckpointStatus.ACTIVE,
                     self._checkpoints.c.created_at >= ttl_threshold,
                 )
             )
@@ -3612,7 +3656,8 @@ class AbstractDBMetastore(AbstractMetastore):
         inactive_group_ids = [
             gid
             for gid in run_group_ids
-            if not self._has_active_checkpoints_in_run_group(gid, ttl_threshold)
+            if not self.has_active_jobs_in_run_group(gid)
+            and not self._has_active_checkpoints_in_run_group(gid, ttl_threshold)
         ]
 
         return checkpoints, inactive_group_ids

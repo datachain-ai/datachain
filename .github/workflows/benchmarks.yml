@@ -4,7 +4,7 @@ on:
   schedule:
     - cron: '0 0 * * *'
   pull_request:
-    types: [opened, reopened, labeled, synchronize]
+    types: [opened, reopened, labeled, synchronize, ready_for_review, converted_to_draft]
   workflow_dispatch:
 
 env:
@@ -16,6 +16,7 @@ concurrency:
 
 jobs:
   run:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1

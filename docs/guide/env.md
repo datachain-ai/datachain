@@ -4,7 +4,13 @@ List of environment variables used to configure DataChain behavior.
 
 ### Project files
 
-DataChain keeps its local database, configuration and downloaded-file cache in a `.datachain` directory. Inside a Git repository, it uses the nearest `.datachain` with a `db` or `config` file between the current directory and the repository root. If none exists, it creates `.datachain` at the repository root. Outside Git, it uses the current directory. Worktrees and submodules follow the same rule. A Git repository in your home directory follows this rule too: subdirectories share its state unless they have their own `.datachain` with a `db` or `config` file, or their own Git repository.
+DataChain keeps its local state, configuration and downloaded-file cache in a `.datachain` directory:
+
+- `.datachain/db` – SQLite metastore (dataset versions, schemas, jobs).
+- `.datachain/datasets/v_<version_id>_<uuid>.parquet` – immutable standard Parquet files (ZSTD-compressed for smaller disk size, readable by DuckDB, Polars, Pandas, and PyArrow) for saved dataset versions, queried lazily by in-memory DuckDB.
+- `.datachain/checkpoints/<hash>.duckdb` – local UDF checkpoints (when used).
+
+Inside a Git repository, it uses the nearest `.datachain` with a `db` or `config` file between the current directory and the repository root. If none exists, it creates `.datachain` at the repository root. Outside Git, it uses the current directory. Worktrees and submodules follow the same rule. A Git repository in your home directory follows this rule too: subdirectories share its state unless they have their own `.datachain` with a `db` or `config` file, or their own Git repository.
 
 To choose a different directory, set `DATACHAIN_DIR` or `DATACHAIN_ROOT_DIR` (see below). Local configuration, the database and the default cache and temporary directories follow that choice.
 
@@ -35,6 +41,13 @@ To choose a different directory, set `DATACHAIN_DIR` or `DATACHAIN_ROOT_DIR` (se
 - `DATACHAIN_UDF_TASKS_PER_WORKER` – Most tasks a Python operation is split into for each worker it asks for in a Studio job (default: 4).
 
 See [Scaling and Performance](scaling.md) for how processes, workers and tasks work together.
+
+### DuckDB and Parquet
+
+- `DATACHAIN_DUCKDB_MEMORY_LIMIT` – Overrides the in-memory DuckDB memory limit (e.g., `4GB`, `512MB`). Defaults to half of the available memory, which is the smaller of host RAM and the container cgroup limit. The limit applies to DuckDB's buffers, not to the whole Python process: Python transforms and UDFs allocate memory outside DuckDB, so lowering this limit only bounds DuckDB's own buffer pool.
+- `DATACHAIN_DUCKDB_THREADS` – Overrides the number of threads used by in-memory DuckDB (positive integer). Defaults to DuckDB auto-detection.
+- `DATACHAIN_NATIVE_SCAN` – Controls warehouse-native file I/O (Parquet, CSV, JSONL): `auto` (default, falls back to Python), `off`, or `require` (raise `NativeScanDeclined`). Overridden by `.settings(native_scan=...)`.
+- `DATACHAIN_DUCKDB_HTTPFS` – Controls DuckDB's `httpfs` extension for remote S3/GCS/HTTPS direct reads (Parquet, CSV, JSONL): `auto` (default, loads if already installed without downloading and falls back to Python with a warning if unavailable), `install` (installs and loads), or `off` (disables remote native reads silently).
 
 ### Checkpoints
 

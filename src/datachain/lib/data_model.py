@@ -257,8 +257,7 @@ def unwrap_optional(t: Any) -> tuple[Any, bool]:
 
 
 # Scalars whose Optional form maps to a nullable column, so None round-trips as a
-# real NULL. SQLite stores NaN as NULL, so a stored NaN reads back as None there
-# (the other backends keep them distinct); None itself is consistent everywhere.
+# real NULL on every backend.
 NULLABLE_SCALARS: "tuple[type, ...]" = (int, float, str, bool, bytes, datetime)
 
 

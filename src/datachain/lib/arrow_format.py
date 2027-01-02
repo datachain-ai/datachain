@@ -15,6 +15,7 @@ import pyarrow.compute as pc
 
 from datachain import json
 from datachain.data_storage.codec import to_json_text
+from datachain.lib.arrow_io import sql_scalar_to_arrow
 from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.data_model import (
     TYPE_TAG_FIELD,
@@ -29,7 +30,7 @@ from datachain.lib.file import File
 from datachain.lib.model_store import ModelStore
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.utils import normalize_col_names
-from datachain.sql.types import Array, Binary, Boolean, DateTime, Float, Int64, String
+from datachain.sql.types import Array
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
@@ -212,17 +213,6 @@ def _storage(column: pa.Array) -> pa.Array:
     return column.storage if isinstance(column.type, pa.BaseExtensionType) else column
 
 
-# The SQL types of the signals' Python types, see `python_to_sql`.
-_ARROW_TYPES: dict[Any, pa.DataType] = {
-    String: pa.string(),
-    Boolean: pa.bool_(),
-    Int64: pa.int64(),
-    Float: pa.float64(),
-    DateTime: pa.timestamp("us", tz="UTC"),
-    Binary: pa.binary(),
-}
-
-
 def _arrow_type(sql_type: Any) -> pa.DataType:
     """The Arrow type a column of this SQL type is written as. A column holding
     JSON at any depth, or of a type with no Arrow type here, is JSON text, which
@@ -230,8 +220,7 @@ def _arrow_type(sql_type: Any) -> pa.DataType:
     if isinstance(sql_type, Array):
         item = _arrow_type(sql_type.item_type)
         return item if isinstance(item, pa.JsonType) else pa.list_(item)
-    key = sql_type if isinstance(sql_type, type) else type(sql_type)
-    return _ARROW_TYPES.get(key, pa.json_())
+    return sql_scalar_to_arrow(sql_type, sized=False) or pa.json_()
 
 
 def _model_struct_type(model: type["BaseModel"]) -> pa.DataType:
@@ -295,6 +284,16 @@ def parquet_schema(
         if not has_subtree
     ]
     return pa.schema(fields)
+
+
+def file_size_columns(signal_schema: SignalSchema, pa_schema: pa.Schema) -> list[str]:
+    """Return dotted ``<file_signal>.size`` column names present as integer columns."""
+    return [
+        col
+        for signal in signal_schema.get_signals(File)
+        if (col := f"{signal}.size") in pa_schema.names
+        and pa.types.is_integer(pa_schema.field(col).type)
+    ]
 
 
 def has_struct(arrow_type: pa.DataType) -> bool:

@@ -2,6 +2,7 @@ name: Studio Tests
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   merge_group:
   workflow_dispatch:
 
@@ -15,7 +16,7 @@ concurrency:
 
 jobs:
   studio:
-    if: '!github.event.pull_request.head.repo.fork'
+    if: '!github.event.pull_request.head.repo.fork && !github.event.pull_request.draft'
     permissions:
       contents: read
       pull-requests: read
@@ -24,7 +25,7 @@ jobs:
     strategy:
       matrix:
         pyv: ['3.13']
-        group: [1, 2, 3, 4, 5, 6, 7, 8]
+        group: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     services:
       postgres:
         image: postgres:16.3
@@ -37,7 +38,7 @@ jobs:
         options: >-
           --add-host=host.docker.internal:host-gateway
       clickhouse:
-        image: clickhouse/clickhouse-server:25.8
+        image: clickhouse/clickhouse-server:26.10
         ports:
           - 8123:8123
           - 9010:9000
@@ -171,7 +172,7 @@ jobs:
           PYTHONPATH="$(pwd)/..:${PYTHONPATH}"
           pytest
           --config-file=pyproject.toml -rs
-          --splits=8 --group=${{ matrix.group }} --durations-path=../.github/.test_durations
+          --splits=16 --group=${{ matrix.group }} --durations-path=../.github/.test_durations
           --splitting-algorithm=least_duration
           --benchmark-skip
           tests ../datachain/tests

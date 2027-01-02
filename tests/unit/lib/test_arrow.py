@@ -695,7 +695,6 @@ def test_tabular_load_uses_native_arrow(tmp_path, test_session_tmpfile, format, 
         ] == frame.head(3).to_dict("records")
 
 
-@skip_if_not_sqlite  # includes SQLite's PRAGMA integrity_check
 def test_read_parquet_with_parallel_keeps_every_row(tmp_path, test_session_tmpfile):
     for i in range(8):
         pq.write_table(
@@ -708,8 +707,6 @@ def test_read_parquet_with_parallel_keeps_every_row(tmp_path, test_session_tmpfi
         settings={"parallel": 2},
     ).save("parallel_arrow")
     assert result.order_by("n").to_values("n") == list(range(1600))
-    db = test_session_tmpfile.catalog.warehouse.db
-    assert db.execute_str("PRAGMA integrity_check").fetchall() == [("ok",)]
 
 
 @pytest.mark.parametrize("prefetch_max_size", [1, 8 * 1024 * 1024])
@@ -729,7 +726,7 @@ def test_filtered_parquet_prefetch(
     rows = (
         dc.read_parquet(
             f"{http_server}/filtered.parquet",
-            settings={"prefetch": 1, "cache": cache},
+            settings={"prefetch": 1, "cache": cache, "native_scan": "off"},
             session=test_session,
         )
         .filter(dc.C("a") == 2)
@@ -794,6 +791,7 @@ def test_parquet_column_ranges():
 
 @pytest.fixture
 def http_requests(monkeypatch):
+    monkeypatch.setenv("DATACHAIN_NATIVE_SCAN", "off")
     calls: list[tuple[str, int, int]] = []
     orig = HTTPFile._fetch_range
 
@@ -894,7 +892,7 @@ def test_read_parquet_columns_shares_byte_budget_across_prefetched_files(
     )
     chain = dc.read_parquet(
         urls,
-        settings={"prefetch": 1},
+        settings={"prefetch": 1, "native_scan": "off"},
         session=test_session,
     ).select("a")
     http_requests.clear()
@@ -977,7 +975,7 @@ def test_read_parquet_columns_releases_budget_on_failed_range_fetch(
     monkeypatch.setattr(parquet_ranges, "PARQUET_RANGE_MAX_BYTES", file_size)
     chain = dc.read_parquet(
         urls,
-        settings={"prefetch": 1},
+        settings={"prefetch": 1, "native_scan": "off"},
         session=test_session,
     ).select("a")
     orig_fetch = HTTPFile._fetch_range
@@ -1342,7 +1340,9 @@ def test_save_after_failed_save_does_not_parse_file_again(
 ):
     path = tmp_path / "data.parquet"
     pq.write_table(pa.table({"n": [1, 2, 3]}), path)
-    chain = dc.read_parquet(path.as_uri(), session=test_session)
+    chain = dc.read_parquet(
+        path.as_uri(), session=test_session, settings={"native_scan": "off"}
+    )
     process = mocker.spy(ArrowGenerator, "process")
 
     # Failure in create_dataset or _dependency_records preserves the UDF
@@ -1373,7 +1373,9 @@ def test_second_save_of_same_chain_does_not_parse_file_again(
 ):
     path = tmp_path / "data.parquet"
     pq.write_table(pa.table({"n": [1, 2, 3]}), path)
-    chain = dc.read_parquet(path.as_uri(), session=test_session)
+    chain = dc.read_parquet(
+        path.as_uri(), session=test_session, settings={"native_scan": "off"}
+    )
     process = mocker.spy(ArrowGenerator, "process")
 
     ds1 = chain.save("ds1")

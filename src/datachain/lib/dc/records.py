@@ -1,12 +1,18 @@
+import contextlib
 import hashlib
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any, cast
 
 import sqlalchemy
 
 from datachain.error import RowEncodeError
 from datachain.lib.convert.flatten import classify_field, flatten_value, union_layout
-from datachain.lib.data_model import DataType, is_chain_type, validate_chain_type
+from datachain.lib.data_model import (
+    DataType,
+    dict_to_data_model,
+    is_chain_type,
+    validate_chain_type,
+)
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.udf import output_value_error
 from datachain.lib.utils import (
@@ -17,6 +23,7 @@ from datachain.query import Session
 from datachain.query.schema import DEFAULT_DELIMITER
 
 if TYPE_CHECKING:
+    import pyarrow as pa
     from typing_extensions import ParamSpec
 
     from .datachain import DataChain
@@ -88,23 +95,7 @@ def _content_hash(
     return h.hexdigest()
 
 
-def create_records_dataset(
-    flat_records: Iterable[dict],
-    schema: dict[str, DataType],
-    content_hash: str | None,
-    session: Session | None = None,
-    settings: dict | None = None,
-    in_memory: bool = False,
-) -> "DataChain":
-    """Create a temp dataset from pre-flattened records with caller-supplied
-    ``content_hash``. Pass ``content_hash=None`` to anchor identity on UUID
-    only (used by ``read_values`` to opt out of content-derived hashing).
-    """
-    from .datasets import read_dataset
-
-    session = Session.get(session, in_memory=in_memory)
-    catalog = session.catalog
-
+def _validate_schema(schema: dict[str, DataType]) -> None:
     for signal, anno in schema.items():
         validate_chain_type(anno)
         if not is_chain_type(anno):
@@ -112,6 +103,25 @@ def create_records_dataset(
                 f"schema type '{getattr(anno, '__name__', anno)}' of signal"
                 f" {signal!r} is not supported"
             )
+
+
+def _create_temp_dataset(
+    schema: dict[str, DataType],
+    content_hash: str | None,
+    populate: Callable[
+        [Any, Any, list[sqlalchemy.Column], str, str, SignalSchema], None
+    ],
+    *,
+    session: Session | None = None,
+    settings: dict | None = None,
+    in_memory: bool = False,
+) -> "DataChain":
+    from .datasets import read_dataset
+
+    session = Session.get(session, in_memory=in_memory)
+    catalog = session.catalog
+
+    _validate_schema(schema)
 
     name = session.generate_temp_dataset_name()
     signal_schema = SignalSchema(schema)
@@ -129,38 +139,160 @@ def create_records_dataset(
     )
 
     warehouse = catalog.warehouse
-
-    # Create the rows table (create_dataset only creates metadata).
     assert len(dsr.versions) == 1
-    dataset_version = dsr.versions[0].version
+    version = dsr.versions[0]
+    dataset_version = version.version
     table_name = warehouse.dataset_table_name(dsr, dataset_version)
-    warehouse.create_dataset_rows_table(table_name, columns=columns)
 
-    dr = warehouse.dataset_rows(dsr)
-    table = dr.get_table()
-
-    names = [c.name for c in columns]
-    known = set(names) | {c.name for c in warehouse.dataset_row_cls.sys_columns()}
-
-    def _row(record: dict) -> tuple:
-        if extra := record.keys() - known:
-            raise DataChainParamsError(
-                f"Unexpected keys in record: {', '.join(sorted(extra))}"
-            )
-        return tuple(record.get(name) for name in names)
-
-    codec = warehouse.row_codec(columns)
     try:
-        warehouse.insert_stored_rows(
-            table, names, map(codec.encode, map(_row, flat_records))
+        populate(
+            warehouse, version, columns, table_name, dataset_version, signal_schema
         )
-    except RowEncodeError as e:
-        raise output_value_error(e, names, signal_schema) from e.__cause__
-
-    # Finalize warehouse-derived metadata before marking the version COMPLETE.
-    catalog.complete_dataset_version(dsr, dataset_version)
+        catalog.complete_dataset_version(dsr, dataset_version)
+    except BaseException:
+        with contextlib.suppress(Exception):
+            catalog.release_reservation(dsr, dataset_version, version.job_id)
+        raise
 
     return read_dataset(name=dsr.full_name, session=session, settings=settings)
+
+
+def create_records_dataset(
+    flat_records: Iterable[dict],
+    schema: dict[str, DataType],
+    content_hash: str | None,
+    session: Session | None = None,
+    settings: dict | None = None,
+    in_memory: bool = False,
+) -> "DataChain":
+    """Create a temp dataset from pre-flattened records with caller-supplied
+    ``content_hash``. Pass ``content_hash=None`` to anchor identity on UUID
+    only (used by ``read_values`` to opt out of content-derived hashing).
+    """
+
+    def _populate(
+        warehouse: Any,
+        version: Any,
+        columns: list[sqlalchemy.Column],
+        table_name: str,
+        _dataset_version: str,
+        signal_schema: SignalSchema,
+    ) -> None:
+        staging_name = f"{table_name}__{version.uuid[:8]}"
+        names = [c.name for c in columns]
+        known = set(names) | {c.name for c in warehouse.dataset_row_cls.sys_columns()}
+
+        def _row(record: dict) -> tuple:
+            if extra := record.keys() - known:
+                raise DataChainParamsError(
+                    f"Unexpected keys in record: {', '.join(sorted(extra))}"
+                )
+            return tuple(record.get(name) for name in names)
+
+        codec = warehouse.row_codec(columns)
+        staging_table = None
+        try:
+            staging_table = warehouse.create_dataset_rows_table(
+                staging_name, columns=columns
+            )
+            warehouse.insert_stored_rows(
+                staging_table, names, map(codec.encode, map(_row, flat_records))
+            )
+            warehouse.rename_table(staging_table, table_name)
+        except BaseException as exc:
+            if staging_table is not None:
+                with contextlib.suppress(Exception):
+                    warehouse.drop_table(staging_table, if_exists=True)
+            if isinstance(exc, RowEncodeError):
+                raise output_value_error(exc, names, signal_schema) from exc.__cause__
+            raise
+
+    return _create_temp_dataset(
+        schema,
+        content_hash,
+        _populate,
+        session=session,
+        settings=settings,
+        in_memory=in_memory,
+    )
+
+
+def create_arrow_dataset(
+    arrow_table: "pa.Table",
+    schema: dict[str, DataType],
+    *,
+    session: Session | None = None,
+    settings: dict | None = None,
+    in_memory: bool = False,
+) -> "DataChain":
+    """Create a temp dataset directly from a PyArrow Table on warehouses with
+    native Arrow ingestion (bypassing Python UDFs and row-by-row encoding).
+    """
+
+    def _populate(
+        warehouse: Any,
+        _version: Any,
+        columns: list[sqlalchemy.Column],
+        table_name: str,
+        _dataset_version: str,
+        _signal_schema: SignalSchema,
+    ) -> None:
+        try:
+            warehouse.create_dataset_from_arrow(table_name, columns, arrow_table)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                warehouse.drop_table(table_name, if_exists=True)
+            raise
+
+    return _create_temp_dataset(
+        schema,
+        None,
+        _populate,
+        session=session,
+        settings=settings,
+        in_memory=in_memory,
+    )
+
+
+def maybe_create_arrow_dataset(
+    build: Callable[[], "tuple[pa.Table, dict[str, DataType]] | None"],
+    *,
+    column: str = "",
+    session: Session | None = None,
+    settings: dict | None = None,
+    in_memory: bool = False,
+) -> "DataChain | None":
+    """Check warehouse Arrow ingestion support, build the Arrow table, wrap
+    optional ``column`` nesting, guard against sys column collisions, and
+    ingest directly. Returns ``None`` to fall back.
+    """
+    session_obj = Session.get(session, in_memory=in_memory)
+    if not session_obj.catalog.warehouse.supports_arrow_ingestion:
+        return None
+    if (built := build()) is None:
+        return None
+    arrow_table, output = built
+    sys_names = {
+        c.name for c in session_obj.catalog.warehouse.dataset_row_cls.sys_columns()
+    }
+    schema: dict[str, DataType] = output
+    if column:
+        schema = {column: dict_to_data_model(column, output)}
+        db_names = cast("list[str]", SignalSchema(schema).db_signals())
+        if len(db_names) != arrow_table.num_columns or (sys_names & set(db_names)):
+            return None
+        arrow_table = arrow_table.rename_columns(db_names)
+    elif sys_names & set(arrow_table.column_names):
+        return None
+    if len({n.lower() for n in arrow_table.column_names}) != arrow_table.num_columns:
+        return None
+    return create_arrow_dataset(
+        arrow_table,
+        schema,
+        session=session_obj,
+        settings=settings,
+        in_memory=in_memory,
+    )
 
 
 def read_records(

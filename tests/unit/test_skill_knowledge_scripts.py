@@ -986,9 +986,9 @@ def test_dataset_summary_from_chain(test_session, monkeypatch):
     assert cols["tags"]["stats"]["len_min"] == 0
     assert cols["tags"]["stats"]["len_max"] == 3
     # ClickHouse Array columns are non-nullable (None round-trips as []),
-    # while SQLite preserves SQL NULL for Optional[list[str]].
+    # while SQLite and DuckDB preserve SQL NULL for Optional[list[str]].
     expected_tags_null_pct = (
-        4.0 if test_session.catalog.warehouse.db.dialect.name == "sqlite" else 0.0
+        0.0 if test_session.catalog.warehouse.db.dialect.name == "clickhouse" else 4.0
     )
     assert cols["tags"]["stats"]["null_pct"] == expected_tags_null_pct
 

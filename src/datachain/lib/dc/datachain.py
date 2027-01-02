@@ -4,6 +4,7 @@ import inspect
 import io
 import logging
 import os
+import sys
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from collections.abc import Generator as IteratorGenerator
@@ -64,7 +65,7 @@ from datachain.lib.data_model import (
 from datachain.lib.file import EXPORT_FILES_MAX_THREADS, File
 from datachain.lib.file import ExportPlacement as FileExportPlacement
 from datachain.lib.model_store import ModelStore
-from datachain.lib.settings import Settings
+from datachain.lib.settings import NativeScanMode, Settings
 from datachain.lib.signal_schema import (
     KeyPresence,
     SignalResolvingError,
@@ -135,6 +136,7 @@ if TYPE_CHECKING:
     from typing import Self
 
     import pandas as pd
+    import pyarrow as pa
     from sqlalchemy.orm import Session as OrmSession
     from typing_extensions import ParamSpec
 
@@ -369,7 +371,7 @@ class DataChain:
         self._settings = settings
         self._query = query
         self._query.checkpoints_enabled = self._checkpoints_enabled
-        self._query.ext_settings = settings.to_dict() if settings else {}
+        self._query.ext_settings = settings.to_ext_dict() if settings else {}
         self.signals_schema = signal_schema
         self._setup: dict = setup or {}
         self._sys = _sys
@@ -550,7 +552,11 @@ class DataChain:
         if settings is None:
             settings = self._settings
         if signal_schema is None:
-            signal_schema = copy.deepcopy(self.signals_schema)
+            signal_schema = (
+                copy.deepcopy(self.signals_schema)
+                if self.signals_schema.setup_func
+                else self.signals_schema
+            )
         if _sys is None:
             _sys = self._sys
         return type(self)(
@@ -576,6 +582,7 @@ class DataChain:
         llm: str | None = None,
         llm_params: "LLMParams | None" = None,
         prefetch_bytes: int | None = None,
+        native_scan: NativeScanMode | None = None,
     ) -> "Self":
         """Set chain execution parameters. Returns the chain itself, allowing method
         chaining for subsequent operations. To restore all settings to their default
@@ -619,6 +626,9 @@ class DataChain:
                 credentials, `api_base`). Either a dict, or a no-argument callable
                 returning a dict that is resolved per-worker (so secrets are never
                 serialized into the task).
+            native_scan: Control warehouse-native file I/O (Parquet, CSV, JSONL):
+                `"auto"` (default, falls back to Python), `"off"`, or `"require"`
+                (raise `NativeScanDeclined`). Overrides `DATACHAIN_NATIVE_SCAN`.
 
         Example:
             ```py
@@ -646,6 +656,7 @@ class DataChain:
                 ephemeral=ephemeral,
                 llm=llm,
                 llm_params=llm_params,
+                native_scan=native_scan,
             )
         )
         return self._evolve(settings=settings, _sys=sys)
@@ -653,7 +664,7 @@ class DataChain:
     def reset_settings(self, settings: Settings | None = None) -> "Self":
         """Reset all chain settings to default values."""
         self._settings = settings or Settings()
-        self._query.ext_settings = self._settings.to_dict()
+        self._query.ext_settings = self._settings.to_ext_dict()
         return self
 
     def explode(
@@ -3113,6 +3124,86 @@ class DataChain:
             md5=(f"{on}.md5", f"{right_on}.md5"),
         )
 
+    def _fetch_arrow(
+        self,
+        signals_schema: "SignalSchema",
+        *,
+        include_hidden: bool = True,
+        include_sentinels: bool = False,
+    ) -> tuple["pa.Table | None", list[tuple[str, Any]]]:
+        db_cols = signals_schema.db_signal_types(
+            parent_schema=self.signals_schema,
+            include_hidden=include_hidden,
+            include_sentinels=include_sentinels,
+        )
+        if not db_cols:
+            return None, []
+        db_names = [name for name, _ in db_cols]
+        uses_sys = any(name.startswith("sys__") for name in db_names)
+        tbl = self._query.ordered_select(*db_names).as_arrow_table(uses_sys=uses_sys)
+        return tbl, db_cols
+
+    def to_arrow(
+        self,
+        *cols: str | Column,
+        include_hidden: bool = True,
+    ) -> "pa.Table":
+        """Return a PyArrow Table from the chain.
+
+        Parameters:
+            *cols: Limit to the specified columns. String names and plain
+                ``C("...")`` column references are supported. By default, all
+                columns are selected.
+            include_hidden: Whether to include hidden columns when selecting all
+                columns.
+
+        Returns:
+            pa.Table: A PyArrow Table representation of the chain with dotted
+                leaf column names.
+        """
+        import pyarrow as pa
+
+        col_names_arg = self._signal_names(cols, "to_arrow()")
+        signals_schema = (
+            self.signals_schema.resolve(*col_names_arg)
+            if col_names_arg
+            else self._effective_signals_schema
+        )
+        headers, _ = signals_schema.get_headers_with_length(
+            include_hidden=include_hidden, include_sentinels=False
+        )
+        col_names = [".".join(filter(None, header)) for header in headers]
+        tbl, db_cols = self._fetch_arrow(
+            signals_schema, include_hidden=include_hidden, include_sentinels=False
+        )
+        if not db_cols:
+            return pa.table({})
+
+        sql_types = [sql_t for _, sql_t in db_cols]
+        from datachain.lib.arrow_io import normalize_export_col, py_col_to_arrow
+
+        if tbl is not None:
+            arrays = [
+                normalize_export_col(col, sql_t)
+                for col, sql_t in zip(tbl.columns, sql_types, strict=True)
+            ]
+            return pa.Table.from_arrays(arrays, names=col_names)
+
+        db_names = [name for name, _ in db_cols]
+        uses_sys = any(name.startswith("sys__") for name in db_names)
+        with self._query.ordered_select(*db_names).as_iterable(
+            uses_sys=uses_sys
+        ) as rows:
+            row_list = list(rows)
+        py_cols: Sequence[Sequence[Any]] = (
+            list(zip(*row_list, strict=True)) if row_list else [() for _ in sql_types]
+        )
+        arrays = [
+            py_col_to_arrow(py_col, sql_t)
+            for py_col, sql_t in zip(py_cols, sql_types, strict=True)
+        ]
+        return pa.Table.from_arrays(arrays, names=col_names)
+
     def to_pandas(
         self,
         flatten: bool = False,
@@ -3132,7 +3223,8 @@ class DataChain:
         """
         import pandas as pd
 
-        headers, max_length = self._effective_signals_schema.get_headers_with_length(
+        effective_schema = self._effective_signals_schema
+        headers, max_length = effective_schema.get_headers_with_length(
             include_hidden=include_hidden
         )
 
@@ -3141,6 +3233,18 @@ class DataChain:
             columns = [".".join(filter(None, header)) for header in headers]
         else:
             columns = pd.MultiIndex.from_tuples(map(tuple, headers))
+
+        tbl, db_cols = self._fetch_arrow(
+            effective_schema,
+            include_hidden=include_hidden,
+            include_sentinels=False,
+        )
+        if tbl is not None:
+            from datachain.lib.arrow_io import arrow_table_to_pandas
+
+            return arrow_table_to_pandas(
+                tbl, [sql_t for _, sql_t in db_cols], columns, as_object=as_object
+            )
 
         results = self.results(include_hidden=include_hidden)
         if as_object:
@@ -3217,6 +3321,8 @@ class DataChain:
         model_name: str = "",
         source: bool = True,
         nrows: int | None = None,
+        *,
+        uniform_schema: bool = False,
         **kwargs: Any,
     ) -> "Self":
         """Generate chain from a list of tabular files.
@@ -3232,6 +3338,9 @@ class DataChain:
             source: Whether to include info about the source file. It is named
                 "source", or the first free "cN_source" if that name is taken.
             nrows: Optional row limit per file.
+            uniform_schema: Assume all Parquet files share the same physical schema
+                and Hive partition types, reading only the first file's footer during
+                schema discovery (O(1) instead of O(N), for 100k+ files).
             kwargs: Parameters to pass to pyarrow.dataset.dataset.
 
         Example:
@@ -3277,7 +3386,14 @@ class DataChain:
             raise DatasetPrepareError(self.name, "no files to parse.")
 
         gen, out = tabular_generator(
-            self, output, column, model_name, source, nrows, **kwargs
+            self,
+            output,
+            column,
+            model_name,
+            source,
+            nrows,
+            uniform_schema=uniform_schema,
+            **kwargs,
         )
         return self.gen(gen, params="file", output=out)  # type: ignore[arg-type]
 
@@ -3454,6 +3570,13 @@ class DataChain:
         Returns:
             File: The stored file.
         """
+        from datachain.client.publish import write_target
+        from datachain.lib.native_export import try_native_export_jsonl
+
+        target = write_target(path, self.session)
+        native = try_native_export_jsonl(self, target, fs_kwargs=fs_kwargs)
+        if native is not None:
+            return native
         return self.to_json(path, fs_kwargs, include_outer_list=False)
 
     def to_database(
@@ -4032,6 +4155,21 @@ class DataChain:
         """
         return self._evolve(query=self._query.chunk(index, total))
 
+    def _try_plain_arrow_cols(
+        self, signals_schema: SignalSchema
+    ) -> list[list[Any]] | None:
+        if "pyarrow" not in sys.modules or signals_schema.plain_columns() is None:
+            return None
+        tbl, db_cols = self._fetch_arrow(signals_schema, include_sentinels=True)
+        if tbl is None:
+            return None
+        from datachain.lib.arrow_io import arrow_col_to_pylist
+
+        return [
+            arrow_col_to_pylist(col, sql_t)
+            for col, (_, sql_t) in zip(tbl.columns, db_cols, strict=True)
+        ]
+
     def to_list(self, *cols: str | Column) -> list[tuple[DataValue, ...]]:
         """Returns a list of rows of values, optionally limited to the specified
         columns.
@@ -4063,7 +4201,15 @@ class DataChain:
             print(files)  # Returns list of 1-tuples
             ```
         """
-        return list(self.to_iter(*self._signal_names(cols, "to_list()")))
+        col_names = self._signal_names(cols, "to_list()")
+        signals_schema = (
+            self.signals_schema.resolve(*col_names)
+            if col_names
+            else self._effective_signals_schema
+        )
+        if (py_cols := self._try_plain_arrow_cols(signals_schema)) is not None:
+            return list(zip(*py_cols, strict=True))
+        return list(self.to_iter(*col_names))
 
     def to_values(self, col: str | Column) -> list[DataValue]:
         """Returns a flat list of values from a single column.
@@ -4088,9 +4234,13 @@ class DataChain:
             print(sizes)  # Returns list of integers
             ```
         """
-        return [
-            row[0] for row in self.to_list(*self._signal_names((col,), "to_values()"))
-        ]
+        (col_name,) = self._signal_names((col,), "to_values()")
+        signals_schema = self.signals_schema.resolve(col_name)
+        if (py_cols := self._try_plain_arrow_cols(signals_schema)) is not None and len(
+            py_cols
+        ) == 1:
+            return py_cols[0]
+        return [row[0] for row in self.to_list(col_name)]
 
     def __iter__(self) -> Iterator[tuple[DataValue, ...]]:
         """Make DataChain objects iterable.

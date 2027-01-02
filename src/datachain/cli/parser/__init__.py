@@ -582,7 +582,24 @@ def get_parser() -> ArgumentParser:  # noqa: PLR0915
     )
     add_anon_arg(parse_gc)
 
-    subp.add_parser("internal-run-udf", parents=[parent_parser])
+    parse_migrate = subp.add_parser(
+        "migrate",
+        parents=[parent_parser],
+        description=(
+            "Migrate legacy SQLite datasets in .datachain/db to Parquet files."
+        ),
+        help="Migrate legacy SQLite datasets to Parquet",
+        formatter_class=CustomHelpFormatter,
+    )
+    parse_migrate.add_argument(
+        "--prune",
+        action="store_true",
+        help=(
+            "After verifying all legacy datasets are migrated, drop old SQLite "
+            "dataset/checkpoint tables and VACUUM .datachain/db to reclaim disk space."
+        ),
+    )
+
     subp.add_parser("internal-run-udf-worker", parents=[parent_parser])
 
     parse_bucket = subp.add_parser(

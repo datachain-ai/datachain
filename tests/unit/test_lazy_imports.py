@@ -425,3 +425,16 @@ def test_offline_cli_main_does_not_load_catalog_or_studio(tmp_path):
         cwd=tmp_path,
         env={"DATACHAIN_ROOT_DIR": str(tmp_path / ".datachain")},
     )
+
+
+def test_native_scan_declined_export_is_lightweight_and_consistent():
+    _check(
+        "import sys\n"
+        "import datachain as dc\n"
+        "cls = dc.NativeScanDeclined\n"
+        "assert 'datachain.query' not in sys.modules\n"
+        "assert 'pyarrow' not in sys.modules\n"
+        "from datachain.error import NativeScanDeclined as err_cls\n"
+        "from datachain.query.parquet import NativeScanDeclined as pq_cls\n"
+        "assert cls is err_cls is pq_cls\n"
+    )

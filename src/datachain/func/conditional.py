@@ -657,6 +657,11 @@ def _compile_binary_literal_clickhouse(element, compiler, **kwargs):
     return f"unhex('{element.hex_value}')"
 
 
+@compiles(_BinaryLiteral, "duckdb")
+def _compile_binary_literal_duckdb(element, compiler, **kwargs):
+    return f"from_hex('{element.hex_value}')"
+
+
 class _CoalesceFunc(Func):
     """Portable SQL ``COALESCE(a, b, ...)`` with type and nullability inference."""
 
@@ -857,16 +862,22 @@ class _NanToNull(FunctionElement):
 @compiles(_NanToNull)
 def _compile_nan_to_null(element, compiler, **kwargs):
     (col,) = element.clauses
-    return compiler.process(
-        sql_case((col != col, sql_null()), else_=col),  # noqa: PLR0124
-        **kwargs,
+    dialect_name = getattr(compiler.dialect, "name", "unknown")
+    if dialect_name in ("clickhouse", "default"):
+        return compiler.process(
+            sql_case((col != col, sql_null()), else_=col),  # noqa: PLR0124
+            **kwargs,
+        )
+    raise NotImplementedError(
+        f"Compiler not implemented for {element.name} with dialect {dialect_name!r}"
     )
 
 
-@compiles(_NanToNull, "sqlite")
-def _compile_nan_to_null_sqlite(element, compiler, **kwargs):
+@compiles(_NanToNull, "duckdb")
+def _compile_nan_to_null_duckdb(element, compiler, **kwargs):
     (col,) = element.clauses
-    return compiler.process(col, **kwargs)
+    col_sql = compiler.process(col, **{**kwargs, "within_columns_clause": False})
+    return f"CASE WHEN isnan({col_sql}) THEN NULL ELSE {col_sql} END"
 
 
 def _coalesce_literal(

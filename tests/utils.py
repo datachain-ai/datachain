@@ -152,9 +152,23 @@ def create_tar_dataset(session, uri: str, ds_name: str) -> dc.DataChain:
 
 posix_only = pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
 
+
+def _is_non_sqlite_metastore_env() -> bool:
+    metastore = os.environ.get("DATACHAIN_METASTORE")
+    return bool(metastore and not metastore.endswith(".SQLiteMetastore"))
+
+
+def _is_non_sqlite_warehouse_env() -> bool:
+    warehouse = os.environ.get("DATACHAIN_WAREHOUSE")
+    return bool(warehouse and not warehouse.endswith(".DuckDBWarehouse"))
+
+
+def _is_non_sqlite_env() -> bool:
+    return _is_non_sqlite_metastore_env() or _is_non_sqlite_warehouse_env()
+
+
 skip_if_not_sqlite = pytest.mark.skipif(
-    os.environ.get("DATACHAIN_METASTORE") is not None
-    or os.environ.get("DATACHAIN_WAREHOUSE") is not None,
+    _is_non_sqlite_env(),
     reason="This test is not supported on other data storages",
 )
 
@@ -362,7 +376,7 @@ def is_sha256_hex(s: str) -> bool:
 def table_row_count(db, table_name) -> int | None:
     if not db.has_table(table_name):
         return None
-    query = sa.select(sa.func.count()).select_from(sa.table(table_name))
+    query = sa.select(sa.func.count()).select_from(db.get_table(table_name))
     return next(db.execute(query), (None,))[0]
 
 
@@ -427,8 +441,9 @@ def assert_registered_preview(chain: dc.DataChain) -> list[dict]:
     query = chain.settings(sys=True).limit(20)._query
     with query.as_iterable() as rows:
         first = [dict(zip(rows.columns, r, strict=True)) for r in rows]
-    assert version.preview == (
-        json.loads(json.dumps(first, serialize_bytes=True)) or None
+    expected = json.loads(json.dumps(first, serialize_bytes=True)) or None
+    assert json.dumps(version.preview, serialize_bytes=True) == json.dumps(
+        expected, serialize_bytes=True
     )
     return version.preview or []
 
