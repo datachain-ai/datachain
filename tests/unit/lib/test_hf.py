@@ -262,3 +262,190 @@ def test_import_accepts_datasets_4(unloaded_hf, monkeypatch):
     monkeypatch.setattr(importlib.metadata, "version", lambda name: "4.0.0")
 
     assert importlib.import_module("datachain.lib.hf").HFClassLabel
+
+
+def test_hf_generator_narrow_checkpoint_identity_and_pickle(test_session):
+    import cloudpickle
+
+    from datachain import C
+    from datachain.query import dataset as ds
+    from datachain.query import pushdown as pd
+
+    dataset = Dataset.from_dict(
+        {
+            "label": [0, 1, 2, 3],
+            "age": [10, 20, 30, 40],
+            "pok emon": ["bulbasaur", "squirtle", "charmander", "pikachu"],
+        }
+    )
+
+    for col in ("", "hf"):
+        chain = dc.read_hf(dataset, column=col, session=test_session)
+        step = chain._query.steps[-1]
+        assert isinstance(step, ds.RowGenerator)
+        assert isinstance(step.udf.inner, HFGenerator)
+        assert step.udf.inner.is_external is False
+        assert step.udf.inner.supports_limit_pushdown is True
+
+        p = f"{col}__" if col else ""
+        specs = (
+            [ds.SQLSelect((C(f"{p}label"),))],
+            [ds.SQLSelect((C(f"{p}age"),))],
+            [ds.SQLSelect((C(f"{p}pok_emon"),))],
+            [ds.SQLLimit(2)],
+            [ds.SQLLimit(0)],
+            [ds.SQLSelect((C(f"{p}label"),)), ds.SQLLimit(2)],
+        )
+        narrowed = [pd.narrow_step(step, sp) for sp in specs]
+        all_steps = [step, *narrowed]
+
+        # Every distinct narrowed variant differs from full read and from each other.
+        for include_body in (True, False):
+            hashes = [s.udf.hash(include_body) for s in all_steps]  # type: ignore[attr-defined]
+            assert len(set(hashes)) == len(all_steps)
+
+        # Repeated narrowing produces deterministic identical hashes.
+        assert pd.narrow_step(step, specs[0]).udf.hash() == narrowed[0].udf.hash()  # type: ignore[attr-defined]
+        assert pd.narrow_step(step, specs[5]).udf.hash() == narrowed[5].udf.hash()  # type: ignore[attr-defined]
+
+        # Normalized column name maps back to original HF column name.
+        pok_gen = narrowed[2].udf.inner  # type: ignore[attr-defined]
+        assert isinstance(pok_gen, HFGenerator)
+        assert pok_gen._selected_columns == ("pok emon",)
+
+        # Narrowed generators round-trip through cloudpickle cleanly.
+        for s in narrowed:
+            rt = cloudpickle.loads(cloudpickle.dumps(s.udf.inner))  # type: ignore[attr-defined]
+            assert rt.hash() == s.udf.inner.hash()  # type: ignore[attr-defined]
+
+        # Selecting all columns without limit returns the step unchanged.
+        all_cols = tuple(C(f"{p}{c}") for c in ("label", "age", "pok_emon"))
+        assert pd.narrow_step(step, [ds.SQLSelect(all_cols)]) is step
+
+
+def test_hf_generator_narrow_count_picks_cheapest_column(test_session):
+    from datasets import Image as HFImageFeature
+
+    from datachain.query import dataset as ds
+    from datachain.query import pushdown as pd
+
+    features = Features(
+        {
+            "img": HFImageFeature(),
+            "note": Value("string"),
+            "label": ClassLabel(names=["cat", "dog"]),
+        }
+    )
+    dataset = Dataset.from_dict(
+        {
+            "img": [{"bytes": b"corrupt", "path": None}] * 2,
+            "note": ["a", "b"],
+            "label": [0, 1],
+        },
+        features=features,
+    )
+    step = dc.read_hf(dataset, session=test_session)._query.steps[-1]
+    assert isinstance(step, ds.RowGenerator)
+    narrowed = pd.narrow_step(step, [ds.SQLCount()])
+    gen = narrowed.udf.inner  # type: ignore[attr-defined]
+    assert isinstance(gen, HFGenerator)
+    assert gen._selected_columns == ("label",)
+
+
+def test_hf_generator_narrow_multisplit_only_split_reads_no_hf_cols(test_session):
+    from datasets import Image as HFImageFeature
+
+    from datachain import C
+    from datachain.query import dataset as ds
+    from datachain.query import pushdown as pd
+
+    features = Features({"img": HFImageFeature()})
+    ds_dict = DatasetDict(
+        {
+            "train": Dataset.from_dict(
+                {"img": [{"bytes": b"corrupt", "path": None}] * 2}, features=features
+            ),
+            "test": Dataset.from_dict(
+                {"img": [{"bytes": b"corrupt", "path": None}] * 3}, features=features
+            ),
+        }
+    )
+    step = dc.read_hf(ds_dict, session=test_session)._query.steps[-1]
+    assert isinstance(step, ds.RowGenerator)
+
+    for later in ([ds.SQLSelect((C("split"),))], [ds.SQLCount()]):
+        narrowed = pd.narrow_step(step, later)
+        gen = narrowed.udf.inner  # type: ignore[attr-defined]
+        assert isinstance(gen, HFGenerator)
+        assert gen._selected_columns == ()
+        assert gen._include_split is True
+
+
+def test_hf_generator_hash_includes_dataset_identity_and_args(tmp_path):
+    from datachain.lib.signal_schema import SignalSchema
+
+    d1 = Dataset.from_dict({"a": [1, 2]})
+    d2 = Dataset.from_dict({"a": [3, 4]})
+    schema, norm_names = get_output_schema(d1.features)
+    model = dict_to_data_model("M", schema, list(norm_names.values()))
+    out = SignalSchema(schema)
+
+    def _make(src, *args, **kwargs):
+        gen = HFGenerator(src, model, 0, *args, **kwargs)
+        gen.output = out
+        return gen
+
+    gens = [
+        _make("ds_a"),
+        _make("ds_b"),
+        _make("ds_a", "cfg1"),
+        _make("ds_a", split="train"),
+        _make("ds_a", split="test"),
+        _make("ds_a", revision="r1"),
+        _make("ds_a", data_dir=tmp_path),
+        _make(d1),
+        _make(d2),
+        _make(d1.to_iterable_dataset()),
+        _make(d2.to_iterable_dataset()),
+    ]
+    hashes = [g.hash() for g in gens]
+    assert len(set(hashes)) == len(gens)
+    # Identical dataset/args/kwargs produce the same hash.
+    assert _make(Dataset.from_dict({"a": [1, 2]})).hash() == _make(d1).hash()
+    assert _make("ds_a", split="train").hash() == _make("ds_a", split="train").hash()
+
+
+def test_hf_generator_field_cost_recurses_into_nested_models(test_session):
+    from datasets import Image as HFImageFeature
+
+    from datachain.lib.hf import HFAudio, HFImage, _field_cost
+    from datachain.query import dataset as ds
+    from datachain.query import pushdown as pd
+
+    struct_img = dict_to_data_model("HFDataModel_s_img", {"pic": HFImage, "x": int})
+    struct_aud = dict_to_data_model("HFDataModel_s_aud", {"snd": HFAudio})
+    struct_plain = dict_to_data_model("HFDataModel_s_plain", {"name": str, "x": int})
+    assert _field_cost(struct_img) == 3
+    assert _field_cost(struct_aud) == 3
+    assert _field_cost(list[struct_img]) == 3  # type: ignore[valid-type]
+    assert _field_cost(struct_plain) == 2
+
+    features = Features(
+        {
+            "media_box": {"pic": HFImageFeature(), "tag": Value("string")},
+            "meta": {"name": Value("string")},
+        }
+    )
+    dataset = Dataset.from_dict(
+        {
+            "media_box": [{"pic": {"bytes": b"corrupt", "path": None}, "tag": "a"}],
+            "meta": [{"name": "ok"}],
+        },
+        features=features,
+    )
+    step = dc.read_hf(dataset, session=test_session)._query.steps[-1]
+    assert isinstance(step, ds.RowGenerator)
+    narrowed = pd.narrow_step(step, [ds.SQLCount()])
+    gen = narrowed.udf.inner  # type: ignore[attr-defined]
+    assert isinstance(gen, HFGenerator)
+    assert gen._selected_columns == ("meta",)

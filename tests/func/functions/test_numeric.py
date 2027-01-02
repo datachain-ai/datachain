@@ -124,3 +124,105 @@ def test_numeric_int_hash_64(test_session):
             11490350930367293593,
         ),
     ]
+
+
+def test_numeric_safe_divide(test_session):
+    import pytest
+
+    from datachain.lib.data_model import unwrap_optional
+
+    base = dc.read_values(
+        id=[1, 2, 3, 4, 5, 6],
+        num=[1, 1, 0, 1, None, None],
+        denom=[2, 0, 0, None, 2, 0],
+        f_denom=[2.0, -0.0, 0.0, None, 4.0, 0.0],
+        fallback=[9, 8, 7, 6, 5, 4],
+        opt_fb=[9.0, None, 7.0, 6.0, None, 4.0],
+        output={
+            "id": int,
+            "num": int | None,
+            "denom": int | None,
+            "f_denom": float | None,
+            "fallback": int,
+            "opt_fb": float | None,
+        },
+        session=test_session,
+    )
+
+    res = (
+        base.mutate(
+            r_none=func.safe_divide("num", "denom"),
+            r_zero=func.safe_divide("num", "denom", default=0.0),
+            r_int_lit=func.safe_divide("num", "denom", default=0),
+            r_float_d=func.safe_divide("num", "f_denom"),
+            r_col_fb=func.safe_divide("num", "denom", default="fallback"),
+            r_opt_fb=func.safe_divide("num", "denom", default="opt_fb"),
+            r_expr=func.safe_divide(dc.C("num") + 1, dc.C("denom") * 2, default=-1.0),
+        )
+        .persist()
+        .order_by("id")
+    )
+
+    assert unwrap_optional(res.schema["r_none"]) == (float, True)
+    assert res.schema["r_zero"] is float
+    assert res.schema["r_int_lit"] is float
+    assert unwrap_optional(res.schema["r_float_d"]) == (float, True)
+    assert res.schema["r_col_fb"] is float
+    assert unwrap_optional(res.schema["r_opt_fb"]) == (float, True)
+    assert res.schema["r_expr"] is float
+
+    assert res.to_list(
+        "r_none",
+        "r_zero",
+        "r_int_lit",
+        "r_float_d",
+        "r_col_fb",
+        "r_opt_fb",
+        "r_expr",
+    ) == [
+        (0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5),
+        (None, 0.0, 0.0, None, 8.0, None, -1.0),
+        (None, 0.0, 0.0, None, 7.0, 7.0, -1.0),
+        (None, 0.0, 0.0, None, 6.0, 6.0, -1.0),
+        (None, 0.0, 0.0, None, 5.0, None, -1.0),
+        (None, 0.0, 0.0, None, 4.0, 4.0, -1.0),
+    ]
+
+    # Inside group_by: both wrapping aggregates directly and via sibling refs
+    grouped = (
+        dc.read_values(
+            grp=["a", "a", "a", "b", "b"],
+            ok=[True, False, True, False, False],
+            active=[True, True, False, False, False],
+            session=test_session,
+        )
+        .group_by(
+            n_active=func.count(where=dc.C("active")),
+            n_ok_active=func.count(where=dc.C("ok") & dc.C("active")),
+            sibling_rate=func.safe_divide("n_ok_active", "n_active", default=0.0),
+            sibling_rate_opt=func.safe_divide("n_ok_active", "n_active"),
+            direct_rate=func.safe_divide(
+                func.count(where=dc.C("ok") & dc.C("active")),
+                func.count(where=dc.C("active")),
+                default=0.0,
+            ),
+            partition_by="grp",
+        )
+        .order_by("grp")
+    )
+    assert grouped.schema["sibling_rate"] is float
+    assert unwrap_optional(grouped.schema["sibling_rate_opt"]) == (float, True)
+    assert grouped.schema["direct_rate"] is float
+    rows = grouped.to_records()
+    assert rows[0]["grp"] == "a"
+    assert rows[0]["sibling_rate"] == pytest.approx(0.5)
+    assert rows[0]["sibling_rate_opt"] == pytest.approx(0.5)
+    assert rows[0]["direct_rate"] == pytest.approx(0.5)
+    assert rows[1] == {
+        "grp": "b",
+        "n_active": 0,
+        "n_ok_active": 0,
+        "sibling_rate": 0.0,
+        "sibling_rate_opt": None,
+        "direct_rate": 0.0,
+    }

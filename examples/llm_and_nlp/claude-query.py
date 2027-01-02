@@ -5,7 +5,6 @@ import anthropic
 from pydantic import BaseModel
 
 import datachain as dc
-from datachain import C, File
 
 DATA = "gs://datachain-demo/chatbot-KiT"
 MODEL = "claude-sonnet-5-5"
@@ -35,7 +34,7 @@ class Rating(BaseModel):
     explanation: str = ""
 
 
-def rate(client: anthropic.Anthropic, file: File) -> Rating:
+def rate(client: anthropic.Anthropic, file: dc.TextFile) -> Rating:
     content = file.read()
     response = client.messages.parse(
         model=MODEL,
@@ -52,7 +51,7 @@ def rate(client: anthropic.Anthropic, file: File) -> Rating:
 
 (
     dc.read_storage(DATA, type="text", anon=True)
-    .filter(C("file.path").glob("*.txt"))
+    .filter(dc.C("file.path").glob("*.txt"))
     .limit(4)
     .settings(parallel=2, cache=True)
     .setup(client=lambda: anthropic.Anthropic(api_key=API_KEY))

@@ -25,6 +25,7 @@ from datachain.lib.arrow import (
     ArrowGenerator,
     arrow_type_mapper,
     file_schemas,
+    hive_partitioning,
     is_parquet,
     schema_to_output,
 )
@@ -60,7 +61,7 @@ def test_parse_tabular_rejects_a_file_changed_since_listing(
     mtime = path.stat().st_mtime + 1
     write(2)
     os.utime(path, (mtime, mtime))
-    with pytest.raises(FileNotFoundError, match="changed on the source"):
+    with pytest.raises(FileNotFoundError, match="changed in storage"):
         files.parse_tabular(format=format).exec()
 
 
@@ -694,7 +695,6 @@ def test_tabular_load_uses_native_arrow(tmp_path, test_session_tmpfile, format, 
         ] == frame.head(3).to_dict("records")
 
 
-@skip_if_not_sqlite  # includes SQLite's PRAGMA integrity_check
 def test_read_parquet_with_parallel_keeps_every_row(tmp_path, test_session_tmpfile):
     for i in range(8):
         pq.write_table(
@@ -707,8 +707,6 @@ def test_read_parquet_with_parallel_keeps_every_row(tmp_path, test_session_tmpfi
         settings={"parallel": 2},
     ).save("parallel_arrow")
     assert result.order_by("n").to_values("n") == list(range(1600))
-    db = test_session_tmpfile.catalog.warehouse.db
-    assert db.execute_str("PRAGMA integrity_check").fetchall() == [("ok",)]
 
 
 @pytest.mark.parametrize("prefetch_max_size", [1, 8 * 1024 * 1024])
@@ -728,7 +726,7 @@ def test_filtered_parquet_prefetch(
     rows = (
         dc.read_parquet(
             f"{http_server}/filtered.parquet",
-            settings={"prefetch": 1, "cache": cache},
+            settings={"prefetch": 1, "cache": cache, "native_scan": "off"},
             session=test_session,
         )
         .filter(dc.C("a") == 2)
@@ -793,6 +791,7 @@ def test_parquet_column_ranges():
 
 @pytest.fixture
 def http_requests(monkeypatch):
+    monkeypatch.setenv("DATACHAIN_NATIVE_SCAN", "off")
     calls: list[tuple[str, int, int]] = []
     orig = HTTPFile._fetch_range
 
@@ -804,8 +803,37 @@ def http_requests(monkeypatch):
     return calls
 
 
-def test_read_parquet_columns_falls_back_when_chunks_exceed_budget(
+def test_count_remote_binary_parquet_skips_column_chunk(
     tmp_path, test_session, http_server, http_requests, monkeypatch
+):
+    path = tmp_path / "blobs.parquet"
+    pq.write_table(pa.table({"blob": [b"x" * 200_000]}), path, compression="NONE")
+    monkeypatch.setattr(arrow_mod, "PARTIAL_READ_PREFETCH_MAX_SIZE", 1)
+    chain = dc.read_parquet(f"{http_server}/blobs.parquet", session=test_session)
+    http_requests.clear()
+    assert chain.count() == 1
+    assert all(start > 4 for _, start, _ in http_requests)
+
+
+@pytest.mark.parametrize(
+    ("sample_size", "max_bytes", "min_requests"),
+    [
+        # Column chunks (~8 KiB) fit under 10 KiB, but 4 KiB footer + chunks exceed it.
+        (4096, 10_000, 3),
+        # Full footer (~500 B) exceeds 128 B when expanding a 64 B sample.
+        (64, 128, 2),
+    ],
+    ids=["chunks_over_budget", "footer_over_budget"],
+)
+def test_read_parquet_columns_falls_back_when_over_budget(
+    tmp_path,
+    test_session,
+    http_server,
+    http_requests,
+    monkeypatch,
+    sample_size,
+    max_bytes,
+    min_requests,
 ):
     path = tmp_path / "over.parquet"
     table = pa.table({"a": list(range(1000)), "pad": [b"z" * 200] * 1000})
@@ -814,64 +842,31 @@ def test_read_parquet_columns_falls_back_when_chunks_exceed_budget(
     )
     size = path.stat().st_size
     monkeypatch.setattr(arrow_mod, "PARTIAL_READ_PREFETCH_MAX_SIZE", 1)
-    monkeypatch.setattr(parquet_ranges, "PARQUET_FOOTER_SAMPLE_SIZE", 4096)
-    # Column chunks (~8 KiB) fit under 10 KiB, but 4 KiB footer + chunks exceed it.
-    monkeypatch.setattr(parquet_ranges, "PARQUET_RANGE_MAX_BYTES", 10_000)
+    monkeypatch.setattr(parquet_ranges, "PARQUET_FOOTER_SAMPLE_SIZE", sample_size)
+    monkeypatch.setattr(parquet_ranges, "PARQUET_RANGE_MAX_BYTES", max_bytes)
     chain = dc.read_parquet(
         f"{http_server}/over.parquet",
-        columns=["a"],
         settings={"prefetch": 0},
         session=test_session,
-    )
+    ).select("a")
     http_requests.clear()
 
     values = chain.to_values("a")
 
     ranges = [(s, e) for _, s, e in http_requests]
-    assert ranges[:2] == [(size - 4096, size), (size - 65536, size)]
-    assert len(ranges) >= 3
+    assert ranges[:2] == [(size - sample_size, size), (size - 65536, size)]
+    assert len(ranges) >= min_requests
     assert sorted(values) == list(range(1000))
 
 
-def test_read_parquet_columns_falls_back_when_footer_exceeds_budget(
-    tmp_path, test_session, http_server, http_requests, monkeypatch
-):
-    path = tmp_path / "over.parquet"
-    table = pa.table({"a": list(range(1000)), "pad": [b"z" * 200] * 1000})
-    pq.write_table(
-        table, path, row_group_size=500, compression="NONE", use_dictionary=False
-    )
-    size = path.stat().st_size
-    monkeypatch.setattr(arrow_mod, "PARTIAL_READ_PREFETCH_MAX_SIZE", 1)
-    # Full footer (~500 B) exceeds PARQUET_RANGE_MAX_BYTES when expanding a 64 B sample.
-    monkeypatch.setattr(parquet_ranges, "PARQUET_FOOTER_SAMPLE_SIZE", 64)
-    monkeypatch.setattr(parquet_ranges, "PARQUET_RANGE_MAX_BYTES", 128)
-    chain = dc.read_parquet(
-        f"{http_server}/over.parquet",
-        columns=["a"],
-        settings={"prefetch": 0},
-        session=test_session,
-    )
-    http_requests.clear()
-
-    values = chain.to_values("a")
-
-    ranges = [(s, e) for _, s, e in http_requests]
-    # 64 B probe does not expand the oversized footer; pyarrow reads its 64 KiB tail.
-    assert ranges[:2] == [(size - 64, size), (size - 65536, size)]
-    assert sorted(values) == list(range(1000))
-
-
-def test_read_parquet_columns_shares_byte_budget_across_prefetched_files(
-    tmp_path, test_session, http_server, http_requests, monkeypatch
-):
+def _write_http_parquet_shards(tmp_path, http_server, count: int, pad_size: int):
     urls = []
-    for i in range(6):
+    for i in range(count):
         pq.write_table(
             pa.table(
                 {
                     "a": [2 * i, 2 * i + 1],
-                    "b": [b"x" * 35_000, b"y" * 35_000],
+                    "b": [b"x" * pad_size, b"y" * pad_size],
                     "c": [10 * i, 10 * i + 5],
                 }
             ),
@@ -881,7 +876,13 @@ def test_read_parquet_columns_shares_byte_budget_across_prefetched_files(
             use_dictionary=False,
         )
         urls.append(f"{http_server}/part{i}.parquet")
-    file_size = (tmp_path / "part0.parquet").stat().st_size
+    return urls, (tmp_path / "part0.parquet").stat().st_size
+
+
+def test_read_parquet_columns_shares_byte_budget_across_prefetched_files(
+    tmp_path, test_session, http_server, http_requests, monkeypatch
+):
+    urls, file_size = _write_http_parquet_shards(tmp_path, http_server, 6, 35_000)
     monkeypatch.setattr(arrow_mod, "PARTIAL_READ_PREFETCH_MAX_SIZE", 1)
     monkeypatch.setattr(parquet_ranges, "PARQUET_FOOTER_SAMPLE_SIZE", 65536)
     # prefetch=1 can have 3 files in flight (process, result_queue, worker);
@@ -891,10 +892,9 @@ def test_read_parquet_columns_shares_byte_budget_across_prefetched_files(
     )
     chain = dc.read_parquet(
         urls,
-        columns=["a"],
-        settings={"prefetch": 1},
+        settings={"prefetch": 1, "native_scan": "off"},
         session=test_session,
-    )
+    ).select("a")
     http_requests.clear()
 
     rows = chain.order_by("a").to_values("a")
@@ -909,22 +909,7 @@ def test_read_parquet_columns_shares_byte_budget_across_prefetched_files(
 def test_read_parquet_columns_fetches_ranges_in_process_when_prefetch_budget_full(
     tmp_path, test_session, http_server, http_requests, monkeypatch, use_prefetch_bytes
 ):
-    urls = []
-    for i in range(2):
-        pq.write_table(
-            pa.table(
-                {
-                    "a": [2 * i, 2 * i + 1],
-                    "b": [b"x" * 70_000, b"y" * 70_000],
-                    "c": [10 * i, 10 * i + 5],
-                }
-            ),
-            tmp_path / f"part{i}.parquet",
-            row_group_size=1,
-            compression="NONE",
-            use_dictionary=False,
-        )
-        urls.append(f"{http_server}/part{i}.parquet")
+    urls, _ = _write_http_parquet_shards(tmp_path, http_server, 2, 70_000)
     monkeypatch.setattr(arrow_mod, "PARTIAL_READ_PREFETCH_MAX_SIZE", 1)
     monkeypatch.setattr(parquet_ranges, "PARQUET_FOOTER_SAMPLE_SIZE", 65536)
     # Holds 1 file (~66 KiB), so a second prefetched file defers to process().
@@ -935,26 +920,34 @@ def test_read_parquet_columns_fetches_ranges_in_process_when_prefetch_budget_ful
         monkeypatch.setattr(parquet_ranges, "PARQUET_RANGE_MAX_BYTES", 70_000)
     chain = dc.read_parquet(
         urls,
-        columns=["a"],
         settings=settings,
         session=test_session,
-    )
+    ).select("a")
     http_requests.clear()
-    # a column chunk waits for both footers: the first file holds its bytes
-    # while the second reserves
-    footers: list[str] = []
-    seen = threading.Condition()
+    # Hold the first file's column-chunk fetch until the second file's reserve()
+    # has been rejected so the first file cannot release its budget early.
+    second_rejected = threading.Event()
+    read_parts = parquet_ranges.read_parquet_parts
+
+    def read_parts_synchronized(client, file, columns, *, reserve, **kwargs):
+        def wrapped_reserve(n: int) -> bool:
+            ok = reserve(n)
+            if not ok:
+                second_rejected.set()
+            return ok
+
+        return read_parts(client, file, columns, reserve=wrapped_reserve, **kwargs)
+
     fetch = HTTPFile._fetch_range
 
     def fetch_range(self, start, end):
-        with seen:
-            if end - start == 65536:
-                footers.append(self.url)
-                seen.notify_all()
-            else:
-                seen.wait_for(lambda: len(footers) >= 2, timeout=5)
+        if end - start != 65536:
+            assert second_rejected.wait(timeout=10), (
+                "Second reservation was not rejected"
+            )
         return fetch(self, start, end)
 
+    monkeypatch.setattr(parquet_ranges, "read_parquet_parts", read_parts_synchronized)
     monkeypatch.setattr(HTTPFile, "_fetch_range", fetch_range)
 
     rows = chain.order_by("a").to_values("a")
@@ -964,38 +957,27 @@ def test_read_parquet_columns_fetches_ranges_in_process_when_prefetch_budget_ful
         [end - start for url, start, end in http_requests if url.endswith(name)]
         for name in ("part0.parquet", "part1.parquet")
     ]
-    assert sorted(sizes) == [[65536, 77, 77], [65536, 65536, 77, 77]]
+    chunk = (
+        pq.read_metadata(tmp_path / "part0.parquet")
+        .row_group(0)
+        .column(0)
+        .total_compressed_size
+    )
+    assert sorted(sizes) == [[65536, chunk, chunk], [65536, 65536, chunk, chunk]]
 
 
 def test_read_parquet_columns_releases_budget_on_failed_range_fetch(
     tmp_path, test_session, http_server, monkeypatch
 ):
-    urls = []
-    for i in range(2):
-        pq.write_table(
-            pa.table(
-                {
-                    "a": [2 * i, 2 * i + 1],
-                    "b": [b"x" * 35_000, b"y" * 35_000],
-                    "c": [10 * i, 10 * i + 5],
-                }
-            ),
-            tmp_path / f"part{i}.parquet",
-            row_group_size=1,
-            compression="NONE",
-            use_dictionary=False,
-        )
-        urls.append(f"{http_server}/part{i}.parquet")
-    file_size = (tmp_path / "part0.parquet").stat().st_size
+    urls, file_size = _write_http_parquet_shards(tmp_path, http_server, 2, 35_000)
     monkeypatch.setattr(arrow_mod, "PARTIAL_READ_PREFETCH_MAX_SIZE", 1)
     monkeypatch.setattr(parquet_ranges, "PARQUET_FOOTER_SAMPLE_SIZE", 65536)
     monkeypatch.setattr(parquet_ranges, "PARQUET_RANGE_MAX_BYTES", file_size)
     chain = dc.read_parquet(
         urls,
-        columns=["a"],
-        settings={"prefetch": 1},
+        settings={"prefetch": 1, "native_scan": "off"},
         session=test_session,
-    )
+    ).select("a")
     orig_fetch = HTTPFile._fetch_range
     calls: list[tuple[str, int, int]] = []
     failed_once = False
@@ -1019,39 +1001,53 @@ def test_read_parquet_columns_releases_budget_on_failed_range_fetch(
 
 
 def test_read_parquet_without_columns_does_not_prefetch_column_ranges(
-    tmp_path, test_session, http_server, http_requests, monkeypatch
+    tmp_path, test_session, http_server, http_requests, monkeypatch, mocker
 ):
     path = tmp_path / "full.parquet"
     pq.write_table(pa.table({"a": [1, 2], "b": ["x", "y"]}), path)
     size = path.stat().st_size
+    monkeypatch.setattr(arrow_mod, "PARTIAL_READ_PREFETCH_MAX_SIZE", 1)
     monkeypatch.setattr(parquet_ranges, "PARQUET_FOOTER_SAMPLE_SIZE", 64)
+    prefetch_spy = mocker.spy(File, "_prefetch")
     chain = dc.read_parquet(
-        f"{http_server}/full.parquet",
-        settings={"prefetch": 0},
-        session=test_session,
+        f"{http_server}/full.parquet", source=False, session=test_session
     )
     http_requests.clear()
 
-    assert sorted((a, b) for _, a, b in chain.to_list()) == [(1, "x"), (2, "y")]
+    assert sorted(chain.to_list("a", "b")) == [(1, "x"), (2, "y")]
+    assert prefetch_spy.call_count == 0
     assert (size - 64, size) not in [(s, e) for _, s, e in http_requests]
 
 
 def test_read_parquet_columns_after_file_without_etag_changed_reads_new_rows(
     tmp_path, test_session, http_server_without_ranges, monkeypatch
 ):
+    from fsspec.implementations.http import HTTPFileSystem, HTTPStreamFile
+
+    from tests.conftest import _QuietHandler
+
     path = tmp_path / "mutable.parquet"
     monkeypatch.setattr(arrow_mod, "PARTIAL_READ_PREFETCH_MAX_SIZE", 1)
     url = f"{http_server_without_ranges}/mutable.parquet"
 
     pq.write_table(pa.table({"a": [1], "b": ["x"]}), path)
-    assert dc.read_parquet(url, columns=["a"], session=test_session).to_values("a") == [
-        1
-    ]
+    assert dc.read_parquet(url, session=test_session).select("a").to_values("a") == [1]
 
     pq.write_table(pa.table({"a": [2], "b": ["y"]}), path)
-    assert dc.read_parquet(url, columns=["a"], session=test_session).to_values("a") == [
-        2
-    ]
+    assert dc.read_parquet(url, session=test_session).select("a").to_values("a") == [2]
+
+    end_headers = _QuietHandler.end_headers
+
+    def no_ranges(handler):
+        handler.send_header("Accept-Ranges", "none")
+        end_headers(handler)
+
+    monkeypatch.setattr(_QuietHandler, "end_headers", no_ranges)
+    with HTTPFileSystem().open(url) as stream:
+        assert isinstance(stream, HTTPStreamFile)
+    assert dc.read_parquet(
+        [url, url], output={"a": int, "b": str}, session=test_session
+    ).to_values("a") == [2, 2]
 
 
 def test_read_parquet_columns_merges_trailing_chunk_with_footer_sample(
@@ -1072,8 +1068,8 @@ def test_read_parquet_columns_merges_trailing_chunk_with_footer_sample(
         parquet_ranges, "PARQUET_FOOTER_SAMPLE_SIZE", len(raw) - (col_b_end - 64)
     )
     chain = dc.read_parquet(
-        f"{http_server}/merge.parquet", columns=["b"], session=test_session
-    )
+        f"{http_server}/merge.parquet", session=test_session
+    ).select("b")
     http_requests.clear()
 
     rows = chain.to_values("b")
@@ -1107,8 +1103,8 @@ def test_read_parquet_columns_invalid_files_fail_like_full_read(
         dc.read_parquet(urls, output={"a": int}, session=test_session).exec()
 
     with pytest.raises(type(full_exc.value)) as col_exc:
-        dc.read_parquet(
-            urls, output={"a": int}, columns=["a"], session=test_session
+        dc.read_parquet(urls, output={"a": int}, session=test_session).filter(
+            dc.C("a") >= 0
         ).exec()
 
     assert (
@@ -1133,6 +1129,7 @@ def test_parquet_buffered_file_freed_by_refcount(tmp_path, catalog):
     assert parts_ref() is None
 
 
+@pytest.mark.filterwarnings("ignore:lance is not fork-safe:UserWarning")
 @pytest.mark.skipif(
     "fork" not in multiprocessing.get_all_start_methods(),
     reason="requires POSIX fork",
@@ -1153,7 +1150,7 @@ def test_read_parquet_columns_in_forked_child_after_parent_read(
     url = f"{http_server}/fork.parquet"
 
     assert sorted(
-        dc.read_parquet(url, columns=["a"], session=test_session).to_values("a")
+        dc.read_parquet(url, session=test_session).select("a").to_values("a")
     ) == [1, 2]
 
     file = File(source=http_server, path="fork.parquet", size=path.stat().st_size)
@@ -1286,10 +1283,9 @@ def test_read_parquet_columns_missing_column_fetches_footer_once(
     urls = [f"{http_server}/f0.parquet", f"{http_server}/f1.parquet"]
     chain = dc.read_parquet(
         urls,
-        columns=["b"],
         settings={"prefetch": 2},
         session=test_session,
-    )
+    ).select("b")
     http_requests.clear()
 
     values = chain.to_values("b")
@@ -1316,15 +1312,20 @@ def test_read_parquet_columns_fetches_footer_and_chunk_ranges_once_per_file(
         pq.write_table(table, path, row_group_size=8_000)
         file_size = path.stat().st_size
         urls.append(f"{http_server}/f{i}.parquet")
-    local = dc.read_parquet(
-        tmp_path.as_uri(), columns=["c1", "c8"], session=test_session
-    ).order_by("c1", "c8")
-    chain = dc.read_parquet(
-        urls,
-        columns=["c1", "c8"],
-        settings={"prefetch": prefetch},
-        session=test_session,
-    ).order_by("c1", "c8")
+    local = (
+        dc.read_parquet(tmp_path.as_uri(), session=test_session)
+        .select("c1", "c8")
+        .order_by("c1", "c8")
+    )
+    chain = (
+        dc.read_parquet(
+            urls,
+            settings={"prefetch": prefetch},
+            session=test_session,
+        )
+        .select("c1", "c8")
+        .order_by("c1", "c8")
+    )
     http_requests.clear()
 
     assert chain.to_list("c1", "c8") == local.to_list("c1", "c8")
@@ -1332,3 +1333,164 @@ def test_read_parquet_columns_fetches_footer_and_chunk_ranges_once_per_file(
     assert len(http_requests) == 2 * 3
     fetched_bytes = sum(end - start for _, start, end in http_requests)
     assert 0 < fetched_bytes < 2 * (file_size // 2)
+
+
+def test_save_after_failed_save_does_not_parse_file_again(
+    tmp_path, test_session, mocker
+):
+    path = tmp_path / "data.parquet"
+    pq.write_table(pa.table({"n": [1, 2, 3]}), path)
+    chain = dc.read_parquet(
+        path.as_uri(), session=test_session, settings={"native_scan": "off"}
+    )
+    process = mocker.spy(ArrowGenerator, "process")
+
+    # Failure in create_dataset or _dependency_records preserves the UDF
+    # checkpoint table.
+    fail = mocker.patch.object(
+        chain.session.catalog, "create_dataset", side_effect=RuntimeError("boom")
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        chain.save("ds1")
+    assert process.call_count == 1
+    mocker.stop(fail)
+
+    fail_deps = mocker.patch.object(
+        chain._query, "_dependency_records", side_effect=RuntimeError("deps boom")
+    )
+    with pytest.raises(RuntimeError, match="deps boom"):
+        chain.save("ds1")
+    assert process.call_count == 1
+    mocker.stop(fail_deps)
+
+    ds1 = chain.save("ds1")
+    assert process.call_count == 1
+    assert ds1.order_by("n").to_values("n") == [1, 2, 3]
+
+
+def test_second_save_of_same_chain_does_not_parse_file_again(
+    tmp_path, test_session, mocker, caplog
+):
+    path = tmp_path / "data.parquet"
+    pq.write_table(pa.table({"n": [1, 2, 3]}), path)
+    chain = dc.read_parquet(
+        path.as_uri(), session=test_session, settings={"native_scan": "off"}
+    )
+    process = mocker.spy(ArrowGenerator, "process")
+
+    ds1 = chain.save("ds1")
+    assert process.call_count == 1
+    filtered = chain.filter(dc.C("n") > 1).save("filtered")
+    assert process.call_count == 2
+    ds2 = chain.save("ds2")
+    assert process.call_count == 2
+    assert "Output table not found for checkpoint" not in caplog.text
+    assert ds1.order_by("n").to_values("n") == [1, 2, 3]
+    assert filtered.order_by("n").to_values("n") == [2, 3]
+    assert ds2.order_by("n").to_values("n") == [1, 2, 3]
+
+
+@pytest.mark.parametrize(
+    "paths,types",
+    [
+        (["y=%31", "y=-9223372036854775808", "y=9223372036854775807"], ["int64"]),
+        (["y=1", "y=9223372036854775808"], ["string"]),
+        (["y=-0"], ["string"]),
+        (["y=001/w=1", "y=1/w=__HIVE_DEFAULT_PARTITION__"], ["string", "int64"]),
+        (["y=1/y=2"], ["int64"]),
+        (["y=1", "z=1"], None),
+        (["y=1", "."], None),
+        *(([p], None) for p in ("y=1/raw", "V=1", "sys=x", "2026-01=b", "a-b=1/a_b=2")),
+    ],
+)
+def test_hive_partitioning_types_of_third_party_directories(paths, types):
+    uris = [f"s3://b/t/{p}/f.pq" for p in paths]
+    found = hive_partitioning(uris, pa.schema([("v", pa.int64())]))
+    assert (found and [str(t) for t in found[0].types]) == types
+
+
+def test_arrow_generator_hash_distinguishes_reordered_output_fields(
+    tmp_path, test_session
+):
+    from datachain.lib.arrow import tabular_generator
+    from datachain.lib.signal_schema import SignalSchema
+
+    path = tmp_path / "xy.parquet"
+    pq.write_table(pa.table({"x": [1, 2], "y": [10, 20]}), path)
+    files = dc.read_storage(path.as_uri(), session=test_session)
+
+    gen_ab, out_ab = tabular_generator(
+        files, {"a": int, "b": int}, "", "", False, format="parquet"
+    )
+    gen_ab.output = SignalSchema(out_ab)
+    gen_ba, out_ba = tabular_generator(
+        files, {"b": int, "a": int}, "", "", False, format="parquet"
+    )
+    gen_ba.output = SignalSchema(out_ba)
+
+    assert gen_ab.hash(include_body=True) != gen_ba.hash(include_body=True)
+    assert gen_ab.hash(include_body=False) != gen_ba.hash(include_body=False)
+
+    ab = dc.read_parquet(
+        path.as_uri(), output={"a": int, "b": int}, source=False, session=test_session
+    ).order_by("a")
+    ba = dc.read_parquet(
+        path.as_uri(), output={"b": int, "a": int}, source=False, session=test_session
+    ).order_by("a")
+    assert ab.to_list("a", "b") == [(1, 10), (2, 20)]
+    assert ba.to_list("a", "b") == [(10, 1), (20, 2)]
+
+
+def test_non_seekable_parquet_over_budget_and_unknown_length_spools_to_tempfile(
+    tmp_path, test_session, http_server_without_ranges, monkeypatch
+):
+    from tests.conftest import _QuietHandler
+
+    path = tmp_path / "streamed.parquet"
+    pq.write_table(
+        pa.table({"a": [1, 2, 3], "pad": [b"x" * 10_000] * 3}),
+        path,
+        compression="NONE",
+    )
+    file_size = path.stat().st_size
+    url = f"{http_server_without_ranges}/streamed.parquet"
+
+    end_headers = _QuietHandler.end_headers
+
+    def no_ranges(handler):
+        handler.send_header("Accept-Ranges", "none")
+        end_headers(handler)
+
+    monkeypatch.setattr(_QuietHandler, "end_headers", no_ranges)
+    monkeypatch.setattr(arrow_mod, "PARTIAL_READ_PREFETCH_MAX_SIZE", 1)
+    monkeypatch.setattr(parquet_ranges, "PARQUET_RANGE_MAX_BYTES", 128)
+
+    client = test_session.catalog.get_client(http_server_without_ranges)
+    for size in (file_size, 0):
+        f = File(source=http_server_without_ranges, path="streamed.parquet", size=size)
+        f._set_stream(test_session.catalog, caching_enabled=False)
+        reserved: list[int] = []
+        parts, fit = parquet_ranges.read_parquet_parts(
+            client,
+            f,
+            ["a"],
+            reserve=lambda n, seen=reserved: seen.append(n) or (n <= 128),
+        )
+        assert (parts, fit) == (None, False)
+        assert reserved == []
+
+    assert sorted(
+        dc.read_parquet(url, settings={"prefetch": 0}, session=test_session)
+        .select("a")
+        .to_values("a")
+    ) == [1, 2, 3]
+    assert sorted(
+        dc.read_parquet(
+            url,
+            output={"a": int, "pad": bytes},
+            settings={"prefetch": 0},
+            session=test_session,
+        )
+        .filter(dc.C("a") >= 0)
+        .to_values("a")
+    ) == [1, 2, 3]

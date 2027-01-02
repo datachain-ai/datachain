@@ -23,39 +23,41 @@ from sentence_transformers import SentenceTransformer
 (
     dc.read_storage("s3://dc-readme/oxford-pets-micro/", anon=True, type="image")
     .filter(dc.C("file.path").glob("*/images/*.jpg"))
-    .map(breed=lambda file: file.path.split("/")[-1].rsplit("_", 1)[0])
+    .map(
+        breed=lambda path: path.split("/")[-1].rsplit("_", 1)[0],
+        params=["file.path"],
+    )
     .save("pets")
 )
 
+
 # Session 2: read the saved dataset and add CLIP embeddings as a new column
-encoder = SentenceTransformer("clip-ViT-B-32")
-
-
-def embed(file: dc.ImageFile) -> list[float]:
-    return encoder.encode(file.read()).tolist()
+def embed(file: list[dc.ImageFile], encoder) -> list[list[float]]:
+    images = [f.read().convert("RGB") for f in file]
+    return encoder.encode(images).tolist()
 
 
 (
     dc.read_dataset("pets")
-    .settings(parallel=8, cache=True)
-    .map(emb=embed)
+    .settings(prefetch=2, cache=True)
+    .setup(encoder=lambda: SentenceTransformer("clip-ViT-B-32"))
+    .batch_map(emb=embed, batch=32)
     .save("pet_embeddings")
 )
 
 # Session 3: read the embeddings, find nearest neighbours to a target image
-target_emb = encoder.encode(Image.open("fiona.jpg")).tolist()
+encoder = SentenceTransformer("clip-ViT-B-32")
+target_emb = encoder.encode(Image.open("fiona.jpg").convert("RGB")).tolist()
 
 (
     dc.read_dataset("pet_embeddings")
     .filter(dc.C("breed") != "cocker_spaniel")
-    .mutate(distance=dc.func.cosine_distance("emb", target_emb))
-    .order_by("distance")
-    .limit(10)
+    .similarity_search("emb", target_emb, k=10, score_column="distance")
     .save("shiba_candidates")
 )
 ```
 
-Sessions 2 and 3 do not re-list the bucket and do not re-decode the JPEGs. They read the typed records the prior session produced, with the embedding column already present and a breed column the agent inferred from the path on the first pass.
+Session 1 lists the bucket and extracts breeds from paths without downloading any images. Session 2 reads the saved `pets` dataset without re-listing the bucket, decodes each JPEG once in `.batch_map()` (with the encoder loaded once per worker via `.setup()`), and saves `pet_embeddings`. Session 3 uses `.similarity_search()` to query those saved embeddings directly in SQL without re-listing the bucket, downloading files, or decoding any stored JPEGs again.
 
 ## What this enables
 

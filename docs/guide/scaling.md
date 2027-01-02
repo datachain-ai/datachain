@@ -8,7 +8,7 @@ This page shows how to make a chain run faster: use more processes, use more mac
 
 ## Parallel Execution
 
-`map()`, `gen()`, `agg()` and `batch_map()` run your Python function on the rows. These Python operations, also called UDFs, run in a single process by default. To use more of the machine, set `parallel`:
+`map()`, `flat_map()`, `gen()`, `agg()` and `batch_map()` run your Python function on the rows. These Python operations, also called UDFs, run in a single process by default. To use more of the machine, set `parallel`:
 
 ```python
 import datachain as dc
@@ -24,6 +24,8 @@ import datachain as dc
 `parallel=8` runs up to eight processes. `parallel=True` uses one process per available CPU. In a container, `parallel=True` follows the CPU limit, rounded up: a limit of 1.5 CPUs gives two processes.
 
 Each process loads its own copy of your function and of any model it uses. Watch the memory: eight processes that each hold a 2 GB model need 16 GB.
+
+In a local run, the processes take rows in small tasks, so a process that finishes early takes rows that the others have not started. Slow rows that sit next to each other, such as large files in one directory, are spread across the processes. With `partition_by`, each task holds whole partitions. `settings(min_task_size=N)` gives each process at least N consecutive rows at a time, so with fewer than N rows per process some processes stay idle.
 
 A `settings()` call applies to every operation that follows it in the chain. A later `settings()` call changes only the values it sets, and `reset_settings()` restores the defaults.
 
@@ -71,7 +73,7 @@ By default, max workers equals the start count, so the job keeps the size it sta
 
 A job adds workers when an operation asks for more than the job has. For example, a job starts with 10 workers and runs an operation with `workers=20`. With max workers set to 30, the job grows to 20 workers, if the cluster has room. With max workers left unset, the operation runs on the 10 workers the job has.
 
-Both numbers must fit within the worker limit of the compute cluster, or Studio rejects the job. The limit is the last number in the `Busy/Active/Max` column of `datachain job clusters`. If distributed jobs are not enabled for your team, every job runs on one worker.
+Both numbers must fit within the worker limit of the compute cluster, or Studio rejects the job. The limit is the last number in the `Busy/Active/Max` column of `datachain job clusters`.
 
 ### How Rows Are Split Into Tasks
 
@@ -104,7 +106,7 @@ Datasets keep references to the files in your storage, not copies of them. A fil
 
 ## Async Prefetch
 
-Prefetch downloads files before the operation needs them. By default, `map()` and `gen()` download up to 16 files ahead in each process, up to 512 MiB in total. At least 4 files stay ahead however large they are, so with large files the total can be higher.
+Prefetch downloads files before the operation needs them. By default, `map()`, `flat_map()` and `gen()` download up to 16 files ahead in each process, up to 512 MiB in total. At least 4 files stay ahead however large they are, so with large files the total can be higher.
 
 `prefetch=N` sets the number of files and removes the 512 MiB limit. `prefetch_bytes` sets the size limit; a file larger than it downloads alone. `prefetch=0` turns prefetch off.
 
@@ -153,7 +155,7 @@ In Studio, the cache can be on a shared volume, so all workers read the same fil
 Checkpoints let a rerun of a script skip the work an earlier run finished. There are two kinds:
 
 - **Dataset checkpoints** skip a `save()` when the chain that produces the dataset has not changed.
-- **Operation checkpoints** save the progress of `map()`, `gen()`, `batch_map()` and `agg()` with `partition_by`. If one fails partway, the next run processes only the remaining rows.
+- **Operation checkpoints** save the progress of `map()`, `flat_map()`, `gen()`, `batch_map()` and `agg()` with `partition_by`. If one fails partway, the next run processes only the remaining rows.
 
 Checkpoints work when you run a script, with `python script.py` or `datachain job run script.py`. In Studio, **Run** ignores checkpoints and **Resume** continues from the last checkpoint. To ignore checkpoints in a shell run, set `DATACHAIN_IGNORE_CHECKPOINTS`:
 
@@ -225,7 +227,7 @@ DataChain saves the file listing of a storage path and reuses it for 4 hours. Li
 
 ## Vectorized Operations
 
-Operations such as `filter()`, `mutate()`, `group_by()` and `order_by()` run as SQL in the database, with no Python code per row. So do the [built-in functions](functions.md). Use them instead of a Python operation whenever they can do the job.
+Operations such as `filter()`, `mutate()`, `fillna()`, `group_by()` and `order_by()` run directly in the query engine, with no Python code per row. So do the [built-in functions](functions.md). Use them instead of a Python operation whenever they can do the job.
 
 ## Dataset Reuse
 
@@ -241,9 +243,9 @@ Settings are passed to `settings()` in the chain:
 |---|---|---|
 | `parallel` | 1 | Processes on each worker, or on your machine in a local run. `True` uses one per available CPU. |
 | `workers` | The job's start count | Workers an operation asks for. Studio only. |
-| `min_task_size` | 1 | Minimum rows per task. Studio only. |
+| `min_task_size` | 1 | Minimum rows per task. |
 | `prefetch` | 16, or 2 in `batch_map()` | Files each process downloads ahead, or batches in `batch_map()`. `0` turns it off. See [Async Prefetch](#async-prefetch). |
-| `prefetch_bytes` | 512 MiB | Total size of the files each process downloads ahead in `map()` and `gen()`. See [Async Prefetch](#async-prefetch). |
+| `prefetch_bytes` | 512 MiB | Total size of the files each process downloads ahead in `map()`, `flat_map()`, and `gen()`. See [Async Prefetch](#async-prefetch). |
 | `batch_size` | 10,000 locally, 8,192 in Studio | Rows written to the database at once. Lower it if results are large and memory runs out. For rows per `batch_map()` call, use its `batch` argument. |
 | `cache` | `False` | Keeps downloaded files for later runs. See [File Cache](#file-cache). |
 
@@ -268,5 +270,5 @@ Set environment variables in your shell. For a Studio job, set them in the "Envi
 | Checkpoints | Work lost when a run fails | Automatic when you run a script |
 | Delta updates | Processing unchanged files again | `read_storage(..., update=True, delta=True)` |
 | Bucket listing cache | Repeated listing of a bucket | Automatic, for 4 hours |
-| Vectorized operations | Python work that SQL can do | `filter()`, `mutate()`, `group_by()` and built-in functions |
+| Vectorized operations | Running Python on every row | `filter()`, `mutate()`, `fillna()`, `group_by()` and built-in functions |
 | Dataset reuse | Computing earlier steps again | `save()` and `read_dataset()`, or `persist()` |

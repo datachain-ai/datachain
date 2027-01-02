@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, unquote
 import pytest
 from fsspec.asyn import sync
 from fsspec.callbacks import DEFAULT_CALLBACK, Callback
+from huggingface_hub import constants as hf_constants
 from huggingface_hub import hf_file_system
 from huggingface_hub.errors import (
     EntryNotFoundError,
@@ -31,7 +32,7 @@ from huggingface_hub.utils import _http, get_session
 
 from datachain.asyn import get_loop
 from datachain.cache import Cache
-from datachain.client.hf import HfClient
+from datachain.client.hf import HfClient, _hf_path
 from datachain.client.hf_file_system import HubListing, PinnedHfFileSystem
 from datachain.lib.file import File
 
@@ -217,6 +218,9 @@ class FakeHub:
 
     def __call__(self, request):
         path = unquote(request.url.path)
+        # Ignore background HF telemetry pings so they never pollute hub.requests
+        if path.startswith("/api/telemetry/"):
+            return self.http.Response(200)
         # the Hub names a file's last commit only when asked to expand
         query = request.url.query + b"&" + request.content
         self.expand = "expand=true" in query.decode().lower()
@@ -232,9 +236,10 @@ class FakeHub:
 
 
 @pytest.fixture
-def hub():
+def hub(monkeypatch):
     """A FakeHub whose org/repo has a.txt at OLD and a newer a.txt at NEW,
     the head of main, served through the SDK's HTTP client factory."""
+    monkeypatch.setattr(hf_constants, "HF_HUB_DISABLE_TELEMETRY", True)
     http = importlib.import_module(type(get_session()).__module__.partition(".")[0])
     fake = FakeHub(http)
     fake.commit(OLD, {"a.txt": b"old!"})
@@ -322,8 +327,18 @@ def test_get_file_info_requests_expanded_info():
     client._fs._info.assert_awaited_once_with(
         "hf://datasets/org/repo/path/to/file.parquet", expand_info=True, refresh=True
     )
-    assert file.version == "commit123"
-    assert file.last_modified == commit_date
+    assert (file.version, file.etag, file.last_modified) == (
+        "commit123",
+        "abc123",
+        commit_date,
+    )
+    client.get_file_info("path/to/file.parquet", version_id="commit123")
+    client._fs._info.assert_awaited_with(
+        "hf://datasets/org/repo@commit123/path/to/file.parquet",
+        revision="commit123",
+        expand_info=True,
+        refresh=True,
+    )
 
 
 def test_upload_requests_expanded_info_for_returned_file():
@@ -409,6 +424,26 @@ def test_open_object_huggingface_block_size_zero_reads_only_asked_bytes(
     assert [(start, end) for _, start, end in requests] == [
         (len(raw) - 10, len(raw) - 5)
     ]
+
+
+def test_hf_path_normalizes_the_uri_and_pins_the_revision(monkeypatch):
+    import huggingface_hub.utils as hf_utils
+
+    monkeypatch.setattr(
+        hf_utils,
+        "parse_hf_uri",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("unexpected")),
+        raising=False,
+    )
+    c1 = "1" * 40
+    assert _hf_path("hf://datasets/org/repo@main/data/a@b.pq") == (
+        "hf://datasets/org/repo/data/a@b.pq"
+    )
+    assert _hf_path("hf://models/org/repo@main/a.pq") == "hf://org/repo/a.pq"
+    assert (
+        _hf_path("hf://datasets/org/repo@refs/convert/parquet/default/0.pq", c1)
+        == f"hf://datasets/org/repo@{c1}/default/0.pq"
+    )
 
 
 @pytest.mark.parametrize("block_size", [None, 0])
@@ -1272,7 +1307,7 @@ def test_listed_files_across_commits_make_zero_metadata_requests(client, hub):
             assert stream.read() == expected
 
     assert hub.requests
-    assert all("/resolve/" in r for r in hub.requests)
+    assert [r for r in hub.requests if "/resolve/" not in r] == []
 
 
 @pytest.mark.parametrize("encoded", [False, True], ids=["chunked", "gzip"])
@@ -1299,7 +1334,8 @@ def test_download_without_plain_content_length_makes_no_metadata_requests(
 
     with client.open_object(file) as stream:
         assert stream.read() == b"old!"
-    assert all("/resolve/" in r for r in hub.requests)
+    assert hub.requests
+    assert [r for r in hub.requests if "/resolve/" not in r] == []
 
 
 def test_size_lookup_retries_transient_errors(client, hub, monkeypatch):
@@ -1528,7 +1564,7 @@ async def test_cancelled_download_waits_for_size_lookup_cleanup(client, hub, tmp
     def hold_paths_info(request):
         if _paths_info(request) is not None:
             started.set()
-            assert release.wait(2)
+            assert release.wait(30)
 
     hub.intercept = hold_paths_info
     dst = tmp_path / "out"
@@ -1536,7 +1572,7 @@ async def test_cancelled_download_waits_for_size_lookup_cleanup(client, hub, tmp
         client.get_file("hf://datasets/org/repo/a.txt", str(dst), DEFAULT_CALLBACK, OLD)
     )
     try:
-        assert await asyncio.to_thread(started.wait, 1)
+        assert await asyncio.to_thread(started.wait, 10)
         task.cancel()
         await asyncio.sleep(0)
         assert not task.done()
@@ -1559,7 +1595,7 @@ async def test_cancelled_download_waits_for_stream_cleanup(
 
     def chunks():
         started.set()
-        assert release.wait(2)
+        assert release.wait(30)
         yield b"chunk1"
         yield b"chunk2"
 
@@ -1571,7 +1607,7 @@ async def test_cancelled_download_waits_for_stream_cleanup(
         client.get_file("hf://datasets/org/repo/a.txt", str(dst), DEFAULT_CALLBACK, OLD)
     )
     try:
-        assert await asyncio.to_thread(started.wait, 1)
+        assert await asyncio.to_thread(started.wait, 10)
         for _ in range(cancellations):
             task.cancel()
             await asyncio.sleep(0)

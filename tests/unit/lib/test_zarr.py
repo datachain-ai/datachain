@@ -214,3 +214,40 @@ def test_file_to_store_root_split(source, path, expected_source, expected_path):
 
     assert store.source == expected_source
     assert store.path == expected_path
+
+
+def test_read_zarr_listing_stores_only_store_root_markers(
+    tmp_dir, test_session, monkeypatch
+):
+    import datachain.lib.listing as listing_lib
+
+    _make_store(tmp_dir / "scan001.zarr", "s1", n=4)
+    _make_store(tmp_dir / "nested" / "scan002.zarr", "s2", n=4)
+
+    written: list[str] = []
+    writer = listing_lib._listing_writer
+
+    def record(uri, name, *args, **kwargs):
+        written.append(name)
+        return writer(uri, name, *args, **kwargs)
+
+    monkeypatch.setattr(listing_lib, "_listing_writer", record)
+
+    chain = dc.read_zarr(tmp_dir.as_uri(), session=test_session)
+    paths = sorted(s.path for (s,) in chain.to_iter("zarr"))
+    assert paths == ["nested/scan002.zarr", "scan001.zarr"]
+
+    assert len(written) == 1
+    assert listing_lib.is_filtered_listing(written[0])
+    listing_ds = test_session.catalog.get_dataset(written[0], versions=None)
+    assert listing_ds.versions[-1].num_objects == 2
+    rows = test_session.catalog.ls_dataset_rows(listing_ds, listing_ds.latest_version)
+    assert sorted(row["file__path"] for row in rows) == [
+        "nested/scan002.zarr/zarr.json",
+        "scan001.zarr/zarr.json",
+    ]
+    assert [
+        ls.name
+        for ls in test_session.catalog.listings()
+        if ls.uri.startswith(tmp_dir.as_uri())
+    ] == []

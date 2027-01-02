@@ -9,12 +9,14 @@ In-depth coverage of DataChain capabilities. Start with **Get Data In** and **Tr
 ## Get Data In
 
 - [Reading Data](reading-data.md): storage files, structured formats, SQL databases, in-memory sources, metadata merging
+- [Listing Storage](listing-storage.md): one-off streaming storage inventories, totals, and saved snapshots with `dc.list_storage()`
 - [Remote Storage](remotes.md): S3, GCS, Azure configuration, credentials, and access patterns
 
 ## Transform
 
 - [Data Engine Operations](operations.md): filter, merge, group_by, mutate, and other SQL-speed operations
 - [Python Operations](python-engine.md): map, gen, agg, setup, and class-based lifecycle
+- [Batched Inference](batch-inference.md): model batching with `setup()` and `batch_map()`
 - [Function Library](functions.md): dc.func.* for distance, aggregate, window, path, string, and conditional functions
 - [Vector Search](vector-search.md): embedding computation, similarity search, drift detection
 

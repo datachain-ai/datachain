@@ -65,6 +65,21 @@ def path_to_fsspec_uri(path: str) -> str:
     return uri
 
 
+def _strip_win_verbatim(path: str) -> str:
+    """Strip Windows `\\\\?\\<drive>:` / `\\\\?\\UNC\\` verbatim prefix."""
+    if os.name == "nt":
+        if path.startswith("\\\\?\\UNC\\"):
+            return "\\\\" + path[8:]
+        if (
+            path.startswith("\\\\?\\")
+            and len(path) >= 6
+            and path[4].isalpha()
+            and path[5] == ":"
+        ):
+            return path[4:]
+    return path
+
+
 def is_subpath(parent: str, child: str) -> bool:
     """True iff *child* is strictly inside *parent* (path-traversal guard).
 
@@ -72,6 +87,8 @@ def is_subpath(parent: str, child: str) -> bool:
     comparison so that traversal tricks like ``/out/../etc/passwd`` are caught.
     Comparison is case-insensitive on Windows.
     """
+    parent = _strip_win_verbatim(parent)
+    child = _strip_win_verbatim(child)
     if not os.path.isabs(parent):
         raise ValueError(f"parent must be absolute: {parent!r}")
     if not os.path.isabs(child):
@@ -82,7 +99,8 @@ def is_subpath(parent: str, child: str) -> bool:
 
     if child_normed == parent_normed:
         return False
-    return child_normed.startswith(parent_normed + os.sep)
+    prefix = parent_normed if parent_normed.endswith(os.sep) else parent_normed + os.sep
+    return child_normed.startswith(prefix)
 
 
 def _isdir(fs: "AbstractFileSystem", path: str) -> bool:

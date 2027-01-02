@@ -91,8 +91,11 @@ def test_to_pytorch(fake_dataset):
 @pytest.mark.parametrize("prefetch", (0, 2))
 @pytest.mark.parametrize("remove_prefetched", (True, False))
 def test_prefetch(
-    mocker, catalog, fake_dataset, use_cache, prefetch, remove_prefetched
+    mocker, monkeypatch, catalog, fake_dataset, use_cache, prefetch, remove_prefetched
 ):
+    from datachain.client.local import FileClient
+
+    monkeypatch.setattr(FileClient, "NEEDS_PREFETCH", True)
     catalog.cache.clear()
 
     dataset = fake_dataset.limit(10)
@@ -137,6 +140,15 @@ def test_prefetch(
     assert os.path.exists(cache.cache_dir) == (use_cache or not prefetch)
 
 
+def test_prefetch_skips_local_files_when_cache_disabled(catalog, fake_dataset):
+    catalog.cache.clear()
+    ds = fake_dataset.limit(3).settings(cache=False, prefetch=2).to_pytorch()
+    with closing(ds), closing(iter(ds)) as rows:
+        assert next(rows)
+        assert os.listdir(ds._cache.cache_dir) == []
+    assert not os.path.exists(ds._cache.cache_dir)
+
+
 def test_hf_to_pytorch(catalog, fake_image_dir):
     hf_ds = load_dataset("imagefolder", data_dir=fake_image_dir)
     chain = dc.read_hf(hf_ds)
@@ -144,3 +156,11 @@ def test_hf_to_pytorch(catalog, fake_image_dir):
     img, label = next(iter(pt_ds))
     assert isinstance(img, Tensor)
     assert label == 0
+
+
+@pytest.mark.parametrize("is_studio", [True])
+def test_to_pytorch_reads_all_versions_of_a_local_directory_in_studio(
+    test_session, local_tree, studio_job
+):
+    chain = dc.read_storage(local_tree.as_uri(), versions="all", session=test_session)
+    assert len(list(chain.to_pytorch())) == 3

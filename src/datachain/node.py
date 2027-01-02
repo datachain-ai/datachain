@@ -63,6 +63,22 @@ class Node:
     location: dict | list[dict] | None = None
     source: StorageURI = StorageURI("")  # noqa: RUF009
     dir_type: int = DirType.FILE
+    md5: str = ""
+    is_deleted: bool = False
+
+    def __setstate__(self, state: Any) -> None:
+        if isinstance(state, tuple) and len(state) == 2 and isinstance(state[1], dict):
+            slot_state = state[1]
+        elif isinstance(state, dict):
+            slot_state = state
+        else:
+            raise TypeError(f"Unsupported Node state: {type(state).__name__}")
+        for name, value in slot_state.items():
+            object.__setattr__(self, name, value)
+        if not hasattr(self, "md5"):
+            object.__setattr__(self, "md5", "")
+        if not hasattr(self, "is_deleted"):
+            object.__setattr__(self, "is_deleted", False)
 
     @property
     def is_dir(self) -> bool:
@@ -102,9 +118,11 @@ class Node:
             size=self.size,
             version=self.version or "",
             etag=self.etag,
+            md5=self.md5,
             is_latest=self.is_latest,
             location=self.location,
             last_modified=self.last_modified or TIME_ZERO,
+            is_deleted=self.is_deleted,
         )
 
     @classmethod
@@ -113,12 +131,14 @@ class Node:
             source=StorageURI(f.source),
             path=f.path,
             etag=f.etag,
+            md5=f.md5 if f._has_inherited_md5() else "",
             is_latest=f.is_latest,
             size=f.size,
             last_modified=f.last_modified,
             version=f.version,
             location=f.location,
             dir_type=DirType.FILE,
+            is_deleted=f._is_deleted_object(),
         )
 
     @classmethod
@@ -132,12 +152,14 @@ class Node:
             source=_dval("source"),
             path=_dval("path"),
             etag=_dval("etag"),
+            md5=_dval("md5") or "",
             is_latest=_dval("is_latest"),
             size=_dval("size"),
             last_modified=_dval("last_modified"),
             version=_dval("version"),
             location=None if _dval("location") == "" else _dval("location"),
             dir_type=d.get(f"{file_prefix}__dir_type", DirType.FILE),
+            is_deleted=bool(_dval("is_deleted")),
         )
 
     @classmethod

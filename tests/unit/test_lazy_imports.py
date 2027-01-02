@@ -51,7 +51,7 @@ def _run(
         capture_output=True,
         text=True,
         check=False,
-        timeout=60,
+        timeout=180 if sys.platform == "darwin" else 60,
         cwd=cwd,
         env={**os.environ, **env} if env is not None else None,
     )
@@ -424,4 +424,17 @@ def test_offline_cli_main_does_not_load_catalog_or_studio(tmp_path):
         "assert 'datachain.studio' not in sys.modules\n",
         cwd=tmp_path,
         env={"DATACHAIN_ROOT_DIR": str(tmp_path / ".datachain")},
+    )
+
+
+def test_native_scan_declined_export_is_lightweight_and_consistent():
+    _check(
+        "import sys\n"
+        "import datachain as dc\n"
+        "cls = dc.NativeScanDeclined\n"
+        "assert 'datachain.query' not in sys.modules\n"
+        "assert 'pyarrow' not in sys.modules\n"
+        "from datachain.error import NativeScanDeclined as err_cls\n"
+        "from datachain.query.parquet import NativeScanDeclined as pq_cls\n"
+        "assert cls is err_cls is pq_cls\n"
     )

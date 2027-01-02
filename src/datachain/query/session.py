@@ -5,7 +5,7 @@ import re
 import sys
 import traceback
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from copy import copy
 from typing import TYPE_CHECKING, ClassVar
 from uuid import uuid4
@@ -116,6 +116,7 @@ class Session:
             client_config=client_config, in_memory=in_memory
         )
         self._cleanup_catalogs: list[Catalog] = [self.catalog]
+        self._temp_table_names: set[str] = set()
         Session._ALL_SESSIONS.add(self)
 
     def _with_catalog(self, catalog: "Catalog") -> "Session":
@@ -155,10 +156,21 @@ class Session:
             if Session.SESSION_CONTEXTS:
                 Session.SESSION_CONTEXTS.pop()
 
+    def _cleanup_temp_tables(self) -> None:
+        if not self._temp_table_names:
+            return
+        names = list(self._temp_table_names)
+        self._temp_table_names.clear()
+        for catalog in self._cleanup_catalogs:
+            with suppress(Exception):
+                with catalog.warehouse.clone(use_new_connection=True) as warehouse:
+                    warehouse.cleanup_tables(names)
+
     def _close(self) -> None:
         """Clean up this scope without changing the active session stack."""
         # Don't cleanup created versions on exception
         # Datasets should persist even if the session fails
+        self._cleanup_temp_tables()
         self._cleanup_temp_datasets()
         if self.is_new_catalog:
             self.catalog.metastore.close_on_exit()
@@ -296,6 +308,14 @@ class Session:
             connections.callback(catalog.warehouse.close_on_exit)
             yield catalog
 
+    def _metastore_db_missing(self) -> bool:
+        db_file = getattr(getattr(self.catalog.metastore, "db", None), "db_file", None)
+        return (
+            isinstance(db_file, str)
+            and db_file != ":memory:"
+            and not os.path.exists(db_file)
+        )
+
     @classmethod
     def _finalize_job_at_exit(cls) -> None:
         if cls._JOB_SESSION is not None:
@@ -308,10 +328,20 @@ class Session:
             and Session._OWNS_JOB
             and Session._JOB_STATUS == JobStatus.RUNNING
         ):
+            if self._metastore_db_missing():
+                Session._JOB_STATUS = JobStatus.COMPLETE
+                return
             with self._job_catalog() as catalog:
                 catalog.metastore.set_job_status(
                     Session._CURRENT_JOB.id, JobStatus.COMPLETE
                 )
+                try:
+                    catalog.cleanup_completed_job_checkpoints(Session._CURRENT_JOB)
+                except Exception:
+                    logger.debug(
+                        "Failed to clean up completed job checkpoints",
+                        exc_info=True,
+                    )
             Session._JOB_STATUS = JobStatus.COMPLETE
 
     def _finalize_job_as_canceled(self):
@@ -321,6 +351,9 @@ class Session:
             and Session._OWNS_JOB
             and Session._JOB_STATUS == JobStatus.RUNNING
         ):
+            if self._metastore_db_missing():
+                Session._JOB_STATUS = JobStatus.CANCELED
+                return
             with self._job_catalog() as catalog:
                 catalog.metastore.set_job_status(
                     Session._CURRENT_JOB.id, JobStatus.CANCELED
@@ -334,6 +367,9 @@ class Session:
             and Session._OWNS_JOB
             and Session._JOB_STATUS == JobStatus.RUNNING
         ):
+            if self._metastore_db_missing():
+                Session._JOB_STATUS = JobStatus.FAILED
+                return
             error_stack = "".join(traceback.format_exception(exc_type, exc_value, tb))
             with self._job_catalog() as catalog:
                 catalog.metastore.set_job_status(
@@ -398,8 +434,6 @@ class Session:
                             force=True,
                             keep_metadata=False,
                         )
-                    if datasets:
-                        catalog.warehouse.reclaim_space()
             # suppress error when metastore has been reset during testing
             except TableMissingError:
                 pass

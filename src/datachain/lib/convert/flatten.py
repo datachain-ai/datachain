@@ -86,6 +86,8 @@ def iter_field_columns(anno: Any, path: tuple[str, ...]) -> Iterator[tuple[str, 
 
 
 def flatten(obj: BaseModel) -> tuple:
+    if "_compat_target" in type(obj).__dict__:
+        obj = obj._to_compat()  # type: ignore[attr-defined]
     return tuple(_flatten_model(type(obj), obj, []))
 
 
@@ -203,13 +205,6 @@ def _arm_matches(value, arm) -> bool:
     if not inspect.isclass(arm):
         return False
     return isinstance(value, arm)
-
-
-def flatten_list(obj_list: list[BaseModel]) -> tuple:
-    out: list = []
-    for obj in obj_list:
-        _flatten_model(type(obj), obj, out)
-    return tuple(out)
 
 
 @lru_cache(maxsize=4096)

@@ -10,6 +10,7 @@ Extracted from ``test_udf.py`` to keep nullable-object coverage in one place.
 """
 
 import json
+import math
 from typing import Optional
 
 import pandas as pd
@@ -192,20 +193,22 @@ def test_optional_float_none_consistent_across_backends(test_session):
     assert agg == [{"g": 1, "s_sum": 1.52, "s_cnt": 2}]
 
 
-@skip_if_not_sqlite
-def test_optional_float_stored_nan_collapses_to_none_on_sqlite():
-    """SQLite stores NaN as NULL, so a stored NaN reads back as None and counts as
-    null. The other backends keep NaN distinct (IEEE) — an inherent SQLite limit,
-    not a DataChain bug."""
+def test_optional_float_preserves_nan_distinct_from_none(test_session):
+    """DuckDB and ClickHouse preserve IEEE NaN distinctly from SQL NULL in
+    Optional[float] columns."""
     from datachain import func
 
     chain = dc.read_values(
-        id=[1, 2],
-        score=[float("nan"), 0.5],
+        id=[1, 2, 3],
+        score=[float("nan"), 0.5, None],
         output={"id": int, "score": Optional[float]},
+        session=test_session,
     )
     assert chain.filter(func.isnone("score")).count() == 1
-    assert sorted(chain.to_values("score"), key=lambda v: (v is None, v)) == [0.5, None]
+    vals = dict(chain.to_list("id", "score"))
+    assert math.isnan(vals[1])
+    assert vals[2] == 0.5
+    assert vals[3] is None
 
 
 def test_optional_basic_scalar_roundtrips_none_through_save(test_session):
@@ -1060,6 +1063,33 @@ def test_count_optional_datamodel_empty_is_zero(test_session):
     assert rows == [{"present": 0}]
 
 
+def test_count_optional_datamodel_window(test_session):
+    from datachain import func
+
+    def maybe(score: int) -> _Inner | None:
+        return _Inner(score=score, label="ok") if score > 0 else None
+
+    w_cum = func.window(partition_by="grp", order_by="step", rows=(None, 0))
+    w_prev = func.window(partition_by="grp", order_by="step", rows=(-2, -1))
+    chain = dc.read_values(
+        grp=["a", "a", "a"],
+        step=[1, 2, 3],
+        score=[1, 0, 2],
+        session=test_session,
+    ).map(item=maybe)
+    ds = chain.mutate(
+        cum_present=func.count("item").over(w_cum),
+        prev_present=func.count("item").over(w_prev),
+    )
+    assert ds.schema["cum_present"] is int
+    assert ds.schema["prev_present"] is int
+    assert sorted(ds.to_list("step", "cum_present", "prev_present")) == [
+        (1, 1, 0),
+        (2, 1, 1),
+        (3, 2, 1),
+    ]
+
+
 def test_aggregates_over_optional_datamodel_leaf(test_session):
     """SUM/AVG/MIN/MAX on a leaf under ``Optional[DataModel]`` skip absent
     rows on both SQLite and ClickHouse: the leaf is genuinely Nullable, so an
@@ -1587,4 +1617,40 @@ def test_outer_merge_typed_map_distinguishes_all_null_model_from_unmatched(
     assert merged.to_list("p", "absent") == [
         (_Payload(name=None), False),
         (None, True),
+    ]
+
+
+def test_left_merge_optional_check_mutate_status_roundtrip(test_session):
+    from datachain import C
+    from datachain.checks import Check
+
+    left = dc.read_values(k=[1, 2, 3], output={"k": int}, session=test_session)
+    right = dc.read_values(
+        k=[1, 3],
+        chk=[
+            Check(status="pass"),
+            Check(status="fail", rules=["r"], details=["d"]),
+        ],
+        output={"k": int, "chk": Check},
+        session=test_session,
+    )
+
+    mutated = left.merge(right, on="k").mutate(st=C("chk.status"))
+    assert mutated.order_by("k").to_list("k", "st") == [
+        (1, "pass"),
+        (2, None),
+        (3, "fail"),
+    ]
+
+    mutated.save("optional_check_mutate_readback")
+    reloaded = dc.read_dataset("optional_check_mutate_readback", session=test_session)
+    assert reloaded.order_by("k").to_list("k", "st") == [
+        (1, "pass"),
+        (2, None),
+        (3, "fail"),
+    ]
+    assert reloaded.order_by("k").to_values("chk") == [
+        Check(status="pass"),
+        None,
+        Check(status="fail", rules=["r"], details=["d"]),
     ]

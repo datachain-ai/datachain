@@ -41,23 +41,33 @@ chain = (
 
 - **delta**: Boolean flag to enable delta processing
 - **delta_on**: Field(s) that uniquely identify rows in the source dataset. The default is `("file.path", "file.etag", "file.version")`.
+  On GCS the default skips the etag, so a metadata-only change is not reprocessed: the key is the generation (`file.version`) with versions, the content is compared by `file.md5` without.
 - **delta_result_on**: Field(s) in the resulting dataset that correspond to `delta_on` fields (if they have different names).
-  The chain must keep the key values: changing them through `mutate`, `select` or `gen` raises an error unless `delta_unsafe=True`.
+  The chain must keep the key values: changing them through `mutate`, `select`, `flat_map`, or `gen` raises an error unless `delta_unsafe=True`. (`flat_map()` keeps parent key columns automatically.)
 - **delta_compare**: Field(s) used to check if a record has been modified
 
 ## Example: Processing New Files Only
 
 ```python
-import datachain as dc
 import time
+from pydantic import BaseModel
+import datachain as dc
 
 
-def process_file(file):
-    """Process a file and return results."""
+class ProcessedFile(BaseModel):
+    content: str
+    processed_at: str
+
+
+def process_file(file: dc.File) -> ProcessedFile:
+    """Process a file and return typed results."""
     content = file.read_text()
     # Simulate processing time
     time.sleep(0.1)
-    return {"content": content, "processed_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    return ProcessedFile(
+        content=content,
+        processed_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+    )
 
 
 # Process only new or modified files
@@ -84,28 +94,60 @@ Delta processing can be combined with [retry processing](./retry.md) to create a
 
 ## Using Delta with Restricted Methods
 
-By default, delta updates cannot be combined with the following methods:
+By default, delta updates disallow global or multi-row operations before `.save()`:
 
-1. `merge`
-2. `union`
-3. `subtract`
-4. `diff`
-5. `file_diff`
-6. `distinct`
-7. `agg`
-8. `group_by`
-9. `mutate`, `select` or `gen` that changes delta-key values
+- `merge`, `union`, `subtract`, `diff`, `file_diff`
+- `distinct`, `agg`, `group_by`, `unnest`, `group_runs`, `sample`, and window functions
+- `mutate`, `select`, `flat_map`, or `gen` that changes delta-key values
 
-These methods are restricted because they may produce **unexpected results** when used with delta processing. Delta runs the chain only on a subset of rows (new and changed records), while methods like `distinct`, `agg`, or `group_by` are designed to operate on the entire dataset.
+While a chain is in delta mode, it only holds **new or changed rows** (for example, 5 new files out of 1,005). Running `group_by` or `merge` on that partial slice produces wrong results.
 
-Similarly, combining delta with methods like `merge`, `union`, `subtract`, `diff`, or `file_diff` may produce inconsistent results because the operation is being applied to replayed delta inputs rather than to the full logical datasets.
+### Splitting Delta and Global Stages with `save()`
 
-If you still need to use these methods together with delta, you can override this restriction by setting the additional flag:
+Keep **per-row** work (`map`, `batch_map`, `filter`, `mutate`) inside `delta=True`, then end that stage with `.save("name")`.
+
+`.save()` merges the new rows with the previous version into a **complete** dataset (all 1,005 rows) and returns a normal `DataChain` (`delta == False`), where `merge`, `group_by`, `sample`, and `diff` run over the full saved version:
 
 ```python
-delta_unsafe = True
+import datachain as dc
+
+# Stage 1: incremental per-row processing (only new/changed files)
+processed = (
+    dc.read_storage("s3://bucket/images/", update=True, delta=True)
+    .map(emb=compute_embedding)
+    .save("image_embeddings")  # merges delta with prior rows; normal DataChain
+)
+
+# Stage 2: global SQL operations over the full saved dataset
+summary = (
+    processed.merge(dc.read_dataset("labels"), on="file.path")
+    .group_by(count=dc.func.count(), partition_by="label")
+    .save("embedding_summary")
+)
 ```
 
-If more than one delta-enabled source participates in the same composed query, use the same result key and set `delta_unsafe=True` on every participating delta source.
+!!! warning "Completeness is an application-level decision"
+    `.save()` guarantees Stage 2 sees all rows saved so far — **not** that your upstream source was complete when the run started (for example, a folder still being uploaded or rows that failed in `map()`). Before running `group_by` or `merge` in Stage 2, either verify completeness in your pipeline (such as checking a completion marker or filtering out failed rows) or explicitly accept partial groups until the next run catches up.
 
-`delta_unsafe=True` is an advanced option. Use it only when you know the participating delta sources are updated in a consistent way and the result of replaying only the changed rows will still match the result of recomputing the full query.
+!!! note "Use `save()`, not `persist()`, to end a delta stage"
+    Calling `.persist()` before `.save("name")` materializes all rows into a temporary table and bypasses incremental delta processing.
+
+### Advanced Override: `delta_unsafe=True`
+
+Pass `delta_unsafe=True` only when you intentionally need a restricted method *inside* the delta stage (for example, joining new rows against a static lookup table that never changes) and accept that earlier rows will not be recomputed if that table changes. When combining multiple delta sources, set `delta_unsafe=True` on each one and use the same result key.
+
+## Schema Evolution and `SchemaDriftError`
+
+When a delta update merges new or modified rows with unchanged rows from the previous version, DataChain applies forward-only schema widening:
+
+- **Compatible additions widen automatically**: adding new `Optional` (`T | None`) columns or model fields — or widening an existing `T` column to `T | None` — succeeds automatically and fills existing unchanged rows with `None`.
+- **Incompatible changes raise `dc.SchemaDriftError`**: removing existing columns, adding new non-optional columns, or changing a column's type raises `SchemaDriftError` with details on the missing, added, or mismatched columns.
+
+If you intentionally make a breaking schema change (such as dropping a column or changing a field's type), run a full non-delta build (`delta=False`) or save the updated pipeline under a new dataset name.
+
+## Delta with File-Backed Datasets
+
+- **Provide a unique `delta_on` for tabular datasets:** The default key (`file.path`, `file.etag`, `file.version`) only applies when the dataset has a `file` column. Do not use `sys.id` for manually written files — it is positional and changes across versions.
+- **Use directories or Lance for delta outputs:** Single-file paths (`to="out.parquet"`) are write-once; use a versioned directory (`to="runs"`) or a Lance table (`to="emb.lance"`) for repeated delta saves.
+- **Keep baseline files readable:** A changed-input delta reads the previous source and output versions to compute the diff. If a backing file was removed or modified, restore it or delete the broken version (`dc.delete_dataset("name", version=...)`) and rerun.
+- **Keep nullability consistent across manual files:** When registering hand-written CSV files alongside Parquet or Lance versions, pass an explicit `schema=` to `register_dataset()` so column types stay consistent.

@@ -14,7 +14,7 @@ from fsspec.callbacks import Callback
 from PIL import Image
 from s3fs import S3FileSystem
 
-from datachain.lib.dc import lerobot
+from datachain.lib import lerobot
 from datachain.lib.file import File
 from datachain.lib.tar import process_tar
 
@@ -387,7 +387,7 @@ def test_lerobot_metadata_open_checks_the_file_in_the_requests_of_open_object(
 ):
     file = listed("cat", pinned=pinned)
 
-    with lerobot._open(file) as stream:
+    with lerobot.open_uncached(file) as stream:
         assert stream.read() == b"meow"
 
     sent = [request[:2] for request in requests]
@@ -402,8 +402,8 @@ def test_lerobot_metadata_open_checks_the_file_in_the_requests_of_open_object(
         file.size = 7
     else:
         client.fs.pipe_file(file.get_fs_path(), b"MEOW")
-    with pytest.raises(FileNotFoundError, match="changed on the source"):
-        lerobot._open(file).read()
+    with pytest.raises(FileNotFoundError, match="changed in storage"):
+        lerobot.open_uncached(file).read()
 
 
 @s3_only
@@ -472,7 +472,7 @@ def test_read_of_an_unpinned_file_changed_since_listed_fails(
         requests.clear()
         # a file with no bytes answers a range with no etag
         with pytest.raises(
-            FileNotFoundError, match=r"changed .* \((etag|size) was"
+            FileNotFoundError, match=r"changed .* \((etag|md5|size) was"
         ) as e:
             read(file)
         [request] = requests
@@ -502,6 +502,8 @@ def test_unpinned_read_that_cannot_be_checked_is_left_to_the_stream(
     file = listed("cat", pinned=False)
     target = file if field in ("size", "etag") else client.fs
     monkeypatch.setattr(target, field, value, raising=False)
+    if cloud_type == "gs" and field == "etag" and not value:
+        monkeypatch.setattr(file, "md5", "", raising=False)
 
     if field == "etag" and value:
         with pytest.raises(FileNotFoundError, match=r"changed .* \(etag was"):

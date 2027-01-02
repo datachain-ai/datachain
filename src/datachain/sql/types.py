@@ -12,7 +12,6 @@ for sqlite we can use `sqlite.register_converter`
 ( https://docs.python.org/3/library/sqlite3.html#sqlite3.register_converter )
 """
 
-from copy import copy
 from datetime import date, datetime
 from types import MappingProxyType
 from typing import Any, Union
@@ -173,7 +172,7 @@ class SQLType(TypeDecorator):
     @staticmethod
     def as_nullable(t: Union[type["SQLType"], "SQLType"]) -> "SQLType":
         """A nullable instance of ``t`` (given either a class or an instance)."""
-        inst = copy(t) if isinstance(t, SQLType) else t()
+        inst = t.copy() if isinstance(t, SQLType) else t()
         inst.dc_nullable = True
         return inst
 

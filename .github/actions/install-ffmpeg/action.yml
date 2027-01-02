@@ -25,8 +25,11 @@ runs:
       run: |
         archives="$HOME/.cache/apt-archives"
         mkdir -p "$archives/partial"
-        sudo apt-get update
-        sudo apt-get install -y -o Dir::Cache::Archives="$archives" \
+        sudo rm -f /etc/apt/sources.list.d/microsoft-prod*.list /etc/apt/sources.list.d/microsoft-prod*.sources
+        sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update
+        sudo apt-get install -y --no-install-recommends \
+          -o Acquire::Retries=5 -o Acquire::http::Timeout=30 \
+          -o Dir::Cache::Archives="$archives" \
           -o APT::Keep-Downloaded-Packages=true ffmpeg
         sudo apt-get -o Dir::Cache::Archives="$archives" autoclean
         sudo chown -R "$USER" "$archives"

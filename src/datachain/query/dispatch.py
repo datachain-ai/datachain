@@ -1,36 +1,39 @@
 import contextlib
-import os
 import threading
 import traceback
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from itertools import chain
 from queue import Empty
-from sys import stdin
 from time import monotonic, sleep
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, TypeVar
 
 import multiprocess
-from cloudpickle import load, loads
+from cloudpickle import loads
 from fsspec import Callback
 from fsspec.callbacks import DEFAULT_CALLBACK
 from multiprocess.context import Process
 from multiprocess.queues import Queue as MultiprocessQueue
 
-from datachain.catalog import Catalog
+from datachain.catalog import (
+    Catalog,
+)
 from datachain.catalog.catalog import clone_catalog_with_cache
-from datachain.catalog.loader import DISTRIBUTED_IMPORT_PATH, get_udf_distributor_class
+from datachain.catalog.loader import (
+    DISTRIBUTED_IMPORT_PATH,
+    get_udf_distributor_class,
+)
 from datachain.lib.model_store import ModelStore
 from datachain.lib.udf import UdfRunError, _get_cache
-from datachain.query.batch import DEFAULT_BATCH_SIZE, Batch
-from datachain.query.dataset import (
-    get_download_callback,
-    get_generated_callback,
-    get_processed_callback,
-    process_udf_outputs,
-)
+from datachain.query.batch import DEFAULT_BATCH_SIZE, Batch, Partition
+from datachain.query.dataset import process_udf_outputs
 from datachain.query.queue import get_from_queue, put_into_queue
 from datachain.query.udf import UdfInfo
-from datachain.utils import batched, flatten, safe_closing, usable_cpu_count
+from datachain.utils import (
+    batched,
+    flatten,
+    safe_closing,
+    usable_cpu_count,
+)
 
 if TYPE_CHECKING:
     from sqlalchemy import Select, Table
@@ -45,6 +48,10 @@ FINISHED_STATUS = "FINISHED"
 FAILED_STATUS = "FAILED"
 NOTIFY_STATUS = "NOTIFY"
 STATS_INTERVAL_SEC = 3.0
+UDF_TASKS_PER_PROCESS = 64
+UDF_MIN_TASKS_PER_PROCESS = 4
+
+_T = TypeVar("_T")
 
 
 def get_n_workers_from_arg(n_workers: int | None = None) -> int:
@@ -53,49 +60,6 @@ def get_n_workers_from_arg(n_workers: int | None = None) -> int:
     if n_workers < 1:
         raise RuntimeError("Must use at least one worker for parallel UDF execution!")
     return n_workers
-
-
-def udf_entrypoint() -> int:
-    """Parallel processing (faster for more CPU-heavy UDFs)."""
-    if os.environ.pop("_DATACHAIN_UDF_SAFE_PATH", None):
-        os.environ.pop("PYTHONSAFEPATH", None)
-    # Load UDF info from stdin
-    udf_info: UdfInfo = load(stdin.buffer)
-
-    query = udf_info["query"]
-    if "sys__id" not in query.selected_columns:
-        raise RuntimeError("sys__id column is required in UDF query")
-
-    batching = udf_info["batching"]
-    is_generator = udf_info["is_generator"]
-
-    download_cb = get_download_callback()
-    processed_cb = get_processed_callback()
-    generated_cb = get_generated_callback(is_generator)
-
-    wh_cls, wh_args, wh_kwargs = udf_info["warehouse_clone_params"]
-    warehouse: AbstractWarehouse = wh_cls(*wh_args, **wh_kwargs)
-
-    with contextlib.closing(
-        batching(
-            warehouse.dataset_select_paginated,
-            query,
-            id_col=query.selected_columns.sys__id,
-        )
-    ) as udf_inputs:
-        try:
-            UDFDispatcher(udf_info).run_udf(
-                udf_inputs,
-                download_cb=download_cb,
-                processed_cb=processed_cb,
-                generated_cb=generated_cb,
-            )
-        finally:
-            download_cb.close()
-            processed_cb.close()
-            generated_cb.close()
-
-    return 0
 
 
 def udf_worker_entrypoint() -> int:
@@ -129,6 +93,8 @@ class UDFDispatcher:
         self.rows_total = udf_info["rows_total"]
         self.batch_size = udf_info["batch_size"]
         self.parts = udf_info.get("parts")
+        self.read_granule_size = udf_info.get("read_granule_size", DEFAULT_BATCH_SIZE)
+        self.min_task_size = udf_info.get("min_task_size", 1)
         self.buffer_size = buffer_size
         self.task_queue = None
         self.done_queue = None
@@ -261,10 +227,36 @@ class UDFDispatcher:
         it (None); a table without one is written once, by these workers."""
         return None if self.parts is not None else worker_index
 
-    def input_batch_size(self, n_workers: int) -> int:
-        rows_per_task = min(self.rows_total // n_workers, DEFAULT_BATCH_SIZE)
-        batch_size = self.batching.count if isinstance(self.batching, Batch) else 1
-        return max(1, rows_per_task // batch_size)
+    @property
+    def rows_per_item(self) -> int:
+        return self.batching.count if isinstance(self.batching, Batch) else 1
+
+    def input_batch_size(self, n_tasks: int) -> int:
+        rows_per_task = min(self.rows_total // n_tasks, DEFAULT_BATCH_SIZE)
+        return max(1, rows_per_task // self.rows_per_item)
+
+    @property
+    def granule_items(self) -> int:
+        return max(1, self.read_granule_size // self.rows_per_item)
+
+    @property
+    def min_items(self) -> int:
+        return max(1, -(-self.min_task_size // self.rows_per_item))
+
+    def task_size(self, n_workers: int) -> int:
+        return max(
+            self.input_batch_size(n_workers * UDF_TASKS_PER_PROCESS),
+            min(
+                self.granule_items,
+                self.input_batch_size(n_workers * UDF_MIN_TASKS_PER_PROCESS),
+            ),
+            self.min_items,
+        )
+
+    def task_and_run_size(self, n_workers: int) -> tuple[int, int]:
+        task_size = self.task_size(n_workers)
+        run_size = min(max(self.granule_items, self.min_items), task_size)
+        return task_size - task_size % run_size, run_size
 
     def run_udf_parallel(  # noqa: C901, PLR0912
         self,
@@ -288,10 +280,16 @@ class UDFDispatcher:
             # Will be set to True when the input is exhausted
             input_finished = False
 
-            input_rows = batched(
-                input_rows if self.is_batching else flatten(input_rows),
-                self.input_batch_size(n_workers),
-            )
+            if isinstance(self.batching, Partition):
+                input_rows = batched_by_rows(input_rows, self.task_size(n_workers))
+            else:
+                task_size, run_size = self.task_and_run_size(n_workers)
+                input_rows = round_robin_batched(
+                    input_rows if self.is_batching else flatten(input_rows),
+                    task_size,
+                    n_workers,
+                    run_size,
+                )
 
             # Stop all workers after the input rows have finished processing
             input_data = chain(input_rows, [STOP_SIGNAL] * n_workers)
@@ -321,14 +319,7 @@ class UDFDispatcher:
                                 raise RuntimeError(message) from None
                         sleep(0.01)
 
-                if bytes_downloaded := result.get("bytes_downloaded"):
-                    download_cb.relative_update(bytes_downloaded)
-                if downloaded := result.get("downloaded"):
-                    download_cb.increment_file_count(downloaded)
-                if processed := result.get("processed"):
-                    processed_cb.relative_update(processed)
-                if generated := result.get("generated"):
-                    generated_cb.relative_update(generated)
+                _apply_stats(result, download_cb, processed_cb, generated_cb)
 
                 status = result["status"]
                 if status in (OK_STATUS, NOTIFY_STATUS):
@@ -390,9 +381,49 @@ class UDFDispatcher:
             queue.join_thread()
 
 
+def round_robin_batched(
+    iterable: Iterable[_T], batch_size: int, batch_count: int, run_size: int
+) -> Iterator[tuple[_T, ...]]:
+    """
+    Batch data into tuples of about batch_size, dealing each window of
+    batch_size * batch_count items round-robin across up to batch_count batches
+    in runs of run_size consecutive items.
+    """
+    if run_size >= batch_size:
+        yield from batched(iterable, batch_size)
+        return
+
+    for window in batched(iterable, batch_size * batch_count):
+        runs = list(batched(window, run_size))
+        n_batches = min(batch_count, len(runs))
+        for i in range(n_batches):
+            yield tuple(chain.from_iterable(runs[i::n_batches]))
+
+
+def batched_by_rows(
+    partitions: Iterable[Sequence[_T]], min_rows: int
+) -> Iterator[tuple[Sequence[_T], ...]]:
+    batch: list[Sequence[_T]] = []
+    rows = 0
+    for partition in partitions:
+        batch.append(partition)
+        rows += len(partition)
+        if rows >= min_rows:
+            yield tuple(batch)
+            batch, rows = [], 0
+
+    if batch:
+        yield tuple(batch)
+
+
 class WorkerStats:
-    def __init__(self, queue: MultiprocessQueue) -> None:
+    def __init__(
+        self,
+        queue: MultiprocessQueue | None = None,
+        send_fn: Callable[[str, dict[str, int]], None] | None = None,
+    ) -> None:
         self.queue = queue
+        self._send_fn = send_fn
         self.lock = threading.Lock()
         self.counts: dict[str, int] = {}
 
@@ -400,11 +431,20 @@ class WorkerStats:
         with self.lock:
             self.counts[name] = self.counts.get(name, 0) + inc
 
+    def drain(self) -> dict[str, int]:
+        with self.lock:
+            counts, self.counts = self.counts, {}
+            return counts
+
     def send(self, status: str) -> None:
         with self.lock:
             if status != NOTIFY_STATUS or self.counts:
-                put_into_queue(self.queue, {"status": status, **self.counts})
-                self.counts = {}
+                counts, self.counts = self.counts, {}
+                if self._send_fn is not None:
+                    self._send_fn(status, counts)
+                else:
+                    assert self.queue is not None
+                    put_into_queue(self.queue, {"status": status, **counts})
 
     @contextlib.contextmanager
     def track(self):
@@ -412,7 +452,8 @@ class WorkerStats:
 
         def send_updates():
             while not stopped.wait(STATS_INTERVAL_SEC):
-                self.send(NOTIFY_STATUS)
+                with contextlib.suppress(OSError):
+                    self.send(NOTIFY_STATUS)
 
         thread = threading.Thread(target=send_updates, daemon=True)
         thread.start()
@@ -421,7 +462,8 @@ class WorkerStats:
         finally:
             stopped.set()
             thread.join()
-            self.send(NOTIFY_STATUS)
+            with contextlib.suppress(OSError):
+                self.send(NOTIFY_STATUS)
 
 
 class DownloadCallback(Callback):
@@ -521,3 +563,19 @@ class UDFWorker:
                 yield from warehouse.dataset_rows_select_from_ids(
                     self.query, ids, self.is_batching
                 )
+
+
+from datachain.query.coordinator import (  # noqa: E402, F401
+    DEFAULT_INPUT_BATCH_MAX_BYTES,
+    DEFAULT_OUTPUT_BATCH_MAX_BYTES,
+    OutputSink,
+    _apply_stats,
+    _coordinator_worker_main,
+    _raise_worker_exit_error,
+    _serialize_worker_msg,
+    _sql_type_key,
+    _worker_command_and_env,
+    _WorkerMetastore,
+    batch_input_items,
+    run_coordinator_udf,
+)

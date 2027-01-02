@@ -43,7 +43,7 @@ def generator(num: int) -> Iterator[int]:
 
 
 source = dc.read_dataset("nums").order_by("num")
-source = source.settings(parallel=parallel or None)
+source = source.settings(parallel=parallel or None, min_task_size=5)
 chain = source.map(value=mapper) if kind == "map" else source.gen(value=generator)
 result = chain.save("result")
 (root / "result.json").write_text(json.dumps(sorted(result.to_values("value"))))

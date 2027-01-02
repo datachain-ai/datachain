@@ -12,6 +12,7 @@ from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session
 
 import datachain as dc
+from tests.utils import skip_if_not_sqlite
 
 
 def get_postgres_uri():
@@ -147,7 +148,7 @@ def ensure_sqlite_adapter():
     handles timezone-aware datetime serialization. This fixture ensures
     DataChain's adapters are active for all SQLite-based tests.
     """
-    from datachain.sql.sqlite.base import adapt_datetime
+    from datachain.data_storage.sqlite import adapt_datetime
 
     sqlite3.register_adapter(datetime, adapt_datetime)
 
@@ -236,6 +237,19 @@ def postgres_connection(postgres_session_database):
         yield conn
 
 
+@pytest.fixture
+def postgres_psycopg3_connection(postgres_session_database):
+    url = postgres_session_database["engine"].url.set(drivername="postgresql+psycopg")
+    engine = sqlalchemy.create_engine(
+        url, connect_args={"options": "-c search_path=psycopg3"}
+    )
+    with closing(engine.connect()) as conn:
+        conn.execute(text("CREATE SCHEMA IF NOT EXISTS psycopg3"))
+        conn.commit()
+        yield conn
+    engine.dispose()
+
+
 @pytest.fixture(
     params=(
         "sqlite_connection",
@@ -243,6 +257,7 @@ def postgres_connection(postgres_session_database):
         "sqlite_session",
         "sqlite3_connection",
         "postgres_connection",
+        "postgres_psycopg3_connection",
     )
 )
 def connection(request):
@@ -272,17 +287,26 @@ def test_to_database_bare_postgresql_url(
     bare_url = postgres_session_database["engine"].url.set(drivername="postgresql")
     connection = bare_url if as_url else bare_url.render_as_string(hide_password=False)
     table = f"bare_url_table_{int(as_url)}"
-    chain = dc.read_values(id=[1, 2], name=["Alice", "Bob"], session=test_session)
+    chain = dc.read_values(
+        id=[1, 2, 3], name=["Alice", "Bob", "Eve"], session=test_session
+    )
 
-    chain.to_database(table, connection)
-
-    assert _fetch_all_rows(postgres_connection, table) == [(1, "Alice"), (2, "Bob")]
+    assert chain.to_database(table, connection, batch_size=2) == 3
+    assert _fetch_all_rows(postgres_connection, table) == [
+        (1, "Alice"),
+        (2, "Bob"),
+        (3, "Eve"),
+    ]
     read_back = dc.read_database(
         f"SELECT id, name FROM {table} ORDER BY id",  # noqa: S608
         connection,
         session=test_session,
     )
-    assert read_back.order_by("id").to_list("id", "name") == [(1, "Alice"), (2, "Bob")]
+    assert read_back.order_by("id").to_list("id", "name") == [
+        (1, "Alice"),
+        (2, "Bob"),
+        (3, "Eve"),
+    ]
 
 
 def test_to_database_with_uri(sqlite_uri, ensure_sqlite_adapter):
@@ -1054,3 +1078,64 @@ def test_to_database_comprehensive_data_types(connection, test_session):
     # Verify we can query the data back
     count_result = _count_table_rows(connection, table_name)
     assert count_result == 3
+
+
+@skip_if_not_sqlite
+def test_to_database_sqlite_none_array_datetime_list_and_parse_decltypes(
+    test_session, tmp_path
+):
+    from contextlib import closing
+
+    import numpy as np
+
+    db_path = tmp_path / "sqlite_arrays.db"
+    dt1 = datetime(2024, 1, 15, 5, 30, 0, tzinfo=UTC)
+    dt2 = datetime(2024, 6, 1, 12, 0, 0, tzinfo=UTC)
+
+    chain = dc.read_values(
+        id=[1, 2],
+        nums=[[1, 2, 3], None],
+        times=[[dt1, dt2], []],
+        session=test_session,
+    )
+    chain.to_database("arr_tbl", f"sqlite:///{db_path}")
+
+    with closing(
+        sqlite3.connect(str(db_path), detect_types=sqlite3.PARSE_DECLTYPES)
+    ) as raw_conn:
+        ddl = raw_conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='arr_tbl'"
+        ).fetchone()[0]
+        assert "ARRAY" in ddl
+
+        rows = raw_conn.execute(
+            "SELECT id, nums, times FROM arr_tbl ORDER BY id"
+        ).fetchall()
+        assert rows == [
+            (1, [1, 2, 3], ["2024-01-15T05:30:00Z", "2024-06-01T12:00:00Z"]),
+            (2, None, []),
+        ]
+
+        # Verify numpy adapters work on SQLite connections
+        raw_conn.execute("CREATE TABLE np_tbl (i INT, f REAL, a ARRAY)")
+        raw_conn.execute(
+            "INSERT INTO np_tbl VALUES (?, ?, ?)",
+            (np.int64(7), np.float32(2.5), np.array([10, 20])),
+        )
+        np_row = raw_conn.execute("SELECT i, f, a FROM np_tbl").fetchone()
+        assert np_row == (7, 2.5, [10, 20])
+
+        # Verify read_database with PARSE_DECLTYPES returns Python lists and None
+        loaded = (
+            dc.read_database(
+                "SELECT id, nums, times FROM arr_tbl ORDER BY id",
+                raw_conn,
+                session=test_session,
+            )
+            .order_by("id")
+            .to_list("id", "nums", "times")
+        )
+        assert loaded == [
+            (1, [1, 2, 3], ["2024-01-15T05:30:00Z", "2024-06-01T12:00:00Z"]),
+            (2, None, []),
+        ]

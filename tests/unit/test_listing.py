@@ -21,6 +21,7 @@ from datachain.lib.listing import (
     get_listing,
     glob_match,
     is_listing_dataset,
+    listing_name_prefixes,
     listing_uri_from_name,
     parse_listing_uri,
     select_paths,
@@ -401,6 +402,14 @@ def test_listing_of_current_objects_has_its_own_name():
     assert not full.startswith(current)
 
 
+def test_listing_name_prefixes_encodes_uri_prefix():
+    uri = "s3://bucket/dc__k0_xlrd/v1.0/"
+    full, _, _ = parse_listing_uri(uri)
+    current, _, _ = parse_listing_uri(uri, versions=False)
+    assert listing_name_prefixes(uri) == [full, current]
+    assert listing_name_prefixes(full) == [full]
+
+
 def _ds_name(uri: str) -> str:
     name, _, _ = parse_listing_uri(uri)
     return name
@@ -728,3 +737,45 @@ def test_warehouse_empty_segment_folder_expansion_and_size(test_session):
     (node,) = wh.expand_path(rows, "d*//")
     assert node.path == "d/"
     assert wh.size(rows, node) == (5, 0)
+
+
+@pytest.mark.parametrize(
+    "storage,first,second,same",
+    [
+        ("gs://b", {"etag": "e1"}, {"etag": "e2"}, False),
+        (
+            "gs://b",
+            {"version": "1", "etag": "e1"},
+            {"version": "1", "etag": "e2"},
+            True,
+        ),
+        ("gs://b", {}, {"md5": "m2"}, False),
+        ("gs://b", {"version": "1"}, {"version": "2"}, False),
+        ("gs://b", {"version": "1", "md5": ""}, {"version": "1"}, False),
+        ("s3://b", {"md5": ""}, {"md5": "", "etag": "e2"}, False),
+        (
+            "s3://b",
+            {"version": "null", "md5": "", "is_latest": False},
+            {"version": "null", "md5": "", "etag": "e2", "is_latest": False},
+            False,
+        ),
+        (
+            "s3://b",
+            {"version": "", "md5": "", "is_latest": False},
+            {"version": "null", "md5": "", "is_latest": False},
+            False,
+        ),
+    ],
+)
+def test_listing_digest_preserves_metadata_and_md5_updates(
+    storage, first, second, same
+):
+    from datachain.lib.listing import file_row, rows_digest
+
+    with_etag = not Client.get_implementation(storage).PINNED_VERSION_IS_IMMUTABLE
+
+    def digest(fields):
+        file = File(source=storage, path="a", size=10, etag="e1", md5="m1")
+        return rows_digest([file_row(file.model_copy(update=fields))], with_etag)
+
+    assert (digest(first) == digest(second)) is same

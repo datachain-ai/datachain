@@ -17,7 +17,7 @@ import pytest
 from fsspec.asyn import get_loop, sync
 
 import datachain
-from datachain.client import listing_worker
+from datachain.client import listing_worker, ranges
 from datachain.client.fsspec import Client, RangeListedClient
 from datachain.client.listing_worker import (
     Pool,
@@ -82,7 +82,7 @@ def test_frames_round_trip():
 def test_a_child_replies_none_to_a_page_it_fails():
     out = io.BytesIO()
 
-    assert serve(FakeClient(out), out, (7, "", None, None)) == [None, (7, None)]
+    assert serve(FakeClient(out), out, (7, "dir/", "", None, None)) == [None, (7, None)]
 
 
 class UnpicklableClient(FakeClient):
@@ -96,7 +96,9 @@ def test_a_child_replies_none_to_a_page_that_does_not_pickle():
     out = io.BytesIO()
     client = UnpicklableClient(out)
 
-    ready, bad, ok = serve(client, out, (7, "", None, None), (8, "ok", None, None))
+    ready, bad, ok = serve(
+        client, out, (7, "dir/", "", None, None), (8, "dir/", "ok", None, None)
+    )
     assert (ready, bad, list(ok[1][0])) == (None, (7, None), [FileRow("s3://b", "a")])
 
 
@@ -337,7 +339,7 @@ def test_a_child_with_a_broken_pipe_takes_no_more_pages():
         proc = Proc(closing=True)
         pool.children = {proc: {}}
 
-        assert await pool.list_page("", None, None) is None
+        assert await pool.list_page("", "", None, None) is None
         assert not pool.children[proc]
 
     asyncio.run(check())
@@ -356,7 +358,7 @@ def test_a_child_that_dies_fails_its_pending_pages(mocker):
         pool.start()
         while not pool.children:  # noqa: ASYNC110
             await asyncio.sleep(0)
-        pending = asyncio.create_task(pool.list_page("", None, None))
+        pending = asyncio.create_task(pool.list_page("", "", None, None))
         await asyncio.sleep(0)
         proc.stdout.feed_eof()
 
@@ -375,7 +377,7 @@ def test_a_stuck_child_is_killed_and_the_parent_lists_its_page(mocker, caplog):
         proc = Proc()  # never answers
         pool.children = {proc: {}}
 
-        assert await pool.list_page("", None, None) is None
+        assert await pool.list_page("", "", None, None) is None
         assert proc.returncode == -9
 
     with caplog.at_level("WARNING", logger="datachain"):
@@ -390,10 +392,10 @@ def test_a_stuck_child_takes_no_more_pages_and_fails_its_others_at_once(mocker, 
         pool = Pool(versions_client(1), "", 1)
         proc = Proc()  # never answers
         pool.children = {proc: {}}
-        first = asyncio.create_task(pool.list_page("", None, None))
+        first = asyncio.create_task(pool.list_page("", "", None, None))
         await asyncio.sleep(0.5)  # within the first page's grace
         mocker.patch.object(listing_worker, "REPLY_TIMEOUT", 60)
-        second = asyncio.create_task(pool.list_page("", None, None))
+        second = asyncio.create_task(pool.list_page("", "", None, None))
 
         assert await first is None
         # back with the first page's drop, long before a timeout of its own
@@ -401,7 +403,7 @@ def test_a_stuck_child_takes_no_more_pages_and_fails_its_others_at_once(mocker, 
         assert second.done()
         assert second.result() is None
         assert not pool.children
-        assert await pool.list_page("", None, None) is None
+        assert await pool.list_page("", "", None, None) is None
 
     with caplog.at_level("WARNING", logger="datachain"):
         asyncio.run(check())
@@ -416,7 +418,7 @@ def test_a_paused_parent_reads_a_reply_that_came_meanwhile(mocker):
         replies: dict = {}
         proc = Proc()
         pool.children = {proc: replies}
-        pending = asyncio.create_task(pool.list_page("", None, None))
+        pending = asyncio.create_task(pool.list_page("", "", None, None))
         await asyncio.sleep(0.3)  # past the timeout: the parent was paused
         next(iter(replies.values())).set_result((Rows([]), None, None, None))
 
@@ -452,7 +454,7 @@ def test_child_pages_decode_lazily_in_the_consumer(test_session, mocker, encoded
         pool.start()
         while not pool.children:  # noqa: ASYNC110
             await asyncio.sleep(0)
-        page = await pool.list_page("", None, None)
+        page = await pool.list_page("", "", None, None)
         pool.close()
         await pool.wait_closed()
         return page
@@ -495,7 +497,7 @@ def test_a_page_request_keeps_a_cancel_that_comes_with_its_reply():
         pool = Pool(versions_client(1), "", 1)
         replies: dict = {}
         pool.children = {Proc(): replies}
-        pending = asyncio.create_task(pool.list_page("", None, None))
+        pending = asyncio.create_task(pool.list_page("", "", None, None))
         while not replies:  # noqa: ASYNC110
             await asyncio.sleep(0)
         # the pool closes: the child's pending pages come back None as the
@@ -869,7 +871,7 @@ def test_folder_cut_skips_ignored_start_after_and_truncated_folder_pages(mode):
 def test_a_frozen_app_lists_in_one_process():
     code = (
         "import sys; sys.frozen = True; "
-        "from datachain.client import listing_worker; "
+        "from datachain.client import listing_worker, ranges; "
         "print(listing_worker.LIST_PROCESSES)"
     )
     out = subprocess.run(  # noqa: S603
@@ -966,3 +968,44 @@ def test_a_child_rebuilds_the_parents_client_in_its_listing_mode(clients):
 
     assert type(rebuilt) is type(parent)
     assert (rebuilt.name, rebuilt._unversioned, prefix) == ("bucket", True, "dir/")
+
+
+def test_child_page_decodes_on_the_listing_consumer(monkeypatch):
+    from datachain.client.s3 import ClientS3
+
+    page = pickle.loads(pickle.dumps(Rows([FileRow("s3://bucket", "a/file.txt")])))  # noqa: S301
+    consumer = threading.get_ident()
+    load = Rows._load
+
+    def load_on_consumer(self):
+        assert threading.get_ident() == consumer
+        return load(self)
+
+    async def scan(self, prefix, method):
+        yield page
+
+    monkeypatch.setattr(Rows, "_load", load_on_consumer)
+    monkeypatch.setattr(ClientS3, "scandir", scan)
+    rows = datachain.list_storage("s3://bucket/a/*.txt", anon=True).to_list()
+    assert [r.path for r in rows] == ["a/file.txt"]
+
+
+def test_new_prefixes_share_the_child_request_limit(monkeypatch):
+    monkeypatch.setattr(ranges, "PROCESS_LIST_WORKERS", 2)
+    monkeypatch.setattr(listing_worker, "LIST_PROCESSES", 1)
+    active = peak = 0
+
+    async def page(self, prefix, lo, token, hi):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.01)
+        active -= 1
+        key = prefix + "file"
+        return Page([FileRow("s3://bucket", key)], key, key, None)
+
+    monkeypatch.setattr(listing_worker.Pool, "list_page", page)
+    uris = [f"s3://bucket/{i}/" for i in range(8)]
+    rows = datachain.list_storage(uris, anon=True, versions=False).to_list()
+    assert len(rows) == len(uris)
+    assert peak == 2

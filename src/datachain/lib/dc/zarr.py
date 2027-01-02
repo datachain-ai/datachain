@@ -52,8 +52,9 @@ def read_zarr(
     from .datachain import C
     from .storage import read_storage
 
-    # ``read_storage`` lists the whole prefix recursively (markers *and*
-    # chunks); we then keep only the store-root markers.
+    # Scan the prefix recursively; the store-root marker filter below pushes
+    # down into the listing so only markers (not chunks) are stored unless a
+    # whole listing is already cached.
     chain = read_storage(
         path,
         session=session,

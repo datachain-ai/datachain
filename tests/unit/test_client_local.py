@@ -1,14 +1,17 @@
 import os
+import pickle
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
+import datachain as dc
 from datachain.client.fsspec import Client
 from datachain.client.local import FileClient
 from datachain.client.writeconfig import WriteConfig
 from datachain.fs.utils import path_to_fsspec_uri
-from datachain.lib.file import File, FileError
+from datachain.lib.file import File, FileChangedError, FileError
 
 
 @pytest.mark.parametrize("streaming", [True, False])
@@ -56,8 +59,27 @@ def test_put_in_cache_stale_etag_raises_when_client_ignores_versions(tmp_path, c
     Path(tmp_path, "file.bin").write_bytes(b"hello")
 
     file = File(source=client.uri, path="file.bin", version="v1", etag="stale-etag")
-    with pytest.raises(FileNotFoundError, match="changed on the source"):
+    with pytest.raises(FileNotFoundError, match="changed in storage"):
         client.put_in_cache(file)
+
+
+def test_local_check_unchanged_uses_etag_when_file_carries_user_md5(tmp_path, catalog):
+    client = FileClient.from_source(str(tmp_path), catalog.cache)
+    fpath = tmp_path / "file.bin"
+    fpath.write_bytes(b"hello")
+    current_etag = fpath.stat().st_mtime.hex()
+    stale_etag = (fpath.stat().st_mtime - 1).hex()
+
+    file = File(
+        source=client.uri, path="file.bin", etag=current_etag, md5="user-supplied-md5"
+    )
+    client.check_unchanged(file)
+    file._set_stream(catalog)
+    assert file.read_bytes() == b"hello"
+
+    stale = file.model_copy(update={"etag": stale_etag})
+    with pytest.raises(FileNotFoundError, match=f"etag was {re.escape(stale_etag)}"):
+        client.check_unchanged(stale)
 
 
 def test_put_in_cache_stale_local_etag_reports_raw_value_and_mtime(tmp_path, catalog):
@@ -73,11 +95,19 @@ def test_put_in_cache_stale_local_etag_reports_raw_value_and_mtime(tmp_path, cat
     assert stale_etag != current_etag
 
     file = File(source=client.uri, path=rel_path, etag=stale_etag)
-    with pytest.raises(FileNotFoundError) as excinfo:
+    with pytest.raises(FileChangedError) as excinfo:
         client.put_in_cache(file)
 
-    message = str(excinfo.value)
+    err = excinfo.value
+    assert isinstance(err, FileError)
+    assert isinstance(err, FileNotFoundError)
+    assert err.source == client.uri
+    assert err.path == rel_path
+    assert "etag" in err.change
+
+    message = str(err)
     assert rel_path in message
+    assert "changed in storage since it was recorded" in message
     assert "update=True" in message
     assert "original dc.read_storage" in message
     # source is the storage root, not necessarily the URI that created the listing
@@ -85,6 +115,21 @@ def test_put_in_cache_stale_local_etag_reports_raw_value_and_mtime(tmp_path, cat
     # raw etag matches what dc.show() prints; local files also include mtime
     assert stale_etag in message
     assert "mtime " in message
+
+
+def test_file_changed_error_export_and_pickle():
+    assert dc.FileChangedError is FileChangedError
+    err = FileChangedError("file:///tmp", "logs/a.jsonl", "etag changed")
+    assert isinstance(err, FileError)
+    assert isinstance(err, FileNotFoundError)
+    assert "update=True" in str(err)
+    assert "original dc.read_storage" in str(err)
+    restored = pickle.loads(pickle.dumps(err))  # noqa: S301
+    assert isinstance(restored, FileChangedError)
+    assert restored.source == "file:///tmp"
+    assert restored.path == "logs/a.jsonl"
+    assert restored.change == "etag changed"
+    assert str(restored) == str(err)
 
 
 def test_split_url_directory_preserves_leaf(tmp_path):

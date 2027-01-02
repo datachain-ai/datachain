@@ -218,6 +218,18 @@ class StudioClient:
                 "\tpip install 'datachain[remote]'"
             ) from None
 
+    def _forbidden_message(self, content: bytes) -> str:
+        import msgpack
+
+        # A refusal can be JSON even on a msgpack route.
+        for load in (json.loads, msgpack.unpackb):
+            try:
+                if message := load(content).get("message"):
+                    return message
+            except (AttributeError, ValueError):
+                pass
+        return f"Not authorized for the team {self.team}"
+
     def _send_request_msgpack(
         self, route: str, data: dict[str, Any], method: str | None = "POST"
     ) -> Response[Any]:
@@ -244,8 +256,7 @@ class StudioClient:
         ok = response.ok
         if not ok:
             if response.status_code == 403:
-                message = f"Not authorized for the team {self.team}"
-                raise DataChainError(message)
+                raise DataChainError(self._forbidden_message(response.content))
             logger.error("Got bad response from Studio")
 
         content = msgpack.unpackb(response.content, ext_hook=self._unpacker_hook)
@@ -294,12 +305,12 @@ class StudioClient:
         ok = response.ok
         try:
             data = json.loads(response.content.decode("utf-8"))
-        except json.decoder.JSONDecodeError:
+        except ValueError:
             data = {}
 
         if not ok:
             if response.status_code == 403:
-                message = f"Not authorized for the team {self.team}"
+                message = self._forbidden_message(response.content)
             else:
                 message = data.get("message", "")
         else:
@@ -333,12 +344,12 @@ class StudioClient:
         ok = response.ok
         try:
             data = json.loads(response.content.decode("utf-8"))
-        except json.decoder.JSONDecodeError:
+        except ValueError:
             data = {}
 
         if not ok:
             if response.status_code == 403:
-                message = f"Not authorized for the team {self.team}"
+                message = self._forbidden_message(response.content)
             else:
                 message = data.get("message", "")
         else:

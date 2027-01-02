@@ -13,10 +13,8 @@ An agent runs an LLM judge over 50,000 dialog files and prints the verdicts in t
 The agent's output is a versioned typed dataset, not a notebook artifact. The Pydantic model declares the shape of the conclusion. The `.save("name")` call records it into the Dataset DB with full lineage: the source dataset, the prompt, the model, the script, and the time. The Knowledge Base compiles the dataset into a page the next agent reads as context before generating any code.
 
 ```python
-import os
 import datachain as dc
 from pydantic import BaseModel
-from mistralai import Mistral
 
 
 class Verdict(BaseModel):
@@ -24,29 +22,22 @@ class Verdict(BaseModel):
     rationale: str
 
 
-PROMPT = "Was this dialog successful? Reply JSON: {success: bool, rationale: str}."
+PROMPT = (
+    "Was this dialog successful? Return whether it succeeded and a short rationale."
+)
 
-
-def judge(file: dc.File) -> Verdict:
-    client = Mistral(api_key=os.environ["MISTRAL_API_KEY"])
-    response = client.chat.complete(
-        model="open-mixtral-8x22b",
-        messages=[
-            {"role": "system", "content": PROMPT},
-            {"role": "user", "content": file.read()},
-        ],
-        response_format={"type": "json_object"},
-    )
-    return Verdict.model_validate_json(response.choices[0].message.content)
-
-
-(
+verdicts = (
     dc.read_storage("gs://datachain-demo/chatbot-KiT/", type="text", anon=True)
-    .settings(parallel=4, cache=True)
-    .map(verdict=judge)
+    .settings(llm="mistral/open-mixtral-8x22b", parallel=4, cache=True)
+    .map(
+        verdict=dc.llm.complete("file", prompt=PROMPT, schema=Verdict),
+        cost=dc.llm.usage(),
+    )
     .save("dialog_verdicts")
 )
 ```
+
+For standard pass/fail or rubric judging with built-in abstain and error tracking, use `dc.evals.judge()` in `.map()` alongside `dc.llm.usage()`.
 
 The next session, in any agent or any notebook on the same project, reads the verdicts as a queryable typed dataset:
 
@@ -55,6 +46,7 @@ import datachain as dc
 
 verdicts = dc.read_dataset("dialog_verdicts")
 print(verdicts.filter(dc.C("verdict.success") == False).count())
+print(f"Known LLM spend: ${verdicts.sum('cost.cost_usd') or 0:.2f}")
 verdicts.select("file.path", "verdict.rationale").show(5)
 ```
 

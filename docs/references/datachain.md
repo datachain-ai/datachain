@@ -30,6 +30,10 @@ for examples of how to create a chain.
 
 ::: datachain.lib.dc.mcap.read_mcap
 
+::: datachain.lib.dc.hdf5.read_hdf5
+
+::: datachain.lib.dc.rlds.read_rlds
+
 ::: datachain.lib.dc.pandas.read_pandas
 
 ::: datachain.lib.dc.parquet.read_parquet
@@ -57,6 +61,8 @@ for examples of how to create a chain.
 ::: datachain.lib.dc.datasets.delete_dataset
 
 ::: datachain.lib.dc.datasets.move_dataset
+
+::: datachain.lib.dc.datasets.register_dataset
 
 ::: datachain.lib.namespaces.delete_namespace
 

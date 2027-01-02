@@ -1,20 +1,19 @@
 # LLM Operations
 
 `datachain.llm` provides named LLM operations over chain columns, parallel to
-[`datachain.func`](func.md). Where `func` transpiles to SQL, `llm` calls a model:
+[`datachain.func`](func.md). Where `func` runs directly in the query engine, `llm` calls a model:
 each operation runs one (expensive) model call per row and materializes the result
 as a typed, cached, lineage-tracked column.
 
-Use each operation inside the matching verb (`.map()` for 1:1, `.gen()` for 1:N);
+Use each operation inside the matching verb (`.map()` for 1:1, `.flat_map()` — or `.gen()` to drop parent columns — for 1:N);
 the output column is typed automatically, with no `output=` needed. A
-`schema=list[Model]` returns many items: fan them out with `.gen()` (one row each)
-or keep them as one `list[Model]` column with `.map()`.
+`schema=list[Model]` returns many items: fan them out with `.flat_map()` (one row each,
+keeping parent columns) or keep them as one `list[Model]` column with `.map()`.
 
 ## Quickstart
 
 ```python
 import datachain as dc
-from datachain import llm
 from pydantic import BaseModel
 
 
@@ -26,9 +25,9 @@ class Scene(BaseModel):
 (
     dc.read_storage("s3://frames", type="image")
     .settings(llm="anthropic/claude-haiku-4-5")
-    .map(topic=llm.classify("file", into=["accident", "normal"]))  # -> str
-    .map(risk=llm.score("file", "accident risk 0..1"))  # -> float
-    .map(scene=llm.complete("file", schema=Scene))  # -> Scene
+    .map(topic=dc.llm.classify("file", into=["accident", "normal"]))  # -> str | None
+    .map(risk=dc.llm.score("file", "accident risk 0..1"))  # -> float | None
+    .map(scene=dc.llm.complete("file", schema=Scene))  # -> Scene | None
     .save("frames")
 )
 ```
@@ -44,13 +43,18 @@ matching `read_storage(type=...)` is usually all you need:
 | `str`, Pydantic model | text (a model → JSON) |
 | `TextFile` (`type="text"`) | text |
 | `ImageFile` (`type="image"`), video frame | image (needs a vision model) |
+| `VideoFragment` | `frames` sampled images, each after a `[video t=1.25s]` label |
 | `File` (untyped) | text (`read_text`; errors if the bytes are binary) |
 | `bytes` | text (errors if not UTF-8) |
-| `AudioFile` / `VideoFile` | error; decode first (extract frames or a transcript) |
+| `AudioFile` / `VideoFile` | error; decode first (a fragment, frames, or a transcript) |
 
 ```python
 # ImageFile is encoded as an image automatically; no type= needed:
-dc.read_storage("s3://bucket/imgs/", type="image").map(cap=llm.complete("file"))
+(
+    dc.read_storage("s3://bucket/imgs/", type="image")
+    .settings(llm="anthropic/claude-haiku-4-5")
+    .map(cap=dc.llm.complete("file"))
+)
 ```
 
 `type=` is an override for when the type is ambiguous (raw `bytes` or an untyped
@@ -58,8 +62,8 @@ dc.read_storage("s3://bucket/imgs/", type="image").map(cap=llm.complete("file"))
 `read_storage`'s `type` (`text`, `image`), plus `document` for PDF input:
 
 ```python
-.map(cap=llm.complete("frames", type="image"))     # raw bytes / untyped File -> image
-.map(ext=llm.complete("file",  type="document"))    # File / bytes -> PDF (document-capable model)
+.map(cap=dc.llm.complete("frames", type="image"))   # raw bytes / untyped File -> image
+.map(ext=dc.llm.complete("file", type="document"))  # File / bytes -> PDF (document-capable model)
 ```
 
 Rules to keep in mind:
@@ -74,14 +78,41 @@ Rules to keep in mind:
   (chunk by section or clause, pull embedded figures) is better done by decoding
   first, then `llm.*`.
 - A `None` (missing) input skips the model call and yields `None`, so an `llm.*`
-  output column is always optional. In `.gen()` a `None` input emits no rows.
+  output column is always optional. In `.flat_map()` / `.gen()` a `None` input emits no rows (or `None` with `flat_map(..., keep_empty=True)`).
 
 `embed` takes text only (`str`, `TextFile`, or a model); embedding an image or
 document raises. Embed a text column or a caption you generated, then vector-search:
 
 ```python
-.map(vec=llm.embed("caption"))  # -> list[float]
+.map(vec=dc.llm.embed("caption"))  # -> list[float] | None
 ```
+
+### Video
+
+A `VideoFragment` is sampled at `frames` evenly spaced timestamps across
+`[start, end)` (default `8`), resized to `max_edge` px on the longest side
+(default `768`), and sent as timestamp-labeled JPEGs:
+
+```python
+.map(verdict=dc.llm.classify("clip", into=["ok", "unsafe"], frames=16))
+```
+
+### Multiple columns
+
+If the model needs more than one column at once (for example, two cameras and a
+text note), pass a list of column names—or a `{label: column}` dict to give each
+input a short label:
+
+```python
+.map(verdict=dc.llm.classify(
+    {"top": "videos.top", "wrist": "videos.wrist", "notes": "notes"},
+    into=["ok", "unsafe"],
+    frames=16,
+))
+```
+
+This works in `complete`, `classify`, and `score`. Any `None` column is skipped;
+if all of them are `None`, the model call is skipped.
 
 ## Model selection
 
@@ -98,29 +129,54 @@ output-affecting params in the dict form or in per-call keyword arguments.
 
 ## Token usage
 
-Pass `include_usage=True` to capture token counts for a call. The function then
-returns a tuple `(value, dc.llm.Usage)`, so you name both columns with the
-multi-output form (the value column keeps its plain type, no wrapper):
+Add `usage=dc.llm.usage()` in the same `.map()` to capture token counts, model, and
+cost alongside any `dc.llm.*` or `dc.evals.judge()` call—without changing the
+value column's type or leaving keyword `.map()` syntax:
 
 ```python
-.map(
-    llm.complete("file", schema=Scene, include_usage=True),
-    output={"res": Scene, "tok": dc.llm.Usage},
+import datachain as dc
+
+chain = chain.map(
+    scene=dc.llm.complete("file", schema=Scene),
+    grade=dc.evals.judge("scene", "Is the scene valid?"),
+    cost=dc.llm.usage(),  # sum of all LLM calls in this .map()
+    grade_usage=dc.llm.usage("grade"),  # or a single call's Usage (keeps .model)
 )
-# res: Scene   (res.risk works),  tok: Usage
 ```
 
-`Usage` has `input_tokens` and `output_tokens`. Aggregate on it afterwards:
+`Usage` records `input_tokens`, `output_tokens`, `model` (the provider's
+reported model, showing when a `fallback` answered), `cache_read_tokens`,
+`reasoning_tokens`, and `cost_usd`. Aggregate on it afterwards:
 
 ```python
-chain.agg(in_tok=dc.func.sum("tok.input_tokens"))
+chain.sum("cost.input_tokens")
+chain.sum("cost.cost_usd")  # sums known costs (rows with cost_usd=None are skipped)
+# or per group:
+chain.group_by(in_tok=dc.func.sum("cost.input_tokens"), partition_by="group")
 ```
 
 Notes:
 
 - Embeddings report no output tokens, so `output_tokens` stays 0.
-- In `.gen()` (1:N) a call's usage is attributed to one emitted row and zero on
+- In `.flat_map()` / `.gen()` (1:N) a call's usage is attributed to one emitted row and zero on
   the rest, so summing it counts each call once (a naive `sum` is correct).
+- `cost_usd` is `None` when no call ran on the row, pricing is unavailable, or a
+  call failed without returning usage. `chain.sum("cost.cost_usd")` ignores `None`
+  rows; check `chain.filter(dc.C("cost.cost_usd").is_(None)).count()` if you need a
+  strict total.
+- `include_usage=True` on `llm.*` is deprecated; use `dc.llm.usage()` instead. For
+  1:N list schemas with usage, materialize the list and usage first with `.map()`,
+  sum `usage` at call grain, then fan out items natively with `.unnest()`:
+
+```python
+mapped = chain.map(
+    items=dc.llm.complete("file", schema=list[Chunk], prompt="split"),
+    usage=dc.llm.usage(),
+).save("chunks_raw")
+total_in = mapped.sum("usage.input_tokens")
+chunks = mapped.unnest("items", output="chunk")
+```
+
 - Transient provider errors are retried by LiteLLM (with backoff); structured
   output relies on the provider's response_format and is not re-asked on a bad
   parse (that raises a clear error).
@@ -137,11 +193,13 @@ Reliability is layered:
   calls), caches them, and retries transient fetch errors; tune with
   `.settings(prefetch=N)`.
 - **Model calls**: guarded per call with `retries=` and `fallback=`.
+- **Rows**: pass `on_error="null"` (default `"raise"`) to log a warning and store
+  `None` (emit no rows in `.gen()`) on unreadable inputs or failed calls.
 
 Materialized `llm.*` columns are cached and versioned, so re-running a chain reads
 the stored result instead of re-calling the model; the cache invalidates when any
 output-affecting input changes (model, prompt, schema, the input column, `type`,
-params, ...).
+`frames`, `max_edge`, `on_error`, params, ...).
 
 ## No fused predicate
 
@@ -151,8 +209,8 @@ There is intentionally no `llm.if` / fused filter. Materialize a column with an
 hard boolean so re-thresholding stays free:
 
 ```python
-.map(spoiler_score=llm.score("file", "likelihood this is a spoiler, 0..1"))
-.filter("spoiler_score > 0.7")
+.map(spoiler_score=dc.llm.score("file", "likelihood this is a spoiler, 0..1"))
+.filter(dc.C("spoiler_score") > 0.7)
 ```
 
 ## Functions
@@ -164,3 +222,7 @@ hard boolean so re-thresholding stays free:
 ::: datachain.llm.score
 
 ::: datachain.llm.embed
+
+::: datachain.llm.usage
+
+::: datachain.llm.Usage

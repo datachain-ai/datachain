@@ -2,9 +2,10 @@ import uuid
 
 import pytest
 import regex as re
+import sqlalchemy as sa
 
 import datachain as dc
-from datachain import C
+from datachain import C, func
 from datachain.error import DatasetNotFoundError
 from datachain.lib.file import File
 
@@ -800,3 +801,59 @@ def test_delta_update_unsafe_after_same_changes_in_two_sources_matches_full_reco
     if operation == "merge":
         columns.append("right_value")
     assert sorted(result.to_iter(*columns)) == sorted(build(False).to_iter(*columns))
+
+
+def test_delta_update_rejects_window_in_mutate_unless_unsafe(test_session):
+    src_name = f"delta_win_src_{uuid.uuid4().hex[:8]}"
+    out_name = f"delta_win_out_{uuid.uuid4().hex[:8]}"
+    w = func.window(order_by="k")
+
+    dc.read_values(k=[1, 3], v=[10, 30], session=test_session).save(src_name)
+    safe_chain = dc.read_dataset(
+        src_name, delta=True, delta_on="k", session=test_session
+    )
+
+    for bad_expr in (
+        func.lag("v").over(w),
+        func.lag("v").over(w) + 1,
+        func.sum("v").over(w),
+        func.case((C("k") > 0, func.lag("v").over(w)), else_=0),
+        sa.func.lag(C("v")).over(order_by=C("k")),
+    ):
+        with pytest.raises(
+            NotImplementedError,
+            match=(
+                r"Cannot use window functions in mutate\(\) with delta datasets"
+                r".*save\(\).*delta_unsafe=True"
+            ),
+        ):
+            safe_chain.mutate(prev=bad_expr)
+
+    with pytest.raises(
+        NotImplementedError,
+        match=(
+            r"Cannot use window functions in select\(\) with delta datasets"
+            r".*save\(\).*delta_unsafe=True"
+        ),
+    ):
+        safe_chain.select("k", prev=func.lag("v").over(w))
+
+    # Non-window mutate() on delta=True works and window after save() is accurate.
+    safe_chain.mutate(v2=C("v") * 2).save(out_name)
+    dc.read_values(k=[1, 2, 3], v=[10, 20, 30], session=test_session).save(src_name)
+    saved = (
+        dc.read_dataset(src_name, delta=True, delta_on="k", session=test_session)
+        .mutate(v2=C("v") * 2)
+        .save(out_name)
+    )
+    assert saved.mutate(prev=func.lag("v2").over(w)).order_by("k").to_list(
+        "k", "prev"
+    ) == [(1, None), (2, 20), (3, 40)]
+
+    # delta_unsafe=True explicitly opts in to window expressions inside mutate().
+    unsafe_chain = dc.read_dataset(
+        src_name, delta=True, delta_on="k", delta_unsafe=True, session=test_session
+    )
+    assert unsafe_chain.mutate(prev=func.lag("v").over(w)).order_by("k").to_list(
+        "k", "prev"
+    ) == [(1, None), (2, 10), (3, 20)]

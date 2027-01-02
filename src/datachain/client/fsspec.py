@@ -10,13 +10,15 @@ import re
 import shutil
 from abc import ABC, abstractmethod
 from collections.abc import (
-    AsyncIterator,
+    AsyncGenerator,
     Awaitable,
     Callable,
     Iterator,
     Sequence,
 )
 from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar, Literal, NamedTuple
 from urllib.parse import urlparse
@@ -25,6 +27,7 @@ from dvc_objects.fs.system import reflink
 from fsspec import Callback
 from fsspec.asyn import get_loop, sync
 from fsspec.callbacks import DEFAULT_CALLBACK
+from fsspec.config import apply_config
 from fsspec.spec import AbstractBufferedFile
 
 from datachain.cache import Cache
@@ -41,7 +44,7 @@ if TYPE_CHECKING:
 
     from datachain.client.writeconfig import WriteConfig
     from datachain.dataset import StorageURI
-    from datachain.lib.file import File
+    from datachain.lib.file import File, FileChangedError
 
 
 logger = logging.getLogger("datachain")
@@ -56,6 +59,43 @@ _CONTENT_RANGE = re.compile(r"bytes (\d+)-(-?\d+)/(\d+|\*)", re.IGNORECASE)
 _CHECKED_CACHES = {"none", "readahead", "adaptive"}
 
 ResultQueue = asyncio.Queue[Sequence[Any] | None]
+
+
+@dataclass
+class ScanState:
+    """Scan-local listing state, isolated across concurrent scans on one client."""
+
+    versions_complete: bool | None = None
+
+
+_SCAN_STATE: ContextVar[ScanState | None] = ContextVar("_SCAN_STATE", default=None)
+_SCAN_UNVERSIONED: ContextVar[bool | None] = ContextVar(
+    "_SCAN_UNVERSIONED", default=None
+)
+
+
+_BOOL_STRINGS = {
+    "true": True,
+    "1": True,
+    "yes": True,
+    "on": True,
+    "false": False,
+    "0": False,
+    "no": False,
+    "off": False,
+}
+
+
+def _parse_bool_option(value: Any, *, name: str = "boolean option") -> bool | None:
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        parsed = _BOOL_STRINGS.get(value.strip().lower())
+        if parsed is not None:
+            return parsed
+    raise ValueError(f"Invalid boolean value for {name!r}: {value!r}")
 
 
 def is_cloud_uri(uri: str) -> bool:
@@ -110,6 +150,7 @@ class _CheckedFile(AbstractBufferedFile):
             path=f.path,
             size=f.size,
             etag=f.etag,
+            md5=f.md5 if f._has_inherited_md5() else "",
             version=self._listed_version,
         )
         return reopen, (listed, cache_type, self.blocksize, self.loc, f.version)
@@ -129,6 +170,7 @@ class _CheckedFile(AbstractBufferedFile):
 
 
 class Client(ABC):
+    _REQUIRE_VERSIONS = "_datachain_require_versions"
     MAX_THREADS = multiprocessing.cpu_count()
     FS_CLASS: ClassVar[type["AbstractFileSystem"]]
     PREFIX: ClassVar[str]
@@ -139,17 +181,24 @@ class Client(ABC):
     # True when the bytes at a version id are never replaced, only appended to.
     # Then a changed size means the file changed, and a changed etag alone doesn't.
     PINNED_VERSION_IS_IMMUTABLE: ClassVar[bool] = False
+    SUPPORTS_MD5: ClassVar[bool] = False
     READS_CHECKED: ClassVar[bool] = False  # whether it has ``_checked_fetch``
+    NEEDS_PREFETCH: ClassVar[bool] = True
     # Set by a listing writer: what a listing child makes of a page's rows before
-    # sending them, a picklable function. The parent's own pages stay rows.
+    # sending them, a picklable function. The parent's own pages stay rows. One
+    # for all scans of the client: a scan's row filter goes with its requests.
     encode_page: Callable[[list], Any] | None = None
 
     @classmethod
+    def _apply_config(cls, client_config: dict[str, Any]) -> dict[str, Any]:
+        return apply_config(cls.FS_CLASS, client_config)
+
+    @classmethod
     def has_explicit_credentials(cls, client_config: dict | None) -> bool:
-        """True if client_config contains any backend-specific credential key."""
+        """True if client_config supplies credentials for this backend."""
         if not client_config:
             return False
-        return any(k in client_config for k in cls.CREDENTIAL_KEYS)
+        return any(client_config.get(k) is not None for k in cls.CREDENTIAL_KEYS)
 
     def __init__(self, name: str, fs_kwargs: dict[str, Any], cache: Cache) -> None:
         self.name = name
@@ -296,8 +345,13 @@ class Client(ABC):
     @property
     def fs(self) -> "AbstractFileSystem":
         if not self._fs:
-            self._fs = self.create_fs(**self.fs_kwargs)
+            kwargs = self.fs_kwargs.copy()
+            kwargs.pop(self._REQUIRE_VERSIONS, None)
+            self._fs = self.create_fs(**kwargs)
         return self._fs
+
+    async def _get_fs(self) -> "AbstractFileSystem":
+        return self.fs
 
     def url(
         self,
@@ -310,14 +364,18 @@ class Client(ABC):
         kwargs.update(self._version_kwargs(version_id))
         return self.fs.sign(self.get_uri(path), expiration=expires, **kwargs)
 
+    async def _get_current_file(self, file: "File") -> "File":
+        full_path = self._path_with_version(file.get_fs_path(), file.version)
+        fs = await self._get_fs()
+        info = await fs._info(full_path, **self._file_info_kwargs(file.version))
+        return self.info_to_file(info, file.path)
+
     async def get_current_etag(self, file: "File") -> str:
-        full_path = file.get_fs_path()
-        info = await self.fs._info(full_path, **self._file_info_kwargs(file.version))
-        return self.info_to_file(info, file.path).etag
+        return (await self._get_current_file(file)).etag
 
     def get_file_info(self, path: str, version_id: str | None = None) -> "File":
         self.validate_file_path(path)
-        full_path = self.get_uri(path)
+        full_path = self._path_with_version(self.get_uri(path), version_id)
         info = sync(
             get_loop(),
             self.fs._info,
@@ -327,8 +385,9 @@ class Client(ABC):
         return self.info_to_file(info, path)
 
     async def get_size(self, file: "File") -> int:
-        full_path = file.get_fs_path()
-        info = await self.fs._info(full_path, **self._version_kwargs(file.version))
+        full_path = self._path_with_version(file.get_fs_path(), file.version)
+        fs = await self._get_fs()
+        info = await fs._info(full_path, **self._version_kwargs(file.version))
         size = info.get("size")
         if size is None:
             raise FileNotFoundError(full_path)
@@ -342,27 +401,33 @@ class Client(ABC):
         version_id: str | None = None,
         expected_size: int | None = None,
     ):
-        return await self.fs._get_file(
-            lpath,
+        fs = await self._get_fs()
+        return await fs._get_file(
+            self._path_with_version(lpath, version_id),
             rpath,
             callback=callback,
             **self._version_kwargs(version_id),
         )
 
     async def scandir(
-        self, start_prefix: str, method: str = "default"
-    ) -> AsyncIterator[Sequence[Any]]:
+        self,
+        start_prefix: str,
+        method: str = "default",
+        *,
+        queue_size: int = 2 * LIST_WORKERS,
+        **scan: Any,
+    ) -> AsyncGenerator[Sequence[Any], None]:
         """Pages of entries: ``FileRow`` rows from a range listing, ``File``
-        objects otherwise."""
+        objects otherwise. ``scan`` is a ``RangeListing``'s ``glob`` and ``keep``."""
         try:
             impl = getattr(self, f"_fetch_{method}")
         except AttributeError:
             raise ValueError(f"Unknown indexing method '{method}'") from None
-        result_queue: ResultQueue = asyncio.Queue(2 * LIST_WORKERS)
+        result_queue: ResultQueue = asyncio.Queue(queue_size)
 
         async def listing() -> None:
             try:
-                await impl(start_prefix, result_queue)
+                await impl(start_prefix, result_queue, **scan)
             except BaseException as e:
                 # the reader stops at None, unless it cancelled this task itself
                 task = asyncio.current_task()
@@ -379,6 +444,10 @@ class Client(ABC):
         finally:
             main_task.cancel()
             await asyncio.gather(main_task, return_exceptions=True)
+
+    @functools.cached_property
+    def _dir_requests(self) -> asyncio.Semaphore:
+        return asyncio.Semaphore(FETCH_WORKERS)
 
     async def _fetch_nested(self, start_prefix: str, result_queue: ResultQueue) -> None:
         progress_bar = tqdm(desc=f"Listing {self.uri}", unit=" objects", leave=False)
@@ -425,7 +494,8 @@ class Client(ABC):
         self, prefix: str, pbar, result_queue: ResultQueue
     ) -> set[str]:
         path = f"{self.name}/{prefix}"
-        infos = await self.ls_dir(path)
+        async with self._dir_requests:
+            infos = await self.ls_dir(path)
         files = []
         subdirs = set()
         for info in infos:
@@ -453,7 +523,21 @@ class Client(ABC):
         return not (key.startswith("/") or key.endswith("/"))
 
     def _is_version_aware(self) -> bool:
+        if self._fs is None and not hasattr(type(self), "FS_CLASS"):
+            return False
         return getattr(self.fs, "version_aware", False)
+
+    @staticmethod
+    def _path_with_version(path: str, version_id: str | None) -> str:
+        return path
+
+    def _deleted_row(self, path: str, version: str, last_modified: datetime) -> tuple:
+        """A row for a deleted object: ``path`` was deleted at ``last_modified``."""
+        from datachain.lib.file import FileRow
+
+        return FileRow(
+            self.uri, path, 0, version, "", False, last_modified, is_deleted=True
+        )
 
     def _version_kwargs(self, version_id: str | None) -> dict[str, Any]:
         if version_id:
@@ -476,7 +560,8 @@ class Client(ABC):
         return {}
 
     async def ls_dir(self, path):
-        return await self.fs._ls(path, detail=True, **self._ls_dir_kwargs())
+        fs = await self._get_fs()
+        return await fs._ls(path, detail=True, **self._ls_dir_kwargs())
 
     def rel_path(self, path: str) -> str:
         return self.fs.split_path(path)[1]
@@ -504,6 +589,7 @@ class Client(ABC):
         progress_bar: tqdm,
         force: bool = False,
     ) -> None:
+        file._raise_if_deleted()
         if os.path.exists(dst):
             if force:
                 os.remove(dst)
@@ -536,6 +622,7 @@ class Client(ABC):
         fetches only the bytes asked for, for callers like pyarrow that read a
         few ranges.
         """
+        file._raise_if_deleted()
         if use_cache and (cache_path := self.cache.get_path(file)):
             return open(cache_path, mode="rb")
         assert not file.location
@@ -544,12 +631,13 @@ class Client(ABC):
     def _open_remote(self, file: "File", block_size: int | None = None) -> BinaryIO:
         self.check_unchanged(file)
         return self.fs.open(
-            file.get_fs_path(),
+            self._path_with_version(file.get_fs_path(), file.version),
             **self._block_size_kwargs(block_size),
             **self._version_kwargs(file.version),
         )
 
     def _open_checked(self, file: "File", fs_path: str, **open_kwargs: Any) -> BinaryIO:
+        file._raise_if_deleted()
         stream = self.fs.open(fs_path, **open_kwargs)
         try:
             self.check_unchanged(file, info=stream.details)
@@ -570,6 +658,7 @@ class Client(ABC):
         checks each response as ``check_unchanged`` checks the file. ``version``
         is one to read on from that the file wasn't listed at. None for a file to
         open with ``fs.open``."""
+        file._raise_if_deleted()
         file = file.model_copy()  # the caller's file can change while it is read
         if file.size <= 0 or cache_type not in _CHECKED_CACHES:
             return None
@@ -592,12 +681,14 @@ class Client(ABC):
         request whose response is checked as ``check_unchanged`` checks the file.
         None for a file to read with ``open_object``. The file must not change
         during the call, nor be in the cache."""
+        file._raise_if_deleted()
         checked = self.READS_CHECKED and not file.location and file.size > 0 and length
         if not checked:
             return None
         return sync(self.fs.loop, self._read_checked, file, length)
 
     async def _read_checked(self, file: "File", length: int) -> bytes | None:
+        file._raise_if_deleted()
         fetch = await self._checked_fetch(file, self._is_pinned(file))
         return fetch and await fetch(0, length if length > 0 else None)
 
@@ -623,6 +714,7 @@ class Client(ABC):
         content_length: str | int | None = None,
         etag: str = "",
         version: str | None = None,
+        md5: str = "",
     ) -> bytes | None:
         """What a checked fetch returns, out of the response to its request.
         ``read`` gives the body, and is awaited only for a response whose status
@@ -665,8 +757,17 @@ class Client(ABC):
                 f"Content-Length {content_length!r}, version {version!r})"
             )
         if not self._is_pinned(file) or not version:
-            # a response that doesn't name the version is the file's by its etag
-            self._check_etag(file, etag)
+            if (
+                not self._is_pinned(file)
+                and self.SUPPORTS_MD5
+                and file._has_inherited_md5()
+                and md5
+            ):
+                if md5 != file.md5:
+                    raise self._changed(file, f"md5 was {file.md5}, now {md5}")
+            else:
+                # a response that doesn't name the version is the file's by its etag
+                self._check_etag(file, etag)
         if sized and size >= 0 and size != file.size:
             raise self._changed(file, f"size was {file.size}, now {size}")
         if sized and size < 0 and end is not None and end > file.size:
@@ -791,6 +892,7 @@ class Client(ABC):
         sync(get_loop(), functools.partial(self._download, file, callback=callback))
 
     async def _download(self, file: "File", *, callback: "Callback" = None) -> None:
+        file._raise_if_deleted()
         async with self.cache._download_lock(file):
             if self.cache.contains(file):
                 # Already in cache, so there's nothing to do.
@@ -801,35 +903,70 @@ class Client(ABC):
         sync(get_loop(), functools.partial(self._put_in_cache, file, callback=callback))
 
     async def _put_in_cache(self, file: "File", *, callback: "Callback" = None) -> None:
+        file._raise_if_deleted()
         assert not file.location
         await self._check_unchanged(file)
         await self.cache.download(file, self, callback=callback)
 
     def check_unchanged(
-        self, file: "File", *, info: dict[str, Any] | None = None
+        self,
+        file: "File",
+        *,
+        info: dict[str, Any] | None = None,
+        current: "File | None" = None,
     ) -> None:
         """Fail if the file changed on the source since the catalog listed it."""
-        sync(get_loop(), self._check_unchanged, file, info=info)
+        sync(get_loop(), self._check_unchanged, file, info=info, current=current)
+
+    @classmethod
+    def is_pinned(cls, file: "File") -> bool:
+        """True if *file* is pinned to an immutable version on this backend."""
+        return bool(
+            file.version and file.version != "null" and cls.PINNED_VERSION_IS_IMMUTABLE
+        )
 
     async def _check_unchanged(
-        self, file: "File", *, info: dict[str, Any] | None = None
+        self,
+        file: "File",
+        *,
+        info: dict[str, Any] | None = None,
+        current: "File | None" = None,
     ) -> None:
         # Metadata updates can change a pinned file's etag without changing its
         # bytes, so compare its size instead, which still catches appends. A negative
         # size means it's unknown, so nothing is compared.
-        pinned = self._is_pinned(file)
-
         change = ""
-        if pinned and file.size >= 0:
-            size = int(info["size"]) if info is not None else await self.get_size(file)
-            if size != file.size:
-                change = f"size was {file.size}, now {size}"
-        elif not pinned and file.etag:
-            etag = (
-                self.info_to_file(info, file.path).etag
-                if info is not None
-                else await self.get_current_etag(file)
+        if self._is_pinned(file):
+            if file.size >= 0:
+                if current is not None:
+                    size = current.size
+                else:
+                    size = (
+                        int(info["size"])
+                        if info is not None
+                        else await self.get_size(file)
+                    )
+                if size != file.size:
+                    change = f"size was {file.size}, now {size}"
+        elif self.SUPPORTS_MD5 and file._has_inherited_md5():
+            cur = (
+                current
+                if current is not None
+                else (
+                    self.info_to_file(info, file.path)
+                    if info is not None
+                    else await self._get_current_file(file)
+                )
             )
+            if cur.md5 != file.md5:
+                change = f"md5 was {file.md5}, now {cur.md5}"
+        elif file.etag:
+            if current is not None:
+                etag = current.etag
+            elif info is not None:
+                etag = self.info_to_file(info, file.path).etag
+            else:
+                etag = await self.get_current_etag(file)
             if etag != file.etag:
                 change = (
                     f"etag was {self.format_etag(file.etag)}, "
@@ -854,22 +991,18 @@ class Client(ABC):
         )
 
     def _is_pinned(self, file: "File") -> bool:
-        return bool(
-            file.version and file.version != "null" and self.PINNED_VERSION_IS_IMMUTABLE
-        )
+        return self.is_pinned(file)
 
-    def _past_the_end(self, file: "File", start: int) -> FileNotFoundError:
+    def _past_the_end(self, file: "File", start: int) -> "FileChangedError":
         """The error for a file that has no byte at ``start``."""
         now = start and f"at most {start}"
         return self._changed(file, f"size was {file.size}, now {now}")
 
     @staticmethod
-    def _changed(file: "File", change: str) -> FileNotFoundError:
-        return FileNotFoundError(
-            f"{file.source}/{file.path} changed on the source since it was listed "
-            f"({change}). Re-run the original dc.read_storage(...) call "
-            "with update=True to refresh the listing."
-        )
+    def _changed(file: "File", change: str) -> "FileChangedError":
+        from datachain.lib.file import FileChangedError
+
+        return FileChangedError(file.source, file.path, change)
 
 
 class RangeListedClient(Client):
@@ -880,6 +1013,15 @@ class RangeListedClient(Client):
     # lists current objects only: no versions were asked for, or the storage
     # holds or lists none; None until a listing settles it
     _unversioned: bool | None = None
+    _versions_complete: bool = False
+    _active_scans: int = 0
+
+    @functools.cached_property
+    def _active_ranges(self) -> set[RangeListing]:
+        return set()
+
+    def _reset_scan_cache(self) -> None:
+        """Clear scan-scoped caches once no concurrent scans remain active."""
 
     def _open_remote(self, file: "File", block_size: int | None = None) -> BinaryIO:
         return self._open_checked(
@@ -894,31 +1036,93 @@ class RangeListedClient(Client):
         """The sort key of the order the server lists keys in."""
         return key
 
-    async def _fetch_ranges(self, start_prefix: str, result_queue: ResultQueue) -> None:
+    @staticmethod
+    def match_glob(pattern: str) -> str | None:
+        """A server-side filter that keeps every key the glob ``pattern`` matches,
+        ``*`` and ``?`` matching any character; None when the backend has none."""
+        return None
+
+    async def _fetch_ranges(
+        self, start_prefix: str, result_queue: ResultQueue, **scan: Any
+    ) -> None:
         prefix = start_prefix.lstrip(DELIMITER) + DELIMITER if start_prefix else ""
-        await self._fetch_prefix(prefix, result_queue)
+        await self._fetch_prefix(prefix, result_queue, **scan)
 
     _fetch_default = _fetch_ranges
 
-    async def _settle_versions(self, prefix: str) -> None:
-        """Sets ``_unversioned`` for a listing under ``prefix``, before its pages."""
+    async def _settle_versions(self, prefix: str) -> tuple[bool, bool]:
+        """Returns ``(unversioned, versions_complete)`` for a listing under
+        ``prefix``, before its pages."""
+        if not self._is_version_aware():
+            if self.fs_kwargs.get(self._REQUIRE_VERSIONS):
+                raise ValueError("versions='all' requires version_aware=True")
+            return True, False
+        return False, True
 
-    async def _fetch_prefix(self, start_prefix: str, result_queue: ResultQueue) -> None:
+    async def _settle_scan(self, prefix: str) -> tuple[bool | None, bool]:
+        settled: tuple[bool, bool] | None = await self._settle_versions(prefix)
+        if settled is None:
+            unversioned, versions_complete = (
+                self._unversioned,
+                self._versions_complete,
+            )
+        else:
+            unversioned, versions_complete = settled
+        if (state := _SCAN_STATE.get()) is not None:
+            state.versions_complete = versions_complete
+        return unversioned, versions_complete
+
+    async def _fetch_prefix(
+        self, start_prefix: str, result_queue: ResultQueue, **scan: Any
+    ) -> None:
         """Keys that start with ``start_prefix``, which needn't end a folder."""
         from .listing_worker import LIST_PROCESSES, Pool
 
         prefix = start_prefix.lstrip(DELIMITER)
-        await self._settle_versions(prefix)  # each listing: versioning can change
-        pool = Pool(self, prefix, LIST_PROCESSES) if LIST_PROCESSES else None
-        await RangeListing(self, prefix, result_queue, pool).run()
+        self._active_scans += 1
+        try:
+            unversioned, _ = await self._settle_scan(prefix)
+            pool = next(
+                (
+                    scan.pool
+                    for scan in self._active_ranges
+                    if scan.pool and scan.unversioned == unversioned
+                ),
+                None,
+            )
+            if pool is None and LIST_PROCESSES:
+                pool = Pool(self, prefix, LIST_PROCESSES, unversioned=unversioned)
+            await RangeListing(
+                self, prefix, result_queue, pool, unversioned=unversioned, **scan
+            ).run()
+        finally:
+            self._active_scans -= 1
+            if self._active_scans == 0:
+                self._reset_scan_cache()
 
-    async def _fetch_level(self, start_prefix: str, result_queue: ResultQueue) -> None:
+    async def _fetch_level(
+        self, start_prefix: str, result_queue: ResultQueue, **scan: Any
+    ) -> None:
         """Keys under ``start_prefix`` with no delimiter past it, in parallel key
         ranges: nothing below the level is listed. No child processes: a level
         has few rows to parse."""
         prefix = start_prefix.lstrip(DELIMITER)
-        await self._settle_versions(prefix)
-        await RangeListing(self, prefix, result_queue, None, DELIMITER).run()
+        self._active_scans += 1
+        try:
+            unversioned, _ = await self._settle_scan(prefix)
+            await RangeListing(
+                self,
+                prefix,
+                result_queue,
+                None,
+                DELIMITER,
+                unversioned=unversioned,
+                **scan,
+            ).run()
+        finally:
+            self._active_scans -= 1
+            if self._active_scans == 0:
+                self._reset_scan_cache()
 
     async def has_keys(self, prefix: str) -> bool:
         page = await self._list_page(prefix, "", None, page_size=1)
@@ -942,11 +1146,13 @@ class RangeListedClient(Client):
         (``LISTS_LEVELS``), keys with it past ``prefix`` are skipped."""
         raise NotImplementedError
 
-    async def _probe(self, prefix: str, start_after: str) -> str | None:
+    async def _probe(self, prefix: str, start_after: str, **kwargs: Any) -> str | None:
         """The first key after ``start_after``, of any kind; None at the end."""
         token = None
         while True:
-            page = await self._list_page(prefix, start_after, token, page_size=1)
+            page = await self._list_page(
+                prefix, start_after, token, page_size=1, **kwargs
+            )
             if page.last is not None or page.token is None:
                 return page.last
             if page.token == token:

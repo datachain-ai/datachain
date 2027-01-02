@@ -11,7 +11,6 @@ Requires: an ANTHROPIC_API_KEY in the environment.
 from pydantic import BaseModel
 
 import datachain as dc
-from datachain import C, llm
 
 DATA = "gs://datachain-demo/chatbot-KiT"
 MODEL = "anthropic/claude-haiku-4-5"
@@ -30,10 +29,13 @@ class Rating(BaseModel):
 
 (
     dc.read_storage(DATA, type="text", anon=True)
-    .filter(C("file.path").glob("*.txt"))
+    .filter(dc.C("file.path").glob("*.txt"))
     .limit(5)
     .settings(llm=MODEL, cache=True)
-    .map(rating=llm.complete("file", PROMPT, schema=Rating))
+    .map(
+        rating=dc.llm.complete("file", PROMPT, schema=Rating),
+        cost=dc.llm.usage(),
+    )
     .save("chatbot-ratings")
     .show()
 )

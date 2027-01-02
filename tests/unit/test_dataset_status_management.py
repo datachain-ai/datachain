@@ -3,6 +3,7 @@
 import socket
 import time
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
@@ -214,7 +215,7 @@ def test_get_dataset_versions_to_clean_scoped_to_job(
 
     # Non-existent job_id returns nothing
     to_clean = test_session.catalog.metastore.get_dataset_versions_to_clean(
-        job_id="nonexistent"
+        job_id=str(uuid4())
     )
     assert len(to_clean) == 0
 
@@ -350,7 +351,7 @@ def test_remove_keep_metadata_refused_when_status_not_removable(
     test_session, dataset_failed
 ):
     """keep_metadata=True is only defined for COMPLETE/REMOVING/REMOVED
-    versions - anything else (FAILED, PENDING, CREATED, STALE) must be
+    versions - anything else (FAILED, CREATED) must be
     refused with a clear message instead of tombstoning garbage state."""
     catalog = test_session.catalog
     version = dataset_failed.latest_version
@@ -366,7 +367,7 @@ def test_remove_dataset_versions_job_id_filter(test_session, job, dataset_create
 
     assert (
         test_session.catalog.remove_dataset_versions(
-            version_ids=[vid], job_id="wrong-job-id"
+            version_ids=[vid], job_id=str(uuid4())
         )
         == 0
     )
@@ -938,14 +939,8 @@ def test_bulk_remove_single_version_does_not_cascade_dataset_row(
     tombstones and live versions down with it."""
     catalog = test_session.catalog
     # Add a second version, then mark it FAILED so GC will pick it up.
-    columns = tuple(
-        sa.Column(name, typ) for name, typ in dataset_complete.schema.items()
-    )
-    second, _ = catalog.create_dataset_version(
-        dataset_complete, "2.0.0", columns=columns
-    )
-    catalog.metastore.update_dataset_version(
-        second, "2.0.0", status=DatasetStatus.FAILED
+    catalog.metastore.create_dataset_version(
+        dataset_complete, "2.0.0", status=DatasetStatus.FAILED
     )
 
     # Remove v1.0.0 with keep_metadata=True so we have a tombstone we expect
@@ -996,14 +991,8 @@ def test_remove_dataset_force_keep_metadata_mixed_versions(
     rest - keep_metadata is meaningful only where there is semver/lineage
     worth preserving."""
     catalog = test_session.catalog
-    columns = tuple(
-        sa.Column(name, typ) for name, typ in dataset_complete.schema.items()
-    )
-    updated, _ = catalog.create_dataset_version(
-        dataset_complete, "2.0.0", columns=columns
-    )
-    catalog.metastore.update_dataset_version(
-        updated, "2.0.0", status=DatasetStatus.FAILED
+    catalog.metastore.create_dataset_version(
+        dataset_complete, "2.0.0", status=DatasetStatus.FAILED
     )
 
     catalog.remove_dataset(dataset_complete.name, force=True, keep_metadata=True)
@@ -1455,7 +1444,7 @@ def test_complete_dataset_version_raises_friendly_when_removed_concurrently(
         catalog.complete_dataset_version(ds, version)
 
     assert isinstance(exc_info.value.__cause__, ConcurrentDatasetModificationError)
-    assert "Could not update status" in str(exc_info.value.__cause__)
+    assert "Could not publish" in str(exc_info.value.__cause__)
 
 
 def test_save_reserves_version_after_steps_run(test_session, job, monkeypatch):
@@ -1473,13 +1462,23 @@ def test_save_reserves_version_after_steps_run(test_session, job, monkeypatch):
         return value
 
     warehouse = test_session.catalog.warehouse
-    orig_insert_into = warehouse.insert_into
+    if hasattr(warehouse, "stage_dataset_from_query"):
+        orig_stage = warehouse.stage_dataset_from_query
 
-    def insert_into_and_peek(table, *args, **kwargs):
-        orig_insert_into(table, *args, **kwargs)
-        check_absent("copy")
+        def stage_and_peek(*args, **kwargs):
+            res = orig_stage(*args, **kwargs)
+            check_absent("copy")
+            return res
 
-    monkeypatch.setattr(warehouse, "insert_into", insert_into_and_peek)
+        monkeypatch.setattr(warehouse, "stage_dataset_from_query", stage_and_peek)
+    else:
+        orig_insert_into = warehouse.insert_into
+
+        def insert_into_and_peek(table, *args, **kwargs):
+            orig_insert_into(table, *args, **kwargs)
+            check_absent("copy")
+
+        monkeypatch.setattr(warehouse, "insert_into", insert_into_and_peek)
     dc.read_values(value=["a"], session=test_session).map(peek=peek, output=str).save(
         "reserved"
     )
@@ -1589,6 +1588,8 @@ def test_running_ancestor_version_is_not_reclaimed_and_completion_is_owner_fence
 
     with pytest.raises(ConcurrentDatasetModificationError):
         catalog.complete_dataset_version(ds1, "1.0.0", expected_job_id=job1)
+    taken = catalog.get_dataset("concurrent_save", versions=["1.0.0"])
+    assert taken.get_version("1.0.0").job_id == job2
 
 
 def test_delayed_reservation_release_does_not_delete_replacement(
@@ -1706,18 +1707,18 @@ def test_removing_claim_recovers_after_error_or_dead_owner(test_session, monkeyp
 def test_claim_version_recreates_dataset_deleted_by_failed_first_save(
     test_session, monkeypatch
 ):
-    catalog = test_session.catalog
-    create_ver = catalog.create_dataset_version
+    metastore = test_session.catalog.metastore
+    create_ver = metastore.create_dataset_version
     deleted_once = False
 
     def delete_parent_then_create(dataset, version, **kwargs):
         nonlocal deleted_once
         if dataset.name == "first_race" and not deleted_once:
             deleted_once = True
-            catalog.metastore.remove_dataset(dataset)
+            metastore.remove_dataset(dataset)
         return create_ver(dataset, version, **kwargs)
 
-    monkeypatch.setattr(catalog, "create_dataset_version", delete_parent_then_create)
+    monkeypatch.setattr(metastore, "create_dataset_version", delete_parent_then_create)
     saved = dc.read_values(v=[1], session=test_session).save("first_race")
     assert deleted_once
     assert saved.version == "1.0.0"

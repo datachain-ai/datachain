@@ -13,12 +13,13 @@ import threading
 import traceback
 from collections.abc import Sequence
 from contextlib import suppress
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, BinaryIO
 
 from datachain.lib.file import as_file_row
 from datachain.utils import usable_cpu_count
 
-from .ranges import Page
+from . import ranges
 
 if TYPE_CHECKING:
     from datachain.client.fsspec import RangeListedClient
@@ -145,21 +146,32 @@ class Rows(Sequence):
 
 
 class Pool:
-    """Child processes fetching pages for one ``RangeListing``. The parent fetches
+    """Child processes fetching listing pages for one client. The parent fetches
     any page a child fails or loses, so errors reach the user as raised."""
 
-    def __init__(self, client: "RangeListedClient", prefix: str, size: int) -> None:
+    def __init__(
+        self,
+        client: "RangeListedClient",
+        prefix: str,
+        size: int,
+        *,
+        unversioned: bool | None = None,
+    ) -> None:
+        if unversioned is None:
+            unversioned = client._unversioned
+        self.unversioned = unversioned
         # the page size travels so that tests can shrink it in children too
         spec = (type(client), client.name, client.fs_kwargs, client.cache)
         listing = (client.LIST_PAGE_SIZE, prefix, client.encode_page)
         try:
-            self.spec = dump((*spec, *listing, client._unversioned))
+            self.spec = dump((*spec, *listing, unversioned))
         except Exception:
             logger.debug(
                 "Listing in one process: client config does not pickle", exc_info=True
             )
             size = 0
         self.size = size
+        self.requests = asyncio.Semaphore(ranges.PROCESS_LIST_WORKERS)
         self.procs: list[asyncio.subprocess.Process] = []
         # children that took work, each with its pending replies by request id
         self.children: dict[asyncio.subprocess.Process, dict[int, asyncio.Future]] = {}
@@ -205,10 +217,11 @@ class Pool:
                 logger.warning("Listing in one process: no listing process runs")
 
     async def list_page(
-        self, start_after: str, token: Any, hi: str | None
-    ) -> Page | None:
+        self, prefix: str, start_after: str, token: Any, hi: str | None, **scan: Any
+    ) -> ranges.Page | None:
         """The page after ``token`` (or after ``start_after``) from the least busy
-        child; None when no child runs, or the child fails or dies first."""
+        child; None when no child runs, or the child fails or dies first. ``scan``
+        is the requesting scan's own ``glob`` of keys and rows to ``keep``."""
         if not self.children:
             return None
         proc, replies = min(self.children.items(), key=lambda c: len(c[1]))
@@ -218,7 +231,7 @@ class Pool:
         rid = next(self.ids)
         replies[rid] = reply = asyncio.get_running_loop().create_future()
         try:
-            proc.stdin.write(dump((rid, start_after, token, hi)))
+            proc.stdin.write(dump((rid, prefix, start_after, token, hi, scan)))
             # not wait_for: on Python 3.11 it drops a cancel that comes with the
             # reply, as when the pool closes, and the cancelled listing hangs
             await asyncio.wait([reply], timeout=REPLY_TIMEOUT)
@@ -231,7 +244,7 @@ class Pool:
             return None
         if (page := reply.result()) is None:
             return None
-        return Page(*page)
+        return ranges.Page(*page)
 
     def _drop(self, proc: asyncio.subprocess.Process, replies: dict) -> None:
         """Kills a stuck child; its pending pages come back None now, as the kill
@@ -323,13 +336,18 @@ async def _serve(
     def write(message: Any) -> None:
         write_frame(dump(message))
 
-    async def reply(rid: int, start_after: str, token: Any, hi: str | None) -> None:
+    async def reply(
+        rid: int, prefix: str, start_after: str, token: Any, hi: str | None, scan=()
+    ) -> None:
         # None, also when a page fails to pickle: the parent fetches it and raises
         # a lasting error; every request gets an answer
         answer = None
         with suppress(Exception):
-            page = await client._list_page(prefix, start_after, token, hi)
-            encode = client.encode_page or Rows
+            scan = dict(scan)
+            encode: Any = client.encode_page or Rows
+            if keep := scan.pop("keep", None):
+                encode = replace(encode, keep=keep)
+            page = await client._list_page(prefix, start_after, token, hi, **scan)
             answer = dump((rid, (encode(page.rows), *page[1:])))
         write_frame(answer or dump((rid, None)))
 

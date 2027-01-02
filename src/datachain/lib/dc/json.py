@@ -2,8 +2,8 @@ import copy
 import hashlib
 import os
 import re
-from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import cloudpickle
 from pydantic import BaseModel
@@ -13,6 +13,7 @@ from datachain.lib import meta_formats
 from datachain.lib.data_model import DataType
 from datachain.lib.file import File, FileType
 from datachain.lib.udf import Generator
+from datachain.query.pushdown import Narrowed, ReadRequest
 
 if TYPE_CHECKING:
     from typing_extensions import ParamSpec
@@ -23,15 +24,49 @@ if TYPE_CHECKING:
 
 
 class _ReadJson(Generator):
-    projectable = True
-
-    def __init__(self, parse: Callable, prefetch_max_size: int | None):
+    def __init__(
+        self,
+        parse: Callable,
+        prefetch_max_size: int | None,
+        *,
+        format: str | None = "json",
+        jmespath: str | None = None,
+        nrows: int | None = None,
+    ):
         super().__init__()
         # The function's signature gives the step its params and output.
         self.process = parse  # type: ignore[method-assign]
         self.parse = parse  # a narrowed read wraps it
         self.prefetch_max_size = prefetch_max_size
         self._schema_hash: str | None = None
+        self._full_model: type[BaseModel] | None = None
+        self._format = format
+        self._jmespath = jmespath
+        self._nrows = nrows
+
+    def native_scan_spec(self):
+        if (
+            self._format != "jsonl"
+            or self.output is None
+            or len(self.output.values) != 1
+        ):
+            return None
+        from datachain.lib.arrow_native import NativeScanSpec, plan_native_jsonl
+
+        [(col_name, model)] = self.output.values.items()
+        plan, reasons = plan_native_jsonl(
+            col_name,
+            self._full_model or model,
+            jmespath=self._jmespath,
+            nrows=self._nrows,
+        )
+        return NativeScanSpec(
+            format="jsonl",
+            plan=plan,
+            decline_reasons=reasons,
+            delta_key=self.delta_key,
+            delta_key_presence=self.delta_key_presence,
+        )
 
     def hash(self, include_body: bool = True) -> str:
         # A narrowed read wraps self.parse and narrows self.output, so keep the
@@ -43,20 +78,19 @@ class _ReadJson(Generator):
             (super().hash(include_body) + parse + schema).encode()
         ).hexdigest()
 
-    def project(
-        self, names: set[str] | None, filters: Sequence[Any] = ()
-    ) -> "_ReadJson | None":
-        """Return a copy storing only the model fields that ``names`` use, or None
-        when nothing would be dropped. Rows are still validated by the whole model,
-        so a narrowed read keeps the same rows; JSON rows aren't filtered.
+    def narrow(self, request: ReadRequest) -> "Narrowed[_ReadJson] | None":
+        """Return a copy storing only the model fields that ``request.columns``
+        use, or None when nothing would be dropped. Rows are still validated by
+        the whole model, so a narrowed read keeps the same rows; JSON rows aren't
+        filtered.
         """
-        if names is None or self.output is None or self.delta_key:
+        if request.columns is None or self.output is None or self.delta_key:
             return None
         [(column, model)] = self.output.values.items()
         if not (isinstance(model, type) and issubclass(model, BaseModel)):
             return None
         # SQLite resolves column names case-insensitively.
-        used = {n.lower() for n in names}
+        used = {n.lower() for n in request.columns}
 
         def is_used(field: str) -> bool:
             name = f"{column}__{field}".lower()
@@ -68,6 +102,7 @@ class _ReadJson(Generator):
             return None
         projected = copy.copy(self)
         projected._schema_hash = self._schema_hash or self.output.hash()
+        projected._full_model = self._full_model or model
         # a partial model keeps the full one registered under its own name
         projected.output = self.output.to_partial(*(f"{column}.{f}" for f in kept))
         narrow = projected.output.values[column]
@@ -78,7 +113,7 @@ class _ReadJson(Generator):
                 yield narrow.model_construct(**{f: getattr(row, f) for f in kept})
 
         projected.process = process  # type: ignore[method-assign]
-        return projected
+        return Narrowed(projected)
 
 
 def read_json(
@@ -150,4 +185,5 @@ def read_json(
     # JSON is parsed whole, so only JSONL with nrows reads part of a file.
     partial = nrows and format == "jsonl"
     max_size = PARTIAL_READ_PREFETCH_MAX_SIZE if partial else None
-    return chain.gen(params={"file": File}, **{column: _ReadJson(parse, max_size)})  # type: ignore[arg-type]
+    gen = _ReadJson(parse, max_size, format=format, jmespath=jmespath, nrows=nrows)
+    return chain.gen(params={"file": File}, **{column: gen})  # type: ignore[arg-type]

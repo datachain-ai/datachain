@@ -115,7 +115,7 @@ def test_listing_failure_releases_reservation(
         create = warehouse.create_dataset_rows_table
 
         def fail_create(table_name, *args, **kwargs):
-            if "lst__" in table_name:
+            if "lst__" in table_name or table_name.startswith("ds_v_"):
                 raise error_type("database operation failed")
             return create(table_name, *args, **kwargs)
 
@@ -188,9 +188,11 @@ def test_read_storage_after_insert_failure_stops_listing(
     insert = test_session.catalog.warehouse.insert_block
     events = []
 
-    def pages(uri, cache, client_config=None, encode=None):
+    def pages(uri, cache, client_config=None, encode=None, *, client=None, **_):
         rows = [
-            row for page in original_pages(uri, cache, client_config) for row in page
+            row
+            for page in original_pages(uri, cache, client_config, client=client)
+            for row in page
         ]
         events.append("open")
         try:
@@ -255,11 +257,10 @@ def test_unchanged_refresh_with_removed_reservation_raises(
 
     def remove_after_store(table, *args, **kwargs):
         res = stored(table, *args, **kwargs)
-        if "lst__" in table.name:
-            ds = catalog.get_dataset(name, versions=None)
-            created = [v for v in ds.all_versions if v.status == DatasetStatus.CREATED]
-            for v in created:
-                catalog.remove_dataset_version(ds, v.version, keep_metadata=False)
+        ds = catalog.get_dataset(name, versions=None)
+        created = [v for v in ds.all_versions if v.status == DatasetStatus.CREATED]
+        for v in created:
+            catalog.remove_dataset_version(ds, v.version, keep_metadata=False)
         return res
 
     monkeypatch.setattr(catalog.warehouse, "insert_stored_rows", remove_after_store)

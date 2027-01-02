@@ -30,12 +30,13 @@ class Quality(BaseModel):
     reason: str
 
 
-(
+scored = (
     dc.read_storage("s3://acme/raw-images/", anon=True, type="image")
     .map(quality=score_with_claude_vision)
-    .filter(dc.C("quality.score") > 0.85)
-    .save("curated_images")
+    .save("scored_images")
 )
+
+scored.filter(dc.C("quality.score") > 0.85).save("curated_images")
 ```
 
 A Cursor session on Wednesday installs the same skill (`datachain skill install --target cursor`), inspects saved datasets with `dc.datasets()` and `dc.describe("curated_images")`, and finds the existing result. The next prompt becomes:
@@ -54,7 +55,7 @@ from datachain.toolkit import train_test_split
 train, evaluate = train_test_split(dc.read_dataset("curated_images"), [0.8, 0.2])
 
 (
-    evaluate.map(label=lambda file: file.path.split("/")[-2])
+    evaluate.map(label=lambda path: path.split("/")[-2], params=["file.path"])
     .map(prediction=run_classifier)
     .save("classifier_predictions")
 )

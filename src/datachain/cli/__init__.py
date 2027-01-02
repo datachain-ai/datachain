@@ -22,11 +22,13 @@ if TYPE_CHECKING:
         describe_dataset_cmd,
         edit_dataset,
         list_datasets,
+        register_dataset_cmd,
         rm_dataset,
     )
     from .commands.du import du  # noqa: F401
     from .commands.index import index  # noqa: F401
     from .commands.ls import ls  # noqa: F401
+    from .commands.migrate import migrate  # noqa: F401
     from .commands.misc import clear_cache, completion, garbage_collect  # noqa: F401
     from .commands.show import show  # noqa: F401
     from .commands.skill import (  # noqa: F401
@@ -48,9 +50,11 @@ _LAZY = {
     "list_datasets": "datachain.cli.commands.datasets:list_datasets",
     "list_skills": "datachain.cli.commands.skill:list_skills",
     "ls": "datachain.cli.commands.ls:ls",
+    "migrate": "datachain.cli.commands.migrate:migrate",
     "process_auth_cli_args": "datachain.studio:process_auth_cli_args",
     "process_jobs_args": "datachain.studio:process_jobs_args",
     "process_pipeline_args": "datachain.studio:process_pipeline_args",
+    "register_dataset_cmd": "datachain.cli.commands.datasets:register_dataset_cmd",
     "rm_dataset": "datachain.cli.commands.datasets:rm_dataset",
     "show": "datachain.cli.commands.show:show",
     "uninstall_skills": "datachain.cli.commands.skill:uninstall_skills",
@@ -62,7 +66,7 @@ _cli = sys.modules[__name__]
 logger = logging.getLogger("datachain")
 
 COMMANDS_WITHOUT_CATALOG = frozenset(
-    {"auth", "bucket", "completion", "job", "ls", "skill"}
+    {"auth", "bucket", "completion", "job", "ls", "migrate", "skill"}
 )
 
 
@@ -73,8 +77,6 @@ def main(argv: list[str] | None = None) -> int:
     parser = get_parser()
     args = parser.parse_args(argv)
 
-    if args.command == "internal-run-udf":
-        return handle_udf()
     if args.command == "internal-run-udf-worker":
         return handle_udf_runner()
 
@@ -143,6 +145,7 @@ def handle_command(args, catalog, client_config) -> int:
         "completion": lambda: handle_completion_command(args),
         "clear-cache": lambda: _cli.clear_cache(catalog),
         "gc": lambda: _cli.garbage_collect(catalog, checkpoint_ttl=args.checkpoint_ttl),
+        "migrate": lambda: _cli.migrate(prune=args.prune),
         "auth": lambda: _cli.process_auth_cli_args(args),
         "job": lambda: _cli.process_jobs_args(args),
         "pipeline": lambda: _cli.process_pipeline_args(args, catalog),
@@ -198,6 +201,20 @@ def handle_dataset_command(args, catalog):
             args.name,
             json_output=args.json_output,
             studio=args.studio,
+        ),
+        "register": lambda: _cli.register_dataset_cmd(
+            catalog,
+            args.name,
+            args.uris,
+            version=args.version,
+            format=args.format,
+            description=args.description,
+            attrs=args.attrs,
+            update_version=args.update_version,
+            delimiter=args.delimiter,
+            lance_version=args.lance_version,
+            recursive=args.recursive,
+            anon=bool(getattr(args, "anon", False)),
         ),
         "pull": lambda: catalog.pull_dataset(
             args.dataset,
@@ -364,12 +381,6 @@ def handle_general_exception(exc, args, logging_level):
 
         pdb.post_mortem()
     return error, 1
-
-
-def handle_udf() -> int:
-    from datachain.query.dispatch import udf_entrypoint
-
-    return udf_entrypoint()
 
 
 def handle_udf_runner() -> int:

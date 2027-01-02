@@ -10,11 +10,14 @@ import pytest
 from fsspec.asyn import sync
 
 import datachain as dc
+import datachain.lib.listing as listing_lib
 from datachain.asyn import get_loop
 from datachain.client import Client, listing_worker
 from datachain.client.listing_worker import Pool
 from datachain.lib.convert.flatten import flatten
+from datachain.lib.dc.listings import read_listing_dataset
 from datachain.lib.file import File, FileRow
+from tests.utils import listing_pages
 
 TREE = {
     "a": "1",
@@ -395,3 +398,175 @@ def test_a_stopped_child_does_not_hang_the_listing(
     assert listing(client) == listing(client, processes=False)
     assert stopped
     assert stopped[0].returncode == -9
+
+
+@pytest.mark.parametrize("cloud_type", ["s3"], indirect=True)
+@pytest.mark.parametrize("version_aware", [True], indirect=True)
+@pytest.mark.parametrize("tree", [TREE], indirect=True)
+def test_deletes_across_pages_are_exact(
+    client, tree, cloud_prefix, children, remote_rows
+):
+    key, markers_only = f"{cloud_prefix}/031", f"{cloud_prefix}/0315"
+    for i in range(4):
+        client.fs.pipe_file(f"{client.uri}/{key}", str(i).encode())
+        client.fs.rm_file(f"{client.uri}/{key}")
+    client.fs.pipe_file(f"{client.uri}/{markers_only}", b"x")
+    for _ in range(6):  # the newest entries fill pages with delete markers only
+        sync(
+            get_loop(),
+            client.fs._call_s3,
+            "delete_object",
+            Bucket=client.name,
+            Key=markers_only,
+        )
+
+    listed = items(client)
+    deleted = [i for i in listed if i.is_deleted and i.path.startswith(cloud_prefix)]
+
+    assert remote_rows
+    assert rows(listed) == listing(client, processes=False)
+    assert sum(i.path == key for i in listed) == 8  # 4 versions
+    assert sum(i.path == markers_only for i in listed) == 7
+    assert sorted(i.path for i in deleted) == [key] * 4 + [markers_only] * 6
+    assert {(i.size, i.etag, i.is_latest) for i in deleted} == {(0, "", False)}
+    assert len({i.version for i in deleted}) == 10
+
+
+@pytest.mark.parametrize("cloud_type", ["s3"], indirect=True)
+@pytest.mark.parametrize("version_aware", [True], indirect=True)
+@pytest.mark.parametrize("tree", [TREE], indirect=True)
+def test_pages_with_deletes_keep_keys_in_order(client, tree, cloud_prefix):
+    a, b = f"{cloud_prefix}/a", f"{cloud_prefix}/b"
+    client.fs.pipe_file(f"{client.uri}/{a}", b"1")
+    client.fs.rm_file(f"{client.uri}/{a}")
+    for i in range(3):
+        client.fs.pipe_file(f"{client.uri}/{b}", str(i).encode())
+
+    pages = sync(get_loop(), listing_pages, client, f"{cloud_prefix}/")
+
+    assert all(page.in_order for page in pages)
+    assert [[(r.path, r.is_deleted) for r in page.rows] for page in pages] == [
+        [(a, False), (a, True), (b, False), (b, False)],
+        [(b, False)],
+    ]
+
+
+@pytest.mark.parametrize("cloud_type", ["s3"], indirect=True)
+@pytest.mark.parametrize("version_aware", [False], indirect=True)
+@pytest.mark.parametrize(
+    "tree",
+    [
+        {
+            "big-a": TREE["big"],
+            "big-b": TREE["big"],
+            **{f"tiny-{i}": {"file": "x"} for i in range(15)},
+        }
+    ],
+    indirect=True,
+)
+@pytest.mark.parametrize("saved", [False, True], ids=["stream", "snapshot"])
+def test_skewed_prefixes_share_requests_and_listing_children(
+    client,
+    tree,
+    children,
+    remote_rows,
+    requests_in_flight,
+    test_session,
+    monkeypatch,
+    saved,
+):
+    monkeypatch.setattr("datachain.client.ranges.LIST_WORKERS", 3)
+    uris = [f"{client.uri}/{prefix}/" for prefix in tree]
+    kwargs = {
+        "client_config": client.fs_kwargs,
+        "session": test_session,
+        "versions": False,
+    }
+    if saved:
+        paths = dc.read_storage(uris, **kwargs).to_values("file.path")
+    else:
+        paths = [row.path for row in dc.list_storage(uris, **kwargs)]
+
+    assert sorted(paths) == sorted(
+        f"{prefix}/{key}" for prefix, files in tree.items() for key in files
+    )
+    assert 1 < requests_in_flight[0] <= 3
+    assert len(set(children)) == 1
+    assert remote_rows
+
+
+@pytest.mark.parametrize("cloud_type", ["s3"], indirect=True)
+@pytest.mark.parametrize("version_aware", [False], indirect=True)
+@pytest.mark.parametrize(
+    "tree", [dict.fromkeys(("a", "b", "c"), TREE["big"])], indirect=True
+)
+def test_small_prefixes_share_progress_without_starting_children(client, tree, mocker):
+    mocker.patch("datachain.client.ranges.POOL_ROWS", 64)
+    start = mocker.patch.object(Pool, "start")
+    bar = mocker.patch("datachain.client.ranges.tqdm")
+
+    uris = [f"{client.uri}/{prefix}/" for prefix in tree]
+    rows = dc.list_storage(uris, client_config=client.fs_kwargs, versions=False)
+
+    assert sorted(row.path for row in rows) == sorted(
+        f"{prefix}/{key}" for prefix, files in tree.items() for key in files
+    )
+    start.assert_not_called()
+    bar.assert_called_once()
+    bar.return_value.close.assert_called_once()
+
+
+@pytest.mark.parametrize("cloud_type", ["s3", "gs"], indirect=True)
+@pytest.mark.parametrize("version_aware", [False], indirect=True)
+@pytest.mark.parametrize(
+    "tree",
+    [
+        {
+            folder: {
+                f"{i:02}.{ext}": "x" * (1 + i % 2)
+                for i in range(24)
+                for ext in ("json", "txt")
+            }
+            for folder in ("a", "b")
+        }
+    ],
+    indirect=True,
+)
+def test_filtered_listings_of_one_bucket_share_children_and_store_their_own_rows(
+    client, tree, children, test_session, mocker
+):
+    writers = mocker.spy(listing_lib, "_listing_writer")
+    list_page, asked = Pool.list_page, []
+
+    async def recorded(self, prefix, *args, **scan):
+        page = await list_page(self, prefix, *args, **scan)
+        if page is not None:
+            asked.append((prefix, scan.get("glob"), scan.get("keep")))
+        return page
+
+    mocker.patch.object(Pool, "list_page", recorded)
+    uris = [f"{client.uri}/a/**/*.json", f"{client.uri}/b/**/*.txt"]
+    chain = dc.read_storage(
+        uris, client_config=client.fs_kwargs, session=test_session, versions=False
+    )
+
+    paths = chain.filter(dc.C("file.size") == 2).to_values("file.path")
+
+    expected = {
+        folder: [f"{folder}/{i:02}.{ext}" for i in range(1, 24, 2)]
+        for folder, ext in (("a", "json"), ("b", "txt"))
+    }
+    assert sorted(paths) == expected["a"] + expected["b"]
+    assert len(set(children)) == 1
+    globs = ("**.json", "**.txt") if client.PREFIX == "gs://" else (None, None)
+    assert {(prefix, glob) for prefix, glob, _ in asked} == {
+        ("a/", globs[0]),
+        ("b/", globs[1]),
+    }
+    assert len({keep for _, _, keep in asked} - {None}) == 2
+    for call in writers.call_args_list:
+        uri, name = call.args[:2]
+        stored, _ = read_listing_dataset(name, session=test_session)
+        folder = uri.rstrip("/").rsplit("/", 1)[-1]
+        assert sorted(stored.to_values("file.path")) == expected[folder]
+    assert len(writers.call_args_list) == 2

@@ -681,3 +681,98 @@ def test_describe_uuids_survive_renames_and_distinguish_versions(
     assert renamed.dataset_uuid == older.dataset_uuid
     assert renamed.version_uuid == older.version_uuid
     assert dc.read_dataset("renamed", session=test_session).to_values("value") == [2]
+
+
+def test_cli_dataset_register(tmp_path, test_session, monkeypatch, capsys):
+    import lance
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from datachain.cli import main
+
+    if not test_session.catalog._allows_local_storage():
+        pytest.skip("local file registration requires local storage support")
+
+    monkeypatch.setattr(
+        "datachain.catalog.get_catalog", lambda **kwargs: test_session.catalog
+    )
+    monkeypatch.setattr(test_session.catalog, "close", lambda: None)
+
+    def run_register(*args: str, expected: str) -> None:
+        assert main(list(args)) == 0
+        assert capsys.readouterr().out.strip() == expected
+
+    pq1, pq2 = tmp_path / "a.parquet", tmp_path / "b.parquet"
+    pq.write_table(pa.table({"k": [1, 2], "v": ["a", "b"]}), pq1)
+    pq.write_table(pa.table({"k": [3], "v": ["c"]}), pq2)
+
+    run_register(
+        "dataset", "register", "cli_pq", str(pq1),
+        "--description", "my pq", "--attrs", "tag1", "tag2",
+        expected="Registered cli_pq@1.0.0 (2 rows)",
+    )  # fmt: skip
+    ds = test_session.catalog.get_dataset("cli_pq", versions=["1.0.0"])
+    assert ds.description == "my pq"
+    assert ds.attrs == ["tag1", "tag2"]
+    assert sorted(
+        dc.read_dataset("cli_pq", session=test_session).to_list("k", "v")
+    ) == [
+        (1, "a"),
+        (2, "b"),
+    ]
+
+    # Multiple URIs + --update-version minor via `ds` alias.
+    run_register(
+        "ds", "register", "cli_pq", str(pq1), str(pq2), "--update-version", "minor",
+        expected="Registered cli_pq@1.1.0 (3 rows)",
+    )  # fmt: skip
+    assert sorted(
+        dc.read_dataset("cli_pq@1.1.0", session=test_session).to_values("k")
+    ) == [1, 2, 3]
+
+    # CSV with custom delimiter.
+    csv_file = tmp_path / "data.csv"
+    csv_file.write_text("k;v\n1;alpha\n2;beta\n")
+    run_register(
+        "ds", "register", "cli_csv", str(csv_file), "--delimiter", ";",
+        expected="Registered cli_csv@1.0.0",
+    )  # fmt: skip
+    assert sorted(
+        dc.read_dataset("cli_csv", session=test_session).to_list("k", "v")
+    ) == [(1, "alpha"), (2, "beta")]
+
+    # Lance table with --lance-version and --lance-tag (even numeric tag names).
+    lance_dir = tmp_path / "tbl.lance"
+    dc.read_values(k=[1], session=test_session).save("src_l", to=lance_dir)
+    dc.read_values(k=[1, 2], session=test_session).save("src_l", to=lance_dir)
+    lance.dataset(str(lance_dir)).tags.create("1", 2)
+    run_register(
+        "ds", "register", "cli_lance", str(lance_dir), "--lance-version", "1",
+        expected="Registered cli_lance@1.0.0 (1 rows)",
+    )  # fmt: skip
+    assert dc.read_dataset("cli_lance", session=test_session).to_values("k") == [1]
+
+    run_register(
+        "ds", "register", "cli_lance_tag", str(lance_dir), "--lance-tag", "1",
+        expected="Registered cli_lance_tag@1.0.0 (2 rows)",
+    )  # fmt: skip
+    assert sorted(
+        dc.read_dataset("cli_lance_tag", session=test_session).to_values("k")
+    ) == [1, 2]
+
+    assert (
+        main(["ds", "register", "cli_bad_lv", str(lance_dir), "--lance-version", "0"])
+        == 1
+    )
+    capsys.readouterr()
+
+    # --no-recursive skips subdirectories.
+    sub = tmp_path / "nested"
+    (sub / "deep").mkdir(parents=True)
+    pq.write_table(pa.table({"k": [10]}), sub / "top.parquet")
+    pq.write_table(pa.table({"k": [20]}), sub / "deep" / "inner.parquet")
+    run_register(
+        "ds", "register", "cli_norec", str(sub), "--no-recursive",
+        expected="Registered cli_norec@1.0.0 (1 rows)",
+    )  # fmt: skip
+    assert dc.read_dataset("cli_norec", session=test_session).to_values("k") == [10]

@@ -21,7 +21,8 @@ def add_skill_parser(subparsers, parent_parser) -> None:
     install_help = "Install DataChain skills into an AI coding tool"
     install_description = (
         f"Install DataChain skills ({', '.join(SKILLS)}) into an AI coding tool "
-        "such as Claude Code, Cursor, Codex, GitHub Copilot, or Pi."
+        "such as the cross-agent .agents/skills standard (agents), Claude Code, "
+        "Cursor, Codex, GitHub Copilot, or Pi."
     )
     install_parser = skill_subparser.add_parser(
         "install",
@@ -44,7 +45,10 @@ def add_skill_parser(subparsers, parent_parser) -> None:
         "--target",
         choices=sorted(TARGET_LAYOUT.keys()),
         default="claude",
-        help="Target AI coding tool to install skills into (default: claude)",
+        help=(
+            "Target AI coding tool to install skills into; use 'agents' for the "
+            "cross-agent .agents/skills standard (default: claude)"
+        ),
     )
     install_parser.add_argument(
         "--local",

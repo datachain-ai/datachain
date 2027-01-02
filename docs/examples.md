@@ -4,7 +4,19 @@ title: Examples
 
 # Examples
 
-Runnable notebooks covering end-to-end workflows.
+Runnable scripts and notebooks covering end-to-end DataChain workflows.
+
+## Repository Examples
+
+Browse runnable Python scripts in the [`examples/`](https://github.com/datachain-ai/datachain/tree/main/examples) directory of the DataChain repository:
+
+- **[Get Started](https://github.com/datachain-ai/datachain/tree/main/examples/get_started)**: JSON/CSV readers, nested Pydantic models, SQL functions, PyTorch `DataLoader`, and `setup()` / batched / parallel UDFs ([`udfs/stateful.py`](https://github.com/datachain-ai/datachain/blob/main/examples/get_started/udfs/stateful.py), [`udfs/parallel.py`](https://github.com/datachain-ai/datachain/blob/main/examples/get_started/udfs/parallel.py))
+- **[LLM & NLP](https://github.com/datachain-ai/datachain/tree/main/examples/llm_and_nlp)**: native [`dc.llm.*`](references/llm.md) functions ([`dc-llm-functions.py`](https://github.com/datachain-ai/datachain/blob/main/examples/llm_and_nlp/dc-llm-functions.py)), Hugging Face dataset LLM evaluation ([`hf-dataset-llm-eval.py`](https://github.com/datachain-ai/datachain/blob/main/examples/llm_and_nlp/hf-dataset-llm-eval.py)), and structured extraction queries
+- **[Multimodal & Robotics](https://github.com/datachain-ai/datachain/tree/main/examples/multimodal)**: CLIP inference ([`clip_inference.py`](https://github.com/datachain-ai/datachain/blob/main/examples/multimodal/clip_inference.py)), Zarr robot camera frames ([`zarr-robot-frames.py`](https://github.com/datachain-ai/datachain/blob/main/examples/multimodal/zarr-robot-frames.py)), audio transcription ([`audio-to-text.py`](https://github.com/datachain-ai/datachain/blob/main/examples/multimodal/audio-to-text.py)), WebDataset, and Hugging Face pipelines
+- **[Computer Vision](https://github.com/datachain-ai/datachain/tree/main/examples/computer_vision)**: Ultralytics YOLO bounding boxes, pose, and segmentation (`BBox`, `Pose`, `Segment`), plus EXIF/IPTC/XMP metadata extraction
+- **[Incremental Processing](https://github.com/datachain-ai/datachain/tree/main/examples/incremental_processing)**: [`delta.py`](https://github.com/datachain-ai/datachain/blob/main/examples/incremental_processing/delta.py) and [`retry.py`](https://github.com/datachain-ai/datachain/blob/main/examples/incremental_processing/retry.py) for incremental updates and selective retries
+
+See also the guides for [Batched Inference](guide/batch-inference.md), [Vector Search](guide/vector-search.md), [LLM Operations](references/llm.md), [Evals](references/evals.md), and [Checks](references/checks.md).
 
 ## Notebooks
 
@@ -22,10 +34,9 @@ Runnable notebooks covering end-to-end workflows.
     ```python
     import datachain as dc  # (1)!
     from transformers import Pipeline, pipeline
-    from datachain import File
 
 
-    def process(file: File, pipeline: Pipeline) -> str:
+    def process(file: dc.ImageFile, pipeline: Pipeline) -> str:
         image = file.read().convert("RGB")
         return pipeline(image)[0]["generated_text"]
 

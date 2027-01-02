@@ -41,7 +41,11 @@ DataChain is a command-line tool for wrangling unstructured AI data at scale. Us
 
 	- Inspect a saved dataset's versions, dependencies and script with [`datachain dataset describe`](dataset/describe.md)
 
+	- Register existing Parquet, Lance, or CSV/TSV files as a versioned dataset with [`datachain dataset register`](dataset/register.md)
+
 
 4.  **Maintenance**
 
 	- Clean up temporary tables, failed versions, and outdated checkpoints with [`datachain gc`](gc.md)
+
+	- Migrate legacy SQLite datasets to Parquet and reclaim disk space with [`datachain migrate`](migrate.md)

@@ -4,13 +4,15 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+  merge_group:
   workflow_dispatch:
 
 env:
   FORCE_COLOR: "1"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -29,7 +31,7 @@ jobs:
           python-version: '3.11'
 
       - name: Setup uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v10.4.1
         with:
           enable-cache: true
           cache-suffix: lint
@@ -76,6 +78,7 @@ jobs:
         run: gh actions-lock --verify
 
   datachain:
+    name: datachain (${{ matrix.os }}, ${{ matrix.pyv }}, ${{ matrix.shard }})
     timeout-minutes: 40
     runs-on: ${{ matrix.os }}
     strategy:
@@ -83,17 +86,37 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         pyv: ['3.11', '3.12', '3.13', '3.14']
-        # Split each combination across two runners (pytest-split)
-        shard: [1, 2]
+        # Split each combination across runners (pytest-split):
+        # 4 shards on Windows, 3 on Ubuntu, 2 on macOS
+        shard: [1, 2, 3, 4]
+        scope: ${{ fromJSON((github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.draft)) && '["minimal"]' || github.event_name == 'pull_request' && '["fast"]' || '["full"]') }}
         exclude:
-          # macOS and Windows test only the oldest and newest Python
+          # Per-OS shard limits (Windows: 4, Ubuntu: 3, macOS: 2)
+          - {os: ubuntu-latest, shard: 4}
+          - {os: macos-latest, shard: 3}
+          - {os: macos-latest, shard: 4}
+          # macOS tests Python 3.14; Windows tests oldest and newest Python
+          - {os: macos-latest, pyv: '3.11'}
           - {os: macos-latest, pyv: '3.12'}
           - {os: macos-latest, pyv: '3.13'}
           - {os: windows-latest, pyv: '3.12'}
           - {os: windows-latest, pyv: '3.13'}
+          # Draft PRs and main pushes test only Ubuntu 3.14 (coverage baseline)
+          - {scope: minimal, os: macos-latest}
+          - {scope: minimal, os: windows-latest}
+          - {scope: minimal, os: ubuntu-latest, pyv: '3.11'}
+          - {scope: minimal, os: ubuntu-latest, pyv: '3.12'}
+          - {scope: minimal, os: ubuntu-latest, pyv: '3.13'}
+          # Ready pull requests test Ubuntu 3.14 and Windows 3.11;
+          # the merge queue and manual runs test the full matrix
+          - {scope: fast, os: macos-latest}
+          - {scope: fast, os: ubuntu-latest, pyv: '3.11'}
+          - {scope: fast, os: ubuntu-latest, pyv: '3.12'}
+          - {scope: fast, os: ubuntu-latest, pyv: '3.13'}
+          - {scope: fast, os: windows-latest, pyv: '3.14'}
     env:
       # No durations file: least_duration then deals tests round-robin
-      SPLIT_ARGS: --splits=2 --group=${{ matrix.shard }} --splitting-algorithm=least_duration
+      SPLIT_ARGS: --splits=${{ matrix.os == 'windows-latest' && 4 || (matrix.os == 'ubuntu-latest' && 3 || 2) }} --group=${{ matrix.shard }} --splitting-algorithm=least_duration
 
     steps:
       - name: Check out the repository
@@ -101,6 +124,10 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha || github.ref }}
+
+      - name: Remove flaky Microsoft apt repo
+        if: runner.os == 'Linux'
+        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod*.list /etc/apt/sources.list.d/microsoft-prod*.sources
 
       - name: Setup PostgreSQL
         if: runner.os != 'Windows'
@@ -126,7 +153,7 @@ jobs:
           python-version: ${{ matrix.pyv }}
 
       - name: Setup uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v10.4.1
         with:
           enable-cache: true
           cache-suffix: tests-${{ matrix.pyv }}
@@ -138,10 +165,16 @@ jobs:
         # CPU-only runners (missing libnppicc from nvidia-npp).
         run: echo "UV_TORCH_BACKEND=cpu" >> "$GITHUB_ENV"
 
+      - name: Expand ephemeral TCP port range on Windows
+        if: runner.os == 'Windows'
+        run: netsh int ipv4 set dynamicport tcp start=10000 num=55535
+
       - name: Install FFmpeg on Windows
         if: runner.os == 'Windows'
         timeout-minutes: 10
-        run: choco install ffmpeg --version 7.0.2
+        run: |
+          Add-Content -Path $env:GITHUB_PATH -Value "$env:LOCALAPPDATA\Microsoft\WinGet\Links"
+          winget install --id Gyan.FFmpeg.Essentials --version 7.0.2 --exact --silent --disable-interactivity --accept-package-agreements --accept-source-agreements
 
       - name: Install FFmpeg on macOS
         if: runner.os == 'macOS'
@@ -170,40 +203,47 @@ jobs:
         run: echo 'DISABLE_REMOTES_ARG=--disable-remotes=azure,gs' >> $env:GITHUB_ENV
 
       - name: Run tests
+        env:
+          NO_COV: ${{ (github.event_name == 'merge_group' || (matrix.os == 'windows-latest' && matrix.pyv == '3.11')) && '1' || '0' }}
         run: nox -s tests-${{ matrix.pyv }} -- -m "not e2e and not examples" $DISABLE_REMOTES_ARG $SPLIT_ARGS
         shell: bash
 
       - name: Run E2E tests
-        run: nox -s e2e-${{ matrix.pyv }} -- $SPLIT_ARGS
+        env:
+          NO_COV: "1"
+        run: nox -R -s tests-${{ matrix.pyv }} -- -m e2e --durations=0 $SPLIT_ARGS
         shell: bash
 
       - name: Upload coverage report
+        if: github.event_name != 'merge_group' && !(matrix.os == 'windows-latest' && matrix.pyv == '3.11')
         uses: codecov/codecov-action@v7.1.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: coverage.xml
           flags: datachain
 
+      - name: Run DuckDB minimum-version smoke tests
+        if: matrix.os == 'ubuntu-latest' && matrix.pyv == '3.14' && matrix.shard == 2
+        run: nox -s duckdb_min-${{ matrix.pyv }}
+
       - name: Build package
-        if: matrix.shard == 1
+        if: matrix.os == 'ubuntu-latest' && matrix.pyv == '3.14' && matrix.shard == 1
         run: nox -s build
 
       - name: Build docs
-        if: matrix.shard == 1
+        if: matrix.os == 'ubuntu-latest' && matrix.pyv == '3.14' && matrix.shard == 1
         run: nox -s docs
 
   examples:
+    if: github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        pyv: ['3.11', '3.14']
-        group: ['get_started', 'computer_vision', 'multimodal', 'multimodal_heavy']
-        include:
-          # HF runs against actual API - thus run it only once
-          - {os: ubuntu-latest, pyv: "3.14", group: llm_and_nlp}
+        os: [ubuntu-latest]
+        pyv: ['3.14']
+        group: ['get_started', 'computer_vision', 'multimodal', 'multimodal_heavy', 'llm_and_nlp']
 
     steps:
       - uses: actions/checkout@v7.0.1
@@ -220,7 +260,7 @@ jobs:
           python-version: ${{ matrix.pyv }}
 
       - name: Setup uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v10.4.1
         with:
           enable-cache: true
           cache-suffix: examples-${{ matrix.pyv }}
@@ -263,9 +303,9 @@ jobs:
   check:
     if: always()
     needs: [lint, lockfile, datachain, examples]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     steps:
       - uses: re-actors/alls-green@v1.3.0
         with:
-          allowed-failures: examples
+          allowed-skips: examples
           jobs: ${{ toJSON(needs) }}

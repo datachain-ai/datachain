@@ -7,7 +7,7 @@ import numbers
 import sys
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from copy import deepcopy
-from datetime import datetime
+from datetime import MAXYEAR, MINYEAR, UTC, datetime
 from functools import partial
 from itertools import islice
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -83,6 +83,10 @@ class RowCodec:
             if c.decode is not None or c.default is not None
         ]
 
+    def for_encode(self) -> "RowCodec":
+        """Return an encode-only copy free of backend decoder references."""
+        return RowCodec([c._replace(decode=None) for c in self.codecs])
+
     @staticmethod
     def _encode_one(i: int, codec: TypeCodec, value: Any) -> Any:
         if type(value) in codec.kept:
@@ -101,9 +105,12 @@ class RowCodec:
             value = row[i]
             if type(value) in kept:
                 continue
+            encoded = self._encode_one(i, codec, value)
+            if encoded is value:
+                continue
             if values is None:
                 values = list(row)
-            values[i] = self._encode_one(i, codec, value)
+            values[i] = encoded
         if values is not None:
             return tuple(values)
         return row if type(row) is tuple else tuple(row)
@@ -118,22 +125,32 @@ class RowCodec:
         if not self.codecs:
             return [()] * n
         for i, codec in enumerate(self.codecs):
+            kept, values = self._kept[i], None
             if i >= batch.num_columns:
                 column = pa.nulls(n)
             else:
                 column = batch.column(i)
                 if hasattr(column, "dictionary_decode"):
                     column = column.dictionary_decode()
-            values = codec.encode_column(column) if codec.encode_column else None
-            if values is not None:
+                if isinstance(column.type, pa.JsonType):
+                    # JSON text, kept as text where the codec keeps str, else parsed
+                    column = column.storage
+                    if kept is not None and str not in kept:
+                        values = [
+                            None if v is None else json.loads(v)
+                            for v in column.to_pylist()
+                        ]
+            if values is None and codec.encode_column:
+                values = codec.encode_column(column)
+            if isinstance(values, pa.Array):
                 if values.null_count and codec.default is not None:
                     default = self._encode_one(i, codec, codec.default)
                     values = pc.fill_null(values, pa.scalar(default).cast(values.type))
             elif i >= batch.num_columns:
                 values = [codec.default] * n
             else:
-                values = column.to_pylist()
-                kept = self._kept[i]
+                if values is None:
+                    values = column.to_pylist()
                 if kept is not None and not set(map(type, values)) <= kept:
                     values = [self._encode_one(i, codec, v) for v in values]
             columns.append(values)
@@ -219,6 +236,92 @@ def cast_arrow_column(python_type: type, target: Any, column: Any) -> Any:
     except pa.ArrowException:
         # Invalid UTF-8 or out-of-range integer keeps the tuple path's error.
         return None
+
+
+def normalize_utc_datetime(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        normalized = value.replace(tzinfo=UTC)
+    else:
+        try:
+            normalized = value.astimezone(UTC)
+        except (OverflowError, ValueError, OSError):
+            if value.year == MAXYEAR:
+                return datetime.max.replace(tzinfo=UTC)
+            if value.year == MINYEAR:
+                return datetime.min.replace(tzinfo=UTC)
+            raise
+    if type(normalized) is not datetime:
+        return datetime.combine(normalized.date(), normalized.time(), tzinfo=UTC)
+    return normalized
+
+
+def encode_utc_datetime(value: Any) -> datetime:
+    if type(value) is datetime and value.tzinfo is UTC:
+        return value
+    return normalize_utc_datetime(check_scalar(datetime, "DateTime", value))
+
+
+_MIN_DATETIME_US = -62_135_596_800_000_000  # 0001-01-01 00:00:00
+_MAX_DATETIME_US = 253_402_300_799_999_999  # 9999-12-31 23:59:59.999999
+
+
+def encode_utc_timestamp_column(
+    column: Any,
+    *,
+    tz: str = "UTC",
+    floor_ns: bool = False,
+    allow_date: bool = False,
+) -> Any:
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    target = pa.timestamp("us", tz=tz)
+    t = column.type
+    if pa.types.is_null(t):
+        return column.cast(target)
+    is_date = allow_date and pa.types.is_date(t)
+    if not is_date and not pa.types.is_timestamp(t):
+        return None
+    if not is_date and floor_ns and t.unit == "ns":
+        column = pc.floor_temporal(column, unit="microsecond").cast(
+            pa.timestamp("us", tz=t.tz)
+        )
+        t = column.type
+    is_tz_aware = not is_date and bool(t.tz)
+    try:
+        if not is_tz_aware:
+            usts = column.cast(pa.timestamp("us")).cast(target, safe=False)
+        else:
+            usts = column if t == target else column.cast(target)
+    except pa.ArrowException:
+        return None
+    i64 = usts.cast(pa.int64())
+    bounds = pc.min_max(i64).as_py()
+    if (bounds["min"] is not None and bounds["min"] < _MIN_DATETIME_US) or (
+        bounds["max"] is not None and bounds["max"] > _MAX_DATETIME_US
+    ):
+        if not is_tz_aware:
+            return None
+        i64 = pc.max_element_wise(
+            pc.min_element_wise(i64, _MAX_DATETIME_US, skip_nulls=False),
+            _MIN_DATETIME_US,
+            skip_nulls=False,
+        )
+        usts = i64.cast(target)
+    return usts
+
+
+def encode_scalar_arrow_column(python_type: type, column: Any) -> Any:
+    import pyarrow as pa
+
+    target = {
+        str: pa.string(),
+        bytes: pa.binary(),
+        bool: pa.bool_(),
+        float: pa.float64(),
+        int: pa.int64(),
+    }.get(python_type, pa.int64())
+    return cast_arrow_column(python_type, target, column)
 
 
 def check_list(

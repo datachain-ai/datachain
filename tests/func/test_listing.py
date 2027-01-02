@@ -1,6 +1,8 @@
 import os
 import sys
+import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -219,7 +221,7 @@ def _save_listing(session, uri: str, file: File):
     """Save ``file`` as a listing of ``uri``; return the listing dataset."""
     name, _, _ = parse_listing_uri(uri)
 
-    def pages(uri, cache, client_config, encode):
+    def pages(uri, cache, client_config, encode, *, client=None, **_):
         return [encode([listing.file_row(file)])]
 
     with patch.object(listing, "list_pages", side_effect=pages):
@@ -228,6 +230,10 @@ def _save_listing(session, uri: str, file: File):
 
 
 def _etags(session, name: str, version: str) -> list:
+    return _values(session, name, version, "etag")
+
+
+def _values(session, name: str, version: str, column: str) -> list:
     metastore = session.catalog.metastore
     chain = dc.read_dataset(
         name,
@@ -236,7 +242,7 @@ def _etags(session, name: str, version: str) -> list:
         version=version,
         session=session,
     )
-    return sorted(chain.to_values("file.etag"))
+    return sorted(chain.to_values(f"file.{column}"))
 
 
 @pytest.mark.parametrize(
@@ -273,11 +279,29 @@ def test_listing_digest_counts_the_source():
     assert _digest("s3://bucket", a) != _digest("s3://bucket", b)
 
 
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="tzset is unavailable")
+def test_unversioned_digest_distinguishes_naive_times_across_dst_gap(monkeypatch):
+    a, b = (File(path="x", last_modified=datetime(2026, 3, 8, h, 30)) for h in (2, 3))
+    try:
+        with monkeypatch.context() as patch:
+            patch.setenv("TZ", "America/Los_Angeles")
+            time.tzset()
+            assert _digest("s3://bucket", a) != _digest("s3://bucket", b)
+    finally:
+        time.tzset()
+
+
+def test_unversioned_digest_preserves_microseconds():
+    dt = datetime(2243, 1, 1, tzinfo=UTC)
+    a, b = (File(path="x", last_modified=dt.replace(microsecond=us)) for us in (1, 2))
+    assert _digest("s3://bucket", a) != _digest("s3://bucket", b)
+
+
 def test_listing_without_digest_is_not_reused(test_session):
     uri = "s3://bucket/data/"
     file = File(path="x.jpg", version="v1", etag="e1")
     ds = _save_listing(test_session, uri, file)
-    assert ds.get_version("1.0.0").content_hash.startswith(listing.LISTING_DIGEST)
+    assert ds.get_version("1.0.0").content_hash.startswith("listing-v2:")
     test_session.catalog.metastore.update_dataset_version(
         ds, "1.0.0", content_hash=None
     )
@@ -293,7 +317,7 @@ def test_gc_keeps_a_jobless_listing_that_runs_for_hours(test_session):
     catalog = test_session.catalog
     clock = [0.0]
 
-    def pages(uri, cache, client_config, encode):
+    def pages(uri, cache, client_config, encode, *, client=None, **_):
         yield encode([listing.file_row(File(path="a.jpg", etag="e1"))])
         ds = catalog.get_dataset(name, versions=None)
         catalog.metastore.update_dataset_version(
@@ -323,13 +347,29 @@ def test_listing_creates_no_job(test_session, tmp_dir, mocker):
     create_job.assert_not_called()
 
 
+def test_listing_links_job_once(test_session, tmp_dir, mocker):
+    (tmp_dir / "a.txt").write_text("a")
+    metastore = test_session.catalog.metastore
+    job_id = test_session.get_or_create_job().id
+    link = mocker.spy(metastore, "link_dataset_version_to_job")
+
+    dc.read_storage(tmp_dir.as_uri(), session=test_session).exec()
+
+    name, *_ = get_listing(tmp_dir.as_uri(), test_session)
+    version = metastore.get_dataset_version_for_job_ancestry(
+        name, metastore.system_namespace_name, metastore.listing_project_name, job_id
+    )
+    assert version is not None
+    link.assert_called_once_with(version.id, job_id, is_creator=True)
+
+
 def test_unchanged_refresh_leaves_a_version_saved_meanwhile(test_session):
     uri = "s3://bucket/data/"
     name, _, _ = parse_listing_uri(uri)
     old, new = File(path="x.jpg", etag="e1"), File(path="y.jpg", etag="e2")
     first = _save_listing(test_session, uri, old).get_version("1.0.0")
 
-    def racing(uri, cache, client_config, encode):
+    def racing(uri, cache, client_config, encode, *, client=None, **_):
         yield encode([listing.file_row(old)])
         _save_listing(test_session, uri, new)
 
@@ -349,7 +389,7 @@ def test_overlapping_unchanged_refreshes_reuse_version(test_session):
     _save_listing(test_session, uri, entry)
     nested = True
 
-    def overlapping(uri, cache, client_config, encode):
+    def overlapping(uri, cache, client_config, encode, *, client=None, **_):
         nonlocal nested
         yield encode([listing.file_row(entry)])
         if nested:
@@ -392,6 +432,26 @@ def test_listing_save_reuses_version_only_when_etag_does_not_count(
     assert _etags(test_session, name, "1.0.0") == ["e1"]
 
 
+@pytest.mark.parametrize("version", ["v1", ""], ids=["version-id", "no-version-id"])
+def test_listing_save_reuses_version_after_last_modified_change_only_with_version_id(
+    test_session, version
+):
+    uri = "s3://bucket/data/"
+    listed = datetime(2026, 1, 1, tzinfo=UTC)
+    old = File(path="x.jpg", version=version, etag="e1", last_modified=listed)
+    new = old.model_copy(update={"last_modified": listed + timedelta(days=1)})
+    _save_listing(test_session, uri, old)
+
+    ds = _save_listing(test_session, uri, new)
+    assert ds.latest_version == ("1.0.0" if version else "2.0.0")
+    assert _values(test_session, ds.name, "1.0.0", "last_modified") == [listed]
+    if not version:
+        assert _values(test_session, ds.name, "2.0.0", "last_modified") == [
+            new.last_modified
+        ]
+    assert _save_listing(test_session, uri, new).latest_version == ds.latest_version
+
+
 @pytest.mark.parametrize(
     "tree", [{"deleted": {"gone": "one", "kept": "two"}}], indirect=True
 )
@@ -408,6 +468,115 @@ def test_listing_update_drops_deleted_file_on_versioned_storage(cloud_test_catal
         "file.path"
     )
     assert paths == ["deleted/kept"]
+
+
+def test_listing_digest_of_null_versions():
+    t1 = datetime(2026, 10, 1, tzinfo=UTC)
+    t2 = datetime(2026, 10, 2, tzinfo=UTC)
+    file = File(path="x.jpg", version="null", etag="e1", last_modified=t1)
+    deleted = file.model_copy(
+        update={"etag": "", "is_latest": False, "is_deleted": True}
+    )
+
+    def fp(f, **changes):
+        return _digest("s3://bucket", f.model_copy(update=changes))
+
+    assert fp(file) == fp(file, last_modified=t2)
+    assert fp(file) != fp(file, etag="e2")
+    assert fp(deleted) != fp(deleted, last_modified=t2)
+    assert fp(deleted) != fp(deleted, is_deleted=False)
+
+
+@pytest.mark.parametrize("is_studio", [True])
+@pytest.mark.parametrize(
+    "pattern,recursive,expected",
+    [
+        ("", True, ["a.txt", "b.csv", "sub/c.txt"]),
+        ("", False, ["a.txt", "b.csv"]),
+        ("/*.txt", True, ["a.txt"]),
+        ("/**/*.txt", True, ["a.txt", "sub/c.txt"]),
+        ("/sub/", True, ["sub/c.txt"]),
+        ("/a.txt", True, ["a.txt"]),
+    ],
+    ids=["dir", "not-recursive", "glob", "recursive-glob", "subdir", "file"],
+)
+def test_read_storage_in_studio_reads_local_paths_without_listing(
+    test_session, local_tree, studio_job, pattern, recursive, expected
+):
+    chain = dc.read_storage(
+        local_tree.as_uri() + pattern, recursive=recursive, session=test_session
+    )
+    paths = [Path(f.get_fs_path()) for f in chain.to_values("file")]
+    assert sorted(p.relative_to(local_tree).as_posix() for p in paths) == expected
+    assert test_session.catalog.listings() == []
+
+
+@pytest.mark.parametrize(
+    "is_studio,listings", [(False, 1), (True, 0)], ids=["local", "studio"]
+)
+def test_read_storage_saves_local_listing_only_outside_studio(
+    test_session, local_tree, studio_job, listings
+):
+    dc.read_storage(local_tree.as_uri(), session=test_session).exec()
+    assert len(test_session.catalog.listings()) == listings
+
+
+@pytest.mark.parametrize("is_studio", [True])
+@pytest.mark.parametrize("cloud_type", ["s3"], indirect=True)
+def test_read_storage_in_studio_saves_cloud_listing(cloud_test_catalog, studio_job):
+    session = cloud_test_catalog.session
+    dc.read_storage(cloud_test_catalog.src_uri, session=session).exec()
+    assert len(session.catalog.listings()) == 1
+
+
+@pytest.mark.parametrize("is_studio", [True])
+def test_read_storage_in_studio_lists_local_files_again_on_each_call(
+    test_session, local_tree, studio_job
+):
+    assert dc.read_storage(local_tree.as_uri(), session=test_session).count() == 3
+    (local_tree / "d.txt").write_text("d")
+    assert dc.read_storage(local_tree.as_uri(), session=test_session).count() == 4
+
+
+@pytest.mark.parametrize("is_studio", [True])
+def test_read_storage_in_studio_rejects_delta_on_local_paths(
+    test_session, local_tree, studio_job
+):
+    with pytest.raises(ValueError, match="delta"):
+        dc.read_storage(
+            local_tree.as_uri(), delta=True, delta_on="file.path", session=test_session
+        )
+    temp = test_session.catalog.metastore.list_datasets_by_prefix(
+        test_session.get_temp_prefix()
+    )
+    assert not list(temp)
+
+
+@pytest.mark.parametrize("is_studio", [True])
+def test_read_storage_in_studio_chunks_local_files(test_session, tmp_dir, studio_job):
+    for i in range(20):
+        (tmp_dir / f"{i}.txt").write_text(str(i))
+    chain = dc.read_storage(tmp_dir.as_uri(), session=test_session)
+    chunks = [set(chain.chunk(i, 2).to_values("file.path")) for i in range(2)]
+    assert all(chunks)
+    assert chunks[0] | chunks[1] == {f"{i}.txt" for i in range(20)}
+
+
+@pytest.mark.parametrize("is_studio", [True])
+@pytest.mark.parametrize(
+    "patterns", [["/*.{txt,csv}"], ["/*.txt", "/*.csv"]], ids=["braces", "two-uris"]
+)
+def test_read_storage_in_studio_lists_a_directory_once_per_call(
+    test_session, local_tree, studio_job, patterns
+):
+    uris = [local_tree.as_uri() + pattern for pattern in patterns]
+    chain = dc.read_storage(uris, session=test_session)
+    assert sorted(chain.to_values("file.path")) == ["a.txt", "b.csv"]
+    temp = test_session.catalog.metastore.list_datasets_by_prefix(
+        test_session.get_temp_prefix()
+    )
+    listing_project = test_session.catalog.metastore.listing_project_name
+    assert len([d for d in temp if d.project.name == listing_project]) == 1
 
 
 def test_read_storage_single_local_file_deterministic_hash(test_session, tmp_dir):
@@ -491,7 +660,7 @@ def test_overlapping_first_listings_reuse_version(test_session):
     entry = File(path="x.jpg", etag="e1")
     nested = True
 
-    def overlapping(uri, cache, client_config, encode):
+    def overlapping(uri, cache, client_config, encode, *, client=None, **_):
         nonlocal nested
         yield encode([listing.file_row(entry)])
         if nested:
@@ -515,7 +684,7 @@ def test_removed_and_rereserved_listing_does_not_clobber_replacement(test_sessio
 
     replacement_ds = None
 
-    def stale_scan(uri, cache, client_config, encode):
+    def stale_scan(uri, cache, client_config, encode, *, client=None, **_):
         nonlocal replacement_ds
         yield encode([listing.file_row(old_file), listing.file_row(new_file)])
         # Remove the in-flight 2.0.0 reservation and re-reserve 2.0.0 before A finishes
@@ -543,3 +712,36 @@ def test_removed_and_rereserved_listing_does_not_clobber_replacement(test_sessio
     ds = catalog.get_dataset(name, versions=None, include_incomplete=True)
     assert ds.get_version("2.0.0").uuid == replacement_ds.versions[0].uuid
     assert ds.get_version("2.0.0").status == DatasetStatus.CREATED
+
+
+@pytest.mark.parametrize("is_studio", [True])
+def test_read_storage_in_studio_reads_a_local_file_rewritten_in_place(
+    test_session, tmp_dir, studio_job
+):
+    path = tmp_dir / "a.txt"
+    path.write_text("old")
+    stat = path.stat()
+
+    def texts():
+        chain = dc.read_storage(tmp_dir.as_uri(), session=test_session)
+        return chain.map(text=lambda file: file.read_text(), output=str).to_values(
+            "text"
+        )
+
+    assert texts() == ["old"]
+    path.write_text("new")
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert texts() == ["new"]
+
+
+def test_read_storage_negated_char_class_glob(test_session, tmp_dir):
+    """read_storage with `[^...]` glob character class excludes matched chars."""
+    (tmp_dir / "a").mkdir()
+    (tmp_dir / "d").mkdir()
+    (tmp_dir / "a" / "x.txt").write_text("keep")
+    (tmp_dir / "d" / "x.txt").write_text("skip")
+
+    files = dc.read_storage(f"{tmp_dir}/[^d]*/x*", session=test_session).to_values(
+        "file.path"
+    )
+    assert files == ["a/x.txt"]

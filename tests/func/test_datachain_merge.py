@@ -1,3 +1,5 @@
+from collections import Counter
+
 import pytest
 
 import datachain as dc
@@ -172,3 +174,20 @@ def test_merge_branches_sharing_table(test_session, keys, expected):
         .to_list()
         == expected
     )
+
+
+def test_full_merge_round_trips_duplicate_and_null_keys(test_session):
+    def snapshot(side):
+        return dc.read_values(
+            key=[1, 1, None, None],
+            value=["match", "match", side, side],
+            output={"key": int | None, "value": str},
+            session=test_session,
+        )
+
+    saved = snapshot("left").merge(snapshot("right"), "key", full=True).save("dups")
+    assert Counter(saved.to_list("key", "right_key", "value", "right_value")) == {
+        (1, 1, "match", "match"): 4,
+        (None, None, "left", None): 2,
+        (None, None, None, "right"): 2,
+    }

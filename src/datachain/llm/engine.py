@@ -1,3 +1,4 @@
+import contextlib
 from functools import cache
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
@@ -5,7 +6,7 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError, create_mode
 
 from datachain import json
 from datachain.lib.utils import DataChainError
-from datachain.llm.types import Usage
+from datachain.llm.types import Usage, _cost_float, _token_int
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -15,6 +16,10 @@ T = TypeVar("T", bound=BaseModel)
 
 class LLMError(DataChainError):
     """Raised when a `datachain.llm` operation cannot produce a valid result."""
+
+
+class LLMConfigError(LLMError):
+    """Raised when a `datachain.llm` operation is misconfigured."""
 
 
 RESERVED_PARAMS = frozenset(
@@ -75,17 +80,69 @@ def _finish_reason(response: Any) -> str:
     return getattr(response.choices[0], "finish_reason", "") or ""
 
 
+def _token_pair(u: Any, primary: str, fallback: str) -> int:
+    p = _token_int(_uget(u, primary))
+    if p:
+        return p
+    f = _token_int(_uget(u, fallback))
+    return f if f is not None else (p or 0)
+
+
 def _tokens(response: Any) -> tuple[int, int]:
     u = getattr(response, "usage", None)
     return (
-        getattr(u, "prompt_tokens", 0) or 0,
-        getattr(u, "completion_tokens", 0) or 0,
+        _token_pair(u, "prompt_tokens", "input_tokens"),
+        _token_pair(u, "completion_tokens", "output_tokens"),
     )
+
+
+def _uget(obj: Any, key: str) -> Any:
+    return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+
+
+def _pick(fn: "Callable[[Any], Any]", *sources: tuple[Any, ...]) -> Any:
+    return next(
+        (v for o, *ks in sources for k in ks if (v := fn(_uget(o, k))) is not None),
+        None,
+    )
+
+
+def _attach_usage(exc: BaseException, usage: Usage) -> None:
+    with contextlib.suppress(AttributeError, TypeError):
+        exc.usage = usage  # type: ignore[attr-defined]
 
 
 def _usage(response: Any) -> Usage:
     input_tokens, output_tokens = _tokens(response)
-    return Usage(input_tokens=input_tokens, output_tokens=output_tokens)
+    model = getattr(response, "model", None)
+    u = getattr(response, "usage", None)
+    hidden = getattr(response, "_hidden_params", None)
+    return Usage(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        model=model if isinstance(model, str) else "",
+        cache_read_tokens=_pick(
+            _token_int,
+            (u, "cache_read_tokens", "cache_read_input_tokens", "cached_tokens"),
+            (_uget(u, "prompt_tokens_details"), "cached_tokens"),
+            (_uget(u, "input_tokens_details"), "cached_tokens"),
+        ),
+        reasoning_tokens=_pick(
+            _token_int,
+            (u, "reasoning_tokens"),
+            (
+                _uget(u, "completion_tokens_details"),
+                "reasoning_tokens",
+                "thinking_tokens",
+            ),
+            (_uget(u, "output_tokens_details"), "reasoning_tokens", "thinking_tokens"),
+        ),
+        cost_usd=_pick(
+            _cost_float,
+            (u, "cost_usd", "cost"),
+            (hidden if isinstance(hidden, dict) else None, "response_cost"),
+        ),
+    )
 
 
 def _strip_fences(text: str) -> str:
@@ -161,7 +218,12 @@ def complete_text(
     litellm = _litellm()
     kwargs = _completion_kwargs(model, messages, retries, fallback, params)
     resp = litellm.completion(**kwargs)
-    return _content(resp), _usage(resp)
+    usage = _usage(resp)
+    try:
+        return _content(resp), usage
+    except Exception as exc:
+        _attach_usage(exc, usage)
+        raise
 
 
 def _complete_and_parse(
@@ -171,9 +233,14 @@ def _complete_and_parse(
 ) -> tuple[Any, Usage]:
     # a bad parse won't fix on retry; litellm handles transient errors
     resp = _litellm().completion(**kwargs)
-    if _finish_reason(resp) == "length":
-        raise _truncated_error(name)
-    return parse(_content(resp)), _usage(resp)
+    usage = _usage(resp)
+    try:
+        if _finish_reason(resp) == "length":
+            raise _truncated_error(name)
+        return parse(_content(resp)), usage
+    except Exception as exc:
+        _attach_usage(exc, usage)
+        raise
 
 
 def complete_structured(
@@ -268,9 +335,16 @@ def embed(
     kwargs = _base_kwargs(model, retries, fallback, params)
     kwargs["input"] = [text]
     resp = litellm.embedding(**kwargs)
-    data = resp.data
-    if not data:
-        raise LLMError("embedding response contained no data")
-    item = data[0]
-    vector = list(item["embedding"] if isinstance(item, dict) else item.embedding)
-    return vector, _usage(resp)
+    usage = _usage(resp)
+    if usage.output_tokens:
+        usage = usage.model_copy(update={"output_tokens": 0})
+    try:
+        data = resp.data
+        if not data:
+            raise LLMError("embedding response contained no data")
+        item = data[0]
+        vector = list(item["embedding"] if isinstance(item, dict) else item.embedding)
+        return vector, usage
+    except Exception as exc:
+        _attach_usage(exc, usage)
+        raise

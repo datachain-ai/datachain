@@ -1,7 +1,7 @@
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, get_origin, get_type_hints
 
-from datachain.catalog import is_namespace_local
+from datachain.catalog.catalog import is_namespace_local
 from datachain.dataset import (
     LISTING_PREFIX,
     SESSION_DATASET_PREFIX,
@@ -26,6 +26,7 @@ from datachain.lib.signal_schema import SignalSchema
 from datachain.query import Session
 from datachain.query.dataset import DatasetQuery, DeltaSpec
 
+from .register import register_dataset  # noqa: F401
 from .utils import Sys, is_studio
 from .values import read_values
 
@@ -61,8 +62,8 @@ def _read_query(
     signals_schema = SignalSchema({"sys": Sys})
     if query.feature_schema:
         signals_schema |= SignalSchema.deserialize(query.feature_schema)
-    else:
-        signals_schema |= SignalSchema.from_column_types(query.column_types or {})
+    elif query.column_types:
+        signals_schema |= SignalSchema.from_column_types(query.column_types)
 
     if delta:
         signals_schema = signals_schema.clone_without_sys_signals()
@@ -129,6 +130,8 @@ def read_dataset(
             everything. This saves time by skipping files that were already processed in
             previous versions. The optimization is working when a new version of the
             dataset is created.
+            New `Optional` fields are filled with `None` on unchanged rows;
+            incompatible schema changes raise `SchemaDriftError`.
             Default is False.
         delta_on: Field(s) that uniquely identify each record in the source data.
             Used to detect which records are new or changed.
@@ -147,10 +150,14 @@ def read_dataset(
         update: If True always checks for newer versions available on Studio, even if
             some version of the dataset exists locally already. If False (default), it
             will only fetch the dataset from Studio if it is not found locally.
-        delta_unsafe: Allow restricted ops in delta: merge, union, subtract,
-            diff, file_diff, agg, group_by, distinct. When multiple delta
-            sources participate in one composed query, this must be enabled on
-            every participating delta source.
+        delta_unsafe: Allow restricted ops inside a delta chain: merge, union,
+            subtract, diff, file_diff, agg, group_by, distinct, unnest,
+            group_runs, sample, and window functions. To run these safely on
+            the full dataset, call `.save()` first — `.save()` executes the
+            delta update and returns a normal (non-delta) DataChain. When
+            multiple delta sources participate in one composed query,
+            `delta_unsafe=True` must be enabled on every participating delta
+            source.
         in_memory: If True, reads from the in-memory session, where chains
             created with `in_memory=True` save. Defaults to False.
 
@@ -455,7 +462,8 @@ def delete_dataset(
     a force flag.
 
     The rows table is dropped but the version metadata is kept so the semver
-    stays reserved and dependents can still resolve lineage.
+    stays reserved and dependents can still resolve lineage. The files of a
+    version saved with `to=` or registered with `register_dataset()` are kept.
 
     Args:
         name: The dataset name, which can be a fully qualified name including the

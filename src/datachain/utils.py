@@ -1,18 +1,22 @@
 import glob
 import io
 import logging
+import numbers
 import os
 import os.path as osp
 import random
 import re
 import sys
+import threading
 import time
-from collections.abc import Iterable, Iterator, Sequence
-from contextlib import contextmanager, suppress
+from collections import OrderedDict
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 import cloudpickle
 import platformdirs
@@ -96,6 +100,23 @@ class DataChainDir:
         os.makedirs(self.tmp, exist_ok=True)
         os.makedirs(osp.split(self.db)[0], exist_ok=True)
         os.makedirs(osp.split(self.config)[0], exist_ok=True)
+
+    @classmethod
+    def project_root(
+        cls, root: str | None = None, db: str | None = None, *, check_db: bool = True
+    ) -> str | None:
+        from datachain.fs.utils import is_subpath
+
+        r = osp.abspath(root) if root else None
+        for d in () if r else (cwd := Path(os.getcwd()), *cwd.parents):
+            if osp.exists(d / ".git"):
+                r = str(d)
+                break
+        if not (r and check_db):
+            return r
+        p = cls().db if db is None else db
+        ok = p not in ("", ":memory:") and is_subpath(osp.realpath(r), osp.realpath(p))
+        return r if ok else None
 
     @classmethod
     def default_root(cls) -> str:
@@ -369,6 +390,90 @@ def batched(iterable: Iterable[_T_co], batch_size: int) -> Iterator[tuple[_T_co,
     yield from (tuple(batch) for batch in _dynamic_batched_core(iterable, batch_size))
 
 
+def _validate_positive_int(name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return int(value)
+
+
+_SCALAR_NUM_TYPES = frozenset({int, float, bool})
+
+
+def estimate_value_bytes(value: Any) -> int:
+    """Cheap approximate memory/wire byte estimate for batch byte budgets."""
+    if value is None or isinstance(value, (int, float, datetime)):
+        size = 1 if isinstance(value, bool) else 8
+    elif isinstance(value, str):
+        size = 4 + (len(value) if value.isascii() else len(value.encode("utf-8")))
+    elif isinstance(value, (bytes, bytearray, memoryview)):
+        size = 4 + len(value)
+    elif isinstance(value, (list, tuple)):
+        if not value:
+            size = 4
+        elif set(map(type, value)) <= _SCALAR_NUM_TYPES:
+            size = 4 + 24 * len(value)
+        else:
+            size = 4 + sum(estimate_value_bytes(item) for item in value)
+    elif isinstance(value, dict):
+        size = 4 + sum(
+            estimate_value_bytes(k) + estimate_value_bytes(v) for k, v in value.items()
+        )
+    elif hasattr(value, "nbytes") and hasattr(value, "dtype"):
+        if value.dtype == object:
+            size = 4 + sum(estimate_value_bytes(x) for x in value.flat)
+        else:
+            size = 4 + int(value.nbytes)
+    else:
+        size = sys.getsizeof(value)
+    return size
+
+
+def estimate_row_bytes(row: Sequence[Any]) -> int:
+    return 64 + sum(estimate_value_bytes(v) for v in row)
+
+
+def _byte_bounded_batches(
+    rows: Iterable[Any],
+    row_limit: int,
+    byte_limit: int,
+    *,
+    is_batching: bool = False,
+    row_overhead: int = 0,
+) -> Iterator[list[Any]]:
+    batch: list[Any] = []
+    row_count = byte_count = 0
+    for item in rows:
+        item_rows = len(item) if is_batching else 1
+        item_bytes = (
+            sum(row_overhead + sum(estimate_value_bytes(v) for v in r) for r in item)
+            if is_batching
+            else row_overhead + sum(estimate_value_bytes(v) for v in item)
+        )
+        if batch and (
+            row_count + item_rows > row_limit or byte_count + item_bytes > byte_limit
+        ):
+            yield batch
+            batch, row_count, byte_count = [], 0, 0
+        batch.append(item)
+        row_count += item_rows
+        byte_count += item_bytes
+        if row_count >= row_limit or byte_count >= byte_limit:
+            yield batch
+            batch, row_count, byte_count = [], 0, 0
+    if batch:
+        yield batch
+
+
+def row_batcher(
+    chunk_size: int, max_batch_bytes: int | None
+) -> Callable[[Iterable[tuple[Any, ...]]], Iterator[Sequence[tuple[Any, ...]]]]:
+    chunk_size = _validate_positive_int("chunk_size", chunk_size)
+    if max_batch_bytes is None:
+        return partial(batched, batch_size=chunk_size)
+    byte_limit = _validate_positive_int("max_batch_bytes", max_batch_bytes)
+    return partial(_byte_bounded_batches, row_limit=chunk_size, byte_limit=byte_limit)
+
+
 def flatten(items):
     for item in items:
         if isinstance(item, (list, tuple)):
@@ -514,8 +619,10 @@ def show_df(
             columns=[
                 "dir_type",
                 "etag",
+                "is_deleted",
                 "is_latest",
                 "last_modified",
+                "md5",
                 "size",
                 "version",
             ],
@@ -591,12 +698,6 @@ def filtered_cloudpickle_dumps(obj: Any) -> bytes:
                 model_class.__pydantic_parent_namespace__ = namespace
 
 
-def get_datachain_executable() -> list[str]:
-    if datachain_exec_path := os.getenv("DATACHAIN_EXEC_PATH"):
-        return [datachain_exec_path]
-    return [sys.executable, "-m", "datachain"]
-
-
 def uses_glob(path: str) -> bool:
     """Checks if some URI path has glob syntax in it"""
     return glob.has_magic(os.path.basename(os.path.normpath(path)))
@@ -667,3 +768,51 @@ def ensure_sequence(x) -> Sequence:
     if isinstance(x, Sequence) and not isinstance(x, (str, bytes)):
         return x
     return [x]
+
+
+_K = TypeVar("_K")
+_V = TypeVar("_V")
+
+
+class BoundedLRU(Generic[_K, _V]):
+    """Thread-safe bounded LRU cache with optional external lock."""
+
+    def __init__(
+        self, maxsize: int, *, lock: AbstractContextManager[Any] | None = None
+    ) -> None:
+        self._maxsize = maxsize
+        self._lock: AbstractContextManager[Any] = (
+            lock if lock is not None else threading.RLock()
+        )
+        self._data: OrderedDict[_K, _V] = OrderedDict()
+
+    def get(self, key: _K) -> _V | None:
+        with self._lock:
+            val = self._data.get(key)
+            if val is not None:
+                self._data.move_to_end(key)
+            return val
+
+    def put(self, key: _K, value: _V) -> None:
+        with self._lock:
+            self._data[key] = value
+            self._data.move_to_end(key)
+            while len(self._data) > self._maxsize:
+                self._data.popitem(last=False)
+
+    def delete_where(self, predicate: Callable[[_K], bool]) -> None:
+        with self._lock:
+            for key in [k for k in self._data if predicate(k)]:
+                self._data.pop(key, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._data.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._data)
+
+    def __iter__(self) -> Iterator[_K]:
+        with self._lock:
+            return iter(list(self._data))

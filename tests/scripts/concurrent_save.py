@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import datachain as dc
-from datachain.catalog.catalog import Catalog
+from datachain.data_storage.metastore import AbstractDBMetastore
 
 
 def expected_parties_for_attempt(
@@ -28,7 +28,7 @@ def wait_for_other_writers(
     attempt_dir.mkdir(parents=True, exist_ok=True)
     (attempt_dir / f"{worker_id}.ready").write_text("ready\n", encoding="utf-8")
 
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
         if len(list(attempt_dir.glob("*.ready"))) >= parties:
             return
@@ -52,7 +52,7 @@ def main() -> None:
     parties = int(os.environ.get("DATACHAIN_CONCURRENT_SAVE_PARTIES", "2"))
     sync_all_attempts = os.environ.get("DATACHAIN_CONCURRENT_SAVE_SYNC_ALL", "0") == "1"
 
-    original_create_dataset_version = Catalog.create_dataset_version
+    original_create_dataset_version = AbstractDBMetastore.create_dataset_version
     attempts = 0
 
     def wrapped_create_dataset_version(self, *args, **kwargs):
@@ -76,11 +76,11 @@ def main() -> None:
     try:
         with (
             patch.object(
-                Catalog,
+                AbstractDBMetastore,
                 "create_dataset_version",
                 new=wrapped_create_dataset_version,
             ),
-            patch("datachain.catalog.catalog._MAX_VERSION_CLAIM_RETRIES", 5),
+            patch("datachain.data_storage.metastore._MAX_VERSION_CLAIM_RETRIES", 5),
         ):
             saved = dc.read_values(num=[int(worker_id)], session=None).save(
                 dataset_name

@@ -1,7 +1,7 @@
 import glob
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from itertools import pairwise
 
 from datachain.client.fsspec import is_cloud_uri
@@ -161,11 +161,15 @@ def path_filter(
 
 
 def list_scope(
-    list_path: str, patterns: Sequence[str], recursive: bool | None
+    list_path: str,
+    patterns: Sequence[str],
+    recursive: bool | None,
+    match_glob: Callable[[str], str | None] = lambda _: None,
 ) -> ListScope | None:
     """The part of its folder's listing that a URI's paths can be in: the keys
     that start with the patterns' literal head, one level only if the URI
-    doesn't recurse. None when it is the whole listing.
+    doesn't recurse, of those a single pattern's ``match_glob`` keeps on the
+    server. None when it is the whole listing.
     """
     folder = _folder(list_path)
     if not patterns:
@@ -176,9 +180,10 @@ def list_scope(
         heads.append(re.split(r"[*?[]", _glob(segments), maxsplit=1)[0])
         descends = descends or _descends(segments)
     prefix = folder + os.path.commonprefix(heads)  # noqa: RUF071 a key prefix
-    if descends and prefix == folder:
+    glob = match_glob(folder + _glob(segments)) if len(patterns) == 1 else None
+    if descends and prefix == folder and not glob:
         return None
-    return ListScope(folder, prefix, not descends)
+    return ListScope(folder, prefix, not descends, glob)
 
 
 def _folder(list_path: str) -> str:

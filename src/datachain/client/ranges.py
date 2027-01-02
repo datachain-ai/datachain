@@ -26,6 +26,10 @@ SPLIT_PAGES = 4  # a young range splits at most this many pages ahead
 YOUNG_PAGES = 4  # a range is young until it and its parents read this many pages
 
 
+class NoKeysError(FileNotFoundError):
+    """A listing read every page of its prefix and found no key."""
+
+
 class Page(NamedTuple):
     """One listing request's reply."""
 
@@ -183,12 +187,20 @@ class RangeListing:
         result_queue: "ResultQueue",
         pool: "Pool | None",
         delimiter: str = "",
+        *,
+        unversioned: bool | None = None,
+        **scan: Any,
     ) -> None:
         self.client = client
         self.prefix = prefix
         self.delimiter = delimiter  # with it, keys past a delimiter are skipped
+        # this scan's own: the ``glob`` the server lists by, which a client with
+        # a ``match_glob`` takes, and the rows to ``keep``, for listing children
+        self.scan = scan
+        self.matching = {k: v for k, v in scan.items() if k == "glob"}
         self.result_queue = result_queue
         self.pool = pool
+        self.unversioned = unversioned
         self.order = client.key_order
         self.ranges: asyncio.Queue[KeyRange] = asyncio.Queue()
         self.ranges.put_nowait(KeyRange("", None, self.order, 0))
@@ -202,10 +214,31 @@ class RangeListing:
         self.has_split = False
         # the first key past a range start: as read from below it, and from above
         self.seams: dict[str, list[str | None]] = {}
-        self.own_requests = asyncio.Semaphore(LIST_WORKERS)  # this process's
-        self.pbar = tqdm(desc=f"Listing {client.uri}", unit=" objects", leave=False)
+        sibling = next(iter(client._active_ranges), None)
+        self.own_requests: asyncio.Semaphore = (
+            sibling.own_requests if sibling else asyncio.Semaphore(LIST_WORKERS)
+        )
+        self.pbar: tqdm = (
+            sibling.pbar
+            if sibling
+            else tqdm(desc=f"Listing {client.uri}", unit=" objects", leave=False)
+        )
+
+    @property
+    def _free_ranges(self) -> int:
+        return max(
+            0, self.max_ranges - sum(s.open_ranges for s in self.client._active_ranges)
+        )
 
     async def run(self) -> None:
+        from .fsspec import _SCAN_UNVERSIONED
+
+        token = (
+            _SCAN_UNVERSIONED.set(self.unversioned)
+            if self.unversioned is not None
+            else None
+        )
+        self.client._active_ranges.add(self)
         workers = [asyncio.create_task(self._worker()) for _ in range(self.max_ranges)]
         all_read = asyncio.create_task(self.ranges.join())
         try:
@@ -215,12 +248,22 @@ class RangeListing:
             if failed := next((w for w in workers if w.done()), None):
                 await failed
             if not self.listed_any and self.prefix:
-                raise FileNotFoundError(f"Unable to resolve remote path: {self.prefix}")
+                raise NoKeysError(f"Unable to resolve remote path: {self.prefix}")
         finally:
+            if token is not None:
+                _SCAN_UNVERSIONED.reset(token)
             for task in (all_read, *workers):
                 task.cancel()
-            if self.pool:  # before the await: gc may close this coroutine
-                self.pool.close()
+            self.client._active_ranges.remove(self)
+            if not self.client._active_ranges:
+                self.pbar.close()
+            last_pool = (
+                self.pool
+                if not any(s.pool is self.pool for s in self.client._active_ranges)
+                else None
+            )
+            if last_pool:
+                last_pool.close()
             # again until they end: a library that loses a cancel must not hang this
             pending = {all_read, *workers}
             while pending := (await asyncio.wait(pending, timeout=1))[1]:
@@ -229,9 +272,8 @@ class RangeListing:
             for task in (all_read, *workers):
                 if not task.cancelled():
                     task.exception()  # retrieved: the first failure is raised above
-            if self.pool:
-                await self.pool.wait_closed()
-            self.pbar.close()
+            if last_pool:
+                await last_pool.wait_closed()
 
     async def _worker(self) -> None:
         while True:
@@ -244,7 +286,12 @@ class RangeListing:
 
     async def _fetch(self, key_range: KeyRange, token: Any) -> Page:
         lo, hi = key_range.lo, key_range.hi
-        page = await self.pool.list_page(lo, token, hi) if self.pool else None
+        page = None
+        if self.pool:
+            async with self.pool.requests:
+                page = await self.pool.list_page(
+                    self.prefix, lo, token, hi, **self.scan
+                )
         if page is None:
             async with self.own_requests:
                 # only a level listing passes it: a client that lists no levels
@@ -253,7 +300,7 @@ class RangeListing:
                     {"delimiter": self.delimiter} if self.delimiter else {}
                 )
                 page = await self.client._list_page(
-                    self.prefix, lo, token, hi, **kwargs
+                    self.prefix, lo, token, hi, **kwargs, **self.matching
                 )
         if token is not None and page.token == token:
             raise RuntimeError(
@@ -275,7 +322,7 @@ class RangeListing:
         try:
             async with self.own_requests:
                 level = await self.client._list_page(
-                    self.prefix, page.last, None, delimiter="/"
+                    self.prefix, page.last, None, delimiter="/", **self.matching
                 )
         except Exception:
             logger.debug("Listing %s: no folder cut", self.client.uri, exc_info=True)
@@ -292,7 +339,9 @@ class RangeListing:
         folders = sorted(
             (f for f in level.folders if self.order(f) > read_to), key=self.order
         )
-        folders = folders[:: math.ceil(len(folders) / self.max_ranges) or 1]
+        if not (free := self._free_ranges):
+            return
+        folders = folders[:: math.ceil(len(folders) / free) or 1]
         for lo, hi in itertools.pairwise([*folders, None]):
             self.open_ranges += 1
             self.ranges.put_nowait(KeyRange(lo or "", hi, self.order, 0))
@@ -353,14 +402,14 @@ class RangeListing:
         return rows, page.token
 
     def _may_split(self) -> bool:
-        return self.splits and self.client._lists_in_key_order()
+        return self.max_ranges > 1 and self.splits and self.client._lists_in_key_order()
 
     def _split(self, key_range: KeyRange, read_to: str, page_start: str | None) -> None:
         """Hands the range's upper parts over to idle workers."""
         for mid in split_points(
             key_range, read_to, page_start, self.alphabet, self.prefix
         ):
-            if self.open_ranges >= self.max_ranges:
+            if not self._free_ranges:
                 return
             self.open_ranges += 1
             self.has_split = True
@@ -383,10 +432,11 @@ class RangeListing:
         if above and self.order(above) <= self.order(below):
             return  # nothing the range below saw is missing above
         async with self.own_requests:
-            above = await self.client._probe(self.prefix, start) or ""
+            probe, matching = self.client._probe, self.matching
+            above = await probe(self.prefix, start, **matching) or ""
             skipped = not above or self.order(above) > self.order(below)
             # a key deleted meanwhile was not skipped
-            skipped = skipped and await self.client._probe(below, "") == below
+            skipped = skipped and await probe(below, "", **matching) == below
         seen[1] = above
         if skipped:
             raise RuntimeError(

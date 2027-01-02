@@ -4,22 +4,40 @@ from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
 
-from sqlalchemy import Integer, asc, desc, nulls_last
+from sqlalchemy import Float as sa_Float
+from sqlalchemy import Integer
 from sqlalchemy import cast as sa_cast
+from sqlalchemy import column as sa_column
+from sqlalchemy import literal as sa_literal
 from sqlalchemy.sql import func as sa_func
-from sqlalchemy.sql.elements import ColumnElement
+from sqlalchemy.sql.elements import (
+    BindParameter,
+    ColumnClause,
+    ColumnElement,
+    Label,
+    Null,
+)
+from sqlalchemy.sql.selectable import Exists
+from sqlalchemy.sql.sqltypes import NullType as sa_NullType
+from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
 from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.convert.sql_to_python import sql_to_python
-from datachain.lib.data_model import NULLABLE_SCALARS, unwrap_optional
+from datachain.lib.data_model import (
+    NULLABLE_SCALARS,
+    is_nullable_scalar,
+    unwrap_optional,
+)
 from datachain.lib.model_store import ModelStore
 from datachain.lib.utils import DataChainColumnError, DataChainParamsError
 from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
 from datachain.sql.functions import numeric
 from datachain.sql.functions.conversion import datetime_to_string
+from datachain.sql.types import Float as DCFloat
 from datachain.sql.types import SQLType
 
 from .base import Function
+from .window import _SUBQUERY_TYPES, Window, contains_window
 
 if TYPE_CHECKING:
     from sqlalchemy import TableClause
@@ -27,10 +45,142 @@ if TYPE_CHECKING:
     from datachain import DataType
     from datachain.lib.signal_schema import SignalSchema
 
-    from .window import Window
-
 
 ColT = Union[str, tuple, Column, ColumnExpr, "Func"]
+
+
+def _is_null_literal(val: Any) -> bool:
+    return (
+        val is None
+        or isinstance(val, Null)
+        or (isinstance(val, BindParameter) and val.value is None)
+    )
+
+
+def _shield_col(element: Any, **_kw: Any) -> Any:
+    if not (isinstance(element, Column) and not element.is_literal):
+        return None
+    col = sa_column(element.name, element.type)
+    col.table = element.table
+    return col
+
+
+def _promote_to_float(expr: ColumnElement[Any]) -> ColumnElement[Any]:
+    """Ensure a non-NULL SQL operand evaluates as Float64 on ClickHouse & SQLite."""
+    if _is_null_literal(expr):
+        return expr
+    if (
+        isinstance(expr, BindParameter)
+        and isinstance(expr.value, (int, float))
+        and not isinstance(expr.value, bool)
+    ):
+        return sa_literal(float(expr.value), type_=DCFloat())
+    if not isinstance(getattr(expr, "type", None), (DCFloat, sa_Float)):
+        return expr * sa_literal(1.0, type_=DCFloat())
+    return expr
+
+
+def _enrich_and_bind(
+    expr: ColumnElement[Any],
+    signals_schema: "SignalSchema | None",
+    table: "TableClause | None",
+    *,
+    normalize_sa_cols: bool = False,
+) -> ColumnElement[Any]:
+    exists_map: dict[str, Any] = {}
+
+    if signals_schema is not None:
+
+        def _pre(element: Any, **_kw: Any) -> Any:
+            if isinstance(element, Exists):
+                key = f"__dc_ex_{len(exists_map)}"
+                exists_map[key] = element
+                return sa_column(key, element.type, is_literal=True)
+            if isinstance(element, _SUBQUERY_TYPES):
+                return replacement_traverse(element, {}, _shield_col)
+            if not (isinstance(element, ColumnClause) and not element.is_literal):
+                return None
+            if (
+                table is not None
+                and element.table is not None
+                and element.table is not table
+            ):
+                return _shield_col(element)
+            if (
+                normalize_sa_cols
+                and not isinstance(element, Column)
+                and isinstance(element.type, sa_NullType)
+                and element.table is None
+            ):
+                return Column(element.name)
+            return None
+
+        expr = signals_schema.enrich_expr_types(replacement_traverse(expr, {}, _pre))
+
+    if table is not None or exists_map:
+
+        def _post(element: Any, **_kw: Any) -> Any:
+            if isinstance(element, _SUBQUERY_TYPES):
+                return element
+            if isinstance(element, ColumnClause):
+                if element.is_literal:
+                    return exists_map.get(element.name)
+                if table is not None and element.table is None:
+                    col = Column(element.name, element.type)
+                    col.table = table
+                    return col
+            return None
+
+        expr = replacement_traverse(expr, {}, _post)
+    return expr
+
+
+def _resolve_expr_operand(
+    col: "Function | ColumnElement[Any]",
+    signals_schema: "SignalSchema | None",
+    table: "TableClause | None",
+) -> ColumnElement[Any]:
+    """Resolve a ``Function`` or ``ColumnElement`` operand, binding ``table`` and
+    unwrapping any top-level ``Label``."""
+    if isinstance(col, Function):
+        resolved: ColumnElement[Any] = col.get_column(signals_schema, table=table)
+    else:
+        resolved = expand_func_binds(col, signals_schema, table=table)
+        if signals_schema is not None or table is not None:
+            resolved = _enrich_and_bind(resolved, signals_schema, table)
+    while isinstance(resolved, Label):
+        resolved = resolved.element
+    return resolved
+
+
+def expand_func_binds(
+    expr: ColumnElement[Any],
+    signals_schema: "SignalSchema | None",
+    table: "TableClause | None" = None,
+    _seen: frozenset[int] = frozenset(),
+) -> ColumnElement[Any]:
+    """Replace ``Function``-valued ``BindParameter`` nodes with SQL expressions."""
+    plain_binds: list[BindParameter[Any]] = []
+    replacements: dict[int, ColumnElement[Any]] = {}
+    for el in iterate(expr):
+        if not isinstance(el, BindParameter):
+            continue
+        if isinstance(el.value, Function) and id(el.value) not in _seen:
+            res: ColumnElement[Any] = el.value.get_column(signals_schema, table=table)
+            while isinstance(res, Label):
+                res = res.element
+            replacements[id(el)] = expand_func_binds(
+                res, signals_schema, table=table, _seen=_seen | {id(el.value)}
+            )
+        else:
+            plain_binds.append(el)
+    if not replacements:
+        return expr
+    return replacement_traverse(
+        expr,
+        {"stop_on": plain_binds},
+        lambda element, _r=replacements, **_kw: _r.get(id(element)),
+    )
 
 
 def _referenced_column_names(expr: Any) -> list[str]:
@@ -60,6 +210,13 @@ def _source_is_nullable(col: ColT, signals_schema: "SignalSchema | None") -> boo
     if isinstance(col, Func):
         return col.is_nullable_result(signals_schema)
     if not isinstance(col, str):
+        if isinstance(col, ColumnElement) and any(
+            isinstance(el, BindParameter)
+            and isinstance(el.value, Func)
+            and el.value.is_nullable_result(signals_schema)
+            for el in iterate(col)
+        ):
+            return True
         # ColumnExpr operand: nullable if any referenced column is.
         return any(
             _source_is_nullable(name, signals_schema)
@@ -92,6 +249,9 @@ class Func(Function):  # noqa: PLW1641
 
     cols: Sequence[ColT]
     args: Sequence[Any]
+    _uses_window_frame: bool = True
+    _nullable: bool | None = None
+    is_agg: bool = False
 
     def __init__(
         self,
@@ -107,6 +267,9 @@ class Func(Function):  # noqa: PLW1641
         is_window: bool = False,
         window: "Window | None" = None,
         label: str | None = None,
+        supports_window: bool = False,
+        nullable: bool | None = None,
+        is_agg: bool | None = None,
     ) -> None:
         self.name = name
         self.inner = inner
@@ -120,27 +283,38 @@ class Func(Function):  # noqa: PLW1641
         self.is_window = is_window
         self.window = window
         self.col_label = label
+        self.supports_window = supports_window
+        if nullable is not None:
+            self._nullable = nullable
+        if is_agg is not None:
+            self.is_agg = is_agg
 
     def __str__(self) -> str:
         return self.name + "()"
 
     def over(self, window: "Window") -> "Func":
-        if not self.is_window:
+        if not (self.is_window or self.supports_window):
             raise DataChainParamsError(f"{self} doesn't support window (over())")
+        if not isinstance(window, Window):
+            raise DataChainParamsError(
+                f"over() requires a Window specification, got {type(window).__name__}"
+            )
+        if self.has_window():
+            raise DataChainParamsError(
+                f"Window function {self} cannot be nested inside another window"
+            )
 
-        return Func(
-            "over",
-            self.inner,
-            self.cols,
-            self.args,
-            self.kwargs,
-            self.result_type,
-            self.type_from_args,
-            self.is_array,
-            self.from_array,
-            self.is_window,
-            window,
-            self.col_label,
+        new = copy.copy(self)
+        new.window = window
+        return new
+
+    def has_window(self) -> bool:
+        """Whether this expression or any nested operand uses a window clause."""
+        if self.window is not None:
+            return True
+        return any(
+            contains_window(item)
+            for item in (*self.cols, *self.args, *self.kwargs.values())
         )
 
     @property
@@ -191,32 +365,62 @@ class Func(Function):  # noqa: PLW1641
 
     def __add__(self, other: ColT | float) -> "Func":
         if isinstance(other, (int, float)):
-            return Func("add", lambda a: a + other, [self])
+            return Func(
+                "add",
+                lambda a: a + other,
+                [self],
+                result_type=float if isinstance(other, float) else None,
+            )
         return Func("add", lambda a1, a2: a1 + a2, [self, other])
 
     def __radd__(self, other: ColT | float) -> "Func":
         if isinstance(other, (int, float)):
-            return Func("add", lambda a: other + a, [self])
+            return Func(
+                "add",
+                lambda a: other + a,
+                [self],
+                result_type=float if isinstance(other, float) else None,
+            )
         return Func("add", lambda a1, a2: a1 + a2, [other, self])
 
     def __sub__(self, other: ColT | float) -> "Func":
         if isinstance(other, (int, float)):
-            return Func("sub", lambda a: a - other, [self])
+            return Func(
+                "sub",
+                lambda a: a - other,
+                [self],
+                result_type=float if isinstance(other, float) else None,
+            )
         return Func("sub", lambda a1, a2: a1 - a2, [self, other])
 
     def __rsub__(self, other: ColT | float) -> "Func":
         if isinstance(other, (int, float)):
-            return Func("sub", lambda a: other - a, [self])
+            return Func(
+                "sub",
+                lambda a: other - a,
+                [self],
+                result_type=float if isinstance(other, float) else None,
+            )
         return Func("sub", lambda a1, a2: a1 - a2, [other, self])
 
     def __mul__(self, other: ColT | float) -> "Func":
         if isinstance(other, (int, float)):
-            return Func("mul", lambda a: a * other, [self])
+            return Func(
+                "mul",
+                lambda a: a * other,
+                [self],
+                result_type=float if isinstance(other, float) else None,
+            )
         return Func("mul", lambda a1, a2: a1 * a2, [self, other])
 
     def __rmul__(self, other: ColT | float) -> "Func":
         if isinstance(other, (int, float)):
-            return Func("mul", lambda a: other * a, [self])
+            return Func(
+                "mul",
+                lambda a: other * a,
+                [self],
+                result_type=float if isinstance(other, float) else None,
+            )
         return Func("mul", lambda a1, a2: a1 * a2, [other, self])
 
     def __truediv__(self, other: ColT | float) -> "Func":
@@ -429,14 +633,32 @@ class Func(Function):  # noqa: PLW1641
         col_type: "DataType | None" = None,
     ) -> bool:
         """Whether this func's result column may hold NULL: a result type in
-        NULLABLE_SCALARS over a nullable source."""
-        if signals_schema is None:
+        NULLABLE_SCALARS over a nullable source (or a window frame that can be
+        empty for boundary rows), unless overridden by ``_nullable``."""
+        if self._nullable is False or (
+            self._nullable is None and signals_schema is None
+        ):
             return False
         if col_type is None:
-            col_type = self.get_result_type(signals_schema)
+            if self._nullable is True and self.result_type is not None:
+                col_type = self.result_type
+            elif signals_schema is not None:
+                col_type = self.get_result_type(signals_schema)
+            else:
+                return False
         inner, _ = unwrap_optional(col_type)
-        return inner in NULLABLE_SCALARS and any(
-            _source_is_nullable(c, signals_schema) for c in self._db_cols
+        if not is_nullable_scalar(inner):
+            return False
+        if self._nullable is True:
+            return True
+        return bool(
+            (
+                self.window is not None
+                and self._uses_window_frame
+                and self._db_cols
+                and self.window.can_frame_be_empty()
+            )
+            or any(_source_is_nullable(c, signals_schema) for c in self._db_cols)
         )
 
     def get_result_type(
@@ -532,18 +754,14 @@ class Func(Function):  # noqa: PLW1641
             column.table = table
             return column
 
-        if isinstance(col, ColumnElement) and signals_schema is not None:
-            # resolve arm paths inside an expression operand (e.g. case/ifelse)
-            return signals_schema.enrich_expr_types(col)
+        if isinstance(col, ColumnElement):
+            col = expand_func_binds(col, signals_schema, table=table)
+            if signals_schema is not None or table is not None:
+                # resolve arm paths and bind table inside expression operands
+                col = _enrich_and_bind(col, signals_schema, table)
+            return col
 
         return col
-
-    def _window_col(self, key, signals_schema):
-        if not isinstance(key, str):
-            return key
-        if signals_schema is None:
-            return ColumnMeta.to_db_name(key)
-        return signals_schema.to_db_col(key)
 
     def _finalize_column(
         self,
@@ -551,23 +769,19 @@ class Func(Function):  # noqa: PLW1641
         sql_type: Any,
         label: str | None,
         signals_schema: "SignalSchema | None" = None,
+        table: "TableClause | None" = None,
     ) -> Any:
         result: Any = func_col
 
-        if self.is_window:
+        if self.is_window or self.window is not None:
             if not self.window:
                 raise DataChainParamsError(
                     f"Window function {self} requires over() clause with a window spec",
                 )
-            order_by = self._window_col(self.window.order_by, signals_schema)
-            ordering: ColumnElement[Any] = (
-                desc(order_by) if self.window.desc else asc(order_by)
-            )
-            # NULLS LAST so window ordering matches across backends (SQLite
-            # orders NULLs first by default, ClickHouse last).
             result = result.over(
-                partition_by=self._window_col(self.window.partition_by, signals_schema),
-                order_by=nulls_last(ordering),
+                **self.window.to_over_kwargs(
+                    signals_schema, use_frame=self._uses_window_frame, table=table
+                )
             )
 
         result.type = sql_type() if inspect.isclass(sql_type) else sql_type
@@ -576,6 +790,33 @@ class Func(Function):  # noqa: PLW1641
             result = result.label(col_name)
 
         return result
+
+    def _build_func_col(
+        self,
+        cols: list[Any],
+        args: list[Any],
+        kwargs: dict[str, Any],
+        col_type: "DataType",
+        sql_type: Any,
+    ) -> Any:
+        return self.inner(*cols, *args, **kwargs)
+
+    def _resolve_kwargs(
+        self,
+        sql_type: Any,
+        signals_schema: "SignalSchema | None",
+        table: "TableClause | None",
+    ) -> dict[str, Any]:
+        return {
+            k: self._resolve_col(
+                v,
+                sql_type,
+                signals_schema,
+                table,
+                string_as_literal=True,
+            )
+            for k, v in self.kwargs.items()
+        }
 
     def get_column(
         self,
@@ -590,30 +831,28 @@ class Func(Function):  # noqa: PLW1641
 
         if self.is_nullable_result(signals_schema, col_type):
             sql_type = SQLType.as_nullable(sql_type)
+        elif inspect.isclass(sql_type):
+            sql_type = sql_type()
 
         cols = [
             self._resolve_col(col, sql_type, signals_schema, table)
             for col in self._db_cols
         ]
-
-        kwargs = {
-            k: self._resolve_col(
-                v,
-                sql_type,
-                signals_schema,
-                table,
-                string_as_literal=True,
-            )
-            for k, v in self.kwargs.items()
-        }
+        kwargs = self._resolve_kwargs(sql_type, signals_schema, table)
         args = [
-            signals_schema.enrich_expr_types(a)
-            if signals_schema is not None and isinstance(a, ColumnElement)
+            a.get_column(signals_schema, table=table)
+            if isinstance(a, Func)
+            else self._resolve_col(
+                a, sql_type, signals_schema, table, string_as_literal=True
+            )
+            if isinstance(a, ColumnElement)
             else a
             for a in self.args
         ]
-        func_col = self.inner(*cols, *args, **kwargs)
-        return self._finalize_column(func_col, sql_type, label, signals_schema)
+        func_col = self._build_func_col(cols, args, kwargs, col_type, sql_type)
+        return self._finalize_column(
+            func_col, sql_type, label, signals_schema, table=table
+        )
 
 
 class _TagAwareFunc(Func):
@@ -712,7 +951,9 @@ def infer_col_type(
     elif isinstance(col, Column):
         result_type = signals_schema.get_column_type(col.name)
     elif isinstance(col, ColumnElement):
-        result_type = sql_to_python(signals_schema.enrich_expr_types(col))
+        result_type = sql_to_python(
+            signals_schema.enrich_expr_types(expand_func_binds(col, signals_schema))
+        )
     else:
         raise DataChainColumnError(
             str(col),
@@ -772,8 +1013,7 @@ def cast(col: str | ColumnExpr | Func, type_: Any) -> Func:
             "it with func.literal(...)."
         )
 
-    supported_scalar_types = {int, float, str, bool, bytes, datetime}
-    if type_ not in supported_scalar_types:
+    if type_ not in NULLABLE_SCALARS:
         raise TypeError(
             "func.cast() supports target types int, float, str, bool, bytes, "
             "and datetime."

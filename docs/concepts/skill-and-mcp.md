@@ -11,9 +11,9 @@ The **skill** ships with `pip install datachain` and teaches agents to inspect s
 | | Local SDK (OSS) | MCP (Studio) |
 |---|---|---|
 | Ships with | `pip install datachain` | Studio |
-| Reads | Local `.datachain/db` (SQLite) | Centralized data warehouse + shared Knowledge Base |
+| Reads | Local `.datachain/` (SQLite metastore + DuckDB/Parquet) | Centralized data warehouse + shared Knowledge Base |
 | Compute | Local machine, parallel threads | Jobs with or without a cluster; clusters scale across dozens or hundreds of CPU/GPU machines |
-| Scale | One project's SQLite registry | Billions of typed records (LAION-scale corpora) |
+| Scale | Single machine (local DuckDB + Parquet) | Billions of typed records (LAION-scale corpora) |
 | Access control | Filesystem only | Teams, namespaces, per-team ACLs |
 | Audience | Local data processing and saved results | Teams; large datasets; headless agent services |
 
@@ -21,14 +21,14 @@ The **skill** ships with `pip install datachain` and teaches agents to inspect s
 
 ```bash
 pip install datachain
-datachain skill install --target claude     # also: cursor, codex
+datachain skill install --target agents     # .agents/skills (also: claude, codex, cursor, copilot, pi)
 ```
 
-The Skill is the agent-side instruction package. Installing it places files into the agent harness's directory (for Claude Code: `~/.claude/skills/datachain/`). The default skill teaches the agent to inspect the Dataset DB, process data files, save expensive results and query them later.
+The Skill is the agent-side instruction package (`SKILL.md`, `SDK.md`, and `references/`). Installing it places files directly into the agent harness's skills directory (for example, `.agents/skills/datachain/` for `agents` and `codex`, `.claude/skills/datachain/` for Claude Code, `.cursor/skills/datachain/` for Cursor, or `.github/skills/datachain/` for local GitHub Copilot). The default skill teaches the agent to inspect the Dataset DB, process data files, save expensive results and query them later.
 
 Agents inspect saved datasets with `dc.datasets()`, `dc.describe()` and `dc.read_dataset()`. The skill does not maintain local markdown summaries.
 
-Compute runs locally. `map()`, `gen()`, and `agg()` execute on the developer's machine through the in-process [Compute Engine](compute-engine.md) with parallel threads and async prefetch. Single-machine reach.
+Compute runs locally. `map()`, `flat_map()`, `gen()`, and `agg()` execute on the developer's machine through the in-process [Compute Engine](compute-engine.md) with parallel threads and async prefetch. Single-machine reach.
 
 Local datasets remain available across sessions. For a shared team catalog, see Studio MCP below.
 
@@ -39,7 +39,7 @@ Studio provides shared datasets and jobs through MCP, the Model Context Protocol
 Studio adds four capabilities the OSS path does not have:
 
 - **Distributed compute.** Optional BYOC clusters run data processing across dozens or hundreds of CPU and GPU machines using the same DataChain code.
-- **Billion-record registry.** A full-scale data warehouse replaces SQLite. Filter, join, group_by, and similarity search run at warehouse speed over billions of typed records (LAION-scale corpora).
+- **Billion-record registry.** ClickHouse replaces local DuckDB/Parquet. Filter, join, group_by, and similarity search run at warehouse speed over billions of typed records (LAION-scale corpora).
 - **Teams and access control.** Users belong to teams; datasets sit in namespaces; per-team ACLs determine who reads and writes what. The MCP surface enforces the same model as the Studio UI.
 - **BYOC.** Compute clusters and storage stay in your cloud account. Studio orchestrates without holding the data.
 

@@ -11,10 +11,10 @@ import tarfile
 import threading
 import uuid
 from collections.abc import Generator
+from contextlib import contextmanager, suppress
 from datetime import datetime
 from pathlib import Path, PosixPath
 from time import sleep
-from typing import NamedTuple
 
 import attrs
 import pytest
@@ -30,7 +30,6 @@ from datachain.data_storage import AbstractMetastore, JobQueryType, JobStatus
 from datachain.data_storage.sqlite import (
     SQLiteDatabaseEngine,
     SQLiteMetastore,
-    SQLiteWarehouse,
 )
 from datachain.dataset import (
     DatasetListRecord,
@@ -39,7 +38,6 @@ from datachain.dataset import (
     DatasetVersion,
 )
 from datachain.error import DatasetNotFoundError
-from datachain.lib.dc import Sys
 from datachain.lib.file import File
 from datachain.lib.model_store import ModelStore
 from datachain.lib.tar import build_tar_member
@@ -56,6 +54,9 @@ from datachain.utils import (
 
 from .utils import (
     DEFAULT_TREE,
+    _is_non_sqlite_env,
+    _is_non_sqlite_metastore_env,
+    _is_non_sqlite_warehouse_env,
     instantiate_tree,
     make_tar,
     reset_session_job_state,
@@ -90,6 +91,14 @@ def add_test_env():
     os.environ["DATACHAIN_TEST"] = "true"
 
 
+@pytest.fixture(scope="session", autouse=True)
+def duckdb_compilers():
+    """Register the DuckDB compilers, which other warehouses never do."""
+    from datachain.sql.duckdb import setup
+
+    setup()
+
+
 @pytest.fixture
 def ignore_checkpoints(monkeypatch):
     """Disable the checkpoint cache for the test (DATACHAIN_IGNORE_CHECKPOINTS=True)."""
@@ -111,34 +120,11 @@ def system_config_dir(monkeypatch, tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
-def virtual_memory(mocker):
-    class VirtualMemory(NamedTuple):
-        total: int
-        available: int
-        percent: int
-        used: int
-        free: int
-
-    return mocker.patch(
-        "psutil.virtual_memory",
-        return_value=VirtualMemory(
-            total=1073741824,
-            available=5368709120,
-            # prevent dumping of smaller batches to db in process_udf_outputs
-            # we want to avoid this due to tests running concurrently (xdist)
-            percent=50,
-            used=5368709120,
-            free=5368709120,
-        ),
-    )
-
-
-@pytest.fixture(autouse=True)
 def per_thread_im_mem_db(mocker, worker_id):
     if worker_id == "master":
         return
     mocker.patch(
-        "datachain.data_storage.sqlite._get_in_memory_uri",
+        "datachain.data_storage.metastore.sqlite._get_in_memory_uri",
         return_value=f"file:in-mem-db-{worker_id}?mode=memory&cache=shared",
     )
 
@@ -209,7 +195,7 @@ def _create_job(metastore: AbstractMetastore) -> str:
 
 @pytest.fixture
 def sqlite_db():
-    if os.environ.get("DATACHAIN_METASTORE") or os.environ.get("DATACHAIN_WAREHOUSE"):
+    if _is_non_sqlite_env():
         pytest.skip("This test only runs on SQLite")
     with SQLiteDatabaseEngine.from_db_file(":memory:") as db:
         yield db
@@ -243,27 +229,41 @@ def cleanup_sqlite_db(
 
 @pytest.fixture
 def metastore(monkeypatch):
-    if os.environ.get("DATACHAIN_METASTORE"):
+    if _is_non_sqlite_metastore_env():
         _metastore = get_metastore()
+        try:
+            job_id = _create_job(_metastore)
+            monkeypatch.setenv("DATACHAIN_JOB_ID", job_id)
 
-        job_id = _create_job(_metastore)
-        monkeypatch.setenv("DATACHAIN_JOB_ID", job_id)
+            yield _metastore
 
-        yield _metastore
-
-        Session.cleanup_for_tests()
-        drop_all_tables(_metastore.db)
+            Session.cleanup_for_tests()
+            drop_all_tables(_metastore.db)
+        finally:
+            # Close the connection so that other implementations don't hit
+            # "too many clients" errors even if cleanup raises.
+            _metastore.close_on_exit()
     else:
-        _metastore = SQLiteMetastore(db_file=":memory:")
-        yield _metastore
+        # Use a per-fixture in-memory URI so test_session's SQLite metastore
+        # (paired with a private DuckDB warehouse) never collides with the
+        # process-global in_memory=True catalog.
+        _metastore = SQLiteMetastore(
+            db=SQLiteDatabaseEngine.from_db_file(
+                ":memory:",
+                _in_memory_uri=(
+                    f"file:test-metastore-{uuid.uuid4().hex}?mode=memory&cache=shared"
+                ),
+            )
+        )
+        try:
+            yield _metastore
 
-        Session.cleanup_for_tests()
-        cleanup_sqlite_db(_metastore.db.clone(), _metastore.default_table_names)
-
-    # Close the connection so that the SQLite file is no longer open, to avoid
-    # pytest throwing: OSError: [Errno 24] Too many open files
-    # Or, for other implementations, prevent "too many clients" errors.
-    _metastore.close_on_exit()
+            Session.cleanup_for_tests()
+            cleanup_sqlite_db(_metastore.db.clone(), _metastore.default_table_names)
+        finally:
+            # Close the connection so that the SQLite file is no longer open, to avoid
+            # pytest throwing: OSError: [Errno 24] Too many open files
+            _metastore.close_on_exit()
 
 
 def check_temp_tables_cleaned_up(original_warehouse):
@@ -273,11 +273,7 @@ def check_temp_tables_cleaned_up(original_warehouse):
     so we only check for temp tables here.
     """
     with original_warehouse.clone() as warehouse:
-        temp_tables = [
-            t
-            for t in sqlalchemy.inspect(warehouse.db.engine).get_table_names()
-            if t.startswith(warehouse.TMP_TABLE_NAME_PREFIX)
-        ]
+        temp_tables = warehouse.get_temp_table_names()
         assert temp_tables == [], f"Temporary tables not cleaned up: {temp_tables}"
 
 
@@ -287,43 +283,67 @@ def cleanup_udf_tables(warehouse):
     UDF tables are shared across jobs and persist after chain finishes,
     so we need to clean them up after each test to prevent interference.
     """
-    for table_name in warehouse.db.list_tables(
+    root = getattr(getattr(warehouse, "db", None), "_root", None)
+    if root is not None and (root.conn is None or root.closed):
+        return
+    for table_name in warehouse.list_tables(
         pattern=f"{warehouse.UDF_TABLE_NAME_PREFIX}%"
     ):
-        table = warehouse.db.get_table(table_name)
-        warehouse.db.drop_table(table, if_exists=True)
+        warehouse.drop_table(table_name, if_exists=True)
+
+
+@contextmanager
+def _duckdb_test_warehouse(tmp_path_factory: TempPathFactory):
+    from datachain.data_storage.duckdb import DuckDBWarehouse
+
+    # Isolate DuckDB's internal dirs in a sibling temp dir so tests scanning
+    # `tmp_path` (e.g. `read_storage(tmp_path.as_uri())`) never see Parquet files.
+    duck_dir = tmp_path_factory.mktemp("duckdb_wh")
+    _warehouse = DuckDBWarehouse(
+        datasets_dir=str(duck_dir / "datasets"),
+        checkpoints_dir=str(duck_dir / "checkpoints"),
+        temp_dir=str(duck_dir / "tmp"),
+    )
+    try:
+        try:
+            yield _warehouse
+        except BaseException:
+            with suppress(Exception):
+                Session.cleanup_for_tests()
+            raise
+        Session.cleanup_for_tests()
+        check_temp_tables_cleaned_up(_warehouse)
+    finally:
+        cleanup_udf_tables(_warehouse)
+        _warehouse.close_on_exit()
 
 
 @pytest.fixture
-def warehouse(metastore):
-    if os.environ.get("DATACHAIN_WAREHOUSE"):
+def warehouse(metastore, tmp_path_factory):
+    if _is_non_sqlite_warehouse_env():
         _warehouse = get_warehouse()
         try:
-            check_temp_tables_cleaned_up(_warehouse)
+            try:
+                check_temp_tables_cleaned_up(_warehouse)
+            finally:
+                # Run drop_all_tables() first so its DB-name safety guard runs
+                # before any table drops on a server backend.
+                drop_all_tables(_warehouse.db)
+                cleanup_udf_tables(_warehouse)
+            yield _warehouse
         finally:
-            cleanup_udf_tables(_warehouse)
-            drop_all_tables(_warehouse.db)
-        yield _warehouse
+            _warehouse.close_on_exit()
     else:
-        _warehouse = SQLiteWarehouse(db_file=":memory:")
-        yield _warehouse
-        try:
-            check_temp_tables_cleaned_up(_warehouse)
-        finally:
-            cleanup_sqlite_db(_warehouse.db.clone(), metastore.default_table_names)
-
-            # Close the connection so that the SQLite file is no longer open, to avoid
-            # pytest throwing: OSError: [Errno 24] Too many open files
-            _warehouse.db.close()
+        with _duckdb_test_warehouse(tmp_path_factory) as _warehouse:
+            yield _warehouse
 
 
 @pytest.fixture
 def catalog(metastore, warehouse):
-    with Catalog(metastore=metastore, warehouse=warehouse) as catalog:
-        yield catalog
-
-    # Clean up job-related atexit hooks to prevent errors during pytest shutdown
-    reset_session_job_state()
+    try:
+        yield Catalog(metastore=metastore, warehouse=warehouse)
+    finally:
+        reset_session_job_state()
 
 
 @pytest.fixture
@@ -384,61 +404,67 @@ def test_session(catalog):
 
 
 @pytest.fixture
-def metastore_tmpfile(monkeypatch, tmp_path):
-    if os.environ.get("DATACHAIN_METASTORE"):
-        _metastore = get_metastore()
-
-        job_id = _create_job(_metastore)
-        monkeypatch.setenv("DATACHAIN_JOB_ID", job_id)
-
-        yield _metastore
-
-        Session.cleanup_for_tests()
-        drop_all_tables(_metastore.db)
-    else:
-        _metastore = SQLiteMetastore(db_file=str(tmp_path / "test.db"))
-        yield _metastore
-
-        Session.cleanup_for_tests()
-        cleanup_sqlite_db(_metastore.db.clone(), _metastore.default_table_names)
-
-    # Close the connection so that the SQLite file is no longer open, to avoid
-    # pytest throwing: OSError: [Errno 24] Too many open files
-    # Or, for other implementations, prevent "too many clients" errors.
-    _metastore.close_on_exit()
+def local_tree(tmp_dir):
+    (tmp_dir / "sub").mkdir()
+    (tmp_dir / "a.txt").write_text("a")
+    (tmp_dir / "b.csv").write_text("b")
+    (tmp_dir / "sub" / "c.txt").write_text("c")
+    return tmp_dir.resolve()
 
 
 @pytest.fixture
-def warehouse_tmpfile(tmp_path, metastore_tmpfile):
-    if os.environ.get("DATACHAIN_WAREHOUSE"):
-        _warehouse = get_warehouse()
+def metastore_tmpfile(monkeypatch, tmp_path):
+    if _is_non_sqlite_metastore_env():
+        _metastore = get_metastore()
         try:
-            check_temp_tables_cleaned_up(_warehouse)
-        finally:
-            cleanup_udf_tables(_warehouse)
-            drop_all_tables(_warehouse.db)
-        yield _warehouse
-    else:
-        _warehouse = SQLiteWarehouse(db_file=str(tmp_path / "test.db"))
-        yield _warehouse
-        try:
-            check_temp_tables_cleaned_up(_warehouse)
-        finally:
-            cleanup_sqlite_db(
-                _warehouse.db.clone(), metastore_tmpfile.default_table_names
-            )
+            job_id = _create_job(_metastore)
+            monkeypatch.setenv("DATACHAIN_JOB_ID", job_id)
 
+            yield _metastore
+
+            Session.cleanup_for_tests()
+            drop_all_tables(_metastore.db)
+        finally:
+            _metastore.close_on_exit()
+    else:
+        _metastore = SQLiteMetastore(db_file=str(tmp_path / "test.db"))
+        try:
+            yield _metastore
+
+            Session.cleanup_for_tests()
+            cleanup_sqlite_db(_metastore.db.clone(), _metastore.default_table_names)
+        finally:
             # Close the connection so that the SQLite file is no longer open, to avoid
             # pytest throwing: OSError: [Errno 24] Too many open files
-            _warehouse.db.close()
+            _metastore.close_on_exit()
+
+
+@pytest.fixture
+def warehouse_tmpfile(tmp_path, tmp_path_factory, metastore_tmpfile):
+    if _is_non_sqlite_warehouse_env():
+        _warehouse = get_warehouse()
+        try:
+            try:
+                check_temp_tables_cleaned_up(_warehouse)
+            finally:
+                drop_all_tables(_warehouse.db)
+                cleanup_udf_tables(_warehouse)
+            yield _warehouse
+        finally:
+            _warehouse.close_on_exit()
+    else:
+        with _duckdb_test_warehouse(tmp_path_factory) as _warehouse:
+            yield _warehouse
 
 
 @pytest.fixture
 def catalog_tmpfile(metastore_tmpfile, warehouse_tmpfile):
     # For testing parallel and distributed processing, as these cannot use
     # in-memory databases.
-    with Catalog(metastore=metastore_tmpfile, warehouse=warehouse_tmpfile) as catalog:
-        yield catalog
+    try:
+        yield Catalog(metastore=metastore_tmpfile, warehouse=warehouse_tmpfile)
+    finally:
+        reset_session_job_state()
 
 
 @pytest.fixture
@@ -510,6 +536,9 @@ def test_config(request):
 
 
 def pytest_configure(config):
+    if os.environ.get("PYTEST_XDIST_WORKER") or hasattr(config, "workerinput"):
+        os.environ.setdefault("DATACHAIN_DUCKDB_THREADS", "1")
+
     config.datachain_config = DataChainTestConfig()
 
     config.datachain_config.datachain_bin = config.getoption("--datachain-bin")
@@ -780,8 +809,6 @@ def cloud_test_catalog(
     try:
         yield catalog
     finally:
-        # Ensure catalog shuts down its metastore/warehouse connections between tests
-        catalog.catalog.close()
         reset_session_job_state()
 
 
@@ -825,10 +852,6 @@ def cloud_test_catalog_tmpfile(
     try:
         yield catalog
     finally:
-        # Clean up job-related atexit hooks to prevent errors during pytest shutdown
-        from tests.utils import reset_session_job_state
-
-        catalog.catalog.close()
         reset_session_job_state()
 
 
@@ -1179,48 +1202,6 @@ def studio_datasets(requests_mock, studio_token):
             "&name=dogs&team_name=team_name"
         ),
         json=dogs_dataset,
-    )
-
-
-@pytest.fixture
-def not_random_ds(test_session):
-    # `sys__rand` column is carefully crafted to ensure that `train_test_split` func
-    # will always return columns in the `sys__id` order if no seed is provided.
-    return dc.read_records(
-        [
-            {"sys__id": 1, "sys__rand": 8025184816406567794, "fib": 0},
-            {"sys__id": 2, "sys__rand": 8264763963075908010, "fib": 1},
-            {"sys__id": 3, "sys__rand": 338514328625642097, "fib": 1},
-            {"sys__id": 4, "sys__rand": 508807229144041274, "fib": 2},
-            {"sys__id": 5, "sys__rand": 8730460072520445744, "fib": 3},
-            {"sys__id": 6, "sys__rand": 154987448000528066, "fib": 5},
-            {"sys__id": 7, "sys__rand": 6310705427500864020, "fib": 8},
-            {"sys__id": 8, "sys__rand": 2154127460471345108, "fib": 13},
-            {"sys__id": 9, "sys__rand": 2584481985215516118, "fib": 21},
-            {"sys__id": 10, "sys__rand": 5771949255753972681, "fib": 34},
-        ],
-        session=test_session,
-        schema={"sys": Sys, "fib": int},
-    )
-
-
-@pytest.fixture
-def pseudo_random_ds(test_session):
-    return dc.read_records(
-        [
-            {"sys__id": 1, "sys__rand": 2406827533654413759, "fib": 0},
-            {"sys__id": 2, "sys__rand": 743035223448130834, "fib": 1},
-            {"sys__id": 3, "sys__rand": 8572034894545971037, "fib": 1},
-            {"sys__id": 4, "sys__rand": 3413911135601125438, "fib": 2},
-            {"sys__id": 5, "sys__rand": 8036488725627198326, "fib": 3},
-            {"sys__id": 6, "sys__rand": 2020789040280779494, "fib": 5},
-            {"sys__id": 7, "sys__rand": 8478782014085172114, "fib": 8},
-            {"sys__id": 8, "sys__rand": 1374262678671783922, "fib": 13},
-            {"sys__id": 9, "sys__rand": 7728884931956308771, "fib": 21},
-            {"sys__id": 10, "sys__rand": 5591681088079559562, "fib": 34},
-        ],
-        session=test_session,
-        schema={"sys": Sys, "fib": int},
     )
 
 
@@ -1602,3 +1583,21 @@ def http_server(tmp_path):
 def http_server_without_ranges(tmp_path):
     """Serve `tmp_path` over HTTP without range support; yields its base URL."""
     yield from _serve(tmp_path, _QuietHandler)
+
+
+@pytest.fixture
+def arrow_reads(monkeypatch):
+    from datachain.lib import arrow
+
+    monkeypatch.setenv("DATACHAIN_NATIVE_SCAN", "off")
+    reads = []
+    for name in ("read_batches", "filter_batches"):
+        fn = getattr(arrow, name)
+
+        def record(ds, *args, _fn=fn, **kw):
+            columns = kw.get("columns")
+            reads.append(ds.schema.names if columns is None else columns)
+            return _fn(ds, *args, **kw)
+
+        monkeypatch.setattr(arrow, name, record)
+    return reads

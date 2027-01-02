@@ -20,10 +20,13 @@ PARQUET_RANGE_MAX_BYTES = 64 * 1024 * 1024
 PARQUET_RANGE_THREADS = 8
 
 
-def _leaf_count(dtype: pa.DataType) -> int:
-    if not dtype.num_fields:
-        return 1
-    return sum(_leaf_count(dtype.field(i).type) for i in range(dtype.num_fields))
+def leaf_count(col_type: pa.DataType) -> int:
+    """The number of Parquet columns an Arrow type is stored in."""
+    if isinstance(col_type, pa.ExtensionType):
+        col_type = col_type.storage_type
+    return (
+        sum(leaf_count(col_type.field(i).type) for i in range(col_type.num_fields)) or 1
+    )
 
 
 def column_ranges(
@@ -36,7 +39,7 @@ def column_ranges(
     tops = [
         field.name
         for field in metadata.schema.to_arrow_schema()
-        for _ in range(_leaf_count(field.type))
+        for _ in range(leaf_count(field.type))
     ]
     wanted = set(columns)
     indices = [i for i, top in enumerate(tops) if top in wanted]
@@ -63,12 +66,21 @@ def read_parquet_parts(
     columns: Sequence[str],
     reserve: Callable[[int], bool],
     keep: Callable[[int, int, bytes], Sequence[int]] | None = None,
-) -> tuple[tuple[int, list[tuple[int, bytes]]], bool]:
-    """Read the Parquet footer sample and selected column chunks, then close."""
+) -> tuple[tuple[int, list[tuple[int, bytes]]] | None, bool]:
+    """Read the Parquet footer sample and selected column chunks, then close.
+
+    Returns ``(None, False)`` when the stream is not seekable so range reads are
+    unavailable.
+    """
     with client.open_object(
         file, use_cache=False, cb=file._download_cb, block_size=0
     ) as stream:
-        size = stream.seek(0, io.SEEK_END)
+        try:
+            if hasattr(stream, "seekable") and not stream.seekable():
+                raise ValueError("stream is not seekable")
+            size = stream.seek(0, io.SEEK_END)
+        except ValueError:
+            return None, False
         sample_start = max(0, size - PARQUET_FOOTER_SAMPLE_SIZE)
         stream.seek(sample_start)
         sample = stream.read(size - sample_start)

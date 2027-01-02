@@ -33,6 +33,8 @@ def image_info(file: File | ImageFile) -> Image:
                     height=img.height,
                     format=img.format or "",
                 )
+    except FileError:
+        raise
     except Exception as exc:
         raise FileError("unable to open image file", file.source, file.path) from exc
 

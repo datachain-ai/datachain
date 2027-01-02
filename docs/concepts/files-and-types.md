@@ -12,7 +12,7 @@ DataChain's type system is built on Pydantic. Every chain carries a schema, ever
 
 ### Storage Coordinates
 
-File tracks everything needed to locate and identify a blob: `source`, `path`, `version`, `etag`, `size`, `is_latest`, and `last_modified`. This metadata is indexed by the Dataset DB and available for chain operations without touching the actual bytes.
+File tracks everything needed to locate and identify a blob: `source`, `path`, `version`, `etag`, `size`, `is_latest`, `last_modified`, `md5` (set on GCS), and `is_deleted`. This metadata is indexed by the Dataset DB and available for chain operations without touching the actual bytes.
 
 ### Content Access
 
@@ -54,6 +54,12 @@ audio = dc.read_storage("s3://bucket/audio/", type="audio")  # AudioFile
 
 **AudioFile**: `get_fragments(duration, start, end)` yields AudioFragment chunks. `get_info()` returns Audio metadata (sample_rate, channels, duration, codec). `save()` supports format conversion.
 
+### Directory Trees and Virtual Archive Files
+
+- **[`TreeFile`](../references/data-types/treefile.md)**: A `File` carrying a relative export path (`relpath`), optional POSIX `mode`, and optional SHA-256 `digest` for reproducing directory trees with `to_storage(..., placement="relpath")`.
+- **[`TarVFile`](../references/data-types/tarvfile.md)**: A virtual file referencing an entry inside a tar archive via byte offset and length (produced by `datachain.lib.tar.process_tar`).
+- **[`ZipVFile`](../references/data-types/zipvfile.md)**: A virtual file referencing a member inside a ZIP archive via byte-range reads without downloading the whole archive. Pair `datachain.lib.zip.process_zip` in `.gen(file=process_zip)` with `.settings(prefetch=0)` so only the ZIP central directory and requested member byte ranges are fetched.
+
 ### Sub-File Units
 
 Videos and audio tracks can be sliced into smaller units that are themselves DataModels:
@@ -64,7 +70,7 @@ import datachain as dc
 # Expand one video into thousands of frames
 chain = (
     dc.read_storage("s3://bucket/videos/", type="video")
-    .gen(frame=lambda file: file.get_frames(step=30))
+    .gen(frame=lambda file: file.get_frames(step=30), output=dc.VideoFrame)
     .save("video_frames")
 )
 
@@ -217,5 +223,5 @@ them apart. A collection as one of the types (`str | list[str]`) is not supporte
 - **DataChain**: the core class for composing queries with 60+ methods
 - **DataModel**: Pydantic base for structured types
 - **Column** (aliased as `C`): references a column by name for vectorized expressions
-- **File**, **ImageFile**, **VideoFile**, **AudioFile**, **TextFile**: storage-native file types
+- **File**, **TreeFile**, **TarVFile**, **ZipVFile**, **ImageFile**, **VideoFile**, **AudioFile**, **TextFile**: storage-native and virtual archive file types
 - **BBox**, **OBBox**, **Pose**, **Pose3D**, **Segment**: annotation types (in `datachain.model`)
