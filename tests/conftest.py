@@ -91,6 +91,14 @@ def add_test_env():
     os.environ["DATACHAIN_TEST"] = "true"
 
 
+@pytest.fixture(scope="session", autouse=True)
+def duckdb_compilers():
+    """Register the DuckDB compilers, which other warehouses never do."""
+    from datachain.sql.duckdb import setup
+
+    setup()
+
+
 @pytest.fixture
 def ignore_checkpoints(monkeypatch):
     """Disable the checkpoint cache for the test (DATACHAIN_IGNORE_CHECKPOINTS=True)."""
