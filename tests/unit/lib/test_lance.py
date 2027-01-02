@@ -1770,3 +1770,38 @@ def test_interrupt_after_lance_commit_preserves_committed_fragments(
     overwritten = lance.dataset(dst)
     assert overwritten.to_table().to_pydict() == {"a": [10, 20]}
     assert sorted(dc.read_lance(dst, session=test_session).to_values("a")) == [10, 20]
+
+
+def test_read_lance_numeric_widening_and_deferred_conflict(tmp_dir, test_session):
+    t1 = pa.table(
+        {
+            "id": pa.array([1], pa.int32()),
+            "score": pa.array([0.125], pa.float32()),
+            "bad": pa.array([10], pa.int64()),
+        }
+    )
+    t2 = pa.table(
+        {
+            "id": pa.array([2**40], pa.int64()),
+            "score": pa.array([1.1250000001], pa.float64()),
+            "bad": pa.array(["abc"], pa.string()),
+        }
+    )
+    files_dir = tmp_dir / "files"
+    files_dir.mkdir()
+    for i, tbl in enumerate((t1, t2)):
+        with LanceFileWriter(str(files_dir / f"{i}.lance"), tbl.schema) as writer:
+            writer.write_batch(tbl)
+    tbl1, tbl2 = tmp_dir / "t1.lance", tmp_dir / "t2.lance"
+    lance.write_dataset(t1, tbl1)
+    lance.write_dataset(t2, tbl2)
+
+    for src in (files_dir.as_uri(), [tbl1.as_uri(), tbl2.as_uri()]):
+        chain = dc.read_lance(src, session=test_session)
+        assert sorted(chain.select("id", "score").to_list("id", "score")) == [
+            (1, 0.125),
+            (2**40, 1.1250000001),
+        ]
+        assert chain.count() == 2
+        with pytest.raises(DatasetPrepareError, match="Unable to merge"):
+            chain.to_values("bad")

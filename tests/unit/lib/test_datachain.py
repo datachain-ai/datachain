@@ -2765,8 +2765,115 @@ def test_read_parquet_column_missing_in_some_files(tmp_dir, test_session, missin
 def test_read_parquet_with_incompatible_types(tmp_dir, test_session):
     pq.write_table(pa.table({"a": [1]}), tmp_dir / "1.parquet")
     pq.write_table(pa.table({"a": ["x"]}), tmp_dir / "2.parquet")
+    chain = dc.read_parquet(tmp_dir.as_uri(), session=test_session)
     with pytest.raises(DatasetPrepareError, match="Unable to merge"):
-        dc.read_parquet(tmp_dir.as_uri(), session=test_session)
+        chain.to_list()
+
+
+def test_read_parquet_schema_widening_matrix(tmp_dir, test_session):
+    s1 = pa.struct(
+        [pa.field("x", pa.float32(), nullable=False), pa.field("n", pa.int32())]
+    )
+    s2 = pa.struct(
+        [
+            pa.field("x", pa.float64(), nullable=False),
+            pa.field("n", pa.int64()),
+            pa.field("y", pa.int32(), nullable=False),
+        ]
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([1, 2], type=pa.int32()),
+                "vec": pa.array([[0.125, 0.25], None], type=pa.list_(pa.float32())),
+                "nested": pa.array([{"x": 0.5, "n": 1}, {"x": 0.25, "n": 2}], type=s1),
+                "maybe": pa.array([None, None], type=pa.null()),
+            }
+        ),
+        tmp_dir / "1.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "maybe": pa.array([3.5], type=pa.float64()),
+                "nested": pa.array([{"x": 1.1250000001, "n": 2**40, "y": 3}], type=s2),
+                "vec": pa.array([[1.1250000001]], type=pa.list_(pa.float64())),
+                "id": pa.array([2**40], type=pa.int64()),
+                "only_second": pa.array([7], type=pa.int32()),
+            }
+        ),
+        tmp_dir / "2.parquet",
+    )
+
+    chain = dc.read_parquet(tmp_dir.as_uri(), session=test_session).order_by("id")
+    assert chain.count() == 3
+    assert chain.to_values("id") == [1, 2, 2**40]
+    vec = chain.to_values("vec")
+    assert vec[0] == [0.125, 0.25] and vec[1] in (None, []) and vec[2] == [1.1250000001]
+    nested = chain.to_values("nested")
+    assert [(m.x, m.n, m.y) for m in nested] == [
+        (0.5, 1, None),
+        (0.25, 2, None),
+        (1.1250000001, 2**40, 3),
+    ]
+    assert chain.to_values("maybe") == [None, None, 3.5]
+    assert chain.to_values("only_second") == [None, None, 7]
+
+
+def test_read_parquet_inferred_decodes_each_file_hf_labels(tmp_dir, test_session):
+    from datasets import Value
+
+    for name, row_id, id_type, labels in [
+        ("1.parquet", 1, "int32", ["no", "yes"]),
+        ("2.parquet", 2, "int64", ["yes", "no"]),
+    ]:
+        features = Features({"id": Value(id_type), "label": ClassLabel(names=labels)})
+        Dataset.from_dict({"id": [row_id], "label": [0]}, features=features).to_parquet(
+            tmp_dir / name
+        )
+    chain = dc.read_parquet(tmp_dir.as_uri(), session=test_session)
+    assert chain.order_by("id").select("label").to_values("label.string") == [
+        "no",
+        "yes",
+    ]
+    assert sorted(chain.select("label").to_values("label.string")) == ["no", "yes"]
+
+
+def test_read_parquet_deferred_schema_conflict(tmp_dir, test_session):
+    d_mixed = tmp_dir / "mixed"
+    d_mixed.mkdir()
+    pq.write_table(pa.table({"id": [1], "bad.col": [123]}), d_mixed / "1.parquet")
+    pq.write_table(pa.table({"id": [2], "bad.col": ["abc"]}), d_mixed / "2.parquet")
+
+    chain = dc.read_parquet(d_mixed.as_uri(), session=test_session)
+    assert sorted(chain.to_values("id")) == [1, 2]
+    assert sorted(chain.select_except("bad_col").to_values("id")) == [1, 2]
+    assert chain.filter(C("id") == 2).select("id").to_values("id") == [2]
+    assert chain.count() == 2
+    assert len(chain.select("source").to_list()) == 2
+
+    with pytest.raises(DatasetPrepareError, match=r"bad\.col.*bad_col"):
+        chain.to_values("bad_col")
+    for fn in (
+        lambda: chain.filter(C("bad_col") == 123).select("id").to_list(),
+        lambda: chain.order_by("bad_col").select("id").to_list(),
+        chain.to_list,
+    ):
+        with pytest.raises(DatasetPrepareError, match="Unable to merge"):
+            fn()
+    with pytest.raises(DatasetPrepareError, match="Normalize the input files") as exc:
+        dc.read_parquet(
+            d_mixed.as_uri(), output=["a", "b"], session=test_session
+        ).select("a").to_list()
+    assert "select()" not in str(exc.value)
+
+    d_all = tmp_dir / "all_bad"
+    d_all.mkdir()
+    pq.write_table(pa.table({"bad": [1, 2]}), d_all / "1.parquet")
+    pq.write_table(pa.table({"bad": ["a", "b", "c"]}), d_all / "2.parquet")
+    assert (
+        dc.read_parquet(d_all.as_uri(), source=False, session=test_session).count() == 5
+    )
 
 
 def test_read_parquet_output_with_mixed_integer_widths(tmp_dir, test_session):

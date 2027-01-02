@@ -503,7 +503,10 @@ def plan_native_files(  # noqa: PLR0911
 
     if reasons := _check_static_eligibility(gen, is_dc=is_dc, column=column):
         return None, reasons
-    if not uniform:
+    fmt = gen.kwargs.get("format")
+    if not uniform and not (
+        fmt == "parquet" and getattr(gen, "_row_count_only", False)
+    ):
         return None, ("heterogeneous file schemas require Python reader",)
 
     phys = first_physical_schema
@@ -516,7 +519,6 @@ def plan_native_files(  # noqa: PLR0911
     if has_case_collision(phys.names):
         return None, ("case-insensitive physical column collision",)
 
-    fmt = gen.kwargs.get("format")
     fmt_kind = "csv" if _is_csv_format(fmt) else "parquet"
     fmt_opts: tuple[tuple[str, Any], ...] = ()
     if fmt_kind == "csv":
@@ -525,6 +527,25 @@ def plan_native_files(  # noqa: PLR0911
         )
         if csv_err:
             return None, csv_err
+
+    if getattr(gen, "_row_count_only", False):
+        return (
+            FileScanPlan(
+                columns=(),
+                hive=(),
+                format=fmt_kind,
+                format_options=fmt_opts,
+                schemas_checked=schemas_checked,
+                all_schemas_verified=(
+                    schemas_checked
+                    if all_schemas_verified is None
+                    else all_schemas_verified
+                ),
+                physical_names=frozenset(phys.names),
+                hive_enabled=gen.kwargs.get("partitioning") == "hive",
+            ),
+            (),
+        )
 
     first_k = next(iter(out), None)
     source_col = first_k if gen.source and out.get(first_k or "") is ArrowRow else None

@@ -1494,3 +1494,94 @@ def test_non_seekable_parquet_over_budget_and_unknown_length_spools_to_tempfile(
         .filter(dc.C("a") >= 0)
         .to_values("a")
     ) == [1, 2, 3]
+
+
+def test_reconcile_schemas_widening_conflicts_and_duplicates():
+    import itertools
+    import re
+
+    from datachain.lib.arrow import _reconcile_schemas, schema_to_output
+
+    for t1, t2, exp in [
+        (pa.float32(), pa.float64(), pa.float64()),
+        (pa.int32(), pa.int64(), pa.int64()),
+        (pa.uint16(), pa.int32(), pa.int32()),
+        (pa.int32(), pa.float64(), pa.float64()),
+        (pa.null(), pa.float64(), pa.float64()),
+        (pa.list_(pa.float32()), pa.list_(pa.float64()), pa.list_(pa.float64())),
+        (
+            pa.list_(pa.float32(), 2),
+            pa.list_(pa.float64(), 2),
+            pa.list_(pa.float64(), 2),
+        ),
+        (
+            pa.struct([("x", pa.float32()), ("n", pa.int32())]),
+            pa.struct([("x", pa.float64()), ("n", pa.int64())]),
+            pa.struct([("x", pa.float64()), ("n", pa.int64())]),
+        ),
+        (
+            pa.map_(pa.string(), pa.int32()),
+            pa.map_(pa.string(), pa.int64()),
+            pa.map_(pa.string(), pa.int64()),
+        ),
+    ]:
+        s1, s2 = pa.schema([("v", t1)]), pa.schema([("v", t2)])
+        for pair in ([s1, s2], [s2, s1]):
+            rec, conflicts = _reconcile_schemas(pair)
+            assert conflicts == () and rec.field("v").type == exp
+
+    for perm in itertools.permutations((pa.int32(), pa.uint32(), pa.float32())):
+        rec, conflicts = _reconcile_schemas([pa.schema([("v", t)]) for t in perm])
+        assert conflicts == () and rec.field("v").type == pa.float64()
+
+    for t1, t2 in [
+        (pa.int64(), pa.string()),
+        (pa.int64(), pa.uint64()),
+        (pa.int64(), pa.float64()),
+        (pa.struct([("x", pa.int32())]), pa.struct([("x", pa.string())])),
+        (pa.list_(pa.int64()), pa.list_(pa.string())),
+    ]:
+        rec, conflicts = _reconcile_schemas(
+            [
+                pa.schema([("ok", pa.int32()), ("bad", t1)]),
+                pa.schema([("ok", pa.int64()), ("bad", t2)]),
+            ]
+        )
+        assert rec.field("ok").type == pa.int64()
+        assert [(c.column, c.types) for c in conflicts] == [("bad", (str(t1), str(t2)))]
+        assert set(schema_to_output(rec)[0]) == {"ok", "bad"}
+
+    rec, conflicts = _reconcile_schemas(
+        [
+            pa.schema(
+                [
+                    pa.field("a", pa.int32(), nullable=False),
+                    pa.field("w", pa.float32(), nullable=False),
+                ]
+            ),
+            pa.schema(
+                [
+                    pa.field("b", pa.int32(), nullable=False),
+                    pa.field("w", pa.float64(), nullable=False),
+                ]
+            ),
+        ]
+    )
+    assert conflicts == () and rec.field("a").nullable and rec.field("b").nullable
+    assert rec.field("w").type == pa.float64() and not rec.field("w").nullable
+
+    dup_st = pa.struct([("x", pa.int64()), ("x", pa.int64())])
+    with pytest.raises(pa.ArrowInvalid, match="duplicate"):
+        _reconcile_schemas([pa.schema([("a", pa.int64()), ("a", pa.int64())])])
+    for bad_s, pat in [
+        (pa.schema([("id", pa.int64()), ("v", dup_st)]), r"v\.x"),
+        (pa.schema([("id", pa.int64()), ("v", pa.list_(dup_st))]), r"v\[\]\.x"),
+        (
+            pa.schema([("id", pa.int64()), ("v", pa.map_(pa.string(), dup_st))]),
+            r"v\.value\.x",
+        ),
+    ]:
+        rec, conflicts = _reconcile_schemas([bad_s])
+        assert rec.field("id").type == pa.int64()
+        assert len(conflicts) == 1 and conflicts[0].column == "v"
+        assert re.search(pat, conflicts[0].reason)

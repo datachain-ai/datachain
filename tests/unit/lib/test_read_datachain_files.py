@@ -523,3 +523,97 @@ def test_save_to_file_reads_with_output_dict_and_list(tmp_dir, test_session, fmt
             DatasetPrepareError, match="output has 3 fields but 2 columns"
         ):
             read(str(path), output=bad, session=test_session)
+
+
+def test_read_datachain_parquet_deferred_conflict_and_json_isolation(
+    tmp_path, test_session
+):
+    d1 = tmp_path / "conflict"
+    d1.mkdir()
+    dc.read_values(id=[1], v=[{"a": 3}], session=test_session).to_parquet(
+        d1 / "1.parquet"
+    )
+    dc.read_values(id=[2], v=[3], session=test_session).to_parquet(d1 / "2.parquet")
+
+    chain = dc.read_parquet(d1.as_uri(), source=False, session=test_session)
+    assert sorted(chain.select("id").to_values("id")) == [1, 2]
+    assert chain.count() == 2
+    with pytest.raises(Exception):  # noqa: B017
+        chain.to_values("v")
+
+    d2 = tmp_path / "mixed"
+    d2.mkdir()
+    pq.write_table(pa.table({"id": [1], "bad": [10]}), d2 / "1.parquet")
+    pq.write_table(pa.table({"id": [2], "bad": ["oops"]}), d2 / "2.parquet")
+    dc.read_values(id=[3], session=test_session).to_parquet(d2 / "3.parquet")
+    chain2 = dc.read_parquet(d2.as_uri(), source=False, session=test_session)
+    assert sorted(chain2.select("id").to_values("id")) == [1, 2, 3]
+    with pytest.raises(DatasetPrepareError, match="Unable to merge"):
+        chain2.to_list()
+
+    d3 = tmp_path / "json_list"
+    d3.mkdir()
+    dc.read_values(id=[1], v=[[1, 2]], session=test_session).to_parquet(
+        d3 / "1.parquet"
+    )
+    dc.read_values(id=[2], v=[[3, 4]], session=test_session).to_parquet(
+        d3 / "2.parquet"
+    )
+    t1 = pq.read_table(d3 / "1.parquet")
+    idx = t1.schema.get_field_index("v")
+    pq.write_table(
+        t1.set_column(
+            idx, pa.field("v", pa.json_()), pa.array(["[1, 2]"], type=pa.json_())
+        ),
+        d3 / "1.parquet",
+    )
+    assert sorted(
+        dc.read_parquet(d3.as_uri(), source=False, session=test_session).to_list(
+            "id", "v"
+        )
+    ) == [(1, [1, 2]), (2, [3, 4])]
+
+    # JSON column next to None (BUG-1): must still unify and read as [dict, None].
+    d4 = tmp_path / "json_none"
+    d4.mkdir()
+    dc.read_values(id=[1], v=[{"a": 1}], session=test_session).to_parquet(
+        d4 / "1.parquet"
+    )
+    dc.read_values(id=[2], v=[None], session=test_session).to_parquet(d4 / "2.parquet")
+    assert dc.read_parquet(d4.as_uri(), source=False, session=test_session).order_by(
+        "id"
+    ).to_values("v") == [{"a": 1}, None]
+
+    # Genuine JSON vs str mismatch still records a deferred conflict.
+    d5 = tmp_path / "json_str"
+    d5.mkdir()
+    dc.read_values(id=[1], v=[{"a": 1}], session=test_session).to_parquet(
+        d5 / "1.parquet"
+    )
+    dc.read_values(id=[2], v=["oops"], session=test_session).to_parquet(
+        d5 / "2.parquet"
+    )
+    chain5 = dc.read_parquet(d5.as_uri(), source=False, session=test_session)
+    assert sorted(chain5.select("id").to_values("id")) == [1, 2]
+    with pytest.raises(Exception):  # noqa: B017
+        chain5.to_values("v")
+
+    # DataChain int (int32) + float (float64) widens to float in either file order.
+    for order in ("int_first", "float_first"):
+        d6 = tmp_path / f"dc_widen_{order}"
+        d6.mkdir()
+        p_int = d6 / ("1.parquet" if order == "int_first" else "2.parquet")
+        p_flt = d6 / ("2.parquet" if order == "int_first" else "1.parquet")
+        dc.read_values(id=[1], x=[1], session=test_session).to_parquet(p_int)
+        t_int = pq.read_table(p_int)
+        xi = t_int.schema.get_field_index("x")
+        pq.write_table(
+            t_int.set_column(
+                xi, pa.field("x", pa.int32()), pa.array([1], type=pa.int32())
+            ),
+            p_int,
+        )
+        dc.read_values(id=[2], x=[1.5], session=test_session).to_parquet(p_flt)
+        assert dc.read_parquet(
+            d6.as_uri(), source=False, session=test_session
+        ).order_by("id").to_values("x") == [1.0, 1.5]

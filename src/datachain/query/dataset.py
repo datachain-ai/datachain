@@ -3442,6 +3442,8 @@ class DatasetQuery:
                 hash_input = _hash
                 later_steps = query.steps[i + 1 :]
                 step = narrow_step(step, later_steps, table=self.table)
+                if isinstance(step, RowGenerator):
+                    step.udf.inner.validate_read()
                 if is_external_reader:
                     assert isinstance(step, RowGenerator)
                     scan_hash: str = cast("Any", step.udf.inner).external_scan_hash()

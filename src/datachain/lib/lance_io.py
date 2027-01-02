@@ -585,7 +585,7 @@ class LanceTableDataset:
             ds.schema, datachain_read, validate_metadata=True
         )
         self._dc = datachain_read or is_written_by_datachain(self._physical_schema)
-        self.schema = schema or self._physical_schema
+        self.schema = schema if schema is not None else self._physical_schema
 
     def at_written_version(self) -> bool:
         """Whether the table is at the version DataChain committed."""
@@ -696,7 +696,7 @@ class LanceDataset:
                 meta.schema, datachain_read, validate_metadata=True
             )
             self._dc = datachain_read or is_written_by_datachain(self._physical_schema)
-            self.schema = schema or self._physical_schema
+            self.schema = schema if schema is not None else self._physical_schema
         except BaseException:
             self.close()
             raise

@@ -455,7 +455,8 @@ class CsvDataset:
         return bool(self._annos)
 
     def to_batches(self, **kw: Any) -> Iterator[pa.RecordBatch]:
-        cols = list(kw.get("columns") or self.schema.names)
+        c = kw.get("columns")
+        cols = list(self.schema.names if c is None else c)
         raw_cols = [self._raw_map.get(c, c) for c in cols]
         fields = [self.schema.field(c) for c in cols]
         target_schema = pa.schema(fields, metadata=self.schema.metadata)
@@ -465,6 +466,11 @@ class CsvDataset:
                 if remaining is not None:
                     batch = batch.slice(0, remaining)
                     remaining -= batch.num_rows
+                if not cols:
+                    yield batch.replace_schema_metadata(target_schema.metadata)
+                    if remaining == 0:
+                        break
+                    continue
                 arrays = [
                     _decode_csv_column(
                         batch.column(rc),

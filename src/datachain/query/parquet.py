@@ -1502,6 +1502,7 @@ def _try_single_pass_native_copy(
         later_steps = dq.steps[gen_idx + 1 :]
         gen_step = narrow_step(dq.steps[gen_idx], later_steps, table=dq.table)
         assert isinstance(gen_step, ds.RowGenerator)
+        gen_step.udf.inner.validate_read()
         spec_fn = getattr(gen_step.udf.inner, "native_scan_spec", None)
         spec = spec_fn() if spec_fn is not None else None
         if spec is None or (spec.plan is None and mode != "require"):
